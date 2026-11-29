@@ -340,11 +340,10 @@ For each release, the notes carry:
 - **The upgrade procedure,** from [upgrading](upgrading.md#upgrading), and
   whether the release adds a migration. A worker of the new release runs its
   migrations itself once the old release has stopped; say when a deploy step
-  that runs `migrate` still matters (a worker role that can't alter Trellis's
-  tables, and a rollback to a release before `0.2.0`, which has no catalog
-  floor to stop it). Releases before `0.2.0` have no version handover, so
-  between two of them, stop every process of the old release before starting
-  the new one.
+  that runs `migrate` still matters (a rollback to a release before `0.2.0`,
+  which has no catalog floor to stop it). Releases before `0.2.0` have no
+  version handover, so between two of them, stop every process of the old
+  release before starting the new one.
 - **Compatibility floors:** the floors this release raised (the catalog floor,
   and which features carry a new definition floor) and what that means for
   rolling back to the previous release

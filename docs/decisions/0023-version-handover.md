@@ -16,133 +16,34 @@ deploy that starts the new release beside the old one, which is what
 [Rolling deploys](../embedding.md#rolling-deploys) describes, would run two
 engines over one instance.
 
-This ADR settles what a process does when another release is live on its
-instance: it stands by until the other release is gone, and the calls of its
-binary that change the instance's state refuse meanwhile. Two versions never
-stage, drain or change state side by side.
+This ADR settles which release runs an instance: the one that last claimed it. Every other release stands by, and the calls of its binary that change the instance's state refuse. Two versions never stage, drain or change state side by side.
 
 ## The rules
 
-1. **Every background process registers its version.** `worker_registry`
-   (migration V9) holds one row per background process, a staging-only one
-   (`drain_threads = 0`) included, with the version of its binary (the crate
-   version, the exact string), its roles (`staging`, `drain`), whether it
-   stands by, and the backend pid of the session it holds the staging-worker
-   lock on (`staging_pid`). It writes the row when it starts and on every pass
-   after that (one per standby poll, 5 seconds), and removes it on a clean
-   shutdown. A row is live while its heartbeat is within the reclaim TTL
-   (30 seconds), the window `has_live_drain_workers` reads, which counts only
-   the rows whose drain threads run.
-2. **Another version is live** when a live row has a different version or none
-   (a drain worker of a release before 0.2.0), unless that process stands by
-   itself; or when the staging-worker lock is held and its holder is not a row
-   of this version (a staging-only leader of a release before 0.2.0 holds the
-   lock and registers nothing). A row names its staging session before the
-   session takes the lock, so whoever sees the lock held finds its holder's
-   row; the holder counts by its row's version whether or not its heartbeat is
-   fresh.
-3. **Migrations never run beside a live process.** With migrations pending,
-   any live row or a held staging lock means a release older than the
-   migrations is running: `migrate` (and `trellis apply`, which migrates first)
-   refuses with the error of rule 6, and a background process waits. With
-   nothing pending and another version live, `migrate` changes nothing: it
-   runs its checks, the catalog floor and the refusal of a changed migration
-   or a gap in the history among them
-   ([ADR-0024](0024-compatibility-floors-and-rollback.md)),
-   and succeeds, or refuses when the attach would write (a
-   grammar-version pause, [ADR-0018](0018-grammar-versioning.md), or a changed
-   marker). With migrations pending and nothing live, a background process
-   migrates: its pass runs `migrate`, the ordinary one (the identity and
-   attach checks, the catalog floor, the refusal of a changed migration or a
-   gap, the takeover work), and takes over in the same pass. The takeover
-   work (the grammar-version pauses, the recorded-key backfill, the
-   numeric-partials conversion, a queued restore) runs once per binary
-   version, whether or not migrations are pending: `migrate` records its
-   version on the marker (`attached_version`) in the work's own transaction,
-   so a kill leaves all of it or none, and a restore queue is its own marker
-   until it is restored. A background process that would take over with
-   nothing pending runs `migrate` first in the same way when the marker
-   records another version or a restore is queued. With nothing pending,
-   `migrate` runs no migration runner, so a role that can only read and write
-   Trellis's tables runs the work that writes rows, and stands by as below for
-   work that alters tables (a conversion, a restore). `migrate` takes
-   the handover lock exclusive and decides again under it, so it never runs
-   beside a process that went live since the pass decided, and two processes
-   that find the migrations or the takeover work due at once run them one
-   after the other: the second finds nothing left. When `migrate` refuses (the process's role
-   can't alter Trellis's tables, the history doesn't fit, the floor), the
-   process stands by, says why, and tries again a minute later (at the next
-   standby poll when the refusal was a fault, such as a lost connection). An
-   explicit `migrate` still works, before or instead of that (`trellis run`
-   migrates before it starts its pipeline, a deploy step, a release task): it
-   is idempotent, and leaves a background process of its version nothing to
-   run. An explicit `migrate` that takes over also re-creates the capture
-   functions that are out of date but of the same or a narrower spec, when its
-   role can; it installs, widens and drops none, which stay the staging
-   leader's. A define-only handle runs no background process, so nothing
-   migrates for it but its own `migrate`.
-4. **Standby.** While another version is live, or this binary's migrations are
-   pending and it can't run them, a background process stages nothing, drains
-   nothing, dispatches no builds and runs no `self_check` job. A leader
-   releases the staging-worker lock first. It checks again every standby poll
-   and takes over as soon as nothing holds it back. It waits rather than exiting, so an orchestrator
-   doesn't crash-loop it. Its pass runs under a per-instance advisory lock, so
-   two processes starting at once decide in turn: the second sees the first,
-   and a process that stands by holds no other version back, so two versions
-   never wait on each other.
-5. **Exact version match only.** Any difference in the version string is
-   another version. There are no compatibility ranges or lists (any `0.2.x`,
-   say): they would again mix two versions' behaviour in ways that are hard to
-   reason about.
-6. **State-changing calls refuse while another version is live**, from any
-   handle, a define-only one included: `apply` (define, `ALTER`, `PAUSE`,
-   `RESUME`, `DROP`), `request_backfill`, `release_key`,
-   `detect_capture_disruptions` and `self_check`. The error's code is
-   `version_handover`, and its message names this binary's version, the other
-   versions and their worker ids. Read-only calls (`status`, the listings, the
-   health checks, `watermark_token`, `await_converged`) keep working.
-   The call checks before it starts, and again in each of its write
-   transactions, under the instance's handover lock taken shared as the
-   transaction's first lock. `migrate` and every handover pass take that lock
-   exclusive, so neither a takeover nor a migration can land between a
-   transaction's check and its commit. The handover lock's key is part of the
-   cross-version protocol and never changes. A call of several transactions
-   that another version overtakes between two of them refuses on the next
-   one, with the earlier ones committed, as a process stopped mid-call leaves
-   them; each step is idempotent, so a retry under the new release finishes
-   the call.
-7. **Visible.** `status()` carries `version_handover` while another version is
-   live, naming this binary's version and the other processes by worker id and
-   version, and `migrations_pending` while this binary's migrations haven't
-   run, naming them and, when this handle's background process tried and was
-   refused, why; a read that can't read the catalog until they run refuses
-   with them (`version_handover`). A background process logs when it starts
-   standing by, why, and when it takes over, naming the migrations it ran
-   first, or saying it ran the takeover work. `migrations_pending` also
-   carries a refusal of the takeover work alone, with no migrations named. A
-   process killed without a clean shutdown leaves its row
-   live for up to the reclaim TTL, which delays the takeover by as much; the
-   message says so.
-8. **Symmetric.** The rules hold for a rollback between two releases that both
-   implement them. The older release meets the compatibility floors
-   ([ADR-0024](0024-compatibility-floors-and-rollback.md)) as it attaches: it
-   refuses a catalog whose floor is above its version, and pauses each
-   definition whose floor is. A release before 0.2.0 has no floors; its
-   `migrate` refuses any database a later release has migrated.
+1. **The instance has an owner.** The catalog records the version of the binary that last claimed the instance (the crate version, the exact string), when it claimed, and whether the claim was an explicit rollback. A claim writes them in the transaction of its takeover work, so a kill leaves all of it or none.
+2. **Every background process registers its version.** `worker_registry` holds one row per background process with its version, its roles and whether it stands by. It writes the row when it starts and on every pass (one per standby poll, 5 seconds), and removes it on a clean shutdown. A row is live while its heartbeat is within the reclaim TTL (30 seconds). The registry says who is alive; it doesn't decide who runs the instance.
+3. **An explicit `migrate` claims the instance, at once, in either direction.** It doesn't wait for other processes and doesn't look for them. Under the handover lock, taken exclusive, it checks the catalog floor ([ADR-0024](0024-compatibility-floors-and-rollback.md)), runs the migrations it carries, runs the takeover work (the grammar-version and floor pauses, stored-layout conversions, a queued restore) and records itself as owner. A version below the catalog floor refuses and changes nothing. A `migrate` of the owner's own version finds nothing to run.
+4. **An explicit rollback sticks.** A `migrate` that takes the instance from a newer owner, and the `rollback` command (ADR-0024), are explicit rollbacks. Only an explicit `migrate` undoes one.
+5. **A background process newer than the owner claims by itself as it finds out, unless the owner was set by an explicit rollback.** So a deployment with no `migrate` step upgrades with none. A handle that runs no background work never claims.
+6. **Any standing-by background process claims once the owner's version has been silent for the grace period,** older or newer, behind an explicit rollback or not. Silent means no live registry row of the owner's version and no claim by it; the time runs from the later of the two and restarts only when the owner changes. Such a claim is not an explicit rollback. The grace period is a setting, 10 minutes by default; it has to exceed the gap between a deploy's `migrate` and its first background process. A process below the catalog floor never claims.
+7. **A process that isn't the owner stands by.** It stages nothing, drains nothing, dispatches no builds and runs no `self_check` job, and a leader releases the staging-worker lock. It checks again every standby poll. It waits rather than exiting, so an orchestrator doesn't crash-loop it.
+8. **Every write is fenced.** Each write transaction of a background process or a state-changing call takes the handover lock shared and checks the owner before it writes. A claim holds the lock exclusive, so it waits for the writes in flight, and no write of another version commits after it. The handover lock's key is part of the cross-version protocol and never changes.
+9. **Exact version match only.** Any difference in the version string is another version. There are no compatibility ranges or lists: they would again mix two versions' behaviour in ways that are hard to reason about.
+10. **State-changing calls refuse from a version that isn't the owner,** from any handle: `apply` (define, `ALTER`, `PAUSE`, `RESUME`, `DROP`), `request_backfill`, `release_key`, `detect_capture_disruptions` and `self_check`. The error's code is `version_handover`, and its message names this binary's version, the owner and the remedy. Read-only calls keep working. A call of several transactions that a claim overtakes refuses on the next one with the earlier ones committed; each step is idempotent, so a retry under the owner finishes it.
+11. **A release from before the claim is taken over through the catalog floor.** Such a release checks no owner, but stands by below the floor. A claim that finds one as the owner raises the floor to its own release first, waits until that release's processes have stood by and its transactions in flight have ended, and only then migrates and claims. `migrate` waits within a budget and fails if it runs out, leaving only the raised floor; a retry finishes. `migrate` never succeeds without owning the instance.
+12. **Visible.** `status()` names the owner while this binary isn't it, and says which rule holds this binary back and what ends it. A background process logs when it starts standing by, why, and when it claims, naming the rule and the migrations it ran.
 
-A schema that has never been migrated has no history and nothing live on it:
-it reads as nothing pending, so `migrate` creates it, and a background process
-started first fails as it reads the catalog, as it does without this ADR.
+A schema that has never been migrated has no owner: `migrate` creates it, and a background process started first creates it the same way.
 
 ## A cross-version deploy
 
-Start the new version: its processes stand by, its state-changing calls refuse,
-and capture never stops (the triggers keep staging changes in the
-application's own transactions). Stop the old version: within one standby poll
-of its clean shutdown (or the reclaim TTL, for a process killed without one),
-the new version takes over. One of its background processes first runs its
-pending migrations, if any, and its takeover work, in the same pass; no
-deploy step has to.
+Run `migrate` with the new version where the deploy runs its migrations: the new version owns the instance from then on, and the old version's processes stand by within one standby poll. Capture never stops: the triggers keep staging changes in the application's own transactions. The first background process of the new version drains what was staged meanwhile; until it starts, targets don't update.
+
+A deployment with no `migrate` step needs none: the first background process of the new version claims.
+
+A rollback is the same deploy with the older version's `migrate`, and it sticks. Where a rollback runs no `migrate`, the older version's processes claim after the grace period.
+
+An application that runs `migrate` at every process start, not once per deploy, makes every such start a claim: a process of the old version that restarts during a deploy takes the instance back until a process of the new version starts.
 
 ## Rejected
 
@@ -161,25 +62,21 @@ deploy step has to.
   the capture functions, and definitions both versions know would be written
   by two engines. It needs an epic-sized change to the claim and progress
   model, for a benefit only long-lived mixed fleets see.
+* **The new version stands by until the old one is gone.** Deploy tools run migrations before the rollout and have no step after it, so the new version's `migrate` and its defines refuse exactly where a deploy runs them.
+* **An older version's `migrate` waits for the newer one to go quiet, with a flag to force it.** A deliberate rollback is the common case and would wait out the grace period; the flag is one more thing to know mid-incident.
+* **Every rollback sticks, the unprompted ones included.** A deploy slower than the grace period leaves the new version's processes standing by behind a claim nobody asked for.
+* **A finalize step once every process is upgraded** (CockroachDB, MongoDB, Kafka). Each release would carry the previous one's behaviour, and the step has no place in an embedded deploy.
+* **Each release tolerating the previous one's schema and behaviour** (GoodJob, River). It needs two code paths per change; standing by needs one check.
 
 ## Consequences
 
 * Migration V9 is the first since 0.1.0: the migration set is no longer
   byte-identical to 0.1.0's (its V1 to V8 are), and 0.1.0 can't attach to a
   database migrated past it.
-* During a cross-version deploy the new version does nothing until the old one
-  is gone, and its `apply` changes refuse until then. A release that carries a
-  migration can't have it run until every process of the old version has
-  stopped; then the new version's background processes run it themselves.
-* A background process's role needs the rights `migrate` needs, or the
-  migrations wait for a role that has them to run `migrate`.
-* A stale row left by a killed process delays the takeover by up to the
-  reclaim TTL.
-* Every state-changing call reads the registry and `pg_locks` before it
-  starts and again in each of its write transactions, with the handover lock
-  held shared, and every background process writes its row once per standby
-  poll. A call's transaction waiting on a lock holds the handover lock shared
-  meanwhile, so a pass or `migrate` that queues behind it waits as long
-  (rarely seconds).
-* A call that another version overtakes part way refuses with its earlier
-  transactions committed.
+* Between a claim and the first background process of the owner's version, nothing drains: targets go stale by the length of the rollout and catch up after it, and the ring grows meanwhile. A wait for convergence that falls in that window times out.
+* Where nothing explicit moves the instance (a rollback with no `migrate`, a deploy that failed after its `migrate`), nothing drains for one grace period.
+* One role runs everything Trellis does: it alters Trellis's tables and owns the source tables.
+* Every write transaction takes the handover lock shared and reads the owner. A claim waits for the longest write in flight.
+* An owner whose processes are alive but can't do the work holds the instance: the registry says alive, not working.
+* Two versions' `migrate` at the same moment both succeed, and the later one owns the instance.
+* A call that a claim overtakes part way refuses with its earlier transactions committed.

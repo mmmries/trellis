@@ -225,7 +225,8 @@ What it does there is one append. The mechanism is
 - **Only the staging worker creates or drops triggers**, from the catalog
   alone. Registration does no source reads and no capture work, so
   registering processes need catalog access and the right to create target
-  tables, nothing on the sources.
+  tables, nothing on the sources. `uninstall` and `rollback`
+  ([ADR-0024](0024-compatibility-floors-and-rollback.md)) remove them all.
 - There is one capture path: no replication slot, publication or
   `wal_level = logical`, and no second path needing its own proof of the
   ordering argument.

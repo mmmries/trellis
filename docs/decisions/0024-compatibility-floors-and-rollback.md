@@ -35,8 +35,7 @@ version; and some enum-like stored values fall through to a default when a
 binary doesn't know them.
 
 This ADR settles which earlier release a database can be rolled back to, and
-what that release does with the state a newer one left. There is no downgrade
-command: the older release degrades per definition by itself.
+what that release does with the state a newer one left. At or above the catalog floor there is no downgrade step: the older release degrades per definition by itself. Below it, the newer release hands the database over with one command.
 
 ## The rules
 
@@ -78,7 +77,7 @@ command: the older release degrades per definition by itself.
    write transactions, which refuse (before the call starts, and under the
    handover lock taken shared, so a migration that raises the floor can't
    land between the check and the write:
-   [ADR-0023](0023-version-handover.md), rule 6). Read-only calls keep
+   [ADR-0023](0023-version-handover.md), rule 8). Read-only calls keep
    working, and `status` names the floor. A binary at or above the floor
    tolerates applied migrations it doesn't carry, runs none of them, and runs
    none of its own again: it classifies the applied history before refinery
@@ -256,10 +255,15 @@ its hidden tables), and dropping it removes a table the older application
 still reads. Pausing it would leave that table stale instead. So a release
 raises an existing definition's floor only when it must.
 
-A rollback is a cross-version deploy, so [ADR-0023](0023-version-handover.md)
-applies to it: the older release stands by while a process of the newer one is
-live, and attaches, pauses what it can't run and takes over once that process
-has stopped.
+A rollback is a claim by the older release ([ADR-0023](0023-version-handover.md)): its `migrate` checks the catalog floor, pauses what it can't run, and takes the instance; the newer release's processes stand by from then on.
+
+## Rolling back below the catalog floor
+
+Every target is a deterministic transform of source data, so what a release leaves in the database can be thrown away and rebuilt. `rollback`, run with the release being left, removes everything Trellis has there (its schema, the capture triggers and functions, the ledgers) except three things: the targets, emptied, with their indexes and grants; a restore queue with one row per definition ([ADR-0025](0025-schema-dumps-restore-definitions.md)); and a hold that keeps this release's background processes from taking the database again by themselves ([ADR-0023](0023-version-handover.md), rule 4). The older release's ordinary `migrate` then creates its own catalog, restores the queue and rebuilds each target from the source rows, as it does for a loaded schema dump.
+
+The release being left runs it because only that release reads its own catalog and knows everything it owns; no release ever has to understand a newer one. It is explicit and nothing runs it for the operator: targets are empty, then partial, until they are rebuilt, and runtime state (pauses, quarantined keys, `self_check` history) is gone.
+
+`uninstall` is the same removal with nothing left behind, the targets included.
 
 ## Precedents
 
@@ -282,14 +286,8 @@ has stopped.
   cluster or a restored backup. That costs the developers nothing and the
   operator everything: the restore also discards the application's own writes.
   It fits a database that is the product, not a catalog embedded in the
-  application's database, and remains the answer only for releases before
-  0.2.0.
-* **An explicit downgrade command or reverse migrations** (etcd's
-  `downgrade enable`, `ALTER EXTENSION UPDATE TO` with downgrade scripts,
-  which TimescaleDB ships for one step back and notes may not work once the
-  database has changed since the upgrade). Each release needs a reverse path,
-  which gets lossy once newer data exists, and a team reverting a deploy
-  mid-incident won't first run a step from the release it is abandoning.
+  application's database, and remains the only answer for releases before 0.2.0.
+* **Reverse migrations** (etcd's `downgrade enable`, `ALTER EXTENSION UPDATE TO` with downgrade scripts, which TimescaleDB ships for one step back and notes may not work once the database has changed since the upgrade). Each release needs a reverse path, which gets lossy once newer data exists. `rollback` converts nothing: it is the same removal whatever release comes next.
 * **A finalize step** (MongoDB's feature compatibility version, CockroachDB's
   finalize, Kafka's `metadata.version`), which raises a recorded floor only
   once the new version has burned in, so the previous version can still run
@@ -336,3 +334,4 @@ has stopped.
 * The release that introduces a feature decides the floor of every definition
   that uses it, so a rolled-back application keeps every definition the older
   release can run, and only the others pause.
+* A release that raises the catalog floor can still be left: `rollback` costs a rebuild of every target, not the application's writes.
