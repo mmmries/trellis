@@ -4,6 +4,7 @@ require "active_record"
 require "etc"
 require "fileutils"
 require "trellis/pg"
+require "trellis/task_hooks"
 
 module Trellis
   # Makes `structure.sql` carry Trellis's definitions, the way Rails makes it
@@ -223,28 +224,11 @@ module Trellis
       end
 
       # Restores the definitions a load of db_config's dump queued: `migrate`
-      # on each configured instance, in the database db_config names.
+      # on each configured instance, in the database db_config names, through
+      # the claim the Rake task hooks use (TaskHooks.claim).
       def restore(db_config)
         verify_same_database!(db_config)
-        if db_config.env_name.to_s == ::ActiveRecord::Tasks::DatabaseTasks.env.to_s &&
-           !Railtie.off_in?(db_config.env_name)
-          Railtie.migrate_all
-          return
-        end
-
-        configured = []
-        configured << [nil, Railtie.connect_options] if Railtie.connect_options
-        Railtie.instance_options.each { |name, options| configured << [name, options] }
-        configured.each do |name, options|
-          what = name ? "config.trellis.instances[#{name.inspect}]" : "config.trellis.connect"
-          url = environment_url(db_config, options[:url], what)
-          instance = Trellis::Instance.connect(**options, url:, staging: false, drain_threads: 0)
-          begin
-            instance.migrate
-          ensure
-            instance.shutdown
-          end
-        end
+        TaskHooks.claim(db_config, force: true)
       end
 
       # The url an instance configured with configured_url (`what` names it

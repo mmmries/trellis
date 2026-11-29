@@ -537,11 +537,42 @@ end
   app uses `structure.sql`.
 
 `rails trellis:migrate` creates or upgrades Trellis's own tables the same
-way. The helpers run it whenever a migration defines something, and a worker
-of a new gem version runs it by itself once the old version's processes have
-stopped. Run it in the deploy step as well (`bin/rails trellis:migrate
-db:migrate`) to create the tables on a fresh database, to upgrade them before
-the worker restarts, or when the worker's database role can't alter them.
+way, for a deploy step that runs no database task. The helpers run it whenever
+a migration defines something.
+
+#### Rake task hooks
+
+The instance belongs to the version that last ran `migrate`
+([Upgrading](../../docs/upgrading.md)), so the Rails tasks that move a
+database between schema versions run Trellis's `migrate` after their own work,
+whether or not a migration was pending: `db:migrate` (and `db:migrate:up`,
+`:down`, `:redo`, `db:migrate:<name>`), `db:rollback[:<name>]`, `db:prepare`,
+`db:schema:load[:<name>]`, `db:test:prepare` and `db:test:load_schema[:<name>]`.
+A gem-only bump, with nothing pending, claims the instance too, and so does
+`db:prepare`, which Kamal and the generated Dockerfile run at every boot.
+
+- **Once per database per process,** for the `config.trellis.dump_database`
+  of each environment the task touches (`db:prepare` in development also does
+  the test database). A task on another database of a multi-database app does
+  nothing.
+- **After the task succeeds.** A failing task runs no hook, and a failing
+  `migrate` fails the task.
+- **In `off_in` environments too,** like the migration helpers.
+- **Rake only.** `ActiveRecord::Tasks::DatabaseTasks.prepare_all` called from
+  `rails runner`, or any code that skips Rake, runs no hook: call
+  `Trellis::Railtie.migrate_all` there.
+- **Off with** `config.trellis.task_hooks = false`. The schema load still
+  restores a dump's definitions ("Schema dumps").
+
+Where `migrate` runs is your choice. At every container boot (the generated
+Dockerfile's `db:prepare`, Kamal), an old container that restarts mid-deploy
+claims the instance back until the next new boot. As one deploy job (a
+Heroku release phase, a Helm pre-upgrade Job), a rollback that doesn't rerun
+the job leaves the instance with the newer version. What each means for a
+rollback is in [Upgrading](../../docs/upgrading.md). No hook covers Capistrano's
+`conditionally_migrate` on a gem-only bump (it skips `db:migrate`), `helm
+rollback` (it runs no pre-upgrade job) or a programmatic caller. A worker's
+own claim is the backstop there.
 
 `Trellis::Railtie.with_handle { ... }` is what `trellis:migrate` and the
 helpers use, for a script or rake task of your own that needs Trellis the
@@ -599,45 +630,10 @@ Account.find(42).event_counts.sum(:n) # with has_many :event_counts on Account
 
 ### Upgrading the gem
 
-A release that changes `trellis-pg`'s version can't also define, alter,
-pause, resume or drop a transform. While a worker of the old version runs,
-those statements refuse with `Trellis::VersionHandoverError`
-([rolling deploys](../../docs/embedding.md#rolling-deploys)), so a deploy
-that migrates before the old worker stops fails at its first Trellis
-migration. Ship the version change by itself, and the migrations in the next
-release.
-
-`rails trellis:release_check` fails a build that combines the two:
-
-```sh
-bin/rails trellis:release_check BASE=origin/main
-```
-
-It compares the working tree with its merge base against `BASE`, and exits 1
-when `trellis-pg`'s version in the lockfile changed and a migration added
-since then mentions `Trellis`. It reads git and files only: it needs no
-database and doesn't initialize the app.
-
-- **On a pull request**, `BASE` is the branch it targets. The job needs the
-  history back to the merge base, which a shallow clone lacks:
-
-  ```yaml
-  - uses: actions/checkout@v4
-    with:
-      fetch-depth: 0
-  # ... install Ruby and the app's gems ...
-  - run: bin/rails trellis:release_check BASE=origin/${{ github.base_ref }}
-  ```
-- **For a release of several merged pull requests**, `BASE` is the last
-  deployed ref: a version change and a migration that merged separately
-  still deploy together.
-- It reads `db/migrate` and each database's `migrations_paths`, and sees
-  migrations only. A state-changing call from a script or a console is in no
-  file it reads; the engine still refuses it.
-
-Outside Rails, `require "trellis/release_check"` and call
-`Trellis::ReleaseCheck.call(root:, base:)`, which returns a result with
-`ok?` and `message`.
+[Upgrading](../../docs/upgrading.md) explains what a version change does to a
+running instance and how to roll back. In a Rails app the migration tasks run
+Trellis's `migrate` ("Rake task hooks"), so a deploy that runs `db:migrate`
+or `db:prepare` upgrades the instance, with or without a Trellis migration.
 
 ## Testing
 
@@ -878,8 +874,7 @@ How the restore works, and what it refuses, is in
   the Rails integration (`trellis/railtie.rb`, `trellis/migration.rb`,
   `trellis/target.rb`),
   loaded only in an app that has Rails, and the test helpers
-  (`trellis/test_support.rb`) and the release check
-  (`trellis/release_check.rb`), each loaded only when required.
+  (`trellis/test_support.rb`), loaded only when required.
 - `ext/trellis_ruby/`: the extension crate, a member of the repository's
   Cargo workspace, and the `extconf.rb` that builds it with rb-sys.
   Plain-data conversion and error codes come from `clients/embed`
