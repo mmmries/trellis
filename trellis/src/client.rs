@@ -2846,9 +2846,11 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
             // The release reports the buckets it freed, so the log line
             // can name them.
             let released = match pool.get().await {
-                Ok(client) => staging::release_segments(&**client, &seg_seqs, &claimed_by)
-                    .await
-                    .map_err(|err| err.to_string()),
+                Ok(mut client) => crate::fence::in_transaction(&mut client, async |txn| {
+                    staging::release_segments(txn, &seg_seqs, &claimed_by).await
+                })
+                .await
+                .map_err(|err| err.to_string()),
                 Err(err) => Err(err.to_string()),
             };
             drain_failures.failed(

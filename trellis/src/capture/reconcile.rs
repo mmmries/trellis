@@ -405,7 +405,10 @@ pub(crate) async fn reconcile_with_floors(
                 outcome.captured.insert(table.clone());
             }
             Ok(Progress::Waiting(wait)) => {
-                let wait = remember_wait(&*client, *wait).await?;
+                let wait = crate::fence::in_transaction(client, async |txn| {
+                    remember_wait(txn, *wait).await
+                })
+                .await?;
                 report(instance, table, wait.operation.as_str(), || {
                     crate::instance_log::info!(table = %table, "{wait}; retrying next pass");
                 });
@@ -483,7 +486,10 @@ pub(crate) async fn reconcile_with_floors(
                 forget_report(instance, table);
             }
             Ok(Progress::Waiting(wait)) => {
-                let wait = remember_wait(&*client, *wait).await?;
+                let wait = crate::fence::in_transaction(client, async |txn| {
+                    remember_wait(txn, *wait).await
+                })
+                .await?;
                 report(instance, table, wait.operation.as_str(), || {
                     crate::instance_log::info!(table = %table, "{wait}; retrying next pass");
                 });
@@ -509,7 +515,8 @@ pub(crate) async fn reconcile_with_floors(
 
     for (table, err) in &outcome.failed {
         // No longer waiting for a lock, whatever it did last pass.
-        remember_failure(&*client, table, err).await?;
+        crate::fence::in_transaction(client, async |txn| remember_failure(txn, table, err).await)
+            .await?;
         let text = err.to_string();
         report(instance, table, &text, || {
             crate::instance_log::warn!(table = %table, error = %err, "capture of a source table failed; retrying next pass");
@@ -524,19 +531,21 @@ pub(crate) async fn reconcile_with_floors(
         .map(|wait| wait.table.as_str())
         .chain(outcome.failed.iter().map(|(table, _)| table.as_str()))
         .collect();
-    client
-        .execute_typed(
+    let kept: Vec<&str> = known.iter().map(|t| t.as_str()).collect();
+    crate::fence::in_transaction(client, async |txn| {
+        txn.execute_typed(
             "delete from capture_holdups where table_name <> all($1)",
             &[(&held, Type::TEXT_ARRAY)],
         )
         .await?;
-
-    // A source nothing reads any more has no recorded tree to keep.
-    partitions::forget_except(&*client, desired).await?;
-    // Nor a baseline, once nothing captures it.
-    let kept: Vec<&str> = known.iter().map(|t| t.as_str()).collect();
-    super::baseline::forget_except(&*client, &kept).await?;
-    super::triggers::forget_except(&*client, &kept).await?;
+        // A source nothing reads any more has no recorded tree to keep.
+        partitions::forget_except(txn, desired).await?;
+        // Nor a baseline, once nothing captures it.
+        super::baseline::forget_except(txn, &kept).await?;
+        super::triggers::forget_except(txn, &kept).await?;
+        Ok::<_, CaptureError>(())
+    })
+    .await?;
 
     let gated = super::gate::held_tables(&*client).await?;
     outcome.ready = ready_definitions(&snapshot, desired, &outcome.captured, &gated, &seam_held);

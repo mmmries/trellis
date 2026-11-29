@@ -1619,8 +1619,8 @@ pub(crate) async fn pause_readers_of_relabelled(
     }
     // The types a definition no longer reads, and the values it reads that
     // it hasn't recorded.
-    client
-        .execute(
+    crate::fence::in_transaction(client, async |txn| {
+        txn.execute(
             &format!(
                 "delete from definition_enum_values v \
                  where {not_restored} and v.transform_id <> all($1) and not exists ( \
@@ -1631,8 +1631,7 @@ pub(crate) async fn pause_readers_of_relabelled(
             &[&excluded],
         )
         .await?;
-    client
-        .execute(
+        txn.execute(
             &format!(
                 "insert into definition_enum_values (transform_id, type_oid, value_oid, label) \
                  select r.transform_id, e.enumtypid, e.oid, e.enumlabel::text \
@@ -1646,7 +1645,9 @@ pub(crate) async fn pause_readers_of_relabelled(
             ),
             &[&excluded],
         )
-        .await?;
+        .await
+    })
+    .await?;
     Ok(paused)
 }
 

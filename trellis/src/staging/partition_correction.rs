@@ -664,8 +664,11 @@ pub async fn schedule(pool: &Pool) -> Result<Scheduled, CorrectionError> {
                 }
             }
             if drained {
-                let client = pool.get().await?;
-                partitions::complete_correction(&**client, correction.id).await?;
+                let mut client = pool.get().await?;
+                crate::fence::in_transaction(&mut client, async |txn| {
+                    partitions::complete_correction(txn, correction.id).await
+                })
+                .await?;
                 out.completed += 1;
             } else {
                 out.pending += 1;
@@ -783,8 +786,11 @@ async fn complete_if_drained(
             return Ok(false);
         }
     }
-    let client = pool.get().await?;
-    partitions::complete_correction(&**client, correction.id).await?;
+    let mut client = pool.get().await?;
+    crate::fence::in_transaction(&mut client, async |txn| {
+        partitions::complete_correction(txn, correction.id).await
+    })
+    .await?;
     Ok(true)
 }
 
@@ -963,20 +969,23 @@ pub async fn run_pending(pool: &Pool, options: &Options) -> Result<Outcome, Chun
     {
         // A row that waited in an earlier call is tried again now: what it
         // waited for may have happened since, not on its backoff's clock.
-        let client = pool.get().await?;
-        client
-            .execute(
-                "update backfill_chunks set next_attempt_at = null \
+        let mut client = pool.get().await?;
+        crate::fence::write(
+            &mut client,
+            "update backfill_chunks set next_attempt_at = null \
                  where kind = $1 and not done and claimed_by is null and last_error is null",
-                &[&chunk_queue::KIND_CORRECTION],
-            )
-            .await?;
+            &[&chunk_queue::KIND_CORRECTION],
+        )
+        .await?;
     }
     while !budget_spent(options, &outcome) {
         let claimed = {
-            let client = pool.get().await?;
-            chunk_queue::claim_chunks_of(&**client, CLAIMED_BY, 1, &[chunk_queue::KIND_CORRECTION])
-                .await?
+            let mut client = pool.get().await?;
+            crate::fence::in_transaction(&mut client, async |txn| {
+                chunk_queue::claim_chunks_of(txn, CLAIMED_BY, 1, &[chunk_queue::KIND_CORRECTION])
+                    .await
+            })
+            .await?
         };
         let Some(chunk) = claimed.into_iter().next() else {
             break;

@@ -14,13 +14,15 @@ use std::time::Duration;
 
 use testkit::{TestCluster, TestDatabase};
 use tokio_postgres::Client;
-use trellis::{Config, Trellis, TrellisOptions};
+use trellis::{Config, SelfCheckJobState, SelfCheckMode, Trellis, TrellisOptions};
 
 use crate::support::pipeline::connect;
 
 const SCHEMA: &str = trellis::config::DEFAULT_SCHEMA;
 
 const BUDGET: Duration = Duration::from_secs(60);
+
+const DEFINITIONS: [&str; 4] = ["m_copy", "m_agg", "m_join", "pm_agg"];
 
 /// The tables whose writes are exempt: rule 9's registry.
 const EXEMPT: &[&str] = &["worker_registry"];
@@ -58,7 +60,7 @@ async fn probe_every_table(raw: &Client) {
                     join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
                     where c.relkind in ('r', 'p') \
                       and (n.nspname = '{SCHEMA}' and c.relname not in ({exempt}) \
-                           or n.nspname = 'public' and c.relname in ('m_copy', 'm_agg')) \
+                           or n.nspname = 'public' and c.relname in ('m_copy', 'm_agg', 'm_join', 'pm_agg')) \
                       and not exists (select 1 from pg_catalog.pg_trigger g \
                                       where g.tgrelid = c.oid and g.tgname = 'fence_probe') \
            loop \
@@ -97,9 +99,9 @@ async fn converge(handle: &Trellis) {
 }
 
 /// Every write of a running staging worker and drain thread (capture
-/// install, seals, drains of a 1-1 and an aggregate, builds, retirement,
-/// tombstone collection, reclaims) and of the calls that define them is
-/// fenced.
+/// install, seals, drains and builds of a 1-1, an aggregate, a JOIN and a
+/// partitioned source, retirement, tombstone collection, reclaims, a
+/// self-check) and of the calls that define them is fenced.
 #[tokio::test]
 async fn every_background_write_is_fenced() {
     let cluster = TestCluster::start();
@@ -107,7 +109,13 @@ async fn every_background_write_is_fenced() {
     let raw = connect(db.dsn()).await;
     raw.batch_execute(
         "create table public.m (id int primary key, g int, v int); create index on public.m (g); \
-         insert into public.m select i, i % 5, i from generate_series(1, 200) i",
+         insert into public.m select i, i % 5, i from generate_series(1, 200) i; \
+         create table public.grp (g int primary key, name text); \
+         insert into public.grp select i, 'g' || i from generate_series(0, 4) i; \
+         create table public.pm (id int, g int, v int, primary key (g, id)) partition by range (g); \
+         create table public.pm_lo partition of public.pm for values from (0) to (3); \
+         create table public.pm_hi partition of public.pm for values from (3) to (100); \
+         insert into public.pm select i, i % 5, i from generate_series(1, 200) i",
     )
     .await
     .expect("source");
@@ -141,8 +149,19 @@ async fn every_background_write_is_fenced() {
         .apply("TRANSFORM m_agg FROM m GROUP BY g SELECT g AS g, SUM(v) AS total")
         .await
         .expect("define an aggregate");
+    handle
+        .apply(
+            "TRANSFORM m_join FROM m JOIN grp ON m.g = grp.g GROUP BY grp.name \
+             SELECT grp.name AS name, SUM(m.v) AS total",
+        )
+        .await
+        .expect("define a JOIN");
+    handle
+        .apply("TRANSFORM pm_agg FROM pm GROUP BY g SELECT g AS g, SUM(v) AS total")
+        .await
+        .expect("define over a partitioned source");
     probe_every_table(&raw).await;
-    for definition in ["m_copy", "m_agg"] {
+    for definition in DEFINITIONS {
         crate::support::wait_live::wait_for_live(&handle, definition).await;
     }
     probe_every_table(&raw).await;
@@ -151,7 +170,10 @@ async fn every_background_write_is_fenced() {
         raw.batch_execute(&format!(
             "insert into public.m select i, i % 5, i from generate_series({lo}, {hi}) i; \
              update public.m set v = v + 1 where id % 3 = 0; \
-             delete from public.m where id % 7 = {round}",
+             delete from public.m where id % 7 = {round}; \
+             update public.grp set name = name || '{round}' where g = {round}; \
+             insert into public.pm select i, i % 5, i from generate_series({lo}, {hi}) i; \
+             update public.pm set v = v + 1 where id % 3 = 0",
             lo = 1000 + round * 100,
             hi = 1099 + round * 100,
         ))
@@ -169,6 +191,27 @@ async fn every_background_write_is_fenced() {
         .expect("compare")
         .get(0);
     assert_eq!(copied, 0, "m_copy is exact");
+    // A self-check's claim, saves and finish.
+    let job = handle
+        .self_check("m_agg", SelfCheckMode::Standard, BUDGET)
+        .await
+        .expect("start a self-check");
+    let done = tokio::time::timeout(BUDGET, async {
+        loop {
+            let polled = handle
+                .self_check_job(job.id)
+                .await
+                .expect("poll the self-check")
+                .expect("the job");
+            if polled.state.is_finished() {
+                break polled;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the self-check finished");
+    assert_eq!(done.state, SelfCheckJobState::Done);
 
     handle.shutdown().await.expect("shutdown the handle");
     client.shutdown().await.expect("shutdown the client");

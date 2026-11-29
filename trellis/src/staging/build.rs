@@ -429,9 +429,11 @@ pub async fn start_ready_builds(
         }
     }
     // The gates that held a build and are clear now have served.
-    crate::capture::gate::release_passed(&*client)
-        .await
-        .map_err(capture_error)?;
+    crate::fence::in_transaction(client, async |txn| {
+        crate::capture::gate::release_passed(txn).await
+    })
+    .await
+    .map_err(capture_error)?;
     Ok(())
 }
 
@@ -1206,16 +1208,16 @@ pub(crate) async fn defer_claim(
     claimed_by: &str,
     delay: Duration,
 ) -> Result<(), ChunkQueueError> {
-    let client = pool.get().await?;
-    client
-        .execute(
-            "update backfill_chunks \
+    let mut client = pool.get().await?;
+    crate::fence::write(
+        &mut client,
+        "update backfill_chunks \
              set claimed_by = null, claimed_at = null, \
                  next_attempt_at = now() + make_interval(secs => $3) \
              where id = $1 and claimed_by = $2",
-            &[&chunk.id, &claimed_by, &delay.as_secs_f64()],
-        )
-        .await?;
+        &[&chunk.id, &claimed_by, &delay.as_secs_f64()],
+    )
+    .await?;
     Ok(())
 }
 
@@ -1274,8 +1276,11 @@ pub async fn work_once(
     }
 
     let claimed = {
-        let client = pool.get().await?;
-        chunk_queue::claim_chunks_of(&**client, claimed_by, 1, &[chunk_queue::KIND_PLAN]).await?
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            chunk_queue::claim_chunks_of(txn, claimed_by, 1, &[chunk_queue::KIND_PLAN]).await
+        })
+        .await?
     };
     if let Some(chunk) = claimed.into_iter().next() {
         run_claimed(pool, &chunk, claimed_by, options).await;
@@ -1288,17 +1293,20 @@ pub async fn work_once(
     };
     if allowed {
         let claimed = {
-            let client = pool.get().await?;
-            chunk_queue::claim_chunks_of(
-                &**client,
-                claimed_by,
-                1,
-                &[
-                    chunk_queue::KIND_REDERIVE,
-                    chunk_queue::KIND_SWEEP,
-                    chunk_queue::KIND_CORRECTION,
-                ],
-            )
+            let mut client = pool.get().await?;
+            crate::fence::in_transaction(&mut client, async |txn| {
+                chunk_queue::claim_chunks_of(
+                    txn,
+                    claimed_by,
+                    1,
+                    &[
+                        chunk_queue::KIND_REDERIVE,
+                        chunk_queue::KIND_SWEEP,
+                        chunk_queue::KIND_CORRECTION,
+                    ],
+                )
+                .await
+            })
             .await?
         };
         if let Some(chunk) = claimed.into_iter().next() {
@@ -1859,16 +1867,20 @@ async fn fence_settled(
     chunk: &ClaimedChunk,
     claimed_by: &str,
 ) -> Result<FenceState, ChunkQueueError> {
-    let client = pool.get().await?;
-    let Some(row) = client
-        .query_opt(
+    let mut client = pool.get().await?;
+    // Committed before the snapshot below is taken, which this session's
+    // own transaction would otherwise hold back.
+    let Some(row) = crate::fence::in_transaction(&mut client, async |txn| {
+        txn.query_opt(
             "update backfill_chunks \
              set fence_xid = coalesce(fence_xid, pg_current_xact_id()) \
              where id = $1 and claimed_by = $2 \
              returning fence_xid::text::bigint",
             &[&chunk.id, &claimed_by],
         )
-        .await?
+        .await
+    })
+    .await?
     else {
         return Ok(FenceState::Superseded);
     };
@@ -3256,18 +3268,21 @@ pub async fn settle_builds_with(pool: &Pool, chunk_rows: i64) {
         }
         let mut progressed = false;
         let claimed = {
-            let client = pool.get().await.expect("acquire a connection");
-            chunk_queue::claim_chunks_of(
-                &**client,
-                CLAIMED_BY,
-                1,
-                &[
-                    chunk_queue::KIND_PLAN,
-                    chunk_queue::KIND_REDERIVE,
-                    chunk_queue::KIND_SWEEP,
-                    chunk_queue::KIND_CORRECTION,
-                ],
-            )
+            let mut client = pool.get().await.expect("acquire a connection");
+            crate::fence::in_transaction(&mut client, async |txn| {
+                chunk_queue::claim_chunks_of(
+                    txn,
+                    CLAIMED_BY,
+                    1,
+                    &[
+                        chunk_queue::KIND_PLAN,
+                        chunk_queue::KIND_REDERIVE,
+                        chunk_queue::KIND_SWEEP,
+                        chunk_queue::KIND_CORRECTION,
+                    ],
+                )
+                .await
+            })
             .await
             .expect("claim build work")
         };

@@ -2835,8 +2835,8 @@ pub(crate) async fn charge_column_failure(
     // connections of its own (and nests one more under its cascade), and a
     // drain thread must never hold more than two pooled connections at once
     // (`crate::pool::MAX_BACKGROUND_HELD`).
-    let trip = {
-        let client = pool.get().await?;
+    let mut client = pool.get().await?;
+    let trip = crate::fence::in_transaction(&mut client, async |client| {
         let inserted = client
             .execute(
                 "insert into column_failures (transform_table, column_name, src_table, key, error) \
@@ -2860,7 +2860,7 @@ pub(crate) async fn charge_column_failure(
                 )
                 .await?
                 .map(|row| row.get(0));
-            deaths.is_some_and(|deaths| deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD)
+            Ok(deaths.is_some_and(|deaths| deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD))
         } else {
             let row = client
                 .query_one(
@@ -2875,9 +2875,11 @@ pub(crate) async fn charge_column_failure(
                 )
                 .await?;
             let deaths: i32 = row.get(0);
-            deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD
+            Ok::<_, ApplyError>(deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD)
         }
-    };
+    })
+    .await?;
+    drop(client);
     if trip {
         trip_column_fuse(pool, transform, column, error).await?;
     }
@@ -6420,14 +6422,16 @@ async fn release_key_as(
 /// only when the rows can't be read or deleted.
 pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> {
     let requests = {
-        let client = pool.get().await?;
-        client
-            .execute_typed(
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            txn.execute_typed(
                 "delete from retype_releases r where not exists \
                  (select 1 from transform_definitions d where d.id = r.transform_id)",
                 &[],
             )
-            .await?;
+            .await
+        })
+        .await?;
         client
             .query_typed(
                 "select r.transform_id, r.sqlstate, r.requested_at, \
@@ -6484,9 +6488,9 @@ pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> 
             );
         }
         if done {
-            pool.get()
-                .await?
-                .execute(
+            let mut client = pool.get().await?;
+            crate::fence::in_transaction(&mut client, async |txn| {
+                txn.execute(
                     "delete from retype_releases \
                      where transform_id = $1 and sqlstate = $2 and requested_at = $3 \
                        and requested_at < now() - $4::float8 * interval '1 second'",
@@ -6497,7 +6501,9 @@ pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> 
                         &RETYPE_RELEASE_WINDOW.as_secs_f64(),
                     ],
                 )
-                .await?;
+                .await
+            })
+            .await?;
         }
     }
     Ok(())
@@ -6573,14 +6579,16 @@ pub(crate) async fn request_upstream_releases(
 /// read, stamped or deleted.
 pub(crate) async fn release_upstream_rebuilt_keys(pool: &Pool) -> Result<(), ApplyError> {
     let requests = {
-        let client = pool.get().await?;
-        client
-            .execute_typed(
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            txn.execute_typed(
                 "delete from upstream_releases r where not exists \
                  (select 1 from transform_definitions d where d.id = r.transform_id)",
                 &[],
             )
-            .await?;
+            .await
+        })
+        .await?;
         client
             .query_typed(
                 "select r.transform_id, r.requested_at, r.first_read_at, \
@@ -6652,26 +6660,28 @@ pub(crate) async fn release_upstream_rebuilt_keys(pool: &Pool) -> Result<(), App
                 "retried the held keys of a definition whose upstream's build completed"
             );
         }
-        let client = pool.get().await?;
-        if let (None, Some(read_at)) = (first_read_at, read_at) {
-            client
-                .execute(
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            if let (None, Some(read_at)) = (first_read_at, read_at) {
+                txn.execute(
                     "update upstream_releases set first_read_at = $3 \
                      where transform_id = $1 and requested_at = $2 and first_read_at is null",
                     &[&id, &requested_at, &read_at],
                 )
                 .await?;
-        }
-        if done {
-            client
-                .execute(
+            }
+            if done {
+                txn.execute(
                     "delete from upstream_releases \
                      where transform_id = $1 and requested_at = $2 \
                        and requested_at < now() - $3::float8 * interval '1 second'",
                     &[&id, &requested_at, &UPSTREAM_RELEASE_WINDOW.as_secs_f64()],
                 )
                 .await?;
-        }
+            }
+            Ok::<_, tokio_postgres::Error>(())
+        })
+        .await?;
     }
     Ok(())
 }

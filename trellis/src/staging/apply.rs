@@ -5515,10 +5515,14 @@ async fn drain_segments(
     // Paged: the first segment drains alone. Only a tripped guard gets here
     // holding more than one; the others go back for a later call.
     if held.len() > 1 {
-        let client = pool.get().await?;
-        for share in &held[1..] {
-            super::liveness::release(&**client, share.seg_seq, claimed_by).await?;
-        }
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            for share in &held[1..] {
+                super::liveness::release(txn, share.seg_seq, claimed_by).await?;
+            }
+            Ok::<_, ApplyError>(())
+        })
+        .await?;
     }
     let share = &held[0];
     let cursors = if share.has_cursor {

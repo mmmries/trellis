@@ -358,6 +358,17 @@ pub(crate) async fn in_transaction<T, E: From<tokio_postgres::Error>>(
     Ok(out)
 }
 
+/// `client.execute(sql, params)` as a transaction of its own on a session
+/// the caller holds `&mut` ([`in_transaction`]): a background process's
+/// one-statement write.
+pub(crate) async fn write(
+    client: &mut tokio_postgres::Client,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> Result<u64, tokio_postgres::Error> {
+    in_transaction(client, async |txn| txn.execute(sql, params).await).await
+}
+
 /// `client.execute(sql, params)` for a write a background process sends on a
 /// session it shares (`&Client`), as a fenced transaction of its own: in a
 /// background process's task it is wrapped in `BEGIN`, the fence and

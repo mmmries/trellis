@@ -1130,14 +1130,14 @@ async fn discard_resumed_chunks(
 /// refresh costs one heartbeat interval of staleness, not correctness — see
 /// [`ChunkHeartbeat`].
 async fn touch_chunk_claim(pool: &Pool, id: i64, claimed_by: &str) {
-    if let Ok(client) = pool.get().await {
-        let _ = client
-            .execute(
-                "update backfill_chunks set claimed_at = now() \
-                 where id = $1 and claimed_by = $2 and not done",
-                &[&id, &claimed_by],
-            )
-            .await;
+    if let Ok(mut client) = pool.get().await {
+        let _ = crate::fence::write(
+            &mut client,
+            "update backfill_chunks set claimed_at = now() \
+             where id = $1 and claimed_by = $2 and not done",
+            &[&id, &claimed_by],
+        )
+        .await;
     }
 }
 
@@ -1163,14 +1163,16 @@ pub(crate) struct ChunkHeartbeat {
 
 impl ChunkHeartbeat {
     pub(crate) fn spawn(pool: Pool, id: i64, claimed_by: String, interval: Duration) -> Self {
-        let task = tokio::spawn(crate::instance_log::in_current_instance(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                touch_chunk_claim(&pool, id, &claimed_by).await;
-            }
-        }));
+        let task = tokio::spawn(crate::fence::inherit(
+            crate::instance_log::in_current_instance(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    touch_chunk_claim(&pool, id, &claimed_by).await;
+                }
+            }),
+        ));
         ChunkHeartbeat { task }
     }
 }

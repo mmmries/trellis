@@ -877,12 +877,12 @@ pub(crate) async fn begin(
     )
     .await?;
     let Some(fingerprints) = read_fingerprints(&*client, table).await? else {
-        observe_missing(&*client, table).await?;
+        crate::fence::in_transaction(client, async |txn| observe_missing(txn, table).await).await?;
         return Ok(Begin::NotPartitioned);
     };
     if !fingerprints.servable {
         // Another table may hold the name while the recorded root is away.
-        observe_missing(&*client, table).await?;
+        crate::fence::in_transaction(client, async |txn| observe_missing(txn, table).await).await?;
         return Ok(Begin::NotPartitioned);
     }
     let stored = match load_state(&*client, table).await {
