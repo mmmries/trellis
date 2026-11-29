@@ -81,7 +81,9 @@ defmodule Trellis.MigrateTest do
   test "four concurrent runs create the schema once", %{pg: pg} do
     results =
       1..4
+      # All four at once, whatever the machine's core count.
       |> Task.async_stream(fn _ -> Trellis.Migration.migrate!(TestRepo) end,
+        max_concurrency: 4,
         timeout: 120_000,
         ordered: false
       )
