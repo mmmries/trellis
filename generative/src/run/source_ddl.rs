@@ -24,7 +24,7 @@ use crate::gaps::Gap;
 use crate::generate::deal_to_lanes;
 use crate::model::{
     IndexChange, MOVED_SCHEMA, Op, Program, RetypeShape, Server, SourceDdl, SourceDdlEvent,
-    SourceDdlPlan, reads, table_away,
+    SourceDdlPlan, table_away,
 };
 
 use super::judge::{Judged, PassStepper, judge};
@@ -280,12 +280,17 @@ fn refusal(error: &str) -> bool {
 }
 
 /// The entries `def` may end silently wrong as at the check after `event`:
-/// `gaps` when it reads the event's table, none otherwise, so a shape's
-/// entry never excuses a definition the shape didn't touch.
+/// those of `gaps` that reach it ([`SourceDdlEvent::reaches`]: it reads the
+/// event's table, and the columns the shape takes), none otherwise, so a
+/// shape's entry never excuses a definition the shape didn't touch.
 fn allowed_for(event: Option<&SourceDdlEvent>, def: &TransformDef, gaps: &[Gap]) -> Vec<Gap> {
     match event {
-        Some(event) if reads(def, &event.table) => gaps.to_vec(),
-        _ => Vec::new(),
+        Some(event) => gaps
+            .iter()
+            .copied()
+            .filter(|gap| event.reaches(def, *gap))
+            .collect(),
+        None => Vec::new(),
     }
 }
 

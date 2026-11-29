@@ -152,10 +152,21 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
                 .expect("a re-typed table is tracked"),
             None => tracked[table % tracked.len()],
         };
+        let joined = program
+            .defs
+            .iter()
+            .any(|d| reads(d, &table.name) && is_join(d));
+        // A plain table's changes take its `numeric` columns; a table a
+        // `JOIN` reads has `integer` ones too, its `ON` and `GROUP BY`
+        // columns among them.
         let numeric: Vec<&str> = table
             .columns
             .iter()
-            .filter(|c| c.name != table.pk_col && c.value_type == ValueType::Numeric)
+            .filter(|c| c.name != table.pk_col)
+            .filter(|c| {
+                c.value_type == ValueType::Numeric
+                    || (joined && matches!(c.value_type, ValueType::Integer(_)))
+            })
             .map(|c| c.name.as_str())
             .collect();
         let column = (!numeric.is_empty()).then(|| numeric[pick % numeric.len()].to_string());
@@ -165,18 +176,6 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
             .filter(|d| reads(d, &table.name))
             .map(|d| d.target.as_str())
             .collect();
-        // A table a `JOIN` reads draws only changes to the whole table, its
-        // key's index and its rewrites: a column or attribute change there
-        // is left to a later slice of the tier, and draws a maintenance
-        // action in its place.
-        let joined = program
-            .defs
-            .iter()
-            .any(|d| reads(d, &table.name) && is_join(d));
-        let action = match action {
-            7..=18 if joined && matches!(menu, Menu::Maintenance) => action % 7,
-            action => action,
-        };
         let target = readers[pick % readers.len()].to_string();
         let declared = |column: &str| {
             retyped
@@ -377,7 +376,29 @@ fn attributes(
     numeric: &[&str],
     pick: usize,
 ) -> Option<SourceDdl> {
-    if table.partitioning.is_some() || table.source_key.is_some() || numeric.is_empty() {
+    if table.partitioning.is_some() || table.source_key.is_some() {
+        return None;
+    }
+    // A collation change takes the table's `text` column, whatever else
+    // the table has.
+    if action == 18 {
+        return Some(SourceDdl::Collate {
+            column: table
+                .columns
+                .iter()
+                .find(|c| c.name != table.pk_col && c.value_type == ValueType::Text)?
+                .name
+                .clone(),
+            collation: if pick.is_multiple_of(2)
+                || calls_collation_refusing_function(program, table)
+            {
+                Collation::C
+            } else {
+                Collation::CaseInsensitive
+            },
+        });
+    }
+    if numeric.is_empty() {
         return None;
     }
     let set_default = || SourceDdl::SetDefault {
@@ -400,21 +421,7 @@ fn attributes(
             }
         }
         17 => set_default(),
-        _ => SourceDdl::Collate {
-            column: table
-                .columns
-                .iter()
-                .find(|c| c.name != table.pk_col && c.value_type == ValueType::Text)?
-                .name
-                .clone(),
-            collation: if pick.is_multiple_of(2)
-                || calls_collation_refusing_function(program, table)
-            {
-                Collation::C
-            } else {
-                Collation::CaseInsensitive
-            },
-        },
+        _ => unreachable!("action 18 returned above"),
     })
 }
 
@@ -505,7 +512,7 @@ pub fn calls_collation_refusing_function(program: &Program, table: &Table) -> bo
     program
         .defs
         .iter()
-        .filter(|d| d.source == table.name)
+        .filter(|d| reads(d, &table.name))
         .flat_map(|d| d.fields.iter().map(|f| &f.expr).chain(d.predicate.filter()))
         .any(|expr| {
             let mut calls = false;

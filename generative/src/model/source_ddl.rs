@@ -527,6 +527,32 @@ impl SourceDdlEvent {
         vec![Gap::AlterTypeRewrite]
     }
 
+    /// Whether `gap`, one of the event's [`listed_gaps`](Self::listed_gaps),
+    /// can reach `def`: a name swap or a collation change touches only a
+    /// definition that reads one of the columns it takes, on the event's
+    /// table (a `JOIN` names each column with its table), and a collation
+    /// change is a gap only for a column read as a field or a filter. A
+    /// column a `JOIN` keys by (`ON`, `GROUP BY`) is checked on every
+    /// reconcile pass, which pauses its readers instead
+    /// (`docs/known-correctness-gaps.md`, "A read column given a
+    /// nondeterministic collation").
+    pub fn reaches(&self, def: &TransformDef, gap: Gap) -> bool {
+        if !reads(def, &self.table) {
+            return false;
+        }
+        let read = columns_read_of(def, &self.table);
+        match (&self.action, gap) {
+            (SourceDdl::SwapColumnNames { column, other }, Gap::ColumnNameSwap) => {
+                read.contains(column) || read.contains(other)
+            }
+            (SourceDdl::ShadowColumn { column }, Gap::ColumnNameSwap) => read.contains(column),
+            (SourceDdl::Collate { column, .. }, Gap::NondeterministicCollation) => {
+                read.contains(column) && !keys_by(def, &self.table, column)
+            }
+            _ => true,
+        }
+    }
+
     /// Whether the event's table is partitioned.
     pub fn partitioned(&self, program: &crate::model::Program) -> bool {
         program
@@ -789,6 +815,19 @@ fn columns_read_of(def: &TransformDef, table: &str) -> Vec<String> {
             .map(|c| c.column.clone()),
     );
     out
+}
+
+/// Whether a `JOIN` `def` keys by `table`'s `column`: an `ON` term or a
+/// `GROUP BY` column.
+fn keys_by(def: &TransformDef, table: &str, column: &str) -> bool {
+    let (KeySpace::Join(spec) | KeySpace::JoinOneToOne(spec)) = &def.key_space else {
+        return false;
+    };
+    spec.joins
+        .iter()
+        .flat_map(|j| j.on.iter().flat_map(|on| [&on.lhs, &on.rhs]))
+        .chain(&spec.group_by)
+        .any(|c| c.table == table && c.column == column)
 }
 
 /// The source-DDL schedule for one program run: events in op order, none

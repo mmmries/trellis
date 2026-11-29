@@ -1214,9 +1214,12 @@ The actions, cheapest-first (every one below is built):
    connections, as the concurrent tier deals a burst, with as many drain
    workers. A second property draws the `JOIN`, 1-1 `JOIN` and star tiers'
    programs, cut to their first ops; a table a `JOIN` reads, `FROM` or
-   joined, draws the whole-table, maintenance, rewrite and key-index changes,
-   the key being a 1-1 `JOIN`'s unique key on its `ON` columns or the
-   primary key.
+   joined, draws every change, a column or attribute change taking any
+   `integer` or `numeric` column (the `ON` and `GROUP BY` columns too) and a
+   collation change the `text` column; the key being a 1-1 `JOIN`'s unique
+   key on its `ON` columns or the primary key. A name swap or collation
+   gap excuses only the definitions that read the column, and a collation
+   gap not one that keys by it.
    An `ALTER COLUMN TYPE` changes the model's column type with it, which the
    oracle reads; a key column's value-changing rewrite, a column renamed
    away, dropped or made generated, and the table renamed away for good, are
