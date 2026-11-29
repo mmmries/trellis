@@ -182,8 +182,31 @@ pub fn classify(err: &ApplyError) -> FailureClass {
             FailureClass::Halting
         }
         _ if is_transient(err) => FailureClass::Transient,
+        // The write fence refused the page: this process doesn't own the
+        // instance (ADR-0023). Nothing about a key; every page reproduces
+        // it, and no write of this process commits, a charge included.
+        _ if is_fence_refusal(err) => FailureClass::Transient,
         _ => FailureClass::Isolate,
     }
+}
+
+/// Whether `err`'s chain holds the write fence's refusal
+/// ([`crate::locks::CALL_FENCE_REFUSED_SQLSTATE`]), or the `25P02` a
+/// statement sent behind a refused pipelined fence fails with
+/// (`crate::fence`): Trellis propagates every other failed statement, so
+/// only the fence leaves a transaction failed for the next one.
+fn is_fence_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut link: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(err) = link {
+        if let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() {
+            return pg.code().is_some_and(|code| {
+                code.code() == crate::locks::CALL_FENCE_REFUSED_SQLSTATE
+                    || *code == tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION
+            });
+        }
+        link = err.source();
+    }
+    false
 }
 
 /// Whether `err` is a 1-1 `JOIN` page's [`ApplyError::JoinKeyMoved`]: a
@@ -1691,18 +1714,22 @@ async fn isolate_and_evict_probing(
 
     let mut charged: Vec<(PoisonedProbe, i32)> = Vec::with_capacity(poisoned.len());
     {
-        let client = pool.get().await?;
-        for probe in poisoned {
-            let deaths = record_key_death(
-                &**client,
-                probe.culprit.transform_id,
-                &probe.canonical_src_table,
-                &probe.key,
-                &probe.culprit.last_error,
-            )
-            .await?;
-            charged.push((probe, deaths));
-        }
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            for probe in poisoned {
+                let deaths = record_key_death(
+                    txn,
+                    probe.culprit.transform_id,
+                    &probe.canonical_src_table,
+                    &probe.key,
+                    &probe.culprit.last_error,
+                )
+                .await?;
+                charged.push((probe, deaths));
+            }
+            Ok::<_, ApplyError>(())
+        })
+        .await?;
     }
     let (evict_now, charged) = partition_by_threshold(charged, threshold);
 

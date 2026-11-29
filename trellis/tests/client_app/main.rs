@@ -29,6 +29,7 @@ mod instance_metrics;
 mod live_means_steady_state;
 mod liveness;
 mod logical_restore;
+mod owner_fence;
 mod paused_transform_message;
 mod schema_dump_restore;
 mod tcp_keepalives;
