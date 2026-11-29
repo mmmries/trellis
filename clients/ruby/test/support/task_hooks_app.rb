@@ -86,13 +86,16 @@ class TaskHooksApp
     RUBY
   end
 
+  # The multi-database app requires trellis/pg before active_record/railtie,
+  # the order in which Rake::Task#enhance would hook nothing.
   def application
+    requires = ["require \"active_record/railtie\"", "$LOAD_PATH.unshift #{LIB.inspect}", "require \"trellis/pg\""]
+    requires.rotate!(1) if @multi
+    requires = requires.join("\n")
     <<~RUBY
       require "logger"
       require "rails"
-      require "active_record/railtie"
-      $LOAD_PATH.unshift #{LIB.inspect}
-      require "trellis/pg"
+      #{requires}
 
       class ScratchApp < Rails::Application
         config.root = __dir__ + "/.."

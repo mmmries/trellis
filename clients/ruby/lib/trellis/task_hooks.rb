@@ -30,7 +30,7 @@ module Trellis
     # Each task the hooks cover. A database-named variant captures the name.
     TASKS = [
       /\Adb:migrate(?::(?:up|down|redo))?\z/,
-      /\Adb:migrate:(?:(?:up|down|redo):)?(?!up\z|down\z|redo\z|status|reset)(\w+)\z/,
+      /\Adb:migrate:(?:(?:up|down|redo):)?(?!(?:up|down|redo|status|reset)\z)(\w+)\z/,
       /\Adb:rollback\z/,
       /\Adb:rollback:(\w+)\z/,
       /\Adb:prepare\z/,

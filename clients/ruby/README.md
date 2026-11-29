@@ -568,8 +568,8 @@ Where `migrate` runs is your choice. At every container boot (the generated
 Dockerfile's `db:prepare`, Kamal), an old container that restarts mid-deploy
 claims the instance back until the next new boot. As one deploy job (a
 Heroku release phase, a Helm pre-upgrade Job), a rollback that doesn't rerun
-the job leaves the instance with the newer version. What each means for a
-rollback is in [Upgrading](../../docs/upgrading.md). No hook covers Capistrano's
+the job leaves the instance with the newer version until the older workers
+claim it, a grace period after the newer ones stop. No hook covers Capistrano's
 `conditionally_migrate` on a gem-only bump (it skips `db:migrate`), `helm
 rollback` (it runs no pre-upgrade job) or a programmatic caller. A worker's
 own claim is the backstop there.

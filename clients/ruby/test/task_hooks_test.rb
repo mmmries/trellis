@@ -39,6 +39,7 @@ class TaskHooksTest < Minitest::Test
     db:migrate db:migrate:up db:migrate:down db:migrate:redo db:migrate:primary db:migrate:up:primary
     db:migrate:down:primary db:migrate:redo:primary db:rollback db:rollback:primary db:prepare
     db:schema:load db:schema:load:primary db:test:prepare db:test:load_schema db:test:load_schema:primary
+    db:migrate:statuses db:migrate:up:reset_log
   ].freeze
   NOT_HOOKED = %w[
     db:migrate:status db:migrate:status:primary db:migrate:reset db:create db:drop db:setup db:reset
@@ -196,6 +197,10 @@ class TaskHooksTest < Minitest::Test
     ["production", "db:migrate:primary", %w[production], {}, true],
     ["production", "db:rollback:primary", %w[production], {}, true],
     ["production", "db:migrate:queue", %w[], {}, true],
+    # A dump_database other than primary: its database in each environment.
+    ["development", "db:prepare", %w[development test], { "DUMP_DATABASE" => "queue" }, true],
+    ["production", "db:migrate:queue", %w[production], { "DUMP_DATABASE" => "queue" }, true],
+    ["production", "db:migrate:primary", %w[], { "DUMP_DATABASE" => "queue" }, true],
     ["production", "db:rollback:queue", %w[], {}, true]
   ].freeze
 
@@ -208,9 +213,9 @@ class TaskHooksTest < Minitest::Test
       # A settled database first: the case's own run has nothing pending. A
       # schema load wants an empty one.
       settle = [%w[db:drop db:create]]
-      settle << %w[db:prepare] unless task.start_with?("db:schema:load")
+      settle << %w[db:prepare db:abort_if_pending_migrations] unless task.start_with?("db:schema:load")
       settle.each do |tasks|
-        out, status = app.rake(*tasks, env: { "RAILS_ENV" => env, "TASK_HOOKS" => "0", "CLAIMS_LOG" => File::NULL })
+        out, status = app.rake(*tasks, env: { "RAILS_ENV" => env, "TASK_HOOKS" => "0", "CLAIMS_LOG" => File::NULL }.merge(extra || {}))
         assert status.success?, "settling for #{task} (#{tasks.join(' ')}):\n#{out}"
       end
       out, status = app.rake(task, env: { "RAILS_ENV" => env, "CLAIMS_LOG" => log }.merge(extra || {}))
