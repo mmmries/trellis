@@ -462,6 +462,49 @@ fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
     }
 }
 
+/// No database: a collation change is the register's gap only for a
+/// definition that reads the column without keying by it. A plain
+/// aggregate's `GROUP BY` column is a key column, as a `JOIN`'s is: a pass
+/// checks its collation and pauses the aggregate.
+#[test]
+fn a_collation_change_reaches_only_a_reader_that_does_not_key_by_the_column() {
+    let event = SourceDdlEvent {
+        op: 0,
+        table: "s".to_string(),
+        action: SourceDdl::Collate {
+            column: "g".to_string(),
+            collation: Collation::CaseInsensitive,
+        },
+        window: 1,
+        pass_inside: false,
+    };
+    let def = |text: &str| trellis::dev::defs::parse(text).expect("parses");
+    for (text, reaches) in [
+        (
+            "TRANSFORM t FROM s GROUP BY g SELECT g AS g, COUNT(*) AS n",
+            false,
+        ),
+        (
+            "TRANSFORM t FROM s GROUP BY h SELECT h AS h, MAX(g) AS m",
+            true,
+        ),
+        (
+            "TRANSFORM t FROM s GROUP BY h SELECT h AS h, COUNT(*) AS n",
+            false,
+        ),
+        (
+            "TRANSFORM t FROM other GROUP BY g SELECT g AS g, COUNT(*) AS n",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            event.reaches(&def(text), Gap::NondeterministicCollation),
+            reaches,
+            "{text}"
+        );
+    }
+}
+
 /// One source table with a 1-1 and an aggregate transform over it:
 ///
 /// - ops 0-2 seed pks 1-3 (grains 0, 0, 1)

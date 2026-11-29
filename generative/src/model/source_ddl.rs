@@ -532,7 +532,7 @@ impl SourceDdlEvent {
     /// definition that reads one of the columns it takes, on the event's
     /// table (a `JOIN` names each column with its table), and a collation
     /// change is a gap only for a column read as a field or a filter. A
-    /// column a `JOIN` keys by (`ON`, `GROUP BY`) is checked on every
+    /// column a definition keys by (`ON`, `GROUP BY`) is checked on every
     /// reconcile pass, which pauses its readers instead
     /// (`docs/known-correctness-gaps.md`, "A read column given a
     /// nondeterministic collation").
@@ -817,17 +817,21 @@ fn columns_read_of(def: &TransformDef, table: &str) -> Vec<String> {
     out
 }
 
-/// Whether a `JOIN` `def` keys by `table`'s `column`: an `ON` term or a
-/// `GROUP BY` column.
+/// Whether `def` keys by `table`'s `column`: a `JOIN`'s `ON` term, or a
+/// `GROUP BY` column of a `JOIN` or a plain aggregate.
 fn keys_by(def: &TransformDef, table: &str, column: &str) -> bool {
-    let (KeySpace::Join(spec) | KeySpace::JoinOneToOne(spec)) = &def.key_space else {
-        return false;
-    };
-    spec.joins
-        .iter()
-        .flat_map(|j| j.on.iter().flat_map(|on| [&on.lhs, &on.rhs]))
-        .chain(&spec.group_by)
-        .any(|c| c.table == table && c.column == column)
+    match &def.key_space {
+        KeySpace::Join(spec) | KeySpace::JoinOneToOne(spec) => spec
+            .joins
+            .iter()
+            .flat_map(|j| j.on.iter().flat_map(|on| [&on.lhs, &on.rhs]))
+            .chain(&spec.group_by)
+            .any(|c| c.table == table && c.column == column),
+        KeySpace::Aggregate { group_by } => {
+            def.source == table && group_by.iter().any(|c| c == column)
+        }
+        _ => false,
+    }
 }
 
 /// The source-DDL schedule for one program run: events in op order, none
