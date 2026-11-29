@@ -31,7 +31,7 @@ use proptest::test_runner::{
 };
 use testkit::TestCluster;
 use trellis::Config;
-use trellis::dev::defs::ast::{Expr, KeySpace, Operator};
+use trellis::dev::defs::ast::{Expr, KeySpace, Operator, TransformDef};
 use trellis::dev::pool::Pool;
 
 struct Harness {
@@ -338,10 +338,41 @@ fn a_dropped_key_index_window_ends_before_an_upsert_on_its_key() {
     assert!(drops > 0, "no plan dropped a key's index");
 }
 
+/// The column a column or attribute change takes.
+fn column_of(action: &SourceDdl) -> Option<&str> {
+    match action {
+        SourceDdl::Retype { column, .. }
+        | SourceDdl::RenameColumn { column }
+        | SourceDdl::DropColumn { column }
+        | SourceDdl::DropAndAddColumn { column }
+        | SourceDdl::SwapColumnNames { column, .. }
+        | SourceDdl::ShadowColumn { column }
+        | SourceDdl::GeneratedColumn { column }
+        | SourceDdl::FlipNotNull { column, .. }
+        | SourceDdl::SetDefault { column, .. } => Some(column),
+        _ => None,
+    }
+}
+
+/// Whether one of `readers` names `table`'s `column` in an `ON` term or
+/// its `GROUP BY`.
+fn on_or_group_column(readers: &[&TransformDef], table: &str, column: &str) -> bool {
+    readers.iter().any(|d| match &d.key_space {
+        KeySpace::Join(spec) | KeySpace::JoinOneToOne(spec) => spec
+            .joins
+            .iter()
+            .flat_map(|j| j.on.iter().flat_map(|on| [&on.lhs, &on.rhs]))
+            .chain(&spec.group_by)
+            .any(|c| c.table == table && c.column == column),
+        _ => false,
+    })
+}
+
 /// No database: the `JOIN` key spaces' plans fire on joined tables as well
 /// as `FROM` tables, in each key space, from several lanes with ops in
 /// flight, and a 1-1 `JOIN`'s joined key's index is dropped; and a joined
-/// table draws no column or attribute change.
+/// table draws every column and attribute change, on `ON` and `GROUP BY`
+/// columns too.
 #[test]
 fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
     let mut runner = TestRunner::deterministic();
@@ -365,25 +396,6 @@ fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
                 "{event:?} on a table no definition reads"
             );
             let kind = event.action.kind();
-            assert!(
-                !kind.starts_with("retype")
-                    && ![
-                        "rename_column",
-                        "drop_column",
-                        "drop_and_add_column",
-                        "add_column",
-                        "swap_column_names",
-                        "shadow_column",
-                        "generated_column",
-                        "flip_not_null",
-                        "set_default",
-                        "set_default_beside_vacuum",
-                        "collate_c",
-                        "collate_nondeterministic",
-                    ]
-                    .contains(&kind),
-                "a column or attribute change on a table a JOIN reads: {event:?}"
-            );
             let space = match &readers[0].key_space {
                 KeySpace::Join(_) => "join",
                 KeySpace::JoinOneToOne(spec) if spec.joins.len() > 1 => "star",
@@ -392,6 +404,13 @@ fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
             };
             let joined = readers.iter().all(|d| d.source != event.table);
             seen.insert((space, joined));
+            seen.insert((kind, joined));
+            if let Some(column) = column_of(&event.action) {
+                seen.insert(("column_drawn", joined));
+                if on_or_group_column(&readers, &event.table, column) {
+                    seen.insert(("on_or_group_by_column", true));
+                }
+            }
             if plan.lanes > 1 && event.window > 1 && event.action.issues_from_lanes() {
                 seen.insert(("lanes", true));
             }
@@ -415,8 +434,74 @@ fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
         ("star", true),
         ("lanes", true),
         ("joined_key_drop", true),
+        ("column_drawn", true),
+        ("column_drawn", false),
+        ("on_or_group_by_column", true),
     ] {
         assert!(seen.contains(&want), "never drew {want:?}: {seen:?}");
+    }
+    for kind in [
+        "retype_widen",
+        "retype_narrow",
+        "retype_outgrow",
+        "rename_column",
+        "drop_column",
+        "drop_and_add_column",
+        "add_column",
+        "swap_column_names",
+        "shadow_column",
+        "generated_column",
+        "flip_not_null",
+        "set_default",
+        "set_default_beside_vacuum",
+    ] {
+        assert!(
+            seen.contains(&(kind, true)),
+            "{kind} never drew on a joined table: {seen:?}"
+        );
+    }
+}
+
+/// No database: a collation change is the register's gap only for a
+/// definition that reads the column without keying by it. A plain
+/// aggregate's `GROUP BY` column is a key column, as a `JOIN`'s is: a pass
+/// checks its collation and pauses the aggregate.
+#[test]
+fn a_collation_change_reaches_only_a_reader_that_does_not_key_by_the_column() {
+    let event = SourceDdlEvent {
+        op: 0,
+        table: "s".to_string(),
+        action: SourceDdl::Collate {
+            column: "g".to_string(),
+            collation: Collation::CaseInsensitive,
+        },
+        window: 1,
+        pass_inside: false,
+    };
+    let def = |text: &str| trellis::dev::defs::parse(text).expect("parses");
+    for (text, reaches) in [
+        (
+            "TRANSFORM t FROM s GROUP BY g SELECT g AS g, COUNT(*) AS n",
+            false,
+        ),
+        (
+            "TRANSFORM t FROM s GROUP BY h SELECT h AS h, MAX(g) AS m",
+            true,
+        ),
+        (
+            "TRANSFORM t FROM s GROUP BY h SELECT h AS h, COUNT(*) AS n",
+            false,
+        ),
+        (
+            "TRANSFORM t FROM other GROUP BY g SELECT g AS g, COUNT(*) AS n",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            event.reaches(&def(text), Gap::NondeterministicCollation),
+            reaches,
+            "{text}"
+        );
     }
 }
 
@@ -2153,11 +2238,26 @@ async fn run_on_jb(
     action: SourceDdl,
     pass_inside: bool,
 ) -> Vec<(String, Verdict)> {
+    run_join_event(cluster, program, "jb", action, 1, 4, pass_inside).await
+}
+
+/// Runs `action` on `table` of `program` after op `op`, the next `window`
+/// ops issued from three lanes, and returns each definition's verdict at
+/// the check after it.
+async fn run_join_event(
+    cluster: &TestCluster,
+    program: &Program,
+    table: &str,
+    action: SourceDdl,
+    op: usize,
+    window: usize,
+    pass_inside: bool,
+) -> Vec<(String, Verdict)> {
     let event = SourceDdlEvent {
-        op: 1,
-        table: "jb".to_string(),
+        op,
+        table: table.to_string(),
         action,
-        window: 4,
+        window,
         pass_inside,
     };
     let plan = SourceDdlPlan {
@@ -2175,6 +2275,382 @@ async fn run_on_jb(
         .iter()
         .map(|judged| (judged.target.clone(), judged.verdict.clone()))
         .collect()
+}
+
+/// Which of `jb`'s columns a `JOIN` reads, and how.
+#[derive(Debug, Default)]
+struct JbColumns {
+    /// A join column (`ON`), by `def`.
+    on: Vec<(usize, String)>,
+    /// A `GROUP BY` column.
+    group_by: Vec<(usize, String)>,
+    /// Any column of `jb` the definition reads.
+    read: Vec<(usize, String)>,
+}
+
+fn jb_columns(program: &Program) -> JbColumns {
+    let mut out = JbColumns::default();
+    for (i, def) in program.defs.iter().enumerate() {
+        let (KeySpace::Join(spec) | KeySpace::JoinOneToOne(spec)) = &def.key_space else {
+            continue;
+        };
+        for on in spec.joins.iter().flat_map(|j| &j.on) {
+            for c in [&on.lhs, &on.rhs].into_iter().filter(|c| c.table == "jb") {
+                out.on.push((i, c.column.clone()));
+                out.read.push((i, c.column.clone()));
+            }
+        }
+        for c in spec.group_by.iter().filter(|c| c.table == "jb") {
+            out.group_by.push((i, c.column.clone()));
+            out.read.push((i, c.column.clone()));
+        }
+        let exprs = def
+            .fields
+            .iter()
+            .map(|f| &f.expr)
+            .chain(def.predicate.filter());
+        for expr in exprs {
+            expr.walk(&mut |e| {
+                if let Expr::SourceColumn { table, column, .. } = e
+                    && table == "jb"
+                {
+                    out.read.push((i, column.clone()));
+                }
+            });
+        }
+    }
+    out
+}
+
+/// The definitions of `program` that read `jb`'s `column`.
+fn readers_of(columns: &JbColumns, column: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = columns
+        .read
+        .iter()
+        .filter(|(_, c)| c == column)
+        .map(|(i, _)| *i)
+        .collect();
+    out.dedup();
+    out
+}
+
+/// An `integer` column of `jb` the first of `columns` names, with the
+/// definitions that read it.
+fn integer_column(
+    program: &Program,
+    columns: &[(usize, String)],
+    all: &JbColumns,
+) -> Option<(String, Vec<usize>)> {
+    let jb = program.tables.iter().find(|t| t.name == "jb")?;
+    let (_, column) = columns.iter().find(|(_, c)| {
+        matches!(
+            jb.column_type(c),
+            Some(trellis::dev::defs::ValueType::Integer(_))
+        )
+    })?;
+    Some((column.clone(), readers_of(all, column)))
+}
+
+/// A join column of `jb` re-typed to `bigint`: its `ON` pair no longer has
+/// one type, so a pass pauses every `JOIN` joining on it, pass or no pass
+/// (the drain's capture check meets it too), and their `RESUME` refuses
+/// (T0061) until it is changed back
+/// (`docs/staging-and-claiming/capture-drift.md`). A reader of the table
+/// that doesn't join on it stays exact or is rebuilt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_tables_on_column_retyped_pauses_its_join_and_its_resume_refuses() {
+    let cluster = TestCluster::start();
+    let mut pinned = 0;
+    for space in [JoinSpace::Join, JoinSpace::OneToOneJoin] {
+        let program = drawn_join_program(space, |_| true);
+        let columns = jb_columns(&program);
+        let (column, readers) = integer_column(&program, &columns.on, &columns)
+            .expect("a joined table's integer join column");
+        for pass_inside in [false, true] {
+            let action = retype(&column, SqlType::Int8, false, RetypeShape::Outgrow);
+            for (i, (target, verdict)) in run_on_jb(&cluster, &program, action, pass_inside)
+                .await
+                .into_iter()
+                .enumerate()
+            {
+                let on_it = columns.on.contains(&(i, column.clone()));
+                if on_it {
+                    pinned += 1;
+                    assert!(
+                        matches!(&verdict, Verdict::ResumeRefused { code, reason }
+                            if code == "T0061" && reason.contains("don't match")),
+                        "{space:?} pass_inside={pass_inside} {target}: {verdict:?}"
+                    );
+                } else {
+                    assert!(
+                        !matches!(verdict, Verdict::ListedGap(_)),
+                        "{space:?} {target} reads {readers:?}: {verdict:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(pinned > 0);
+}
+
+/// A joined table's column renamed away or dropped for good (the last op):
+/// every definition that reads it is paused, and its `RESUME` refuses
+/// (T0054), whether the column is an `ON` column or only a field; a
+/// definition that doesn't read it stays exact. The oracle can't recompute
+/// the paused ones, and the judge decides without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_tables_read_column_renamed_or_dropped_pauses_its_readers_and_their_resume_refuses()
+ {
+    let cluster = TestCluster::start();
+    for space in JOIN_SPACES {
+        let program = drawn_join_program(space, |_| true);
+        let columns = jb_columns(&program);
+        let last = program.ops.len() - 1;
+        let column = columns.read[0].1.clone();
+        let readers = readers_of(&columns, &column);
+        for action in [
+            SourceDdl::RenameColumn {
+                column: column.clone(),
+            },
+            SourceDdl::DropColumn {
+                column: column.clone(),
+            },
+        ] {
+            for pass_inside in [false, true] {
+                let verdicts = run_join_event(
+                    &cluster,
+                    &program,
+                    "jb",
+                    action.clone(),
+                    last,
+                    0,
+                    pass_inside,
+                )
+                .await;
+                for (i, (target, verdict)) in verdicts.into_iter().enumerate() {
+                    if readers.contains(&i) {
+                        assert!(
+                            matches!(&verdict, Verdict::ResumeRefused { code, .. } if code == "T0054"),
+                            "{space:?} {action:?} pass_inside={pass_inside} {target}: {verdict:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            verdict,
+                            Verdict::Exact,
+                            "{space:?} {action:?} pass_inside={pass_inside} {target}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `jb`'s `GROUP BY` column made `bigint`: a `JOIN`'s target and hidden
+/// tables copy it as an `integer`, so its readers pause and their `RESUME`
+/// re-types the copies and rebuilds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_tables_group_by_column_outgrown_is_resumed_exact() {
+    let cluster = TestCluster::start();
+    let program = drawn_join_program(JoinSpace::Join, |p| {
+        let columns = jb_columns(p);
+        integer_column(p, &columns.group_by, &columns).is_some()
+    });
+    let columns = jb_columns(&program);
+    let (column, readers) = integer_column(&program, &columns.group_by, &columns).unwrap();
+    for pass_inside in [false, true] {
+        let action = retype(&column, SqlType::Int8, false, RetypeShape::Outgrow);
+        let verdicts = run_on_jb(&cluster, &program, action, pass_inside).await;
+        let mut paused = false;
+        for (i, (target, verdict)) in verdicts.into_iter().enumerate() {
+            match verdict {
+                Verdict::Exact => {}
+                Verdict::ResumedExact { .. } if readers.contains(&i) => paused = true,
+                other => panic!("pass_inside={pass_inside} {target}: {other:?}"),
+            }
+        }
+        assert!(
+            paused,
+            "no reader of jb.{column} was paused, pass_inside={pass_inside}"
+        );
+    }
+}
+
+/// The register's `column-name-swap` on a joined table: a column a `JOIN`
+/// reads (an `ON` column too) shadowed by an added one and given back with
+/// no pass between is the listed gap for the definitions that read it
+/// (`SourceDdlEvent::reaches`) and nothing for those that don't; with a
+/// pass while the other column has the name, every definition is re-read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_tables_read_column_name_taken_inside_one_interval_is_the_listed_gap_for_its_readers()
+ {
+    let cluster = TestCluster::start();
+    let mut gaps = 0;
+    for space in [JoinSpace::Join, JoinSpace::OneToOneJoin] {
+        let program = drawn_join_program(space, |_| true);
+        let columns = jb_columns(&program);
+        let (column, readers) = integer_column(&program, &columns.on, &columns)
+            .expect("a joined table's integer join column");
+        let action = SourceDdl::ShadowColumn {
+            column: column.clone(),
+        };
+        let event = SourceDdlEvent {
+            op: 1,
+            table: "jb".to_string(),
+            action: action.clone(),
+            window: 4,
+            pass_inside: false,
+        };
+        for (i, def) in program.defs.iter().enumerate() {
+            assert_eq!(
+                event.reaches(def, Gap::ColumnNameSwap),
+                readers.contains(&i),
+                "{space:?} {}",
+                def.target
+            );
+        }
+        for pass_inside in [false, true] {
+            let verdicts = run_on_jb(&cluster, &program, action.clone(), pass_inside).await;
+            for (i, (target, verdict)) in verdicts.into_iter().enumerate() {
+                if !pass_inside
+                    && readers.contains(&i)
+                    && verdict == Verdict::ListedGap(Gap::ColumnNameSwap)
+                {
+                    gaps += 1;
+                } else {
+                    assert_eq!(
+                        verdict,
+                        Verdict::Exact,
+                        "{space:?} pass_inside={pass_inside} {target} reads {readers:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(gaps > 0, "no JOIN was left wrong by the name swap");
+}
+
+/// A joined table's join column dropped and added again, made `NOT NULL`
+/// or given a default (beside a rewrite), or made a stored generated
+/// column after the last op, keeps every `JOIN` exact: a pass re-reads the
+/// table for the first, and the others change no value capture reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_tables_join_column_attribute_changes_keep_every_join_exact() {
+    let cluster = TestCluster::start();
+    for space in [JoinSpace::Join, JoinSpace::OneToOneJoin] {
+        let program = drawn_join_program(space, |_| true);
+        let columns = jb_columns(&program);
+        let (column, _) = integer_column(&program, &columns.on, &columns)
+            .expect("a joined table's integer join column");
+        let last = program.ops.len() - 1;
+        for (action, op, window) in [
+            (
+                SourceDdl::DropAndAddColumn {
+                    column: column.clone(),
+                },
+                1,
+                4,
+            ),
+            (
+                SourceDdl::FlipNotNull {
+                    column: column.clone(),
+                    key: false,
+                },
+                1,
+                4,
+            ),
+            (
+                SourceDdl::SetDefault {
+                    column: column.clone(),
+                    rewrite: true,
+                },
+                1,
+                4,
+            ),
+            (
+                SourceDdl::GeneratedColumn {
+                    column: column.clone(),
+                },
+                last,
+                0,
+            ),
+        ] {
+            for pass_inside in [false, true] {
+                for (target, verdict) in run_join_event(
+                    &cluster,
+                    &program,
+                    "jb",
+                    action.clone(),
+                    op,
+                    window,
+                    pass_inside,
+                )
+                .await
+                {
+                    assert_eq!(
+                        verdict,
+                        Verdict::Exact,
+                        "{space:?} {action:?} pass_inside={pass_inside} {target}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A star's join column `jb.s` (`text`) given a nondeterministic collation:
+/// a key column's collation is checked on every pass, which pauses its
+/// readers (and `RESUME` rebuilds them); inside one interval the change is
+/// back before a pass looks. Never the register's collation gap, which is
+/// for a column read only as a field or a filter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_tables_join_column_made_nondeterministic_pauses_its_readers_across_a_pass() {
+    let cluster = TestCluster::start();
+    let program = drawn_join_program(JoinSpace::Star, |p| {
+        let columns = jb_columns(p);
+        columns.on.iter().any(|(_, c)| c == "s")
+    });
+    let columns = jb_columns(&program);
+    let action = SourceDdl::Collate {
+        column: "s".to_string(),
+        collation: Collation::CaseInsensitive,
+    };
+    let event = SourceDdlEvent {
+        op: 1,
+        table: "jb".to_string(),
+        action: action.clone(),
+        window: 4,
+        pass_inside: true,
+    };
+    for (i, def) in program.defs.iter().enumerate() {
+        assert!(
+            !event.reaches(def, Gap::NondeterministicCollation)
+                || !columns.on.contains(&(i, "s".to_string())),
+            "{}",
+            def.target
+        );
+    }
+    let mut paused = false;
+    for pass_inside in [false, true] {
+        for (i, (target, verdict)) in run_on_jb(&cluster, &program, action.clone(), pass_inside)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            match &verdict {
+                Verdict::Exact => {}
+                Verdict::ResumedExact { reason }
+                    if pass_inside
+                        && columns.on.contains(&(i, "s".to_string()))
+                        && reason.contains("nondeterministic collation") =>
+                {
+                    paused = true;
+                }
+                other => panic!("pass_inside={pass_inside} {target}: {other:?}"),
+            }
+        }
+    }
+    assert!(paused, "no JOIN on jb.s paused");
 }
 
 /// #2184 decision 4 over the `JOIN` key spaces (slice 8): `jb`'s capture
