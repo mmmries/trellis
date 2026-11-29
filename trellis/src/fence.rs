@@ -107,6 +107,9 @@ pub(crate) fn inherit<F: std::future::Future>(
     fut: F,
 ) -> impl std::future::Future<Output = F::Output> {
     let scope = SCOPE.try_with(Clone::clone).ok();
+    // Boxed once here, so the scope wrappers around it don't copy a large
+    // future again.
+    let fut = Box::pin(fut);
     async move {
         match scope {
             Some(scope) => SCOPE.scope(scope, nesting::scope(fut)).await,
@@ -353,7 +356,9 @@ pub(crate) async fn in_transaction<T, E: From<tokio_postgres::Error>>(
     step: impl AsyncFnOnce(&tokio_postgres::Transaction<'_>) -> Result<T, E>,
 ) -> Result<T, E> {
     let txn = begin(client).await?;
-    let out = step(&txn).await?;
+    // On the heap: the step is often a large future, and inlined here it
+    // would grow every caller's future, polled on a worker thread's stack.
+    let out = Box::pin(step(&txn)).await?;
     txn.commit().await?;
     Ok(out)
 }
