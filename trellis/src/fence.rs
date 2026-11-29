@@ -221,17 +221,6 @@ impl Transaction<'_> {
             None => Ok(()),
         }
     }
-
-    /// `prepare`, through the pool's statement cache on a pooled connection.
-    pub async fn prepare_cached(
-        &self,
-        query: &str,
-    ) -> Result<tokio_postgres::Statement, tokio_postgres::Error> {
-        match &self.inner {
-            Inner::Pooled(txn) => txn.prepare_cached(query).await,
-            Inner::Raw(txn) => txn.prepare(query).await,
-        }
-    }
 }
 
 /// How a transaction is begun: the options `tokio_postgres`'s builder takes.
