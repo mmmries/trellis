@@ -37,10 +37,11 @@ release's migrations run without starting a worker. Run it after the old
 processes are gone: while one is live and a migration is pending, `migrate`
 refuses with the `version_handover` code. With no migration pending, `migrate`
 beside the old release changes nothing: it succeeds, or refuses with the same
-code when it would have to pause a definition. Run Trellis as [one role](recommendations.md#one-trellis-role): a process whose
-role can't alter Trellis's tables can't migrate. It logs why, `status()` carries
-it in `migrations_pending.cannot_run`, `trellis run` stays up, and the process
-tries again every minute.
+code when it would have to pause a definition. Run Trellis as
+[one role](recommendations.md#one-trellis-role): a process whose role can't
+alter Trellis's tables can't migrate. It logs why, `status()` carries it in
+`migrations_pending.cannot_run`, `trellis run` stays up, and the process tries
+again every minute.
 
 `migrate`, and the first capture pass under the new release, re-create any
 capture function the release generates differently, as the one Trellis role

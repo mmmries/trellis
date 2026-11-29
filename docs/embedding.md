@@ -681,8 +681,7 @@ So keep Trellis out of the host's transaction, in this order:
 2. `migrate` creates or upgrades Trellis's own tables. It's idempotent, so
    running it on every deploy is fine. A worker of a new release runs it by
    itself as it takes over, so a deploy only needs this step to create the
-   schema, to define in step 3 before the worker has taken over, or when
-   the worker's role can't alter Trellis's tables.
+   schema, or to define in step 3 before the worker has taken over.
 3. The transforms are defined, once each, outside any host transaction.
 4. The dedicated worker starts or restarts. It doesn't need the definitions
    to exist first; it picks each one up on its next pass.

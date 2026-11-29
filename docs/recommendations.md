@@ -452,8 +452,8 @@ Trellis connection as one dedicated role: the migration step, the processes
 that define transforms, and the staging and drain workers. A login role that
 is a member of it with `INHERIT` can run workers, as long as the Trellis role
 itself applies the transforms. Keep it separate from your application's roles,
-so that no application session owns a target. One role runs `migrate`, staging
-and drain; a DML-only worker role beside a privileged one isn't supported.
+so that no application session owns a target. A DML-only worker role beside
+a privileged one isn't supported.
 
 The role needs:
 
