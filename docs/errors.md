@@ -1448,8 +1448,9 @@ waits on it: every definition on the source runs on the functions as they
 are, new ones included. The staging worker reports it as a
 [`maintenance_refusals`](status-reference.md#maintenance_refusals) entry,
 logged once a minute, until the functions are current; `migrate` reports it
-as a line of its output and succeeds. Run `trellis migrate` as the role that
-owns the sources ([upgrading](upgrading.md#upgrading)).
+as a line of its output and succeeds. Run Trellis as the [one Trellis
+role](recommendations.md#one-trellis-role), which owns the sources: run
+`trellis migrate` as it ([upgrading](upgrading.md#upgrading)).
 
 ## Retried by Trellis
 

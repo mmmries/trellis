@@ -37,23 +37,17 @@ release's migrations run without starting a worker. Run it after the old
 processes are gone: while one is live and a migration is pending, `migrate`
 refuses with the `version_handover` code. With no migration pending, `migrate`
 beside the old release changes nothing: it succeeds, or refuses with the same
-code when it would have to pause a definition. Keep the step when your
-workers' database role can read and write Trellis's tables but not alter them:
-their `migrate` is refused, and they stand by until a role that can runs it.
-That holds for `trellis run` as for an embedded handle: it stays up, and
-starts its pipeline once a role that can has run `migrate`. A process that
-can't migrate logs why, `status()` carries it in
-`migrations_pending.cannot_run`, and the process tries again every minute.
+code when it would have to pause a definition. Run Trellis as [one role](recommendations.md#one-trellis-role): a process whose
+role can't alter Trellis's tables can't migrate. It logs why, `status()` carries
+it in `migrations_pending.cannot_run`, `trellis run` stays up, and the process
+tries again every minute.
 
 `migrate`, and the first capture pass under the new release, re-create any
-capture function the release generates differently. That needs the role that
-owns the sources. With one role for everything, it happens on its own. If your
-workers run as a role that doesn't own the sources
-([grants](operations.md#grants-for-a-worker-role)), run `trellis migrate` (or
-your deploy's `migrate` step) as the source owner as an upgrade step. Until a
-role that can has run it, every definition, new ones included, runs on the
-older release's functions, and `migrate`'s output and the staging worker's log
-show [T0255](errors.md#t0255-capturerefreshrefused).
+capture function the release generates differently, as the one Trellis role
+that owns the sources. If a role that doesn't own them ran it, every
+definition, new ones included, runs on the older release's functions, and
+`migrate`'s output and the staging worker's log show
+[T0255](errors.md#t0255-capturerefreshrefused).
 
 A state-changing call an old-release process is in the middle of when the new
 release takes over, or when `migrate` raises the [catalog

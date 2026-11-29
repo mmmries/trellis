@@ -86,47 +86,9 @@ Two more messages describe a paused definition's state rather than a reason:
 | `capture_wait` | Installing or widening capture is waiting for a table lock | Wait for the lock holder it names |
 | A `self_check` report with divergences | The target differs from a recompute of it | Find the gap in [known correctness gaps](known-correctness-gaps.md) and use its repair |
 | `version_handover`, and state-changing calls refused with the `version_handover` code | A Trellis process of another version is live on the instance: this version's background processes stand by and its changes refuse ([version handover](decisions/0023-version-handover.md)) | Stop the other version's processes; this version takes over within a standby poll (5 seconds), or the reclaim TTL (30 seconds) after a process killed without a clean shutdown ([rolling deploys](embedding.md#rolling-deploys)) |
-| `migrations_pending` with `cannot_run`, or `status()` refused with the `version_handover` code naming pending migrations | This version's migrations (or, naming none, its takeover work) haven't run: a process of another version is still live, or this process's `migrate` was refused (`cannot_run` says why, often a role that can't alter Trellis's tables). Its background processes (`trellis run` included) stand by, checking every 5 seconds, and try a refused `migrate` again a minute later | Stop the other version's processes; for a refusal, fix its cause or run `migrate` with a role that can ([upgrading](upgrading.md#upgrading)) |
-| `maintenance_refusals` on any definition, in the `status()` of the process that runs the staging worker (`trellis status` runs none: read that worker's log) | The staging worker's role is refused a ring or maintenance step, such as `TRUNCATE` on a ring segment to retire it, or re-creating a source's out-of-date capture functions ([T0255](errors.md#t0255-capturerefreshrefused)). Each entry names the step, the role, the table and the privileges it lacks. Nothing is paused: no definition's correctness waits on these steps, the ring just isn't housekept. The worker logs it once a minute per step and table, tries the step again every 5 seconds, and clears the entry itself once a pass succeeds | Grant what it names ([grants](#grants-for-a-worker-role)); for T0255, follow [its remedy](errors.md#t0255-capturerefreshrefused) |
+| `migrations_pending` with `cannot_run`, or `status()` refused with the `version_handover` code naming pending migrations | This version's migrations (or, naming none, its takeover work) haven't run: a process of another version is still live, or this process's `migrate` was refused (`cannot_run` says why, often a role that can't alter Trellis's tables). Its background processes (`trellis run` included) stand by, checking every 5 seconds, and try a refused `migrate` again a minute later | Stop the other version's processes; for a refusal, fix its cause: run Trellis as the [one Trellis role](recommendations.md#one-trellis-role) ([upgrading](upgrading.md#upgrading)) |
+| `maintenance_refusals` on any definition, in the `status()` of the process that runs the staging worker (`trellis status` runs none: read that worker's log) | The staging worker's role is refused a ring or maintenance step, such as `TRUNCATE` on a ring segment to retire it, or re-creating a source's out-of-date capture functions ([T0255](errors.md#t0255-capturerefreshrefused)). Each entry names the step, the role, the table and the privileges it lacks. Nothing is paused: no definition's correctness waits on these steps, the ring just isn't housekept. The worker logs it once a minute per step and table, tries the step again every 5 seconds, and clears the entry itself once a pass succeeds | Grant what it names to the [Trellis role](recommendations.md#one-trellis-role); for T0255, follow [its remedy](errors.md#t0255-capturerefreshrefused) |
 | `below_catalog_floor`, and `migrate` and state-changing calls refused with the `version_floor` code | The catalog floor, the oldest Trellis version that can read the catalog, is above this version: a later release migrated the database ([ADR-0024](decisions/0024-compatibility-floors-and-rollback.md)). This version's background processes stand by meanwhile | Run the version the message names, or a later one ([the catalog floor](upgrading.md#the-catalog-floor)) |
-
-### Grants for a worker role
-
-A role that only runs the staging and drain workers, beside a privileged role
-that runs `migrate` and `apply`, needs:
-
-* `USAGE` on the instance schema and on each target schema; `SELECT` on every
-  source table it reads.
-* `SELECT, INSERT, UPDATE, DELETE` on every table in the instance schema and
-  on every target and hidden table (a definition's ledger, group and
-  partition tables).
-* `TRUNCATE` on the ring segments (`seg_0` to `seg_3` in the instance
-  schema): retiring a drained segment truncates it.
-* `USAGE, SELECT, UPDATE` on the instance schema's sequences (`UPDATE` is
-  `setval`).
-
-Grants cover the tables that exist when you run them. `migrate` creates
-tables of its own, and `apply` creates a definition's tables, so repeat the
-grants after each `migrate`, and give the role default privileges for what
-the privileged role creates later:
-
-```sql
-alter default privileges for role applier in schema trellis, trellis_targets
-  grant select, insert, update, delete on tables to worker;
-alter default privileges for role applier in schema trellis
-  grant usage, select, update on sequences to worker;
-```
-
-Installing and removing capture needs ownership of the source table, so the
-role that owns the sources must run the worker, or the capture is already in
-place. So does re-creating the capture functions after an upgrade: run
-`trellis migrate` as the source owner ([upgrading](upgrading.md#upgrading)).
-A worker refused it reports [T0255](errors.md#t0255-capturerefreshrefused) and
-holds nothing up. A missing grant shows as above: a refused ring step is a
-`maintenance_refusals` entry, and a refused build start pauses its definition
-with kind `halt`; grant it, and `RESUME` the paused definition. A role that
-holds every privilege here but can't alter Trellis's tables stands by when
-`migrate` is pending ([`migrations_pending`](#other-stops-and-waits)).
 
 ## Repair tools
 
