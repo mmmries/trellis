@@ -3589,40 +3589,68 @@ fn cannot_migrate_reason(err: &crate::error::Error) -> String {
 /// It takes the handover lock shared, as every fenced write does: an
 /// exclusive request every standby poll would queue every new fenced write
 /// behind one slow write (rule 7 of #2300). A process that isn't `working`
-/// yet and would take over decides again under the lock taken exclusive, so
-/// it starts only once every write in flight has committed, a call's of
-/// another version included.
+/// yet and would take over, with no process of its version working yet,
+/// decides again under the lock taken exclusive, so it starts only once
+/// every write in flight has committed, a call's of another version
+/// included. Transitional: calls check `handover::decide`, not the owner,
+/// until #2301, which removes the escalation.
 async fn decide_pass(
     process: &BackgroundProcess,
     drain: bool,
     working: bool,
 ) -> Result<Verdict, StagingError> {
-    if let Some(verdict) = decide_pass_under(process, drain, !working).await? {
+    let first = if working {
+        PassLock::Shared
+    } else {
+        PassLock::SharedOrEscalate
+    };
+    if let Some(verdict) = decide_pass_under(process, drain, first).await? {
         return Ok(verdict);
     }
-    Ok(decide_pass_under(process, drain, false)
+    Ok(decide_pass_under(process, drain, PassLock::Exclusive)
         .await?
         .expect("an exclusive pass decides"))
 }
 
-/// [`decide_pass`] under the handover lock, shared when `escalate` (and then
-/// `None`, having changed nothing, when it would take over), exclusive
-/// otherwise.
+/// How [`decide_pass_under`] takes the handover lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassLock {
+    /// Shared, deciding whatever it finds: a working process's pass.
+    Shared,
+    /// Shared, but `None` (having changed nothing) where it would take over
+    /// with no process of its version working.
+    SharedOrEscalate,
+    /// Exclusive.
+    Exclusive,
+}
+
+/// How often an exclusive [`decide_pass_under`] tries the handover lock
+/// again while a write holds it shared.
+const EXCLUSIVE_PASS_RETRY: Duration = Duration::from_millis(50);
+
+/// [`decide_pass`] under the handover lock, taken as `lock` says.
 async fn decide_pass_under(
     process: &BackgroundProcess,
     drain: bool,
-    escalate: bool,
+    lock: PassLock,
 ) -> Result<Option<Verdict>, StagingError> {
-    let exclusive = !escalate;
+    let exclusive = lock == PassLock::Exclusive;
+    let escalate = lock == PassLock::SharedOrEscalate;
     let mut client = process.pool.get().await.map_err(checkout_error)?;
     let pg: &mut tokio_postgres::Client = &mut client;
     let txn = crate::fence::begin_exempt(pg, crate::fence::Exempt::HandoverPass).await?;
     if exclusive {
-        txn.execute(
-            "select pg_advisory_xact_lock($1)",
-            &[&handover::handover_lock_key(&process.schema)],
-        )
-        .await?;
+        // Tried, never queued: a queued exclusive request would hold every
+        // new fence (a shared request) behind the slowest write in flight,
+        // a heartbeat's included (rule 7 of #2300).
+        let key = handover::handover_lock_key(&process.schema);
+        while !txn
+            .query_one("select pg_catalog.pg_try_advisory_xact_lock($1)", &[&key])
+            .await?
+            .get::<_, bool>(0)
+        {
+            tokio::time::sleep(EXCLUSIVE_PASS_RETRY).await;
+        }
     } else {
         lock_handover_xact(&*txn, &process.schema).await?;
     }
@@ -3645,7 +3673,15 @@ async fn decide_pass_under(
     {
         verdict = Verdict::StandBy(handover::StandBy::MigrationsPending);
     }
-    if escalate && verdict == Verdict::TakeOver {
+    // Where a process of this version (this one's own row included) is
+    // registered working, the takeover changes no version's turn: no
+    // escalation, so no exclusive request queues behind this version's
+    // writes in flight (and their fences behind it).
+    let version_working = observed
+        .live
+        .iter()
+        .any(|row| !row.standby && row.version.as_deref() == Some(process.version.as_str()));
+    if escalate && verdict == Verdict::TakeOver && !version_working {
         return Ok(None);
     }
     // ADR-0024 rule 3: before it stages, drains or builds anything, a process
