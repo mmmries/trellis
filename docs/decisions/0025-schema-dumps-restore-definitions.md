@@ -22,7 +22,9 @@ catalog layout.
 
 This ADR settles what an embedded client's schema dump carries and how a
 database loaded from it gets its transforms. A dump with data, or a physical
-backup, carries the Trellis schema as before and is out of scope.
+backup, carries the Trellis schema as before and is out of scope. `rollback`
+([ADR-0024](0024-compatibility-floors-and-rollback.md)) writes the same queue
+into the database it empties, for an older release to restore.
 
 ## A dump carries the application's schema, the targets and one row per definition
 
@@ -77,8 +79,9 @@ It runs under `migrate`'s locks, so [ADR-0023](0023-version-handover.md)'s
 refusal beside a live process of another version applies to it.
 
 - A row the loading release can run is defined at its recorded grammar
-  version, into the target the dump created, through the opt-in define into
-  an existing empty target. The text is resolved first and must name the
+  version, into the existing empty target (the one the dump created, or the one
+  `rollback` emptied), through the opt-in define into an existing empty
+  target. The text is resolved first and must name the
   recorded source, target and `JOIN` tables. A changed `target_schema`
   setting would resolve a bare name elsewhere, and that refuses rather than
   define a transform of other tables. Defining stamps the floor again.
@@ -88,7 +91,8 @@ refusal beside a live process of another version applies to it.
   row. It gets its catalog row, its source fences and its graph edges from
   the recorded identities, and nothing a parse would decide.
 - Every definition loads unbuilt and unpaused, as a define leaves it. Pause
-  intent is runtime state and is not carried.
+  intent is runtime state and is not carried. A `rollback` therefore
+  un-pauses what was paused.
 
 The text is stored as recorded, not rewritten into the current grammar. A
 rewrite could raise the definition's floor and stop the loaded database from
