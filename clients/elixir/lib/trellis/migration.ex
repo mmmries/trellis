@@ -143,6 +143,34 @@ if Code.ensure_loaded?(Ecto.Migration) do
     end
 
     @doc """
+    Runs `Trellis.migrate/1` for `repo`, on a handle of its own connected
+    from the repo's `:trellis` configuration, whether or not an Ecto
+    migration is pending. A version bump with nothing to migrate still
+    claims the instance this way.
+
+    It reads `repo.config/0` and needs no started application, so a
+    release's `bin/migrate` can call it. It runs when Trellis is off
+    (`Trellis.enabled?/0`), like the migration helpers. Raises
+    `Ecto.MigrationError` if the repo has no `:trellis` configuration.
+    """
+    @spec migrate!(module()) :: :ok
+    def migrate!(repo) when is_atom(repo) do
+      with_handle(repo, fn _trellis -> :ok end)
+    end
+
+    @doc """
+    `migrate!/1` for each repo that has a `:trellis` configuration; the
+    others are skipped. Call it at the end of a release's `migrate/0`:
+
+        Trellis.Migration.migrate_repos!(Application.fetch_env!(:my_app, :ecto_repos))
+    """
+    @spec migrate_repos!([module()]) :: :ok
+    def migrate_repos!(repos) when is_list(repos) do
+      for repo <- repos, is_list(repo.config()[:trellis]), do: migrate!(repo)
+      :ok
+    end
+
+    @doc """
     Queues a `TRANSFORM` statement, to run in order with the migration's
     other commands. It is `Trellis.define/2`: any other statement form is
     refused before anything is applied.

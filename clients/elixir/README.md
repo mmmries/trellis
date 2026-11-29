@@ -94,7 +94,8 @@ Connect directly or through a session-mode pooler, never a transaction-mode one 
   stays `:queued`.
 - `start_link/1`, as `{Trellis, options}` in a supervision tree: a process
   that owns the handle, so every function above also takes its name.
-- `Trellis.Migration`: `define`, `apply` and `status` in an Ecto migration.
+- `Trellis.Migration`: `define`, `apply` and `status` in an Ecto migration; `migrate!` and `migrate_repos!` for a release.
+- `mix trellis.migrate`: Trellis's `migrate` as a Mix task.
 - `schema_dump/1`, `filter_schema_dump/2`, `mix trellis.dump`,
   `mix trellis.load` and `Trellis.StructureDump`: the definitions in the
   structure file, restored when it loads (see [Schema dumps](#schema-dumps)).
@@ -204,6 +205,47 @@ accounting is in
   of their callers gets a `:validation` error.
 
 ## In a Phoenix app
+
+### Run Trellis's `migrate` with your migrations
+
+Trellis's `migrate` creates or upgrades its own tables, and a new version of
+the package claims the instance by running it
+([upgrading](../../docs/upgrading.md)). Ecto has no hook a library can attach
+to, so make two edits for your migration step to run it. It needs no pending
+Ecto migration and no started application.
+
+1. In `mix.exs`, add it to the `ecto.migrate` alias, keeping any steps you
+   have. `ecto.setup`, `ecto.reset`, `test` and any alias that calls
+   `ecto.migrate` then pick it up:
+
+   ```elixir
+   defp aliases do
+     [
+       "ecto.migrate": ["ecto.migrate", "trellis.migrate"]
+     ]
+   end
+   ```
+
+   Adding it to `ecto.rollback` too is your choice. `mix trellis.migrate
+   [-r Repo]` runs it for each repo with a `:trellis` key.
+
+2. At the end of the release module's `migrate/0`:
+
+   ```elixir
+   def migrate do
+     # ... Ecto.Migrator.run for each repo ...
+     Trellis.Migration.migrate_repos!(Application.fetch_env!(:my_app, :ecto_repos))
+   end
+   ```
+
+   `Trellis.Migration.migrate!/1` does one repo. Both skip a repo with no
+   `:trellis` key, and both run where Trellis is off
+   (`config :trellis_pg, enabled: false`).
+
+These don't reach a custom `Ecto.Migrator.run` call, an umbrella app (edit
+each app), or a release function not named `migrate/0`: call
+`Trellis.Migration.migrate_repos!/1` from those yourself. A worker's own
+claim is the backstop.
 
 Let the application's supervisor own the handle. `{Trellis, options}` starts
 a process that connects with `connect/1`'s options as it starts, hands the
