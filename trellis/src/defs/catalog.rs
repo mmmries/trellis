@@ -2349,10 +2349,6 @@ pub async fn alter_transform(
 
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    // A state-changing call's fence (`crate::locks::fence_call_txn`), the
-    // one lock before the bump: every exclusive holder of it takes it
-    // holding nothing, so no drain waits on it.
-    crate::locks::fence_call_txn(&*txn).await?;
 
     // The same version-fence bump `create_definition_inner` makes for a
     // brand-new definition — see this function's own doc comment. It is
@@ -3554,10 +3550,6 @@ async fn create_definition_inner(
     let bare_schemas = bare_name_schemas(pool);
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    // A state-changing call's fence (`crate::locks::fence_call_txn`); a
-    // restore of a queued schema dump runs under `migrate`, outside any
-    // call, and skips it.
-    crate::locks::fence_call_txn(&*txn).await?;
 
     // ADR-0011: resolve `def.source` — always a bare table
     // name (see [`super::ast::TransformDef`]'s own doc comment for why the
@@ -8766,7 +8758,7 @@ mod grammar_window_tests {
             .expect("a resume waiting on its upstream");
         let floors = floors("0.2.0");
         let pause = async |client: &mut tokio_postgres::Client| {
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(client).await.expect("begin");
             let paused = grammar::pause_unrunnable_in(&txn, &floors, CURRENT_GRAMMAR_VERSION)
                 .await
                 .expect("pause");

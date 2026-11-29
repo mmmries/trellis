@@ -75,7 +75,7 @@ impl MaterializedPages {
         filter: &BucketFilter,
         after: Option<&PageKey>,
     ) -> Result<u64, ApplyError> {
-        let txn = self.client.transaction().await?;
+        let txn = crate::fence::begin(&mut self.client).await?;
         let records = fold::materialize_share(&txn, self.seg_seq, filter, after).await?;
         txn.commit().await?;
         Ok(records)

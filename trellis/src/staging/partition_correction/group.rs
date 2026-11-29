@@ -619,7 +619,7 @@ mod tests {
             // The user's transaction holds `held`, as `TRUNCATE held` does
             // first.
             let mut user = connect(db.dsn()).await;
-            let user_txn = user.transaction().await.expect("begin");
+            let user_txn = crate::fence::begin(&mut user).await.expect("begin");
             user_txn
                 .batch_execute(&format!("lock table only {held} in access exclusive mode"))
                 .await
@@ -635,7 +635,7 @@ mod tests {
             let (commit_tx, commit_rx) = tokio::sync::oneshot::channel::<()>();
             let recorded = recorded.clone();
             let task = tokio::spawn(async move {
-                let txn = worker.transaction().await.expect("begin");
+                let txn = crate::fence::begin(&mut worker).await.expect("begin");
                 lock_recorded_node(&txn, leaf, &recorded)
                     .await
                     .expect("lock the node")

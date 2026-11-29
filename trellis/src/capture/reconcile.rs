@@ -799,13 +799,12 @@ async fn read_snapshot(
     client: &mut Client,
     floors: &crate::defs::floor::Floors,
 ) -> Result<Snapshot, CaptureError> {
-    let txn = client
-        .build_transaction()
+    let txn = crate::fence::build(client)
         .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
         .read_only(true)
         .start()
         .await?;
-    let catalog = load_catalog_for(&txn, floors).await?;
+    let catalog = load_catalog_for(&*txn, floors).await?;
     let rows = txn
         .query(
             &format!(

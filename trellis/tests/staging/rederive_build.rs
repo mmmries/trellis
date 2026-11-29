@@ -1951,7 +1951,7 @@ async fn a_worker_whose_claim_was_reclaimed_writes_nothing() {
             )
             .await
             .expect("age the claim");
-        let reclaimed = chunk_queue::reclaim_stale_chunks(&mut **client, OPTIONS.reclaim_ttl)
+        let reclaimed = chunk_queue::reclaim_stale_chunks(&mut client, OPTIONS.reclaim_ttl)
             .await
             .expect("reclaim");
         assert_eq!(reclaimed, 1, "the sweep takes the aged claim");
@@ -2112,7 +2112,7 @@ async fn the_reclaim_sweep_discards_a_chunk_held_across_a_resume_and_frees_a_cur
     age_claims(&f).await;
     {
         let mut client = f.db.pool.get().await.expect("pool");
-        let swept = chunk_queue::reclaim_stale_chunks(&mut **client, OPTIONS.reclaim_ttl)
+        let swept = chunk_queue::reclaim_stale_chunks(&mut client, OPTIONS.reclaim_ttl)
             .await
             .expect("reclaim");
         assert_eq!(swept, 2, "both aged claims");
@@ -2136,20 +2136,20 @@ async fn releasing_a_chunk_held_across_a_resume_discards_it_and_frees_a_current_
     {
         let mut client = f.db.pool.get().await.expect("pool");
         assert_eq!(
-            chunk_queue::release_chunk(&mut **client, current.id, "someone else")
+            chunk_queue::release_chunk(&mut client, current.id, "someone else")
                 .await
                 .expect("release"),
             0,
             "a claim another worker holds is left alone"
         );
         assert_eq!(
-            chunk_queue::release_chunk(&mut **client, stale.id, "held")
+            chunk_queue::release_chunk(&mut client, stale.id, "held")
                 .await
                 .expect("release"),
             1
         );
         assert_eq!(
-            chunk_queue::release_chunk(&mut **client, current.id, "current")
+            chunk_queue::release_chunk(&mut client, current.id, "current")
                 .await
                 .expect("release"),
             1
@@ -2217,7 +2217,7 @@ async fn the_reclaim_sweep_skips_a_chunk_that_is_mid_write() {
     {
         let mut client = f.db.pool.get().await.expect("pool");
         assert_eq!(
-            chunk_queue::reclaim_stale_chunks(&mut **client, OPTIONS.reclaim_ttl)
+            chunk_queue::reclaim_stale_chunks(&mut client, OPTIONS.reclaim_ttl)
                 .await
                 .expect("reclaim"),
             0,

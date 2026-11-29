@@ -158,27 +158,56 @@ pub(crate) async fn prepare_attach(
 ///   change between deploys, so the marker's `target_schema` follows the
 ///   config; the update is skipped when it and `attached_version` match.
 ///
-/// It also records `attached_version`, the binary version that ran the
-/// takeover work: the caller runs it in the work's own transaction (ADR-0023,
-/// rule 3).
+/// It also records the owner (ADR-0023): `attached_version`, the binary
+/// version that ran the takeover work, and, when that changes, when
+/// (`claimed_at`) and whether the claim was an explicit rollback
+/// (`claimed_by_rollback`: `explicit`, a `migrate`, taking the instance from
+/// a newer owner). The caller runs it in the work's own transaction, under
+/// the handover lock taken exclusive.
 pub(crate) async fn seed_marker(
     client: &impl tokio_postgres::GenericClient,
     config: &Config,
+    explicit: bool,
 ) -> Result<(), Error> {
     let schema = config.schema();
     let target_schema = config.target_schema();
+    let own = config.binary_version();
+    let previous: Option<String> = client
+        .query_opt("select attached_version from trellis_instance", &[])
+        .await?
+        .and_then(|row| row.get(0));
+    let rollback = explicit && previous.as_deref().is_some_and(|owner| newer(owner, own));
     client
         .execute(
-            "insert into trellis_instance (schema_name, target_schema, attached_version) \
-             values ($1, $2, $3) \
+            "insert into trellis_instance \
+               (schema_name, target_schema, attached_version, claimed_at, claimed_by_rollback) \
+             values ($1, $2, $3, now(), $4) \
              on conflict (singleton) do update set target_schema = excluded.target_schema, \
-               attached_version = excluded.attached_version \
+               attached_version = excluded.attached_version, \
+               claimed_at = case \
+                 when trellis_instance.attached_version is distinct from excluded.attached_version \
+                   then excluded.claimed_at else trellis_instance.claimed_at end, \
+               claimed_by_rollback = case \
+                 when trellis_instance.attached_version is distinct from excluded.attached_version \
+                   then excluded.claimed_by_rollback else trellis_instance.claimed_by_rollback end \
              where (trellis_instance.target_schema, trellis_instance.attached_version) \
                is distinct from (excluded.target_schema, excluded.attached_version)",
-            &[&schema, &target_schema, &config.binary_version()],
+            &[&schema, &target_schema, &own, &rollback],
         )
         .await?;
     Ok(())
+}
+
+/// Whether release `a` is newer than release `b` by semver precedence. A
+/// version that doesn't parse is never newer.
+fn newer(a: &str, b: &str) -> bool {
+    match (
+        crate::release_version::ReleaseVersion::parse(a),
+        crate::release_version::ReleaseVersion::parse(b),
+    ) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
 }
 
 /// Whether [`seed_marker`] would write: the marker is missing, or records
@@ -350,8 +379,8 @@ impl AttachLock {
         // `set local`, so the long wait ends with this transaction. A
         // session-level advisory lock outlives the transaction it was taken
         // in.
-        let txn = client.transaction().await?;
-        crate::locks::set_local_lock_timeout(&txn, ATTACH_LOCK_TIMEOUT).await?;
+        let txn = crate::fence::begin(&mut client).await?;
+        crate::locks::set_local_lock_timeout(&*txn, ATTACH_LOCK_TIMEOUT).await?;
         txn.execute("select pg_advisory_lock($1)", &[&ATTACH_LOCK_KEY])
             .await?;
         txn.commit().await?;

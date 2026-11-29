@@ -456,15 +456,15 @@ async fn refresh_attempt(
     owner: Option<&str>,
     lock_timeout: Duration,
 ) -> Result<Refreshed, CaptureError> {
-    let txn = client.transaction().await?;
-    locks::set_local_lock_timeout(&txn, lock_timeout).await?;
+    let txn = crate::fence::begin(client).await?;
+    locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
     txn.batch_execute(&Op::Widen(spec).lock_statement()?)
         .await?;
     let stale = Installed::Complete {
         spec: spec.clone(),
         current: false,
     };
-    if installed(&txn, schema, spec.table()).await? != stale {
+    if installed(&*txn, schema, spec.table()).await? != stale {
         return Ok(Refreshed::NotARefresh);
     }
     // After the lock, as a widen's (see "Widening and the capture gate").
@@ -473,7 +473,7 @@ async fn refresh_attempt(
         .await?
         .get(0);
     replace_functions(&txn, schema, spec, owner).await?;
-    super::gate::record(&txn, spec.table(), gate).await?;
+    super::gate::record(&*txn, spec.table(), gate).await?;
     txn.commit().await?;
     Ok(Refreshed::Done)
 }
@@ -1142,7 +1142,7 @@ pub async fn narrow(
     spec: &CaptureSpec,
 ) -> Result<(), CaptureError> {
     let owner = foreign_ring_owner(&*client, schema).await?;
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     replace_functions(&txn, schema, spec, owner.as_deref()).await?;
     txn.commit().await?;
     Ok(())
@@ -1374,7 +1374,7 @@ async fn attempt(
         Op::Install { .. } | Op::Widen(_) => foreign_ring_owner(&*client, schema).await?,
         Op::Uninstall { .. } => None,
     };
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let table_exists: bool = txn
         .query_one(
             "select pg_catalog.to_regclass($1) is not null",
@@ -1402,7 +1402,7 @@ async fn attempt(
             ..
         } => {
             rebuilt = crate::intake::catch_up::park_table_catch_ups(
-                &txn,
+                &*txn,
                 floors,
                 &[table.to_string()],
                 new_nodes,
@@ -1419,14 +1419,14 @@ async fn attempt(
     if locks {
         // From here on the transaction holds the table, so nothing in it may
         // wait longer than the attempt's timeout.
-        locks::set_local_lock_timeout(&txn, lock_timeout).await?;
+        locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
         txn.batch_execute(&op.lock_statement()?).await?;
     }
     // An uninstall of a table with no capture functions of its own: one
     // detached from a captured root's tree, still carrying that root's
     // triggers on its nodes.
     let detached = match op {
-        Op::Uninstall { table, .. } if locks => !has_functions(&txn, schema, table).await?,
+        Op::Uninstall { table, .. } if locks => !has_functions(&*txn, schema, table).await?,
         _ => false,
     };
     // The pass lists the tables to uninstall when it starts
@@ -1441,7 +1441,7 @@ async fn attempt(
     // for: the read is no cost per node of a large root's uninstall.
     if let Op::Uninstall { table, .. } = op
         && detached
-        && !super::reconcile::installed_tables(&txn, schema)
+        && !super::reconcile::installed_tables(&*txn, schema)
             .await?
             .contains(table)
     {
@@ -1459,7 +1459,7 @@ async fn attempt(
             if !matches!(scope, Scope::Node(_)) {
                 statements.extend(sql::install_statements(schema, spec)?);
             }
-            for node in nodes_in_scope(&txn, scope, table, table_exists).await? {
+            for node in nodes_in_scope(&*txn, scope, table, table_exists).await? {
                 statements.extend(sql::node_trigger_statements(schema, spec, &node)?);
             }
             statements
@@ -1467,11 +1467,11 @@ async fn attempt(
         Op::Widen(spec) => sql::function_statements(schema, spec)?,
         Op::Uninstall { table, scope } => {
             let mut statements = Vec::new();
-            let mut nodes = nodes_in_scope(&txn, scope, table, table_exists).await?;
+            let mut nodes = nodes_in_scope(&*txn, scope, table, table_exists).await?;
             if !matches!(scope, Scope::Node(_)) {
                 // A table that left the tree keeps triggers that call the
                 // root's functions, which can't be dropped while it does.
-                for bearer in bearers(&txn, schema, table).await? {
+                for bearer in bearers(&*txn, schema, table).await? {
                     if !nodes.contains(&bearer) {
                         nodes.push(bearer);
                     }
@@ -1491,7 +1491,7 @@ async fn attempt(
             // of a captured root's tree is forgotten from its root's record
             // below.
             if detached || !matches!(scope, Scope::Node(_)) {
-                super::triggers::forget_as_nodes(&txn, &nodes).await?;
+                super::triggers::forget_as_nodes(&*txn, &nodes).await?;
             }
             statements
         }
@@ -1510,7 +1510,7 @@ async fn attempt(
             spec, scope, last, ..
         } => {
             if last {
-                super::baseline::record(&txn, table, spec.columns()).await?;
+                super::baseline::record(&*txn, table, spec.columns()).await?;
             }
             // The triggers of the tables this install made them
             // on, as it made them, whether or not it is the last of several.
@@ -1520,7 +1520,7 @@ async fn attempt(
                 Scope::Node(node) => super::triggers::Covers::Node(node),
             };
             super::triggers::record(
-                &txn,
+                &*txn,
                 schema,
                 table,
                 super::triggers::Mode::Overwrite,
@@ -1529,9 +1529,9 @@ async fn attempt(
             .await?;
         }
         Op::Widen(spec) => {
-            super::baseline::record(&txn, table, spec.columns()).await?;
+            super::baseline::record(&*txn, table, spec.columns()).await?;
             super::triggers::record(
-                &txn,
+                &*txn,
                 schema,
                 table,
                 super::triggers::Mode::IfAbsent,
@@ -1543,20 +1543,20 @@ async fn attempt(
             scope: Scope::All | Scope::Root,
             ..
         } => {
-            super::baseline::forget(&txn, table).await?;
-            super::triggers::forget(&txn, table).await?;
+            super::baseline::forget(&*txn, table).await?;
+            super::triggers::forget(&*txn, table).await?;
         }
         Op::Uninstall {
             scope: Scope::Node(node),
             ..
-        } => super::triggers::forget_node(&txn, table, node).await?,
+        } => super::triggers::forget_node(&*txn, table, node).await?,
     }
     if records_gate {
-        super::gate::record(&txn, table, gate).await?;
+        super::gate::record(&*txn, table, gate).await?;
     }
     // Last, so the share lock on the active segment is held only for the
     // commit, not for the table lock's wait.
-    rebuilt.stamp(&txn).await?;
+    rebuilt.stamp(&*txn).await?;
     txn.commit().await?;
     Ok(())
 }

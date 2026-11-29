@@ -2348,6 +2348,7 @@ version = "0.3.0"
 dependencies = [
  "deadpool",
  "deadpool-postgres",
+ "futures-core",
  "getrandom 0.4.3",
  "metrics",
  "metrics-exporter-prometheus",

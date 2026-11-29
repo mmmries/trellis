@@ -6459,7 +6459,7 @@ mod tests {
         plan.sides = vec![format!(
             r#"{{"op":"insert","t":"100","l":"0/10","n":{{"id":1,"g":{g},"a":5}}}}"#
         )];
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(client).await.expect("begin");
         txn.batch_execute(&format!(
             "{}; {}",
             drop_hidden_table_sql(schema, 7),
@@ -6536,7 +6536,7 @@ mod tests {
             Vec::new(),
             shape,
         );
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(client).await.expect("begin");
         txn.batch_execute(&format!("{}; {}", plan.staged_ddl(), plan.recomputed_ddl()))
             .await
             .expect("session tables");
@@ -6634,7 +6634,7 @@ mod tests {
             .await
             .expect("source and held cells");
         let grouped = "pg_temp.\"trellis_test_grouped\"";
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(&format!(
             "{}; {}; insert into {} (g) select g from {hidden}",
             plan.working_ddl(),
@@ -6711,7 +6711,7 @@ mod tests {
             .await
             .expect("source, hidden and visible tables");
         for analyzed in [false, true] {
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             txn.batch_execute(&format!(
                 "{}; {}; insert into {} (g) select g from public.s; {}",
                 plan.staged_ddl(),
@@ -6788,7 +6788,7 @@ mod tests {
             None,
             String::new(),
         );
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(&plan.staged_ddl()).await.expect("staged");
         // Group 1 gains a row; group 2 nets to zero, and is staged too.
         txn.batch_execute(&format!(
@@ -6815,7 +6815,7 @@ mod tests {
         txn.rollback().await.expect("rollback");
 
         // Locked first, as every writer is: applies.
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(&plan.staged_ddl()).await.expect("staged");
         txn.batch_execute(&format!(
             "insert into {} (g, __txid, __lsn, __n, __c1, __s1) values \
@@ -6916,7 +6916,7 @@ mod tests {
                 ones.join(", ")
             )
         };
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(&plan.staged_ddl()).await.expect("staged");
         txn.batch_execute(&stage(1, "x")).await.expect("stage");
         txn.batch_execute(&plan.lock_sql()).await.expect("lock");
@@ -6932,7 +6932,7 @@ mod tests {
         txn.rollback().await.expect("rollback");
 
         // Both locked: the page applies, and writes both groups.
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(&plan.staged_ddl()).await.expect("staged");
         txn.batch_execute(&stage(1, "x")).await.expect("stage");
         txn.batch_execute(&stage(2, "y")).await.expect("stage");
@@ -7010,7 +7010,7 @@ mod tests {
 
         // An empty `T`: groups staged out of order, a zero one and the
         // `NULL` one among them, each inserted, in group order.
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(&plan.staged_ddl()).await.expect("staged");
         let descending: Vec<String> = (1..=40)
             .rev()
@@ -7033,7 +7033,7 @@ mod tests {
         // Over those rows: group 1 and the `NULL` group add, as does group
         // 41 to its zero row, and group 2's zero delta leaves its row as it
         // was.
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(&plan.staged_ddl()).await.expect("staged");
         txn.batch_execute(&stage(
             "(1, 1, 1, 5), (1, 1, 1, 6), (2, 0, 0, 0), (41, 1, 1, 9), \
@@ -7446,7 +7446,7 @@ mod tests {
             .await
             .expect("a session as Trellis sets its own");
         let agree = async |client: &mut tokio_postgres::Client, change: &str| -> bool {
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(client).await.expect("begin");
             txn.batch_execute(change).await.expect("change");
             let agree = leaf_settings_agree(&txn, "trellis").await.expect("check");
             txn.rollback().await.expect("rollback");
@@ -7474,7 +7474,7 @@ mod tests {
                 .expect("path")
                 .get(0)
         };
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let saved = set_leaf_settings(&txn).await.expect("set");
         assert_eq!(path(&txn).await, "pg_catalog, pg_temp, trellis");
         restore_settings(&txn, &saved).await.expect("restore");
@@ -7482,7 +7482,7 @@ mod tests {
         set_leaf_settings(&txn).await.expect("set");
         assert!(txn.batch_execute("select 1 / 0").await.is_err());
         txn.rollback().await.expect("rollback");
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         assert_eq!(
             path(&txn).await,
             "trellis",

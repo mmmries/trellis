@@ -2210,7 +2210,7 @@ mod tests {
             )
             .await
             .expect("the tables and their records");
-        let held = holder.transaction().await.expect("begin");
+        let held = crate::fence::begin(&mut holder).await.expect("begin");
         held.batch_execute(
             "update public.definition_keys set key_columns = '{x}' where table_name = 'public.b'",
         )
@@ -2221,7 +2221,7 @@ mod tests {
             old: vec!["y".to_string()],
             columns: vec!["x".to_string()],
         });
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let written = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             write_rerecords(&txn, &rerecords),

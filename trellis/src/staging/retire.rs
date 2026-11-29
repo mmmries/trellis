@@ -128,18 +128,18 @@ async fn count_late_rows(client: &mut Client) -> Result<(), StagingError> {
         .collect();
     for (seg_seq, ring_slot) in candidates {
         let table = ring_table_name(ring_slot)?;
-        client
-            .execute(
-                &format!(
-                    "update segments s set late_rows = ( \
-                         select count(*) from {table} r \
-                         where not pg_visible_in_snapshot(r.row_txid, s.fence_snapshot)) \
-                     where s.seg_seq = $1 and s.ring_slot = $2 \
-                       and s.state = 'drained' and s.late_rows is null"
-                ),
-                &[&seg_seq, &ring_slot],
-            )
-            .await?;
+        crate::fence::execute(
+            client,
+            &format!(
+                "update segments s set late_rows = ( \
+                     select count(*) from {table} r \
+                     where not pg_visible_in_snapshot(r.row_txid, s.fence_snapshot)) \
+                 where s.seg_seq = $1 and s.ring_slot = $2 \
+                   and s.state = 'drained' and s.late_rows is null"
+            ),
+            &[&seg_seq, &ring_slot],
+        )
+        .await?;
     }
     Ok(())
 }
@@ -173,7 +173,7 @@ async fn retire_one(
     ring_slot: i16,
 ) -> Result<bool, StagingError> {
     let table = ring_table_name(ring_slot)?;
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
 
     if let Err(err) = txn
         .batch_execute(&format!(
@@ -355,7 +355,7 @@ pub async fn collect_tombstones(client: &mut Client) -> Result<u64, StagingError
     for (ledger, definition_id, build_stops_gc) in &ledgers {
         let sql = collect_statement(ledger);
         for _ in 0..TOMBSTONE_BATCHES_PER_PASS {
-            let txn = client.transaction().await?;
+            let txn = crate::fence::begin(client).await?;
             if let Err(err) = txn
                 .batch_execute(&format!(
                     "lock table {ledger} in row exclusive mode nowait; {GC_PLAN_SETTINGS}"
@@ -491,7 +491,7 @@ async fn collect_zero_groups(client: &mut Client, through: i64) -> Result<u64, S
         };
         let sql = super::group_basis::collect_zero_groups_sql(hidden, group_cols, *basis, *xbasis);
         for _ in 0..TOMBSTONE_BATCHES_PER_PASS {
-            let txn = client.transaction().await?;
+            let txn = crate::fence::begin(client).await?;
             if let Err(err) = txn
                 .batch_execute(&format!(
                     "lock table {hidden} in row exclusive mode nowait; {GC_PLAN_SETTINGS}"
@@ -609,7 +609,7 @@ pub async fn explain_collect_zero_groups(
         "explain {}",
         super::group_basis::collect_zero_groups_sql(hidden, &group_cols, basis, xbasis)
     );
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     txn.batch_execute(GC_PLAN_SETTINGS).await?;
     let rows = if basis {
         txn.query(&sql, &[&TOMBSTONE_BATCH, &through]).await?
@@ -764,7 +764,7 @@ pub async fn explain_collect(
     ledger: &str,
     through: i64,
 ) -> Result<String, StagingError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     txn.batch_execute(GC_PLAN_SETTINGS).await?;
     let rows = txn
         .query(

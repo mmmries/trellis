@@ -92,10 +92,7 @@ pub(crate) async fn detect(client: &mut Client) -> Result<bool, CaptureError> {
 /// responded (the records are forgotten, so none is stale any more) leaves
 /// nothing to do and this returns `false`.
 pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, CaptureError> {
-    let txn = client.transaction().await?;
-    // A state-changing call's fence (`crate::locks::fence_call_txn`):
-    // `Trellis::detect_capture_disruptions` responds too.
-    crate::locks::fence_call_txn(&txn).await?;
+    let txn = crate::fence::begin(client).await?;
     // Every definition's row, in one sorted statement, before the pointer
     // (ADR-0028 I5): a build's start holds its row while it takes the
     // pointer. These are the rows the pauses below take
@@ -167,7 +164,7 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     .await?;
     // The recorded keys came with the tables at their names: tied to them
     // again, so a later drop and create unties them.
-    crate::defs::recorded_keys::retie_restored(&txn).await?;
+    crate::defs::recorded_keys::retie_restored(&*txn).await?;
     txn.commit().await?;
     Ok(true)
 }
@@ -231,7 +228,7 @@ mod tests {
             .expect("live");
 
         let mut taker = connect().await;
-        let start = taker.transaction().await.expect("txn");
+        let start = crate::fence::begin(&mut taker).await.expect("txn");
         start
             .execute(
                 "select 1 from transform_definitions where id = $1 for update",

@@ -788,7 +788,7 @@ async fn pause_readers_of_unreadable_record(
         return Ok(());
     }
     let unknown = unreadable(table);
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     for id in readers {
         let Some(reader) = catalog.definitions.iter().find(|r| r.id == id) else {
             continue;
@@ -1061,7 +1061,7 @@ async fn write_state(
     noncompliant: bool,
 ) -> Result<(), CaptureError> {
     let nodes = serde_json::to_string(&record.live).expect("a recorded tree serializes");
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     txn.execute(
         "insert into partition_sources as s \
              (table_name, root_oid, lifecycle_fp, compliance_fp, nodes, stale, noncompliant, \
@@ -1130,7 +1130,7 @@ async fn pause_noncompliant(
             crate::staging::pause_message::PauseReason::capture(table, error),
         )
     });
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     for (id, reason) in crate::defs::lifecycle::pause_many(&txn, pauses).await? {
         crate::instance_log::warn!(transform_id = id, table = %table, "definition paused: {reason}");
     }
@@ -1188,13 +1188,13 @@ pub(crate) async fn read_tree_once(
     client: &mut Client,
     table: &str,
 ) -> Result<Option<(PartitionTree, i32, Recorded)>, tokio_postgres::Error> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     txn.batch_execute(&pinned_settings()).await?;
-    let Some(tree) = read_partition_tree(&txn, table).await? else {
+    let Some(tree) = read_partition_tree(&*txn, table).await? else {
         return Ok(None);
     };
-    let version = server_version_num(&txn).await?;
-    let live = read_live(&txn, &tree).await?;
+    let version = server_version_num(&*txn).await?;
+    let live = read_live(&*txn, &tree).await?;
     txn.commit().await?;
     Ok(Some((tree, version, live)))
 }
@@ -1347,7 +1347,7 @@ async fn fetch_batch(
     client: &mut Client,
     ids: &[i64],
 ) -> Result<Vec<(u32, Option<String>)>, tokio_postgres::Error> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     txn.batch_execute(&pinned_settings()).await?;
     let rows = txn
         .query(

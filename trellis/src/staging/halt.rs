@@ -923,7 +923,7 @@ mod tests {
             .expect("live");
 
         let mut taker = connect(db.dsn().to_string()).await;
-        let other = taker.transaction().await.expect("txn");
+        let other = crate::fence::begin(&mut taker).await.expect("txn");
         other
             .execute(
                 "select 1 from transform_definitions where id = $1 for update",
@@ -944,7 +944,7 @@ mod tests {
             .get(0);
         let floors = pool.floors().clone();
         let pausing = tokio::spawn(async move {
-            let txn = pauser.transaction().await.expect("txn");
+            let txn = crate::fence::begin(&mut pauser).await.expect("txn");
             let paused = pause_closure(
                 &txn,
                 schema,

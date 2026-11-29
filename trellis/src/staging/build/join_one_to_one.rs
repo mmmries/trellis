@@ -87,9 +87,10 @@ impl JoinPlan {
 
 /// Begins one `READ COMMITTED` transaction of a build step, with the chunk's
 /// `application_name`.
-async fn begin(client: &mut tokio_postgres::Client) -> Result<Transaction<'_>, ChunkQueueError> {
-    let txn = client
-        .build_transaction()
+async fn begin(
+    client: &mut tokio_postgres::Client,
+) -> Result<crate::fence::Transaction<'_>, ChunkQueueError> {
+    let txn = crate::fence::build(client)
         .isolation_level(IsolationLevel::ReadCommitted)
         .start()
         .await?;
@@ -281,12 +282,13 @@ pub(super) async fn build_m(
             walking = Some(position);
         }
         let txn = begin(&mut client).await?;
-        if !fence.hold(&txn).await? {
+        if !fence.hold(&*txn).await? {
             txn.rollback().await?;
             return Ok(false);
         }
-        let next = under_chunk_lock_timeout(&txn, m_pass_batch(&txn, &shape, &m_pk, &stage, limit))
-            .await?;
+        let next =
+            under_chunk_lock_timeout(&*txn, m_pass_batch(&txn, &shape, &m_pk, &stage, limit))
+                .await?;
         let walking_b = matches!(next, PlanStage::B(..));
         txn.execute(
             "update backfill_chunks set lo = $2, key_collations = $3 where id = $1",

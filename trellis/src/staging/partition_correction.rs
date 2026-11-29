@@ -1527,7 +1527,7 @@ mod tests {
             .expect("read the tree")
             .expect("a partitioned root");
         let columns = route_columns_named(&["t"], Some(&recorded), "p");
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(client).await.expect("begin");
         txn.batch_execute(&partitions::pinned_settings())
             .await
             .expect("pinned settings");

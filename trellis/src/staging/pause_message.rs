@@ -782,8 +782,8 @@ async fn refresh(
     stamp: Option<&str>,
 ) -> Result<(), CaptureError> {
     let id = reader.id;
-    let txn = client.transaction().await?;
-    let Some(stored) = load(&txn, id).await? else {
+    let txn = crate::fence::begin(client).await?;
+    let Some(stored) = load(&*txn, id).await? else {
         return Ok(());
     };
     let requested: bool = txn
@@ -795,7 +795,7 @@ async fn refresh(
         .get(0);
     // A definition this release can't run (ADR-0024) refuses every
     // `RESUME` here, as its reason says, with what to do instead.
-    let unrunnable = match catalog::refuse_unrunnable(&txn, floors, &reader.target, "resume").await
+    let unrunnable = match catalog::refuse_unrunnable(&*txn, floors, &reader.target, "resume").await
     {
         Ok(()) => false,
         Err(err @ (CatalogError::Db(_) | CatalogError::Pool(_))) => return Err(err.into()),
@@ -805,7 +805,7 @@ async fn refresh(
         // A resume in progress reports itself, and its end writes a reason.
         (stored.reasons.clone(), stored.outcome.clone())
     } else {
-        let reasons = recheck(&txn, reader, &stored.reasons).await?;
+        let reasons = recheck(&*txn, reader, &stored.reasons).await?;
         let outcome = match resume_outcome(&txn, schema, floors, id).await {
             Ok(outcome) => outcome,
             // A key the outcome re-records is locked by a concurrent resume
@@ -823,7 +823,7 @@ async fn refresh(
     };
     txn.rollback().await?;
 
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let current: Option<String> = txn
         .query_opt(
             "select error from capture_failures where transform_id = $1 for update",
@@ -832,7 +832,7 @@ async fn refresh(
         .await?
         .map(|row| row.get(0));
     if current.as_deref() == Some(stored.error.as_str()) {
-        write(&txn, id, &reasons, outcome.as_deref(), stamp).await?;
+        write(&*txn, id, &reasons, outcome.as_deref(), stamp).await?;
     }
     txn.commit().await?;
     Ok(())

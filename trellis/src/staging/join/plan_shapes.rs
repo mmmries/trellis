@@ -61,13 +61,11 @@ async fn a_join_builds_statements_over_every_cell_keep_their_plans() {
     )
     .await
     .expect("define");
-    let txn = tokio_postgres::Client::transaction(&mut client)
-        .await
-        .expect("begin");
+    let txn = crate::fence::begin(&mut client).await.expect("begin");
     build(&txn, pool.schema(), &definition, &BuildWork::Single)
         .await
         .expect("build");
-    let mut plan = plan_for(&txn, pool.schema(), &definition)
+    let mut plan = plan_for(&*txn, pool.schema(), &definition)
         .await
         .expect("plan");
     for side in [&mut plan.from, &mut plan.joined] {

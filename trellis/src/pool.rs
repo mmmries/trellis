@@ -102,23 +102,18 @@ impl PooledClient {
         self.inner.as_mut().expect("present until dropped")
     }
 
-    /// `deadpool_postgres::ClientWrapper::transaction`, bounded by the
-    /// running call's remaining budget if there is one.
+    /// Begins a transaction ([`crate::fence::Transaction`]), fenced as the
+    /// running task says, and bounded by the running call's remaining budget
+    /// if there is one.
     pub async fn transaction(
         &mut self,
-    ) -> Result<deadpool_postgres::Transaction<'_>, tokio_postgres::Error> {
-        let txn = self.wrapper_mut().transaction().await?;
-        bound_transaction(&txn).await?;
-        Ok(txn)
+    ) -> Result<crate::fence::Transaction<'_>, tokio_postgres::Error> {
+        crate::fence::begin_pooled(self.wrapper_mut()).await
     }
 
-    /// `deadpool_postgres::ClientWrapper::build_transaction`; its
-    /// [`TransactionBuilder::start`] bounds the transaction like
-    /// [`PooledClient::transaction`].
+    /// A builder for [`PooledClient::transaction`]'s transaction.
     pub fn build_transaction(&mut self) -> TransactionBuilder<'_> {
-        TransactionBuilder {
-            inner: self.wrapper_mut().build_transaction(),
-        }
+        crate::fence::build_pooled(self.wrapper_mut())
     }
 }
 
@@ -230,9 +225,9 @@ pub async fn count_background_connections_in<F: std::future::Future>(fut: F) -> 
 }
 
 /// `SET LOCAL statement_timeout` for the running call's remaining budget, as
-/// a transaction's first statement. Nothing outside a call.
-async fn bound_transaction(
-    txn: &deadpool_postgres::Transaction<'_>,
+/// a pooled transaction's first statement. Nothing outside a call.
+pub(crate) async fn bound_transaction(
+    txn: &tokio_postgres::Transaction<'_>,
 ) -> Result<(), tokio_postgres::Error> {
     if let Some(deadline) = crate::deadline::current() {
         txn.simple_query(&deadline.set_statement_timeout_sql(true))
@@ -241,39 +236,8 @@ async fn bound_transaction(
     Ok(())
 }
 
-/// [`PooledClient::build_transaction`]'s builder: `deadpool_postgres`'s, whose
-/// `start` also bounds the transaction by the running call's budget.
-pub struct TransactionBuilder<'a> {
-    inner: deadpool_postgres::TransactionBuilder<'a>,
-}
-
-impl<'a> TransactionBuilder<'a> {
-    /// The transaction's isolation level.
-    pub fn isolation_level(mut self, isolation_level: tokio_postgres::IsolationLevel) -> Self {
-        self.inner = self.inner.isolation_level(isolation_level);
-        self
-    }
-
-    /// Whether the transaction is read-only.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.inner = self.inner.read_only(read_only);
-        self
-    }
-
-    /// Whether the transaction is deferrable.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn deferrable(mut self, deferrable: bool) -> Self {
-        self.inner = self.inner.deferrable(deferrable);
-        self
-    }
-
-    /// Begins the transaction.
-    pub async fn start(self) -> Result<deadpool_postgres::Transaction<'a>, tokio_postgres::Error> {
-        let txn = self.inner.start().await?;
-        bound_transaction(&txn).await?;
-        Ok(txn)
-    }
-}
+/// [`PooledClient::build_transaction`]'s builder.
+pub use crate::fence::TransactionBuilder;
 
 impl std::fmt::Debug for PooledClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1024,8 +988,8 @@ fn session_setup(schema: &str) -> String {
 /// `IS DISTINCT FROM` looks up `=` through the path and can't be qualified).
 /// With only Trellis's schema listed, only objects in it can compete, and
 /// Trellis creates no operators there and no functions but its own
-/// argument-less trigger and wake-channel functions, none named like a
-/// built-in.
+/// argument-less trigger and wake-channel functions and its write fence
+/// (`trellis_fence`), none named like a built-in.
 ///
 /// A bare source name in a definition resolves through
 /// [`crate::defs::catalog::bare_name_schemas`]'s explicit list instead, never
@@ -1608,7 +1572,7 @@ mod tests {
                         .get(0),
                 );
             }
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(client).await.expect("begin");
             values.push(
                 txn.query_one("select current_setting('transaction_isolation')", &[])
                     .await

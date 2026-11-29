@@ -179,7 +179,7 @@ async fn pause_marked_readers(
     }
     // One transaction over every table, so its rows are locked in id order
     // across them, not table by table.
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     log_paused(crate::defs::lifecycle::pause_many(&txn, pauses).await?);
     txn.commit().await?;
     Ok(())
@@ -342,7 +342,7 @@ async fn pause_all(
     client: &mut Client,
     pauses: impl IntoIterator<Item = (i64, PauseReason)>,
 ) -> Result<bool, CaptureError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     log_paused(crate::defs::lifecycle::pause_many(&txn, pauses).await?);
     txn.commit().await?;
     Ok(true)
@@ -1389,12 +1389,12 @@ pub(crate) async fn pause_readers_of_retyped(
     // definition over the new types, in one transaction.
     restamps.retain(|(id, _)| !pauses.iter().any(|p| p.id == *id));
     if !widened.is_empty() || !restamps.is_empty() {
-        let txn = client.transaction().await?;
+        let txn = crate::fence::begin(client).await?;
         for (id, columns) in &widened {
-            key_types::rerecord(&txn, *id, columns).await?;
+            key_types::rerecord(&*txn, *id, columns).await?;
         }
         for &(id, floor) in &restamps {
-            crate::defs::floor::store(&txn, id, floor).await?;
+            crate::defs::floor::store(&*txn, id, floor).await?;
         }
         txn.commit().await?;
     }
@@ -1408,7 +1408,7 @@ pub(crate) async fn pause_readers_of_retyped(
     } else {
         HashMap::new()
     };
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     // Every row this transaction pauses, locked first in one sorted
     // statement (ADR-0028 I5): `pauses` is in id order.
     let ids: Vec<i64> = pauses.iter().map(|p| p.id).collect();
@@ -1537,7 +1537,7 @@ pub(crate) async fn pause_readers_of_relabelled(
     let mut paused = false;
     if !candidates.is_empty() {
         let candidates: Vec<i64> = candidates.into_iter().collect();
-        let txn = client.transaction().await?;
+        let txn = crate::fence::begin(client).await?;
         // Every candidate locked at once, in id order, before any is
         // written; one dropped meanwhile is left out. Under the locks, a
         // resume that re-recorded the labels has committed or waits.
@@ -2680,7 +2680,7 @@ mod tests {
         .collect();
 
         let mut taker = connect().await;
-        let other = taker.transaction().await.expect("txn");
+        let other = crate::fence::begin(&mut taker).await.expect("txn");
         other
             .execute(
                 "select 1 from transform_definitions where id = $1 for update",

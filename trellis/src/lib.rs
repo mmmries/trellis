@@ -183,6 +183,12 @@ pub mod intake;
 pub(crate) mod staging;
 #[cfg(feature = "internals")]
 pub mod staging;
+// `fence` begins every transaction Trellis opens, and fences each write
+// transaction on the instance's owner (ADR-0023).
+#[cfg(not(feature = "internals"))]
+pub(crate) mod fence;
+#[cfg(feature = "internals")]
+pub mod fence;
 // `locks` holds the lock discipline every tier-3 module shares
 // (ADR-0002 invariants I6 and I7): the session `lock_timeout` bound and the
 // user-table DDL retry loop.

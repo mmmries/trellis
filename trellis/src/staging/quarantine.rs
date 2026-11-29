@@ -3119,7 +3119,6 @@ async fn cascade_pause(
 
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    crate::locks::fence_call_txn(&*txn).await?;
     txn.execute(
         "update column_status set cascade_pending = false \
          where transform_table = $1 and column_name = $2 and cascade_pending \
@@ -3188,7 +3187,6 @@ async fn pause_dependent(
     if let Some(timeout) = lock_timeout {
         crate::locks::set_local_lock_timeout(&*txn, timeout).await?;
     }
-    crate::locks::fence_call_txn(&*txn).await?;
     bump_pause_fence(&*txn, &fence).await?;
     // Test-only pause point. See `super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
@@ -3428,7 +3426,6 @@ pub async fn pause_column(pool: &Pool, transform: &str, column: &str) -> Result<
         let fence = pause_fence(pool, transform).await?;
         let mut client = pool.get().await?;
         let txn = client.transaction().await?;
-        crate::locks::fence_call_txn(&*txn).await?;
         bump_pause_fence(&*txn, &fence).await?;
         crate::locks::lock_column_pauses(
             &*txn,
@@ -3587,12 +3584,10 @@ pub async fn resume_column(
         }
 
         {
-            // One transaction, fenced as every write of a state-changing call
-            // is (`crate::locks::fence_call_txn`), committed before the
-            // locked one below takes its own fence.
+            // One transaction, committed before the locked one below takes
+            // its own fence (`crate::fence`).
             let mut client = client;
             let txn = client.transaction().await?;
-            crate::locks::fence_call_txn(&*txn).await?;
             txn.execute(
                 "delete from column_deaths where transform_table = $1 and column_name = $2",
                 &[&transform, &column],
@@ -3612,11 +3607,9 @@ pub async fn resume_column(
         // to release it. Without the lock, this could read the sibling
         // paused, that resume read `local_fuse` still set and keep this
         // column paused, and this then clear it: a pause with no reason
-        // left, which no resume of the sibling would release. It changes
-        // no paused state, so it takes no fence.
+        // left, which no resume of the sibling would release.
         let mut locked = pool.get().await?;
         let txn = locked.transaction().await?;
-        crate::locks::fence_call_txn(&*txn).await?;
         crate::locks::lock_column_pauses(
             &*txn,
             pool.schema(),
@@ -3842,8 +3835,6 @@ pub(crate) async fn resume_pairs(
         let fence = pause_fence(pool, &t).await?;
         let mut client = pool.get().await?;
         let txn = client.transaction().await?;
-        // A state-changing call's fence first (`crate::locks::fence_call_txn`).
-        crate::locks::fence_call_txn(&*txn).await?;
         // The unpause and the field build's registration commit together:
         // the column applies from this commit, and the build's
         // chunks rewrite it under the keys' entry lock, so nothing needs a
@@ -4058,7 +4049,6 @@ async fn hold_orphaned_pause(
 ) -> Result<(), ApplyError> {
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    crate::locks::fence_call_txn(&*txn).await?;
     crate::locks::lock_column_pauses(
         &*txn,
         pool.schema(),
@@ -4211,7 +4201,6 @@ async fn reads_paused_sibling(
 pub async fn resume_transform(pool: &Pool, target: &str) -> Result<(), ApplyError> {
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    crate::locks::fence_call_txn(&*txn).await?;
 
     // `target` is the transform's name in either spelling
     // ([`catalog::target_match_sql`]); everything below is keyed by the bare
@@ -5292,7 +5281,7 @@ async fn resume_caused_definition(
     id: i64,
     upstream: i64,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let row = txn
         .query_opt(
             "select source_table, split_part(target_table, '.', 2) \
@@ -5379,7 +5368,7 @@ async fn resume_caused_definition(
             // record that ends the wait.
             let columns: Vec<String> = Vec::new();
             let error = refused_resume_text(&reason);
-            set_capture_failure(&txn, id, &source_table, &columns, &error).await?;
+            set_capture_failure(&*txn, id, &source_table, &columns, &error).await?;
             txn.commit().await?;
             crate::instance_log::warn!(
                 transform_id = id,
@@ -5475,7 +5464,7 @@ async fn finish_requested_resume(
 ) -> Result<(), ApplyError> {
     // What to re-type, read with the re-validation in one snapshot.
     let (source_table, target, statements, retrying) = {
-        let mut txn = client.transaction().await?;
+        let mut txn = crate::fence::begin(client).await?;
         let row = txn
             .query_opt(
                 "select source_table, split_part(target_table, '.', 2), status \
@@ -5498,7 +5487,7 @@ async fn finish_requested_resume(
         };
         let source_table: String = row.get(0);
         let target: String = row.get(1);
-        let Some(definition) = catalog::definition_by_id_in(&txn, floors, id).await? else {
+        let Some(definition) = catalog::definition_by_id_in(&*txn, floors, id).await? else {
             return Ok(());
         };
         // Nothing is re-validated or re-typed until every upstream is
@@ -5551,7 +5540,7 @@ async fn finish_requested_resume(
                 return Ok(());
             }
         }
-        let states = crate::defs::copies::resume_states(&txn, schema, &definition).await?;
+        let states = crate::defs::copies::resume_states(&*txn, schema, &definition).await?;
         let retrying = retyping_failure(&source_table, states.iter().filter(|s| s.drifted()));
         // Each table's statements, with the columns of the definition's
         // target they re-type: what a definition chained off the target
@@ -5587,8 +5576,8 @@ async fn finish_requested_resume(
 
     let mut retyped: Vec<String> = Vec::new();
     for (sql, labels, columns) in statements {
-        let txn = client.transaction().await?;
-        crate::locks::set_local_lock_timeout(&txn, RETYPE_LOCK_TIMEOUT).await?;
+        let txn = crate::fence::begin(client).await?;
+        crate::locks::set_local_lock_timeout(&*txn, RETYPE_LOCK_TIMEOUT).await?;
         let retyped_now = async {
             lock_column_readers(&txn, floors, &columns).await?;
             txn.batch_execute(&sql).await?;
@@ -5646,7 +5635,7 @@ async fn finish_requested_resume(
         }
     }
 
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let Some((locked, status)) = lock_frozen(&txn, "d.id", &id, &source_table).await? else {
         return Ok(());
     };
@@ -5933,7 +5922,7 @@ async fn record_transient_retry(
     source_table: &str,
     retry: &TransientRetry<'_>,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     if lock_frozen(&txn, "d.id", &id, source_table)
         .await?
         .is_none()
@@ -5967,7 +5956,7 @@ async fn record_transient_retry(
         )
         .await?;
         let ended = retype_cancelled_error(retry);
-        set_capture_failure(&txn, id, source_table, &[], &ended).await?;
+        set_capture_failure(&*txn, id, source_table, &[], &ended).await?;
         txn.commit().await?;
         crate::instance_log::warn!(transform_id = id, "a requested resume ended: {ended}");
         return Ok(());
@@ -5982,7 +5971,7 @@ async fn record_transient_retry(
          tries again on its next pass",
         retry.error
     );
-    set_capture_failure(&txn, id, source_table, columns, &text).await?;
+    set_capture_failure(&*txn, id, source_table, columns, &text).await?;
     txn.commit().await?;
     Ok(())
 }
@@ -6034,7 +6023,7 @@ async fn rewrite_waiting(
     upstream: &Upstream,
     error: &str,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     if lock_frozen(&txn, "d.id", &id, source_table)
         .await?
         .is_none()
@@ -6050,7 +6039,7 @@ async fn rewrite_waiting(
         .get(0);
     if requested {
         let columns: Vec<String> = Vec::new();
-        set_capture_failure(&txn, id, &upstream.table, &columns, error).await?;
+        set_capture_failure(&*txn, id, &upstream.table, &columns, error).await?;
         txn.commit().await?;
     }
     Ok(())
@@ -6069,7 +6058,7 @@ async fn end_request(
     source_table: &str,
     error: &str,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     if lock_frozen(&txn, "d.id", &id, source_table)
         .await?
         .is_none()
@@ -6087,7 +6076,7 @@ async fn end_request(
         return Ok(());
     }
     let columns: Vec<String> = Vec::new();
-    set_capture_failure(&txn, id, source_table, &columns, error).await?;
+    set_capture_failure(&*txn, id, source_table, &columns, error).await?;
     txn.commit().await?;
     crate::instance_log::warn!(transform_id = id, "a requested resume ended: {error}");
     Ok(())
@@ -6236,9 +6225,6 @@ async fn release_key_as(
     let names = canonical_and_raw(pool, src_table).await?;
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    // A state-changing call's fence (`crate::locks::fence_call_txn`), before
-    // the fence bump; a held-key retry runs outside any call and skips it.
-    crate::locks::fence_call_txn(&*txn).await?;
     // The first lock after that: see the doc comment's "Concurrency". `names[0]`
     // is the canonical name, the one a page's fence read set keys the
     // table's changes on. A name that resolves to no table bumps a fence no
@@ -8621,7 +8607,9 @@ mod unit_tests {
             .await
             .expect("read the pause's backend pid")
             .get(0);
-        let pause = operator.transaction().await.expect("begin pause");
+        let pause = crate::fence::begin(&mut operator)
+            .await
+            .expect("begin pause");
         pause
             .execute(
                 "update transform_definitions set status = 'paused' \

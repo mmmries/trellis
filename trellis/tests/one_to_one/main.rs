@@ -2,6 +2,10 @@
 //!
 //! Run one module with `cargo test -p trellis --test one_to_one <module>::`.
 
+// Test code begins its own transactions: the write fence (`trellis::fence`)
+// is for the engine's, and `clippy.toml` disallows the rest there.
+#![allow(clippy::disallowed_methods)]
+
 #[path = "../support/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod support;
