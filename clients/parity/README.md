@@ -139,7 +139,7 @@ fixture operation of the same name. Its other public calls
 `.named_instance`, `.migrate_all`, `.off_in?`, `.off_message` and `.with_handle`, and
 `Trellis::Migration.with_handle`) are Rails-only, and `Parity::RAILS_ONLY`
 lists each with its reason. A call added to either module fails the suite
-until it's listed. Elixir's release check (`mix trellis.release_check`) is outside the fixture: it reads git and files, never the engine.
+until it's listed.
 
 `Trellis::Instance` has exactly the fixture's operations
 (`connect` as its class method) and `connected?`, since the `Trellis`
