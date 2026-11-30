@@ -154,7 +154,6 @@ use tokio_postgres::{Client, GenericClient};
 use super::CaptureError;
 use super::columns::{CaptureCatalog, readers_of};
 use crate::defs::ast::ValueType;
-use crate::defs::catalog::CatalogError;
 use crate::defs::key_types::{self, ColumnType};
 use crate::metrics::CaptureRebuildCause;
 
@@ -1019,7 +1018,7 @@ async fn respond(
     let revalidated = match crate::defs::catalog::revalidate(txn, schema, floors, &definition).await
     {
         Ok(revalidated) => revalidated,
-        Err(err @ (CatalogError::Db(_) | CatalogError::Pool(_))) => return Err(err.into()),
+        Err(err) if err.is_database_failure() => return Err(err.into()),
         Err(reason) => {
             return Ok(Some(Response::Pause(format!(
                 "{what}, and define would now refuse it: {reason}. {}",

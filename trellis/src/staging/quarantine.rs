@@ -4137,9 +4137,7 @@ async fn refuse_unless_valid_in(
 ) -> Result<(), ApplyError> {
     match catalog::revalidate(txn, schema, floors, definition).await {
         Ok(_) => Ok(()),
-        Err(err @ (catalog::CatalogError::Db(_) | catalog::CatalogError::Pool(_))) => {
-            Err(err.into())
-        }
+        Err(err) if err.is_database_failure() => Err(err.into()),
         Err(reason) => Err(ApplyError::ResumeRefused {
             transform: transform.to_string(),
             reason: Box::new(reason),
@@ -4693,7 +4691,7 @@ async fn resume_locked(
             txn.batch_execute("release savepoint resume_rekey").await?;
             revalidated
         }
-        Err(err @ (catalog::CatalogError::Db(_) | catalog::CatalogError::Pool(_))) => {
+        Err(err) if err.is_database_failure() => {
             return Err(err.into());
         }
         Err(reason) => {
@@ -5560,7 +5558,7 @@ async fn finish_requested_resume(
         };
         match checked {
             Ok(_) => {}
-            Err(err @ (catalog::CatalogError::Db(_) | catalog::CatalogError::Pool(_))) => {
+            Err(err) if err.is_database_failure() => {
                 return Err(err.into());
             }
             Err(reason) => {
@@ -5868,8 +5866,11 @@ async fn pause_refused_readers(
             super::pause_message::PauseReason::capture_of(&first.table, names.clone(), error);
         match crate::defs::lifecycle::pause(txn, reader.id, &reason).await {
             Ok(_) => {}
-            Err(catalog::CatalogError::Db(err)) => return Err(err),
-            Err(_) => {}
+            Err(err) => {
+                if let Ok(err) = err.into_db_error() {
+                    return Err(err);
+                }
+            }
         }
     }
     Ok(())
