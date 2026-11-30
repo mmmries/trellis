@@ -503,7 +503,7 @@ rest (or an upsert that does both).
 
 | Class | Mode | Sort key | Taken by |
 |---|---|---|---|
-| Handover lock (advisory) | shared | — | Every write transaction of a background process or a state-changing call, first (`fence`); only a claim (`migrate`) takes it exclusive, holding nothing else |
+| Handover lock (advisory) | shared | — | Every write transaction of a background process or a state-changing call, first (`fence`); only a claim (`migrate`) and the takeover pass of a version's first working process, which tries it and never queues, take it exclusive, holding nothing else |
 | Version fence (`source_table_versions`) | `FOR SHARE`; bumped by an upsert | table name, byte order (`collate "C"`) | `FOR SHARE`: a page, a build chunk, a sweep batch, a fan-out chunk, first. Bumped: a define, an edit, a drop, a resume, a pause, a release, a restore |
 | Column-pause lock (advisory) | shared or exclusive | — | A reader or writer of pause state (`locks::lock_column_pauses`) |
 | Fuse gate (`transform_fuse_gate`) | upsert | id | An eviction |
