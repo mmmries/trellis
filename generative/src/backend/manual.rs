@@ -131,13 +131,13 @@ const PRODUCER_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 /// held at the timeout (a genuinely live second producer) is left to the
 /// replacement, which stands by.
 async fn wait_for_producer_release(config: &Config) -> Result<(), ManualBackendError> {
-    let trellis =
-        trellis::Trellis::connect(config.clone(), trellis::TrellisOptions::default()).await?;
+    let pool = trellis::dev::pool::Pool::new(config)?;
     let deadline = tokio::time::Instant::now() + PRODUCER_RELEASE_TIMEOUT;
-    while trellis.has_live_staging_worker().await? && tokio::time::Instant::now() < deadline {
+    while super::singleton_held::<ManualBackendError>(&pool, config.schema()).await?
+        && tokio::time::Instant::now() < deadline
+    {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    trellis.shutdown().await?;
     Ok(())
 }
 

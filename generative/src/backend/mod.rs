@@ -416,3 +416,26 @@ impl BackupRestore for testkit::TestCluster {
         testkit::TestCluster::database_dsn(self, name)
     }
 }
+
+/// Whether any session holds the staging-worker singleton of `schema`'s
+/// instance, read on `pool`, whatever holds it. `Trellis::has_live_staging_worker` counts only
+/// a leader of the release that owns the instance (ADR-0023), so a restart
+/// that waits for the lock to free asks `pg_locks` itself.
+async fn singleton_held<E>(pool: &trellis::dev::pool::Pool, schema: &str) -> Result<bool, E>
+where
+    E: From<trellis::Error> + From<tokio_postgres::Error>,
+{
+    let client = pool.get().await?;
+    let key = trellis::dev::staging::producer_singleton_lock_key(schema);
+    let held: bool = client
+        .query_one(
+            "select exists(select 1 from pg_locks \
+             where locktype = 'advisory' and granted and objsubid = 1 \
+               and database = (select oid from pg_database where datname = current_database()) \
+               and ((classid::int8 << 32) | objid::int8) = $1)",
+            &[&key],
+        )
+        .await?
+        .get(0);
+    Ok(held)
+}
