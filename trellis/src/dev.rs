@@ -359,6 +359,7 @@ pub mod fixtures {
     pub fn OtherVersionLive() -> OtherVersionLive {
         OtherVersionLive {
             this_version: String::new(),
+            owner: None,
             processes: Vec::new(),
             unregistered_staging_worker: false,
             migrations_pending: false,

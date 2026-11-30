@@ -215,7 +215,16 @@ pub struct ClientOptions {
     /// ([`Self::housekeeping_interval`]). `None` (the default) retries
     /// nothing. See [`TrellisOptions::held_key_retry`](crate::TrellisOptions::held_key_retry).
     pub held_key_retry: Option<HeldKeyRetry>,
+    /// How long the instance's owner version has to be silent (no live
+    /// registry row, no claim) before a standing-by process of another
+    /// version claims the instance (ADR-0023, rule 6). Longer than the gap
+    /// between a deploy's `migrate` and its first background process.
+    /// Default 10 minutes.
+    pub claim_grace_period: Duration,
 }
+
+/// The default [`ClientOptions::claim_grace_period`]: 10 minutes.
+pub(crate) const DEFAULT_CLAIM_GRACE_PERIOD: Duration = Duration::from_secs(600);
 
 impl Default for ClientOptions {
     fn default() -> Self {
@@ -235,6 +244,7 @@ impl Default for ClientOptions {
             build_chunk_rows: staging::build::DEFAULT_CHUNK_ROWS,
             worker_threads: None,
             held_key_retry: None,
+            claim_grace_period: DEFAULT_CLAIM_GRACE_PERIOD,
         }
     }
 }
@@ -862,24 +872,24 @@ async fn run(
         staging: options.staging_worker,
         staging_pid: Arc::new(AtomicI32::new(0)),
         migrate: Some(config.clone()),
+        grace: options.claim_grace_period,
         cannot_migrate: cannot_migrate.clone(),
         refused_steps: refused_steps.clone(),
-        migrate_backoff: MigrateBackoff::default(),
     };
 
     // ADR-0023 (version handover), and ADR-0010 decision 3: every background
     // process registers in the worker registry with its version and roles
     // before it does anything else, a staging-only one included, so a health
     // check racing `Client::start` sees it as soon as it is real, and so the
-    // first pass decides whether it stages, drains and builds at all, or
-    // stands by while another version is live. Deliberately one row per
+    // first pass decides whether it stages, drains and builds at all, claims
+    // the instance, or stands by while another version owns it. Deliberately one row per
     // `Client` (keyed by `client_id`, not per app-worker task's own
     // `claimed_by`): the question `Trellis::has_live_drain_workers` answers is
     // "does a live process exist to drain work," not "how many worker tasks
     // does it run." The handover task below keeps the row fresh from here on.
     let mut handover_log = HandoverLog::default();
     let active = if background {
-        let first = handover_pass(&process, options.application_threads > 0, false).await;
+        let first = handover_pass(&process, options.application_threads > 0).await;
         // A staging worker's start fails when the database can't be reached,
         // as it did before this pass existed (`setup_staging` below would hit
         // the same fault); a drain-only process starts regardless and retries
@@ -1118,7 +1128,15 @@ async fn run(
     // `staging::worker_registry`'s doc comment for how `has_live_workers`
     // and `reclaim_stale_workers` handle that case via the reused reclaim
     // TTL rather than requiring this line to have run.
+    // The owner's last heartbeat goes on the marker first, so the owner's
+    // silence (ADR-0023, rule 6) runs from this shutdown.
     if background && let Ok(conn) = pool.get().await {
+        let _ = crate::fence::execute(
+            &conn,
+            staging::RECORD_OWNER_SEEN_SQL,
+            &[&config.binary_version()],
+        )
+        .await;
         let _ = staging::deregister_worker(&**conn, &client_id).await;
     }
 }
@@ -1499,13 +1517,14 @@ async fn maintenance_loop(config: MaintenanceConfig, mut shutdown_rx: watch::Rec
             return;
         }
 
-        // ADR-0023: while another version is live, stage nothing. A leader
-        // hands the singleton back first, so the other version's standby can
+        // ADR-0023: while another version owns the instance, stage nothing. A
+        // leader hands the singleton back first, so the owner's standby can
         // take it.
         if !*active.borrow_and_update() {
             if session.is_some() {
                 crate::instance_log::info!(
-                    "standing by for another Trellis version; released the staging-worker lock"
+                    "standing by: another Trellis version owns the instance; released the \
+                     staging-worker lock"
                 );
                 release_singleton(session.take(), &process).await;
             }
@@ -2047,16 +2066,6 @@ fn standby_poll() -> Duration {
         return Duration::from_millis(ms);
     }
     STANDBY_POLL
-}
-
-/// The wait after a refused `migrate` that waits on an operator:
-/// [`MIGRATE_REFUSED_RETRY`], or the test override.
-fn migrate_refused_retry() -> Duration {
-    #[cfg(any(test, feature = "test-util"))]
-    if std::env::var_os(TEST_STANDBY_POLL_ENV).is_some() {
-        return standby_poll();
-    }
-    MIGRATE_REFUSED_RETRY
 }
 
 /// How soon a leader that lost its session retries the singleton, then again,
@@ -3304,53 +3313,24 @@ struct BackgroundProcess {
     staging: bool,
     /// The backend pid of its staging session, 0 while it holds none.
     staging_pid: Arc<AtomicI32>,
-    /// The configuration it runs `migrate` under when this binary's
-    /// migrations are pending and nothing else is live (ADR-0023, rule 3).
-    /// `None`: it never migrates, and stands by for a `migrate` instead.
+    /// The configuration it claims under (`crate::migrate::claim_as_worker`,
+    /// ADR-0023). `None`: it never claims, and stands by for a `migrate`
+    /// instead.
     migrate: Option<Config>,
-    /// Why its last `migrate` refused, while its migrations stay pending:
-    /// what [`crate::DefinitionStatus::migrations_pending`] reports as
+    /// The claim grace period ([`ClientOptions::claim_grace_period`]).
+    grace: Duration,
+    /// Why its last claim refused: what
+    /// [`crate::DefinitionStatus::migrations_pending`] reports as
     /// `cannot_run`.
     cannot_migrate: CannotMigrate,
     /// The maintenance steps its role is refused, while they stay refused
     /// ([`crate::RefusedStep`]).
     refused_steps: crate::refused_steps::RefusedSteps,
-    /// When its `migrate` may run again after a refusal that waits on an
-    /// operator ([`migrate_retry_after`]), with the standby it reported:
-    /// until then each pass reports that standby without trying.
-    migrate_backoff: MigrateBackoff,
 }
 
-/// A refused `migrate`'s back-off: when the next try is due, and the standby
-/// the refusal reported (ADR-0023, rule 3).
-type MigrateBackoff = Arc<std::sync::Mutex<Option<(Instant, handover::MigrationsPending)>>>;
-
-/// How long after a refused `migrate` a background process tries again: a
-/// minute for a refusal that waits on an operator (the role lacks the
-/// rights, the history doesn't fit, the floor, the instance, a queued
-/// restore), so a standby doesn't open a connection and leave an error in the
-/// server's log every standby poll; `None`, the next standby poll, for
-/// anything else (a connection that failed, a lock that timed out).
-fn migrate_retry_after(err: &crate::error::Error) -> Option<Duration> {
-    use crate::error::Error;
-    let waits_on_an_operator = matches!(
-        err,
-        Error::Config(_)
-            | Error::IncompatibleInstance(_)
-            | Error::BelowCatalogFloor { .. }
-            | Error::MigrationHistory(_)
-            | Error::RestoreDefinition { .. }
-    ) || crate::error::permission_denied(err);
-    waits_on_an_operator.then(migrate_refused_retry)
-}
-
-/// How long a background process waits to try `migrate` again after a
-/// refusal that waits on an operator ([`migrate_retry_after`]).
-const MIGRATE_REFUSED_RETRY: Duration = Duration::from_secs(60);
-
-/// Why a background process's last `migrate` refused, shared with the
+/// Why a background process's last claim refused, shared with the
 /// [`Client`] that runs it, so the handle's `status()` can say. `None` once
-/// it migrated, or while it hasn't tried.
+/// it claimed, or while it hasn't tried.
 pub(crate) type CannotMigrate = Arc<std::sync::Mutex<Option<String>>>;
 
 impl BackgroundProcess {
@@ -3390,9 +3370,9 @@ impl BackgroundProcess {
             staging: true,
             staging_pid: Arc::new(AtomicI32::new(0)),
             migrate: None,
+            grace: DEFAULT_CLAIM_GRACE_PERIOD,
             cannot_migrate: CannotMigrate::default(),
             refused_steps: Default::default(),
-            migrate_backoff: MigrateBackoff::default(),
         };
         process.register_for_test().await;
         process
@@ -3428,10 +3408,10 @@ impl BackgroundProcess {
 
 /// Takes the transaction-scoped handover lock of the instance whose schema is
 /// `schema` (ADR-0023), shared: the lock a background process's pass, and a
-/// call that pauses what this release can't run, hold while they check for
-/// another live version. Shared, as every fenced write takes it: only a claim
-/// (`migrate`) takes it exclusive, and an exclusive request per pass would
-/// queue every new fenced write behind one slow write (rule 7 of #2300).
+/// call that pauses what this release can't run, hold while they check the
+/// owner. Shared, as every fenced write takes it: only a claim takes it
+/// exclusive (rule 8), and an exclusive request per pass would queue every
+/// new fenced write behind one slow write.
 pub(crate) async fn lock_handover_xact(
     txn: &impl tokio_postgres::GenericClient,
     schema: &str,
@@ -3444,251 +3424,147 @@ pub(crate) async fn lock_handover_xact(
     .map(|_| ())
 }
 
-/// What one [`handover_pass`] decided, and the migrations it ran first.
+/// What one [`handover_pass`] decided, and the claim it made.
 #[derive(Debug)]
 struct PassOutcome {
+    /// [`Verdict::Work`] or [`Verdict::StandBy`]: a pass that decides to
+    /// claim makes the claim and decides again.
     verdict: Verdict,
-    /// The pending migrations this pass ran before it took over, by name;
-    /// `None` when it ran no `migrate` (nor the takeover work).
-    migrated: Option<Vec<String>>,
+    /// The claim this pass made, with the pending migrations it ran, by
+    /// name; `None` when it made none.
+    claimed: Option<(handover::Claim, Vec<String>)>,
 }
 
-/// One handover pass (ADR-0023): [`decide_pass`], and when it finds this
-/// binary's migrations or takeover work pending with nothing else live,
-/// `migrate` (the
-/// ordinary one: its attach checks, the catalog floor, the history check and
-/// the takeover work), then [`decide_pass`] again, which takes over. The
-/// migration runs between the two decisions, each under the exclusive
-/// handover lock: `migrate` takes that lock itself, on its own session after
-/// the attach lock, and decides again under it, so it never runs beside a
-/// process that went live since the first decision, and two processes that
-/// try at once migrate one after the other (the second finds nothing
-/// pending). A refusal stands the process by with the reason; a pass tries
-/// again a minute later when the refusal waits on an operator
-/// ([`migrate_retry_after`]), and the next pass otherwise.
+/// One handover pass (ADR-0023): [`decide_pass`], and when it decides to
+/// claim, the claim (`crate::migrate::claim_as_worker`: the ordinary
+/// `migrate`, its attach checks, the catalog floor and the takeover work,
+/// after it decides again under the handover lock taken exclusive), then
+/// [`decide_pass`] again, which works. A claim overtaken by an explicit
+/// `migrate` or another process's claim changes nothing, and the second
+/// decision says what holds now. A claim that fails stands the process by
+/// with the reason; the next pass tries again.
 async fn handover_pass(
     process: &BackgroundProcess,
     drain: bool,
-    working: bool,
 ) -> Result<PassOutcome, StagingError> {
-    let verdict = decide_pass(process, drain, working).await?;
-    let backoff = process
-        .migrate_backoff
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let config = match (&verdict, &process.migrate) {
-        (Verdict::StandBy(handover::StandBy::MigrationsPending), Some(config)) => config,
-        // Anything else ends a back-off: the next refusal starts its own. It
-        // also ends what a refusal said: the process no longer waits on it.
-        _ => {
-            *process
-                .cannot_migrate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            return Ok(PassOutcome {
-                verdict,
-                migrated: None,
-            });
-        }
-    };
-    // A refusal that waits on an operator is tried again once a minute, and
-    // reported as it was meanwhile.
-    if let Some((due, pending)) = backoff
-        && crate::clock::now() < due
-    {
-        let verdict = Verdict::StandBy(handover::StandBy::CannotMigrate(pending.clone()));
-        *process
-            .migrate_backoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((due, pending));
+    handover_pass_with(process, drain, async || {}).await
+}
+
+/// [`handover_pass`], running `between` after the first decision and before
+/// the claim: where a test forces another claim in between.
+async fn handover_pass_with(
+    process: &BackgroundProcess,
+    drain: bool,
+    between: impl AsyncFnOnce(),
+) -> Result<PassOutcome, StagingError> {
+    let decided = decide_pass(process, drain).await?;
+    let (Verdict::Claim(claim), Some(config)) = (&decided.verdict, &process.migrate) else {
+        set_cannot_migrate(process, None);
         return Ok(PassOutcome {
-            verdict,
-            migrated: None,
+            verdict: decided.standing_by_unless_work(),
+            claimed: None,
         });
-    }
-    match crate::migrate::migrate_reporting(&process.pool, config).await {
-        Ok(migrated) => {
-            *process
-                .cannot_migrate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    };
+    let claim = *claim;
+    between().await;
+    match crate::migrate::claim_as_worker(&process.pool, config, process.grace).await {
+        Ok(ran) => {
+            set_cannot_migrate(process, None);
+            let decided = decide_pass(process, drain).await?;
             Ok(PassOutcome {
-                verdict: decide_pass(process, drain, working).await?,
-                migrated,
+                verdict: decided.standing_by_unless_work(),
+                claimed: ran.map(|ran| (claim, ran)),
             })
         }
-        // A process of another version went live since the first decision:
-        // `migrate` saw it under the lock and ran nothing.
-        Err(crate::error::Error::OtherVersionLive(seen)) => Ok(PassOutcome {
-            verdict: Verdict::StandBy(handover::StandBy::OtherVersion(seen)),
-            migrated: None,
-        }),
         Err(err) => {
-            let reason = cannot_migrate_reason(&err);
-            *process
-                .cannot_migrate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.clone());
+            let reason = format!("its claim's migrate refused: {}", err.message());
+            set_cannot_migrate(process, Some(reason.clone()));
             let migrations = match process.pool.get().await {
                 Ok(conn) => crate::migrate::pending_migrations(&**conn, &process.schema)
                     .await
                     .unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
-            let pending = handover::MigrationsPending {
-                this_version: process.version.clone(),
-                migrations,
-                cannot_run: Some(reason),
-            };
-            if let Some(after) = migrate_retry_after(&err) {
-                *process
-                    .migrate_backoff
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((crate::clock::now() + after, pending.clone()));
-            }
             Ok(PassOutcome {
-                verdict: Verdict::StandBy(handover::StandBy::CannotMigrate(pending)),
-                migrated: None,
+                verdict: Verdict::StandBy(handover::StandBy::CannotClaim(
+                    handover::MigrationsPending {
+                        this_version: process.version.clone(),
+                        migrations,
+                        cannot_run: Some(reason),
+                    },
+                )),
+                claimed: None,
             })
         }
     }
 }
 
-/// Why a background process's `migrate` refused, with the remedy. A role
-/// that can read and write Trellis's tables but not create or alter them gets
-/// a refusal of its own: another role has to run the migrations.
-fn cannot_migrate_reason(err: &crate::error::Error) -> String {
-    if crate::error::permission_denied(err) {
-        // Without the remedy `Error::Migrate`'s own message appends: this
-        // one names it already.
-        let detail = match err {
-            crate::error::Error::Migrate(inner) => format!("failed to apply migrations: {inner}"),
-            other => other.message().to_string(),
-        };
-        format!(
-            "migrations or takeover work pending and this role cannot run them: run `migrate` \
-             with a role that can (`trellis run`, a deploy step) ({detail})"
-        )
-    } else {
-        format!("migrate refused: {}", err.message())
+/// Records why the process's last claim failed, for `status()`, or clears it.
+fn set_cannot_migrate(process: &BackgroundProcess, reason: Option<String>) {
+    *process
+        .cannot_migrate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = reason;
+}
+
+/// What [`decide_pass`] decided, and why this binary isn't the owner when it
+/// isn't.
+struct Decided {
+    verdict: Verdict,
+    not_owner: handover::OtherVersionLive,
+}
+
+impl Decided {
+    /// The verdict, a claim the pass doesn't make read as standing by.
+    fn standing_by_unless_work(self) -> Verdict {
+        match self.verdict {
+            Verdict::Claim(_) => Verdict::StandBy(handover::StandBy::NotOwner(self.not_owner)),
+            other => other,
+        }
     }
 }
 
-/// One handover decision (ADR-0023): under the instance's handover lock, reads
-/// the registry and the staging lock, decides whether this process takes over
-/// or stands by, and registers its row with that decision, its version and
-/// roles (`drain`: whether drain threads run in it). The lock makes two
-/// processes starting at once decide one after the other, so the second sees
-/// the first. While this binary's migrations are pending, it registers
-/// nothing (the registry may not have the columns yet). Below the catalog
-/// floor (ADR-0024) it stands by before it reads anything else, and writes
-/// nothing: it can't read the catalog, the registry included.
+/// One handover decision (ADR-0023): under the instance's handover lock,
+/// taken shared, reads the owner and the registry, decides whether this
+/// process works, claims or stands by ([`handover::decide`]), and registers
+/// its row with that decision, its version and roles (`drain`: whether drain
+/// threads run in it). While this binary's migrations are pending, it
+/// registers nothing (the registry may not have the columns yet). Below the
+/// catalog floor (ADR-0024) it stands by before it reads anything else, and
+/// writes nothing: it can't read the catalog, the registry included.
 ///
-/// It takes the handover lock shared, as every fenced write does: an
-/// exclusive request every standby poll would queue every new fenced write
-/// behind one slow write (rule 7 of #2300). A process that isn't `working`
-/// yet and would take over, with no process of its version working yet,
-/// decides again under the lock taken exclusive, so it starts only once
-/// every write in flight has committed, a call's of another version
-/// included. Transitional: calls check `handover::decide`, not the owner,
-/// until #2301, which removes the escalation.
-async fn decide_pass(
-    process: &BackgroundProcess,
-    drain: bool,
-    working: bool,
-) -> Result<Verdict, StagingError> {
-    let first = if working {
-        PassLock::Shared
-    } else {
-        PassLock::SharedOrEscalate
-    };
-    if let Some(verdict) = decide_pass_under(process, drain, first).await? {
-        return Ok(verdict);
-    }
-    Ok(decide_pass_under(process, drain, PassLock::Exclusive)
-        .await?
-        .expect("an exclusive pass decides"))
-}
-
-/// How [`decide_pass_under`] takes the handover lock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PassLock {
-    /// Shared, deciding whatever it finds: a working process's pass.
-    Shared,
-    /// Shared, but `None` (having changed nothing) where it would take over
-    /// with no process of its version working.
-    SharedOrEscalate,
-    /// Exclusive.
-    Exclusive,
-}
-
-/// How often an exclusive [`decide_pass_under`] tries the handover lock
-/// again while a write holds it shared.
-const EXCLUSIVE_PASS_RETRY: Duration = Duration::from_millis(50);
-
-/// [`decide_pass`] under the handover lock, taken as `lock` says.
-async fn decide_pass_under(
-    process: &BackgroundProcess,
-    drain: bool,
-    lock: PassLock,
-) -> Result<Option<Verdict>, StagingError> {
-    let exclusive = lock == PassLock::Exclusive;
-    let escalate = lock == PassLock::SharedOrEscalate;
+/// Shared, as every fenced write takes the lock: only a claim takes it
+/// exclusive (ADR-0023, rule 8). A process that works decides under the
+/// lock that the owner is its version, so no claim commits before the pass
+/// does, and what it pauses as owner is paused before another version owns
+/// the instance.
+async fn decide_pass(process: &BackgroundProcess, drain: bool) -> Result<Decided, StagingError> {
     let mut client = process.pool.get().await.map_err(checkout_error)?;
     let pg: &mut tokio_postgres::Client = &mut client;
     let txn = crate::fence::begin_exempt(pg, crate::fence::Exempt::HandoverPass).await?;
-    if exclusive {
-        // Tried, never queued: a queued exclusive request would hold every
-        // new fence (a shared request) behind the slowest write in flight,
-        // a heartbeat's included (rule 7 of #2300).
-        let key = handover::handover_lock_key(&process.schema);
-        while !txn
-            .query_one("select pg_catalog.pg_try_advisory_xact_lock($1)", &[&key])
-            .await?
-            .get::<_, bool>(0)
-        {
-            tokio::time::sleep(EXCLUSIVE_PASS_RETRY).await;
-        }
-    } else {
-        lock_handover_xact(&*txn, &process.schema).await?;
-    }
+    lock_handover_xact(&*txn, &process.schema).await?;
     if let Some(refused) =
         crate::migrate::below_catalog_floor(&*txn, &process.schema, &process.version).await?
     {
         txn.commit().await?;
-        return Ok(Some(Verdict::StandBy(
-            handover::StandBy::BelowCatalogFloor(refused.seen),
-        )));
+        return Ok(Decided {
+            verdict: Verdict::StandBy(handover::StandBy::BelowCatalogFloor(refused.seen)),
+            not_owner: handover::OtherVersionLive {
+                this_version: process.version.clone(),
+                owner: None,
+                processes: Vec::new(),
+                unregistered_staging_worker: false,
+                migrations_pending: false,
+            },
+        });
     }
     let observed = handover::observe(&*txn, &process.schema, true).await?;
-    let mut verdict = handover::decide(&process.version, &observed, handover::Asker::Background);
-    // ADR-0023 rule 3: the takeover work runs once per binary version, so a
-    // process that would take over with nothing pending runs it first when
-    // another version (or none) last ran it, or a restore is queued.
-    if verdict == Verdict::TakeOver
-        && !observed.migrations_pending
-        && crate::migrate::takeover_work_due(&*txn, &process.schema, &process.version).await?
-    {
-        verdict = Verdict::StandBy(handover::StandBy::MigrationsPending);
-    }
-    // Where a process of this version (this one's own row included) is
-    // registered working, the takeover changes no version's turn: no
-    // escalation, so no exclusive request queues behind this version's
-    // writes in flight (and their fences behind it).
-    let version_working = observed
-        .live
-        .iter()
-        .any(|row| !row.standby && row.version.as_deref() == Some(process.version.as_str()));
-    if escalate && verdict == Verdict::TakeOver && !version_working {
-        return Ok(None);
-    }
-    // ADR-0024 rule 3: before it stages, drains or builds anything, a process
-    // that takes over pauses each definition this release can't run, which
-    // nothing it runs then reads. Under the handover lock, so no other
-    // version writes meanwhile; a pass that finds them paused changes nothing.
-    let paused = if verdict == Verdict::TakeOver && !observed.migrations_pending {
+    let verdict = handover::decide(&process.version, &observed, process.grace);
+    // ADR-0024 rule 3: before it stages, drains or builds anything, the
+    // owner's process pauses each definition this release can't run, which
+    // nothing it runs then reads. Under the handover lock, so no claim
+    // commits meanwhile; a pass that finds them paused changes nothing.
+    let paused = if verdict == Verdict::Work {
         crate::defs::grammar::pause_unrunnable_in(
             &txn,
             process.pool.floors(),
@@ -3707,7 +3583,7 @@ async fn decide_pass_under(
                 version: &process.version,
                 staging: process.staging,
                 drain,
-                standby: verdict != Verdict::TakeOver,
+                standby: verdict != Verdict::Work,
                 staging_pid: (pid != 0).then_some(pid),
             },
         )
@@ -3715,7 +3591,10 @@ async fn decide_pass_under(
     }
     txn.commit().await?;
     crate::defs::grammar::log_unrunnable_pauses(&paused);
-    Ok(Some(verdict))
+    Ok(Decided {
+        verdict,
+        not_owner: observed.not_owner(&process.version),
+    })
 }
 
 /// A pool checkout's failure as the staging session's own connect reports it:
@@ -3734,13 +3613,17 @@ fn checkout_error(err: crate::error::Error) -> StagingError {
 
 /// One [`handover_pass`] of a background process registered as `worker_id`
 /// (drain threads only, no staging worker), as its handover task runs it,
-/// under `config`'s binary version, migrating under `config` when that pass
-/// would: for tests that step version handover by hand (ADR-0023).
+/// under `config`'s binary version, claiming under `config` when that pass
+/// would, with `grace` the grace period: for tests that step version
+/// handover by hand (ADR-0023). `between` runs after the pass decides and
+/// before it claims, so a test can force a claim of its own in between.
 #[cfg(feature = "internals")]
 pub async fn handover_pass_as(
     pool: &Pool,
     config: &Config,
     worker_id: &str,
+    grace: Duration,
+    between: impl AsyncFnOnce(),
 ) -> Result<HandoverPass, String> {
     let process = BackgroundProcess {
         pool: pool.clone(),
@@ -3750,29 +3633,37 @@ pub async fn handover_pass_as(
         staging: false,
         staging_pid: Arc::new(AtomicI32::new(0)),
         migrate: Some(config.clone()),
+        grace,
         cannot_migrate: CannotMigrate::default(),
         refused_steps: Default::default(),
-        migrate_backoff: MigrateBackoff::default(),
     };
-    handover_pass(&process, true, false)
+    handover_pass_with(&process, true, between)
         .await
         .map(|outcome| {
             let log = HandoverLog {
-                last: Some(Verdict::StandBy(handover::StandBy::MigrationsPending)),
+                last: Some(Verdict::StandBy(handover::StandBy::CannotClaim(
+                    handover::MigrationsPending {
+                        this_version: String::new(),
+                        migrations: Vec::new(),
+                        cannot_run: None,
+                    },
+                ))),
                 failing: false,
             }
             .message(&outcome);
-            let retry_in = process
-                .migrate_backoff
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .map(|(due, _)| due.saturating_duration_since(crate::clock::now()));
+            let standing_by = match &outcome.verdict {
+                Verdict::StandBy(standby) => Some(format!("{standby:?}")),
+                _ => None,
+            };
             HandoverPass {
-                took_over: outcome.verdict == Verdict::TakeOver,
-                migrated: outcome.migrated.unwrap_or_default(),
+                works: outcome.verdict == Verdict::Work,
+                claimed: outcome
+                    .claimed
+                    .as_ref()
+                    .map(|(claim, _)| format!("{claim:?}")),
+                migrated: outcome.claimed.map(|(_, ran)| ran).unwrap_or_default(),
+                standing_by,
                 log,
-                retry_in,
             }
         })
         .map_err(|err| err.to_string())
@@ -3782,21 +3673,22 @@ pub async fn handover_pass_as(
 #[cfg(feature = "internals")]
 #[derive(Debug)]
 pub struct HandoverPass {
-    /// The process takes over: it stages, drains and builds.
-    pub took_over: bool,
-    /// The pending migrations it ran first, by name.
+    /// The process works: it stages, drains and builds.
+    pub works: bool,
+    /// The claim it made (`Unclaimed`, `Pending`, `Newer`, `Silent`), or
+    /// `None`.
+    pub claimed: Option<String>,
+    /// The pending migrations its claim ran, by name.
     pub migrated: Vec<String>,
+    /// Why it stands by, when it does (the `StandBy` variant, debug-printed).
+    pub standing_by: Option<String>,
     /// What its handover log says about the pass, for a process whose
     /// previous pass stood by: `None` when it says nothing.
     pub log: Option<String>,
-    /// How long the process would wait before it tries `migrate` again, when
-    /// the pass's refusal waits on an operator: `None` when its next pass
-    /// tries again.
-    pub retry_in: Option<Duration>,
 }
 
 /// What a background process last decided, so the log says when it starts
-/// standing by, why, and when it takes over (ADR-0023, rule 7), once each
+/// standing by, why, and when it claims (ADR-0023, rule 12), once each
 /// rather than every pass.
 #[derive(Default)]
 struct HandoverLog {
@@ -3815,8 +3707,8 @@ impl HandoverLog {
                     self.failing = true;
                     crate::instance_log::warn!(
                         error = %error,
-                        "couldn't check for another Trellis version or refresh this process's \
-                         registry row; trying again next poll"
+                        "couldn't check the instance's owner or refresh this process's registry \
+                         row; trying again next poll"
                     );
                 }
                 return was_active;
@@ -3824,61 +3716,60 @@ impl HandoverLog {
         };
         self.failing = false;
         if let Some(message) = self.message(&outcome) {
-            if outcome.verdict == Verdict::TakeOver {
+            if outcome.verdict == Verdict::Work {
                 crate::instance_log::info!("{message}");
             } else {
                 crate::instance_log::warn!("{message}");
             }
         }
-        let active = outcome.verdict == Verdict::TakeOver;
+        let active = outcome.verdict == Verdict::Work;
         self.last = Some(outcome.verdict);
         active
     }
 
     /// What the log says about `outcome`, given the pass before it: when the
-    /// process starts standing by, why, and when it takes over, once each
-    /// rather than every pass; and always which migrations a pass ran before
-    /// it took over.
+    /// process starts standing by, why, and when it works again, once each
+    /// rather than every pass; and always which claim a pass made, by which
+    /// rule, and the migrations it ran.
     fn message(&self, outcome: &PassOutcome) -> Option<String> {
         let verdict = &outcome.verdict;
-        if *verdict == Verdict::TakeOver
-            && let Some(ran) = &outcome.migrated
-        {
-            return Some(if ran.is_empty() {
-                "ran this binary's takeover work; taking over".to_string()
+        if let Some((claim, ran)) = &outcome.claimed {
+            let why = match claim {
+                handover::Claim::Unclaimed => "no version had claimed the instance",
+                handover::Claim::Pending => "this version's migrations or restore were pending",
+                handover::Claim::Newer => "this version is newer than the owner (rule 5)",
+                handover::Claim::Silent => {
+                    "the owner's version was silent for the grace period (rule 6)"
+                }
+            };
+            let ran = if ran.is_empty() {
+                "ran its takeover work".to_string()
             } else {
-                format!(
-                    "ran this binary's pending migrations ({}); taking over",
-                    ran.join(", ")
-                )
-            });
+                format!("ran its pending migrations ({})", ran.join(", "))
+            };
+            return Some(format!("claimed the instance: {why}; {ran}"));
         }
         if self.last.as_ref() == Some(verdict) {
             return None;
         }
         match verdict {
-            Verdict::TakeOver
+            Verdict::Work
                 if matches!(
                     self.last,
                     Some(Verdict::StandBy(handover::StandBy::BelowCatalogFloor(_)))
                 ) =>
             {
-                Some("this version meets the catalog floor now; taking over".to_string())
+                Some("this version meets the catalog floor now; working".to_string())
             }
-            Verdict::TakeOver if self.last.is_some() => {
-                Some("no other Trellis version is live any more; taking over".to_string())
+            Verdict::Work if self.last.is_some() => {
+                Some("this version owns the instance; working".to_string())
             }
-            Verdict::TakeOver | Verdict::Refuse(_) => None,
-            Verdict::StandBy(handover::StandBy::OtherVersion(seen)) => Some(format!(
+            Verdict::Work | Verdict::Claim(_) => None,
+            Verdict::StandBy(handover::StandBy::NotOwner(seen)) => Some(format!(
                 "standing by: staging, draining and builds wait, and every standby poll checks \
                  again: {seen}"
             )),
-            Verdict::StandBy(handover::StandBy::MigrationsPending) => Some(
-                "standing by: this binary's migrations or takeover work haven't run on the \
-                 instance; run migrate, and this process takes over at its next standby poll"
-                    .to_string(),
-            ),
-            Verdict::StandBy(handover::StandBy::CannotMigrate(pending)) => Some(format!(
+            Verdict::StandBy(handover::StandBy::CannotClaim(pending)) => Some(format!(
                 "standing by: staging, draining and builds wait: {pending}"
             )),
             Verdict::StandBy(handover::StandBy::BelowCatalogFloor(seen)) => Some(format!(
@@ -3918,7 +3809,7 @@ async fn handover_loop(
         // off rolls back with its transaction.
         let pass = tokio::select! {
             _ = shutdown_rx.changed() => return,
-            pass = handover_pass(&process, live_workers.any(), was_active) => pass,
+            pass = handover_pass(&process, live_workers.any()) => pass,
         };
         let now_active = log.record(pass, was_active);
         if now_active != was_active {
@@ -4290,46 +4181,6 @@ async fn open_wake_session<Sink: WakeSink + Send + 'static>(
         let _client = client;
         let _ = driver.await;
     })
-}
-
-#[cfg(test)]
-mod migrate_retry_tests {
-    use super::*;
-
-    /// A refused `migrate` that waits on an operator (the history, the
-    /// floor, the instance, a queued restore) is tried again after a minute;
-    /// anything else (a pool that timed out, a lost connection) at the next
-    /// standby poll. A permission refusal backs off too: the
-    /// `version_handover` tests drive it against a real role.
-    #[test]
-    fn a_refusal_that_waits_on_an_operator_backs_off_and_a_fault_does_not() {
-        use crate::error::Error;
-        for err in [
-            Error::MigrationHistory("a changed migration".to_string()),
-            Error::BelowCatalogFloor {
-                floor: "9.9.9".to_string(),
-                this_version: "0.2.0".to_string(),
-            },
-            Error::IncompatibleInstance("another instance".to_string()),
-            Error::Config("bad schema".to_string()),
-            Error::RestoreDefinition {
-                target: "public.t".to_string(),
-                code: crate::ErrorCode::Validation,
-                message: "refused".to_string(),
-            },
-        ] {
-            assert_eq!(
-                migrate_retry_after(&err),
-                Some(MIGRATE_REFUSED_RETRY),
-                "{err}"
-            );
-        }
-        let timeout = Error::Pool(deadpool_postgres::PoolError::Timeout(
-            deadpool_postgres::TimeoutType::Wait,
-        ));
-        assert_eq!(migrate_retry_after(&timeout), None);
-        assert!(MIGRATE_REFUSED_RETRY > STANDBY_POLL);
-    }
 }
 
 #[cfg(test)]
@@ -6319,17 +6170,14 @@ mod worker_upkeep_tests {
 
         for n in 1..=3 {
             stale_registry_row(&raw, &process.worker_id).await;
-            let verdict = handover_pass(&process, true, n > 1)
-                .await
-                .expect("pass")
-                .verdict;
-            assert_eq!(verdict, Verdict::TakeOver);
+            let verdict = handover_pass(&process, true).await.expect("pass").verdict;
+            assert_eq!(verdict, Verdict::Work);
             assert!(
                 staging::has_live_workers(&**raw, ttl).await.expect("read"),
                 "pass {n} did not refresh the row"
             );
         }
-        handover_pass(&process, false, true).await.expect("pass");
+        handover_pass(&process, false).await.expect("pass");
         assert!(!staging::has_live_workers(&**raw, ttl).await.expect("read"));
         let row = raw
             .query_one(

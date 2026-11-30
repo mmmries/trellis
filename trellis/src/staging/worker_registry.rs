@@ -167,6 +167,14 @@ pub async fn deregister_worker(
     Ok(())
 }
 
+/// The statement a cleanly shutting-down process of the owner's version
+/// sends before it deregisters: the heartbeat its row takes with it, kept on
+/// the marker (`owner_seen_at`), so the owner's silence (ADR-0023, rule 6)
+/// runs from its shutdown, not from its claim. `$1` is its version; another
+/// version's process changes nothing (and its fence refuses it anyway).
+pub(crate) const RECORD_OWNER_SEEN_SQL: &str =
+    "update trellis_instance set owner_seen_at = now() where attached_version = $1";
+
 /// Whether at least one drain worker's `last_seen` is within `ttl` of now
 /// (a row with drain threads running that doesn't stand by for another
 /// version, or a row of a release before 0.2.0, where only drain workers

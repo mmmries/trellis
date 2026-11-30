@@ -373,20 +373,6 @@ pub(crate) async fn check_stored_versions(
     Ok(pause_unloadable_in(txn, floors, oldest, current).await?.1)
 }
 
-/// [`check_stored_versions`] rolled back: how many definitions it would
-/// pause, pausing none. `migrate` runs this while another version is live
-/// (ADR-0023), when it may change nothing.
-pub(crate) async fn check_stored_versions_dry_run(
-    client: &mut tokio_postgres::Client,
-    floors: &Floors,
-) -> Result<usize, crate::Error> {
-    let txn = crate::fence::begin(client).await?;
-    let (oldest, current) = (OLDEST_SUPPORTED_GRAMMAR_VERSION, CURRENT_GRAMMAR_VERSION);
-    let (paused, _) = pause_unloadable_in(&txn, floors, oldest, current).await?;
-    txn.rollback().await?;
-    Ok(paused)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

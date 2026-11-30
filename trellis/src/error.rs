@@ -30,8 +30,9 @@ pub enum Error {
     /// instance (a mismatched identity marker), or is a pre-existing,
     /// non-Trellis schema with no marker at all. See `crate::identity`.
     IncompatibleInstance(String),
-    /// Another Trellis version is live on the instance, so `migrate` changes
-    /// nothing (ADR-0023, version handover).
+    /// Another Trellis version owns the instance, so the operation changed
+    /// nothing (ADR-0023, version handover). `migrate` claims the instance
+    /// and never returns this.
     OtherVersionLive(crate::handover::OtherVersionLive),
     /// This binary's version is below the catalog floor, the oldest Trellis
     /// version that can read the catalog (ADR-0024), so it refuses to attach.
@@ -141,7 +142,7 @@ impl crate::error_code::Message for Error {
                 Ok(())
             }
             Error::IncompatibleInstance(msg) => write!(f, "refusing to attach: {msg}"),
-            Error::OtherVersionLive(seen) => write!(f, "refusing to migrate: {seen}"),
+            Error::OtherVersionLive(seen) => write!(f, "refused: {seen}"),
             Error::BelowCatalogFloor {
                 floor,
                 this_version,

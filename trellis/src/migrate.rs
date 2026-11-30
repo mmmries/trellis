@@ -88,6 +88,8 @@ mod embedded {
     refinery::embed_migrations!("migrations");
 }
 
+use std::time::Duration;
+
 use crate::catalog_floor::{self, MigrationRecord};
 use crate::config::Config;
 use crate::error::Error;
@@ -211,28 +213,6 @@ async fn unapplied<'a>(
         .collect())
 }
 
-/// Whether a background process of `version` runs the takeover work before
-/// it takes over, with nothing pending (ADR-0023, rule 3): the marker records
-/// another version as the last to run it (or none), or a schema dump's
-/// restore queue waits.
-pub(crate) async fn takeover_work_due(
-    client: &impl tokio_postgres::GenericClient,
-    schema: &str,
-    version: &str,
-) -> Result<bool, tokio_postgres::Error> {
-    let marker = format!("{}.trellis_instance", quote_ident(schema));
-    Ok(client
-        .query_one(
-            &format!(
-                "select (select attached_version from {marker}) is distinct from $1 \
-                    or pg_catalog.to_regclass($2) is not null"
-            ),
-            &[&version, &restore_queue(schema)],
-        )
-        .await?
-        .get(0))
-}
-
 /// A migration as the log and `status()` name it: `V9__worker_versions`.
 fn migration_name(migration: &refinery::Migration) -> String {
     format!("V{}__{}", migration.version(), migration.name())
@@ -298,21 +278,25 @@ pub async fn migrate_with_report(pool: &Pool, config: &Config) -> Result<Migrate
         .migrated)
 }
 
-/// [`migrate_with_pool`] as a background process runs it when it takes over
-/// with this binary's migrations or takeover work pending (ADR-0023, rule
-/// 3): the migrations it ran, by name (`V9__worker_versions`), oldest first,
-/// or `None` when it ran no takeover work. With nothing pending, it runs the
-/// work only while it is still due under the handover lock, so of processes
-/// that find it due at once, the first runs it and the rest change nothing.
-pub(crate) async fn migrate_reporting(
+/// A background process's claim (ADR-0023, rules 5 and 6, or its own
+/// version's pending migrations or restore): [`migrate_with_pool`] once the
+/// claim is decided again under the handover lock taken exclusive, with
+/// `grace` the grace period, so a `migrate` that overtook the decision wins.
+/// Returns the migrations it ran, by name (`V9__worker_versions`), oldest
+/// first, or `None` when the claim no longer holds and it changed nothing.
+pub(crate) async fn claim_as_worker(
     pool: &Pool,
     config: &Config,
+    grace: Duration,
 ) -> Result<Option<Vec<String>>, Error> {
-    Ok(
-        attach_with_lock(pool, config, &Migrations::embedded(), Attach::WhenDue)
-            .await?
-            .map(|attached| attached.ran),
+    Ok(attach_with_lock(
+        pool,
+        config,
+        &Migrations::embedded(),
+        Attach::Worker { grace },
     )
+    .await?
+    .map(|attached| attached.ran))
 }
 
 /// What an attach that took over did.
@@ -336,13 +320,14 @@ async fn migrate_carrying(
         .map(Option::unwrap_or_default)
 }
 
-/// Whether an attach with nothing pending runs the takeover work.
+/// Who claims.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Attach {
-    /// Every time: an explicit `migrate`.
+    /// An explicit `migrate` (rule 3): it claims whoever owns the instance.
     Always,
-    /// Only while [`takeover_work_due`]: a background process's takeover.
-    WhenDue,
+    /// A background process (rules 5 and 6): it claims only while the rules
+    /// still say so under the handover lock, with this grace period.
+    Worker { grace: Duration },
 }
 
 async fn attach_with_lock(
@@ -390,9 +375,10 @@ async fn attach(
     )
     .await?;
 
-    // ADR-0023: the handover lock for the rest of the attach, so no background
-    // process registers between the check below and the migrations it allows.
-    // Session-level on the attach's own session, which closes with it.
+    // ADR-0023: the claim holds the handover lock exclusive for the rest of
+    // the attach, so it waits for every fenced write in flight and none of
+    // another version commits after it. Session-level on the attach's own
+    // session, which closes with it.
     let handover_key = handover::handover_lock_key(config.schema());
     pg_client
         .execute("select pg_advisory_lock($1)", &[&handover_key])
@@ -404,14 +390,12 @@ async fn attach(
     attached
 }
 
-/// [`attach`] once the handover lock is held. Migrations never run while a
-/// Trellis process is live (ADR-0023, rule 3): one is of an older version
-/// than the migrations. While another version is live and nothing is
-/// pending, the attach changes nothing: it has run its checks (the catalog
-/// floor and history among them), and refuses if the grammar check would
-/// pause a definition or the marker would change. Otherwise it runs the
-/// pending migrations, then the takeover work, which records this version on
-/// the marker.
+/// [`attach`] once the handover lock is held: the claim (ADR-0023). An
+/// explicit `migrate` claims whatever runs (rule 3). A background process's
+/// claim decides again first, and changes nothing when the rules no longer
+/// let it claim: a `migrate` or another process claimed since it decided.
+/// The claim runs the pending migrations, then the takeover work, which
+/// records this version as owner.
 async fn attach_under_handover(
     pg_client: &mut tokio_postgres::Client,
     pool: &Pool,
@@ -419,27 +403,14 @@ async fn attach_under_handover(
     migrations: &Migrations,
     when: Attach,
 ) -> Result<Option<Attached>, Error> {
-    let observed = handover::observe(&*pg_client, config.schema(), true).await?;
-    let other_version =
-        match handover::decide(config.binary_version(), &observed, handover::Asker::Migrate) {
-            handover::Verdict::TakeOver => None,
-            handover::Verdict::Refuse(seen) if seen.migrations_pending => {
-                return Err(Error::OtherVersionLive(seen));
-            }
-            handover::Verdict::Refuse(seen) => Some(seen),
-            handover::Verdict::StandBy(_) => unreachable!("only a background process stands by"),
-        };
-    if let Some(seen) = other_version {
-        let would_pause =
-            crate::defs::grammar::check_stored_versions_dry_run(pg_client, &config.floors())
-                .await?;
-        if would_pause > 0
-            || identity::marker_would_change(pg_client, config).await?
-            || restore_queued(pg_client, config).await?
-        {
-            return Err(Error::OtherVersionLive(seen));
+    if let Attach::Worker { grace } = when {
+        let observed = handover::observe(&*pg_client, config.schema(), true).await?;
+        if !matches!(
+            handover::decide(config.binary_version(), &observed, grace),
+            handover::Verdict::Claim(_)
+        ) {
+            return Ok(None);
         }
-        return Ok(None);
     }
 
     // No runner when nothing is pending: refinery's `create table if not
@@ -451,11 +422,6 @@ async fn attach_under_handover(
             .is_empty();
     let ran = if pending {
         run_migrations(pg_client, migrations).await?
-    } else if when == Attach::WhenDue
-        && !takeover_work_due(&*pg_client, config.schema(), config.binary_version()).await?
-    {
-        // Another process of this version ran it since this one decided.
-        return Ok(None);
     } else {
         Vec::new()
     };
@@ -519,24 +485,6 @@ async fn refresh_capture(
             Vec::new()
         }
     }
-}
-
-/// Whether a schema dump's restore queue is waiting in `config`'s schema
-/// (`crate::dump::RESTORE_QUEUE`): restoring it changes state, which an
-/// attach beside another live version mustn't.
-async fn restore_queued(client: &tokio_postgres::Client, config: &Config) -> Result<bool, Error> {
-    Ok(client
-        .query_one(
-            "select pg_catalog.to_regclass($1) is not null",
-            &[&restore_queue(config.schema())],
-        )
-        .await?
-        .get(0))
-}
-
-/// The restore queue's qualified name in `schema`.
-fn restore_queue(schema: &str) -> String {
-    format!("{}.{}", quote_ident(schema), crate::dump::RESTORE_QUEUE)
 }
 
 /// Runs the pending migrations. Inside a public call (issue #599) it runs
@@ -1126,14 +1074,14 @@ mod tests {
         assert!(refused.is_err(), "{refused:?}");
     }
 
-    /// ADR-0023 rule 3: a background process's takeover `migrate` runs the
-    /// takeover work only while it is still due under the handover lock. Of
-    /// two processes that found it due at once, the second finds the marker
-    /// the first wrote, and runs nothing (here: leaves text this release
-    /// refuses unpaused); an explicit `migrate` runs it every time. (That it
-    /// runs when due: `tests/client_app/version_handover.rs`.)
+    /// ADR-0023: a background process's claim runs only while the rules
+    /// still say so under the handover lock. Of two processes that decided
+    /// to claim at once, the second finds the owner the first wrote, and
+    /// runs nothing (here: leaves text this release refuses unpaused); an
+    /// explicit `migrate` claims every time. (That a worker claims when the
+    /// rules say so: `tests/client_app/version_handover.rs`.)
     #[tokio::test]
-    async fn a_takeover_migrate_runs_the_work_only_while_it_is_due() {
+    async fn a_worker_claim_runs_only_while_the_rules_still_say_so() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
         let config = Config::from_dsn(db.dsn().to_string()).expect("dsn");
@@ -1166,8 +1114,10 @@ mod tests {
             .get(0)
         };
 
-        let ran = migrate_reporting(&pool, &config).await.expect("migrate");
-        assert_eq!(ran, None, "the marker names this version: not due");
+        let ran = claim_as_worker(&pool, &config, Duration::from_secs(600))
+            .await
+            .expect("migrate");
+        assert_eq!(ran, None, "the marker names this version: no claim");
         assert!(!paused().await, "ran no work");
 
         migrate_with_pool(&pool, &config).await.expect("migrate");

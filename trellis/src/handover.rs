@@ -1,24 +1,21 @@
-//! Version handover (`docs/decisions/0023-version-handover.md`): two Trellis
-//! versions never stage, drain or change an instance's state side by side.
+//! Version handover (`docs/decisions/0023-version-handover.md`): the instance
+//! belongs to the Trellis version that last claimed it, and no other version
+//! stages, drains or changes its state.
 //!
-//! Every background process registers in `worker_registry` with the version of
-//! its binary ([`BINARY_VERSION`], the exact crate version) and its roles, and
-//! heartbeats there. Before it stages, drains or builds anything, and again
-//! every standby poll, it reads the live rows and the staging-worker lock and
-//! asks [`decide`]: while a process of another version is live it stands by,
-//! and it takes over once none is. A state-changing call asks the same
-//! question and refuses ([`OtherVersionLive`], [`crate::ErrorCode::VersionHandover`]),
-//! and a `migrate` with migrations pending refuses while any process is live,
-//! so no migration ever runs under a live binary of an older version.
+//! The catalog records the owner (`trellis_instance.attached_version`), when
+//! it claimed and whether the claim was an explicit rollback. Every write
+//! transaction is fenced on the owner (`crate::fence`). Every background
+//! process registers in `worker_registry` with its version and heartbeats
+//! there; the registry says who is alive, for the grace period of rule 6.
 //!
-//! Two processes of a release before 0.2.0 have no version to compare: a
-//! drain worker's row has none, and a staging-only leader registers nothing
-//! at all. Both count as another version: a live row without a version, and
-//! the staging lock held by a session no row names (rows name the session
-//! they hold the lock on, `staging_pid`).
+//! Who claims is a precedence stack ([`decide`]): an explicit `migrate`
+//! claims at once (`crate::migrate`); a background process newer than the
+//! owner claims by itself unless the owner was set by an explicit rollback;
+//! and any standing-by background process claims once the owner's version
+//! has been silent for the grace period. Every other process stands by.
 //!
-//! [`decide`] is pure, so every case is tested without a database; [`observe`]
-//! reads its input in one place.
+//! [`decide`] is pure, so every rule is tested without a database;
+//! [`observe`] reads its input in one place.
 
 use std::fmt;
 use std::time::Duration;
@@ -40,98 +37,94 @@ pub(crate) const LIVE_TTL: Duration = crate::staging::DEFAULT_RECLAIM_TTL;
 /// [`handover_lock_key`]).
 const HANDOVER_LOCK_NAMESPACE: u64 = 0x7472_6c73_6876_6572;
 
-/// The handover lock. `migrate` takes it exclusive while it checks, runs
-/// migrations and records the owner: the claim. Every fenced write
-/// transaction (`crate::fence`) and every background process's pass take it
-/// shared, so a claim waits for the writes in flight and no process
-/// registers while a migration it would have to wait for runs; a pass about
-/// to take over takes it exclusive. Per instance, like the staging lock. The
-/// key is part of the cross-version protocol and never changes.
+/// The handover lock. A claim (`migrate`, or a background process's claim)
+/// takes it exclusive while it checks, runs migrations and records the
+/// owner; nothing else does. Every fenced write transaction (`crate::fence`)
+/// and every background process's pass take it shared, so a claim waits for
+/// the writes in flight and none of another version commits after it. Per
+/// instance, like the staging lock. The key is part of the cross-version
+/// protocol and never changes.
 pub fn handover_lock_key(schema: &str) -> i64 {
     (crate::staging::session::fnv1a_64(schema) ^ HANDOVER_LOCK_NAMESPACE) as i64
 }
 
-/// One live `worker_registry` row, as [`decide`] reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LiveRow {
-    pub(crate) worker_id: String,
-    /// `None` for a row written by a release before 0.2.0.
-    pub(crate) version: Option<String>,
-    /// The process stands by for another version: it changes nothing, so it
-    /// doesn't hold anyone else back.
-    pub(crate) standby: bool,
-}
-
-/// Who holds the instance's staging-worker lock.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StagingLock {
-    Free,
-    /// Held by the session a registry row names as its `staging_pid`.
-    Claimed {
-        worker_id: String,
-        version: Option<String>,
-    },
-    /// Held by a session no registry row names: a staging worker of a release
-    /// before 0.2.0, which registers nothing.
-    Unclaimed,
-}
-
-/// What [`decide`] decides from.
+/// What [`decide`] decides from: the owner as the catalog records it, and
+/// whether its version is alive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Observed {
-    /// Every row whose heartbeat is within [`LIVE_TTL`].
-    pub(crate) live: Vec<LiveRow>,
-    pub(crate) staging_lock: StagingLock,
+    /// The owner's version: `None` on a schema no version has claimed.
+    pub(crate) owner: Option<String>,
+    /// The owner was set by an explicit rollback (rule 4).
+    pub(crate) by_rollback: bool,
+    /// The live registry rows of the owner's version.
+    pub(crate) owner_processes: Vec<OtherProcess>,
+    /// How long the owner's version has been silent: since the later of its
+    /// last heartbeat and its claim, by the database's clock. `None` when
+    /// neither is recorded (an owner recorded before the claim time was).
+    pub(crate) silent_for: Option<Duration>,
     /// Some migration this binary carries hasn't run on the instance.
     pub(crate) migrations_pending: bool,
+    /// A schema dump's restore queue waits (`crate::dump`).
+    pub(crate) restore_queued: bool,
     /// The instance has a registry to register in (it has been migrated).
     /// Not read by [`decide`].
     pub(crate) registry_exists: bool,
 }
 
-/// Who asks [`decide`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Asker {
-    /// A background process (staging worker, drain threads): it waits.
-    Background,
-    /// A state-changing call: it refuses.
-    Call,
-    /// `migrate`: it refuses, and with migrations pending any live process
-    /// holds it back, whatever its version.
-    Migrate,
+impl Observed {
+    /// Whether a binary of `version` owns the instance.
+    pub(crate) fn owned_by(&self, version: &str) -> bool {
+        self.owner.as_deref() == Some(version)
+    }
+
+    /// The refusal a binary of `version` that doesn't own the instance
+    /// reports.
+    pub(crate) fn not_owner(&self, version: &str) -> OtherVersionLive {
+        OtherVersionLive {
+            this_version: version.to_string(),
+            owner: self.owner.clone(),
+            processes: self.owner_processes.clone(),
+            unregistered_staging_worker: false,
+            migrations_pending: false,
+        }
+    }
 }
 
-/// What a background process does, or whether a call goes ahead.
+/// What a background process does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// Nothing holds this binary back: a background process stages, drains
-    /// and builds; a call goes ahead; `migrate` runs the pending migrations.
-    TakeOver,
-    /// A background process waits, and asks again next standby poll.
+    /// This binary owns the instance: it stages, drains and builds.
+    Work,
+    /// This binary claims the instance: its `migrate` decides again under
+    /// the handover lock taken exclusive, runs the takeover work and records
+    /// it as owner.
+    Claim(Claim),
+    /// It waits, and asks again next standby poll.
     StandBy(StandBy),
-    /// A call or `migrate` refuses.
-    Refuse(OtherVersionLive),
+}
+
+/// Why a background process claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claim {
+    /// No version has claimed the instance.
+    Unclaimed,
+    /// This binary's version owns the instance, but its migrations or a
+    /// queued restore haven't run.
+    Pending,
+    /// Rule 5: this binary is newer than the owner, and the owner wasn't set
+    /// by an explicit rollback.
+    Newer,
+    /// Rule 6: the owner's version has been silent for the grace period.
+    Silent,
 }
 
 /// Why a background process stands by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StandBy {
-    /// A process of another version is live (or, with migrations pending,
-    /// any process is).
-    OtherVersion(OtherVersionLive),
-    /// Nothing is live, but the instance hasn't been migrated to this
-    /// binary's migrations yet (what [`decide`] says), or this binary hasn't
-    /// run its takeover work (`crate::migrate::takeover_work_due`). The
-    /// background process then runs `migrate` in the same pass and takes
-    /// over, and stands by only when `migrate` refuses
-    /// ([`StandBy::CannotMigrate`]).
-    MigrationsPending,
-    /// This binary's migrations are pending, nothing else is live, and the
-    /// process's `migrate` refused: it can't run them (its role lacks the
-    /// rights, the history doesn't fit, ...). It tries again a minute later
-    /// when the refusal waits on an operator, at the next standby poll
-    /// otherwise.
-    CannotMigrate(MigrationsPending),
+    /// Another version owns the instance, and no rule lets this one claim.
+    NotOwner(OtherVersionLive),
+    /// Its claim's `migrate` refused: it tries again next standby poll.
+    CannotClaim(MigrationsPending),
     /// This binary is below the catalog floor (ADR-0024): it can't read the
     /// catalog, so it waits for the floor to come down, which in practice
     /// means a release at or above the floor replaces it. Decided before
@@ -139,78 +132,61 @@ pub(crate) enum StandBy {
     BelowCatalogFloor(crate::catalog_floor::BelowCatalogFloor),
 }
 
-/// ADR-0023's whole decision: rules 2, 3 and 6 over what [`observe`] read.
-///
-/// Another version is live (rule 2) when a live row has a different version
-/// or none, unless that process stands by itself, or when the staging lock is
-/// held and no row of this version holds it. Versions are compared, never
-/// worker ids, so a process's own row never holds it back. With migrations
-/// pending (rule 3), every live process and a held staging lock hold back a
-/// background process and `migrate`, whatever their version: only a binary
-/// older than the migrations can be running then.
-pub(crate) fn decide(own_version: &str, observed: &Observed, asker: Asker) -> Verdict {
-    let migration_check = observed.migrations_pending && asker != Asker::Call;
-    let mut processes: Vec<OtherProcess> = observed
-        .live
-        .iter()
-        .filter(|row| {
-            migration_check || (row.version.as_deref() != Some(own_version) && !row.standby)
-        })
-        .map(|row| OtherProcess {
-            worker_id: row.worker_id.clone(),
-            version: row.version.clone(),
-        })
-        .collect();
-    let mut unregistered_staging_worker = false;
-    match &observed.staging_lock {
-        StagingLock::Free => {}
-        StagingLock::Unclaimed => unregistered_staging_worker = true,
-        StagingLock::Claimed { worker_id, version } => {
-            let counts = migration_check || version.as_deref() != Some(own_version);
-            if counts && !processes.iter().any(|p| &p.worker_id == worker_id) {
-                processes.push(OtherProcess {
-                    worker_id: worker_id.clone(),
-                    version: version.clone(),
-                });
-            }
-        }
-    }
-    if processes.is_empty() && !unregistered_staging_worker {
-        return if asker == Asker::Background && observed.migrations_pending {
-            Verdict::StandBy(StandBy::MigrationsPending)
+/// ADR-0023's claim rules for a background process of `own_version`, at or
+/// above the catalog floor, over what [`observe`] read: rules 5 and 6, with
+/// `grace` the grace period. Rule 3, an explicit `migrate`, claims without
+/// asking.
+pub(crate) fn decide(own_version: &str, observed: &Observed, grace: Duration) -> Verdict {
+    let Some(owner) = observed.owner.as_deref() else {
+        return Verdict::Claim(Claim::Unclaimed);
+    };
+    if owner == own_version {
+        return if observed.migrations_pending || observed.restore_queued {
+            Verdict::Claim(Claim::Pending)
         } else {
-            Verdict::TakeOver
+            Verdict::Work
         };
     }
-    let blocked = OtherVersionLive {
-        this_version: own_version.to_string(),
-        processes,
-        unregistered_staging_worker,
-        migrations_pending: migration_check,
-    };
-    match asker {
-        Asker::Background => Verdict::StandBy(StandBy::OtherVersion(blocked)),
-        Asker::Call | Asker::Migrate => Verdict::Refuse(blocked),
+    if newer(own_version, owner) && !observed.by_rollback {
+        return Verdict::Claim(Claim::Newer);
+    }
+    let silent = observed.owner_processes.is_empty()
+        && observed.silent_for.is_none_or(|silent| silent >= grace);
+    if silent {
+        return Verdict::Claim(Claim::Silent);
+    }
+    Verdict::StandBy(StandBy::NotOwner(observed.not_owner(own_version)))
+}
+
+/// Whether release `a` is newer than release `b` by semver precedence. A
+/// version that doesn't parse is never newer.
+pub(crate) fn newer(a: &str, b: &str) -> bool {
+    match (
+        crate::release_version::ReleaseVersion::parse(a),
+        crate::release_version::ReleaseVersion::parse(b),
+    ) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
     }
 }
 
-/// Another Trellis version is live on the instance, so this binary changes
-/// nothing until it is gone (ADR-0023, version handover). Carried by the
-/// refusal of a state-changing call ([`crate::ErrorCode::VersionHandover`]) and
-/// by [`crate::DefinitionStatus::version_handover`].
+/// Another Trellis version owns the instance, so this binary changes nothing
+/// (ADR-0023, version handover). Carried by the refusal of a state-changing
+/// call ([`crate::ErrorCode::VersionHandover`]) and by
+/// [`crate::DefinitionStatus::version_handover`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OtherVersionLive {
     /// This binary's version.
     pub this_version: String,
-    /// The live processes holding this binary back, each by worker id with
-    /// its version (`None`: a release before 0.2.0, which records none).
+    /// The version that owns the instance: `None` while no version has
+    /// claimed it.
+    pub owner: Option<String>,
+    /// The owner's live processes, each by worker id with its version.
     pub processes: Vec<OtherProcess>,
-    /// The staging-worker lock is held by a session no registered process
-    /// names: a staging worker of a release before 0.2.0.
+    /// Always false: the owner, not a staging lock, decides who runs.
     pub unregistered_staging_worker: bool,
-    /// Migrations this binary carries are pending, so every live process
-    /// holds it back, whatever its version: migrations never run beside one.
+    /// Always false: migrations run beside live processes.
     pub migrations_pending: bool,
 }
 
@@ -225,10 +201,10 @@ pub struct OtherProcess {
 }
 
 impl OtherVersionLive {
-    /// The other versions seen, each once, in order: a release before 0.2.0
-    /// reads "a release before 0.2.0".
+    /// The other versions seen, each once, in order: the owner first, then
+    /// any other version a live process runs.
     pub fn other_versions(&self) -> Vec<String> {
-        let mut versions: Vec<String> = Vec::new();
+        let mut versions: Vec<String> = self.owner.iter().cloned().collect();
         let mut push = |v: String| {
             if !versions.contains(&v) {
                 versions.push(v);
@@ -265,45 +241,31 @@ impl OtherVersionLive {
 
 impl fmt::Display for OtherVersionLive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.migrations_pending {
-            write!(
+        match &self.owner {
+            Some(owner) => write!(
                 f,
-                "migrations are pending and Trellis processes are live on this instance, and \
-                 migrations never run beside a live process; this binary is version {}",
+                "this binary (version {}) is not the owner of this Trellis instance: version \
+                 {owner} owns it",
                 self.this_version
-            )?;
-        } else {
-            write!(
+            )?,
+            None => write!(
                 f,
-                "another Trellis version is live on this instance ({}); this binary is \
-                 version {}",
-                self.other_versions().join(", "),
+                "no Trellis version has claimed this instance; this binary is version {}",
                 self.this_version
-            )?;
+            )?,
         }
-        let mut seen: Vec<String> = self
-            .processes
-            .iter()
-            .map(|p| {
-                format!(
-                    "worker {} at {}",
-                    p.worker_id,
-                    version_name(p.version.as_deref())
-                )
-            })
-            .collect();
-        if self.unregistered_staging_worker {
-            seen.push(
-                "a staging worker that registers no version (a release before 0.2.0)".to_string(),
-            );
+        if !self.processes.is_empty() {
+            let live: Vec<String> = self
+                .processes
+                .iter()
+                .map(|p| format!("worker {}", p.worker_id))
+                .collect();
+            write!(f, " (live: {})", live.join(", "))?;
         }
         write!(
             f,
-            "; live: {}. It changes nothing until they stop: stop the other version's \
-             processes. A process killed without a clean shutdown holds this back until its \
-             registry row ages out, at most {} seconds",
-            seen.join(", "),
-            LIVE_TTL.as_secs()
+            ". It changes nothing until it owns the instance: run `migrate` with this version \
+             to claim it"
         )
     }
 }
@@ -311,10 +273,9 @@ impl fmt::Display for OtherVersionLive {
 impl std::error::Error for OtherVersionLive {}
 
 /// This binary's migrations haven't run on the instance yet (ADR-0023,
-/// rule 3). A background process of this version runs them itself as soon as
-/// no process of another version is live, then takes over; this says which
-/// are pending and, when this handle's background process tried and was
-/// refused, why. Carried by [`crate::DefinitionStatus::migrations_pending`],
+/// rule 3). A `migrate` of this version runs them, and so does a background
+/// process of this version when it claims; this says which are pending and,
+/// when this handle's background process tried and was refused, why. Carried by [`crate::DefinitionStatus::migrations_pending`],
 /// and by the `version_handover` refusal of a read that can't read the
 /// catalog until they run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,8 +287,8 @@ pub struct MigrationsPending {
     /// none when only the takeover work is.
     pub migrations: Vec<String>,
     /// Why this handle's background process couldn't run them at its last
-    /// try, with the remedy: `None` while it hasn't tried (a process of
-    /// another version is live, or the handle runs no background work).
+    /// try: `None` while it hasn't tried (another version owns the instance,
+    /// or the handle runs no background work).
     pub cannot_run: Option<String>,
 }
 
@@ -346,13 +307,13 @@ impl fmt::Display for MigrationsPending {
         match &self.cannot_run {
             Some(reason) => write!(
                 f,
-                "; this process can't run them and stands by, trying again within a \
-                 minute: {reason}"
+                "; this process's claim failed, so it stands by and tries again next \
+                 standby poll: {reason}"
             ),
             None => write!(
                 f,
-                "; a background process of this version runs them once no process of \
-                 another version is live, or run migrate"
+                "; run migrate with this version, or a background process of this version \
+                 runs them when it claims the instance"
             ),
         }
     }
@@ -361,11 +322,15 @@ impl fmt::Display for MigrationsPending {
 impl std::error::Error for MigrationsPending {}
 
 /// Reads [`decide`]'s input for `schema`'s instance on `client`. Works on a
-/// schema at any migration, or none: a row's version, role and standby are
-/// read through `to_jsonb`, so a registry before migration V9 reads as rows
-/// without versions. `with_pending` reads whether this binary's migrations
-/// are pending (a background process and `migrate` need it; a call doesn't,
-/// and reads `false`).
+/// schema at any migration, or none: the marker and the registry are read
+/// through `to_jsonb`, so a column a migration hasn't added yet reads as
+/// unset. `with_pending` reads whether this binary's migrations are pending
+/// and a restore queued (a background process and a worker's claim need it;
+/// a call doesn't, and reads `false`).
+///
+/// The silence is the database's clock, plus the engine clock's step in a
+/// test build (`crate::clock::wall_skew_seconds`), so a test steps the grace
+/// period by without waiting it out.
 pub(crate) async fn observe(
     client: &impl GenericClient,
     schema: &str,
@@ -376,358 +341,242 @@ pub(crate) async fn observe(
     } else {
         false
     };
+    let marker = format!("{}.trellis_instance", quote_ident(schema));
     let registry = format!("{}.worker_registry", quote_ident(schema));
-    let has_registry: bool = client
-        .query_one("select to_regclass($1) is not null", &[&registry])
-        .await?
-        .get(0);
-    // The staging lock's holder, by backend pid.
-    let holder: Option<i32> = client
+    let restore_queue = format!("{}.{}", quote_ident(schema), crate::dump::RESTORE_QUEUE);
+    let present = client
+        .query_one(
+            "select to_regclass($1) is not null, to_regclass($2) is not null, \
+                    to_regclass($3) is not null",
+            &[&marker, &registry, &restore_queue],
+        )
+        .await?;
+    let (has_marker, registry_exists) = (present.get::<_, bool>(0), present.get::<_, bool>(1));
+    let restore_queued = with_pending && present.get::<_, bool>(2);
+    let mut observed = Observed {
+        owner: None,
+        by_rollback: false,
+        owner_processes: Vec::new(),
+        silent_for: None,
+        migrations_pending,
+        restore_queued,
+        registry_exists,
+    };
+    if !has_marker {
+        return Ok(observed);
+    }
+    // The owner's last heartbeat: its version's newest registry row, or the
+    // one a clean shutdown recorded on the marker (`owner_seen_at`).
+    let registry_seen = if registry_exists {
+        format!(
+            "(select max(w.last_seen) from {registry} w \
+              where to_jsonb(w)->>'version' = j->>'attached_version')"
+        )
+    } else {
+        "null::timestamptz".to_string()
+    };
+    let Some(row) = client
         .query_opt(
-            "select pid from pg_locks \
-             where locktype = 'advisory' and granted and objsubid = 1 \
-               and database = (select oid from pg_database where datname = current_database()) \
-               and ((classid::int8 << 32) | objid::int8) = $1 \
-             limit 1",
-            &[&crate::staging::session::producer_singleton_lock_key(
-                schema,
-            )],
+            &format!(
+                "select j->>'attached_version', \
+                        coalesce((j->>'claimed_by_rollback')::boolean, false), \
+                        extract(epoch from now() - greatest( \
+                            (j->>'claimed_at')::timestamptz, \
+                            (j->>'owner_seen_at')::timestamptz, \
+                            {registry_seen}))::float8 \
+                 from {marker} m, lateral to_jsonb(m) j limit 1"
+            ),
+            &[],
         )
         .await?
-        .and_then(|row| row.get(0));
-    let mut live = Vec::new();
-    let mut claimed = None;
-    if has_registry {
-        // A live row, or any row naming a session: the lock holder's row
-        // counts whether or not its heartbeat is fresh, since a session that
-        // still holds the lock is still its process's.
-        let rows = client
+    else {
+        return Ok(observed);
+    };
+    observed.owner = row.get(0);
+    observed.by_rollback = row.get(1);
+    observed.silent_for = row.get::<_, Option<f64>>(2).map(|seconds| {
+        let skewed = seconds + crate::clock::wall_skew_seconds() as f64;
+        Duration::from_secs_f64(skewed.max(0.0))
+    });
+    if let (Some(owner), true) = (&observed.owner, registry_exists) {
+        observed.owner_processes = client
             .query(
                 &format!(
-                    "select w.worker_id, j->>'version', \
-                            coalesce((j->>'standby')::boolean, false), \
-                            (j->>'staging_pid')::int4, \
-                            w.last_seen > now() - (interval '1 second' * $1) \
-                     from {registry} w, lateral to_jsonb(w) j \
-                     where w.last_seen > now() - (interval '1 second' * $1) \
-                        or j->>'staging_pid' is not null \
+                    "select w.worker_id from {registry} w \
+                     where to_jsonb(w)->>'version' = $1 \
+                       and w.last_seen > now() - (interval '1 second' * $2) \
                      order by w.worker_id"
                 ),
-                &[&LIVE_TTL.as_secs_f64()],
+                &[owner, &LIVE_TTL.as_secs_f64()],
             )
-            .await?;
-        for row in rows {
-            let worker_id: String = row.get(0);
-            let version: Option<String> = row.get(1);
-            let staging_pid: Option<i32> = row.get(3);
-            if holder.is_some() && staging_pid == holder && claimed.is_none() {
-                claimed = Some((worker_id.clone(), version.clone()));
-            }
-            if row.get::<_, bool>(4) {
-                live.push(LiveRow {
-                    worker_id,
-                    version,
-                    standby: row.get(2),
-                });
-            }
-        }
+            .await?
+            .iter()
+            .map(|row| OtherProcess {
+                worker_id: row.get(0),
+                version: Some(owner.clone()),
+            })
+            .collect();
     }
-    let staging_lock = match (holder, claimed) {
-        (None, _) => StagingLock::Free,
-        (Some(_), Some((worker_id, version))) => StagingLock::Claimed { worker_id, version },
-        (Some(_), None) => StagingLock::Unclaimed,
-    };
-    Ok(Observed {
-        live,
-        staging_lock,
-        migrations_pending,
-        registry_exists: has_registry,
-    })
+    Ok(observed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const OWN: &str = "0.2.0";
+    const OWN: &str = "0.5.0";
+    const GRACE: Duration = Duration::from_secs(600);
 
-    fn row(worker_id: &str, version: Option<&str>, standby: bool) -> LiveRow {
-        LiveRow {
-            worker_id: worker_id.to_string(),
-            version: version.map(str::to_string),
-            standby,
-        }
-    }
-
-    fn observed(live: Vec<LiveRow>, staging_lock: StagingLock, pending: bool) -> Observed {
+    fn owned_by(owner: &str) -> Observed {
         Observed {
-            live,
-            staging_lock,
-            migrations_pending: pending,
+            owner: Some(owner.to_string()),
+            by_rollback: false,
+            owner_processes: Vec::new(),
+            silent_for: Some(Duration::ZERO),
+            migrations_pending: false,
+            restore_queued: false,
             registry_exists: true,
         }
     }
 
-    fn claimed(worker_id: &str, version: Option<&str>) -> StagingLock {
-        StagingLock::Claimed {
-            worker_id: worker_id.to_string(),
-            version: version.map(str::to_string),
-        }
+    fn live(mut observed: Observed) -> Observed {
+        let owner = observed.owner.clone();
+        observed.owner_processes = vec![OtherProcess {
+            worker_id: "w".to_string(),
+            version: owner,
+        }];
+        observed
     }
 
-    fn other(worker_id: &str, version: Option<&str>) -> OtherProcess {
-        OtherProcess {
-            worker_id: worker_id.to_string(),
-            version: version.map(str::to_string),
-        }
+    fn silent_for(mut observed: Observed, seconds: u64) -> Observed {
+        observed.silent_for = Some(Duration::from_secs(seconds));
+        observed
     }
 
-    fn blocked(
-        processes: Vec<OtherProcess>,
-        unregistered: bool,
-        pending: bool,
-    ) -> OtherVersionLive {
-        OtherVersionLive {
-            this_version: OWN.to_string(),
-            processes,
-            unregistered_staging_worker: unregistered,
-            migrations_pending: pending,
-        }
+    fn sticky(mut observed: Observed) -> Observed {
+        observed.by_rollback = true;
+        observed
     }
 
-    const ALL: [Asker; 3] = [Asker::Background, Asker::Call, Asker::Migrate];
+    fn stands_by(verdict: &Verdict) -> bool {
+        matches!(verdict, Verdict::StandBy(StandBy::NotOwner(_)))
+    }
 
-    /// The empty instance, and one where only this version runs (its own
-    /// row among them, leading staging), take over for every asker.
+    /// The owner's own processes work; with its migrations or a restore
+    /// pending, they claim, so `migrate` runs them first.
     #[test]
-    fn nothing_but_this_version_live_takes_over() {
-        for asker in ALL {
+    fn the_owner_works_and_claims_only_for_pending_work() {
+        assert_eq!(decide(OWN, &live(owned_by(OWN)), GRACE), Verdict::Work);
+        let mut pending = owned_by(OWN);
+        pending.migrations_pending = true;
+        assert_eq!(decide(OWN, &pending, GRACE), Verdict::Claim(Claim::Pending));
+        let mut restore = owned_by(OWN);
+        restore.restore_queued = true;
+        assert_eq!(decide(OWN, &restore, GRACE), Verdict::Claim(Claim::Pending));
+    }
+
+    /// A schema no version has claimed is claimed by the first process.
+    #[test]
+    fn an_unclaimed_instance_is_claimed() {
+        let mut none = owned_by(OWN);
+        none.owner = None;
+        none.silent_for = None;
+        assert_eq!(decide(OWN, &none, GRACE), Verdict::Claim(Claim::Unclaimed));
+    }
+
+    /// Rule 5: a newer process claims at once, live owner or not.
+    #[test]
+    fn a_newer_process_claims_at_once() {
+        for owner in ["0.4.0", "0.4.9", "0.5.0-rc.1"] {
             assert_eq!(
-                decide(OWN, &observed(vec![], StagingLock::Free, false), asker),
-                Verdict::TakeOver
+                decide(OWN, &live(owned_by(owner)), GRACE),
+                Verdict::Claim(Claim::Newer),
+                "{owner}"
             );
-            let same = observed(
-                vec![row("me", Some(OWN), false), row("peer", Some(OWN), false)],
-                claimed("peer", Some(OWN)),
-                false,
-            );
-            assert_eq!(decide(OWN, &same, asker), Verdict::TakeOver, "{asker:?}");
         }
     }
 
-    /// Rule 2, first half: a live row of another version holds a background
-    /// process back and refuses a call, naming the row.
+    /// Rule 4: behind an explicit rollback a newer process stands by while
+    /// the owner is live, and before the grace period runs out.
     #[test]
-    fn a_live_row_of_another_version_stands_by_and_refuses() {
-        let seen = observed(
-            vec![
-                row("me", Some(OWN), false),
-                row("old", Some("0.1.9"), false),
-            ],
-            StagingLock::Free,
-            false,
-        );
-        let expected = blocked(vec![other("old", Some("0.1.9"))], false, false);
-        assert_eq!(
-            decide(OWN, &seen, Asker::Background),
-            Verdict::StandBy(StandBy::OtherVersion(expected.clone()))
-        );
-        assert_eq!(
-            decide(OWN, &seen, Asker::Call),
-            Verdict::Refuse(expected.clone())
-        );
-        assert_eq!(
-            decide(OWN, &seen, Asker::Migrate),
-            Verdict::Refuse(expected)
-        );
+    fn a_newer_process_stands_by_behind_an_explicit_rollback() {
+        assert!(stands_by(&decide(
+            OWN,
+            &live(sticky(owned_by("0.4.0"))),
+            GRACE
+        )));
+        let quiet_but_recent = silent_for(sticky(owned_by("0.4.0")), 599);
+        assert!(stands_by(&decide(OWN, &quiet_but_recent, GRACE)));
     }
 
-    /// Rule 5: any difference in the string is another version, a newer one
-    /// as much as an older one, and a build suffix too.
+    /// An older process never claims by rule 5.
+    #[test]
+    fn an_older_process_stands_by_beside_a_live_owner() {
+        let verdict = decide(OWN, &live(owned_by("0.6.0")), GRACE);
+        let Verdict::StandBy(StandBy::NotOwner(seen)) = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert_eq!(seen.owner.as_deref(), Some("0.6.0"));
+        assert_eq!(seen.this_version, OWN);
+        assert_eq!(seen.processes.len(), 1);
+    }
+
+    /// Rule 6: once the owner's version is silent for the grace period, an
+    /// older process claims, and so does a newer one behind an explicit
+    /// rollback; not a second before, and never while a row of the owner's
+    /// version is live, however long ago the claim was.
+    #[test]
+    fn a_silent_owner_is_claimed_after_the_grace_period() {
+        for owner in [owned_by("0.6.0"), sticky(owned_by("0.4.0"))] {
+            assert!(stands_by(&decide(
+                OWN,
+                &silent_for(owner.clone(), 599),
+                GRACE
+            )));
+            assert_eq!(
+                decide(OWN, &silent_for(owner.clone(), 600), GRACE),
+                Verdict::Claim(Claim::Silent)
+            );
+            assert!(stands_by(&decide(
+                OWN,
+                &live(silent_for(owner, 6_000)),
+                GRACE
+            )));
+        }
+    }
+
+    /// An owner with no recorded claim time or heartbeat counts as silent.
+    #[test]
+    fn an_owner_with_no_time_recorded_is_silent() {
+        let mut unknown = owned_by("0.6.0");
+        unknown.silent_for = None;
+        assert_eq!(decide(OWN, &unknown, GRACE), Verdict::Claim(Claim::Silent));
+    }
+
+    /// Rule 9: any difference in the string is another version; one that
+    /// doesn't parse is never newer, so only rule 6 lets this one claim.
     #[test]
     fn the_match_is_exact() {
-        for version in ["0.2.1", "0.1.0", "0.2.0-rc.1", "0.2", " 0.2.0"] {
-            let seen = observed(
-                vec![row("w", Some(version), false)],
-                StagingLock::Free,
-                false,
-            );
+        for owner in ["0.5", " 0.5.0", "0.5.0+build", "nonsense"] {
             assert!(
-                matches!(decide(OWN, &seen, Asker::Call), Verdict::Refuse(_)),
-                "{version:?}"
+                stands_by(&decide(OWN, &live(owned_by(owner)), GRACE)),
+                "{owner:?}"
             );
         }
     }
 
-    /// The pre-0.2.0 drain worker: a live row with no version.
+    /// The refusal names this binary's version, the owner, its live
+    /// workers and the remedy.
     #[test]
-    fn a_live_row_without_a_version_is_another_version() {
-        let seen = observed(vec![row("old", None, false)], StagingLock::Free, false);
-        let expected = blocked(vec![other("old", None)], false, false);
-        assert_eq!(
-            decide(OWN, &seen, Asker::Background),
-            Verdict::StandBy(StandBy::OtherVersion(expected.clone()))
-        );
-        assert_eq!(decide(OWN, &seen, Asker::Call), Verdict::Refuse(expected));
-    }
-
-    /// Rule 2, second half: the pre-0.2.0 staging-only leader holds the lock
-    /// and registers nothing.
-    #[test]
-    fn the_staging_lock_held_by_no_row_is_another_version() {
-        let seen = observed(
-            vec![row("me", Some(OWN), false)],
-            StagingLock::Unclaimed,
-            false,
-        );
-        let expected = blocked(vec![], true, false);
-        assert_eq!(
-            decide(OWN, &seen, Asker::Background),
-            Verdict::StandBy(StandBy::OtherVersion(expected.clone()))
-        );
-        assert_eq!(decide(OWN, &seen, Asker::Call), Verdict::Refuse(expected));
-    }
-
-    /// The lock held by another version's session counts even when its row
-    /// isn't live any more (a leader whose heartbeat stalled), and is named
-    /// once when its row is live too.
-    #[test]
-    fn the_staging_lock_held_by_another_versions_row_is_another_version() {
-        let stale = observed(vec![], claimed("old", Some("0.3.0")), false);
-        assert_eq!(
-            decide(OWN, &stale, Asker::Call),
-            Verdict::Refuse(blocked(vec![other("old", Some("0.3.0"))], false, false))
-        );
-        let live = observed(
-            vec![row("old", Some("0.3.0"), false)],
-            claimed("old", Some("0.3.0")),
-            false,
-        );
-        assert_eq!(
-            decide(OWN, &live, Asker::Call),
-            Verdict::Refuse(blocked(vec![other("old", Some("0.3.0"))], false, false))
-        );
-    }
-
-    /// The lock held by this version's session, whose row's heartbeat has
-    /// stalled, holds nothing back.
-    #[test]
-    fn the_staging_lock_held_by_this_versions_row_is_not() {
-        let seen = observed(vec![], claimed("peer", Some(OWN)), false);
-        for asker in ALL {
-            assert_eq!(decide(OWN, &seen, asker), Verdict::TakeOver, "{asker:?}");
-        }
-    }
-
-    /// A process of another version that stands by itself changes nothing,
-    /// so it holds nothing back: two versions never wait on each other.
-    #[test]
-    fn a_standby_of_another_version_is_not_live() {
-        let seen = observed(
-            vec![row("new", Some("0.3.0"), true), row("me", Some(OWN), false)],
-            StagingLock::Free,
-            false,
-        );
-        for asker in ALL {
-            assert_eq!(decide(OWN, &seen, asker), Verdict::TakeOver, "{asker:?}");
-        }
-    }
-
-    /// Rule 3: with migrations pending, any live process holds back a
-    /// background process and `migrate`, a row of this version or one that
-    /// stands by included, and so does a held staging lock.
-    #[test]
-    fn with_migrations_pending_any_live_process_holds_back_migrate_and_background() {
-        let cases = [
-            (
-                observed(
-                    vec![row("old", Some("0.1.0"), false)],
-                    StagingLock::Free,
-                    true,
-                ),
-                blocked(vec![other("old", Some("0.1.0"))], false, true),
-            ),
-            (
-                observed(vec![row("old", None, false)], StagingLock::Free, true),
-                blocked(vec![other("old", None)], false, true),
-            ),
-            (
-                observed(vec![row("same", Some(OWN), true)], StagingLock::Free, true),
-                blocked(vec![other("same", Some(OWN))], false, true),
-            ),
-            (
-                observed(vec![], StagingLock::Unclaimed, true),
-                blocked(vec![], true, true),
-            ),
-            (
-                observed(vec![], claimed("lead", Some(OWN)), true),
-                blocked(vec![other("lead", Some(OWN))], false, true),
-            ),
-        ];
-        for (seen, expected) in cases {
-            assert_eq!(
-                decide(OWN, &seen, Asker::Background),
-                Verdict::StandBy(StandBy::OtherVersion(expected.clone())),
-                "{seen:?}"
-            );
-            assert_eq!(
-                decide(OWN, &seen, Asker::Migrate),
-                Verdict::Refuse(expected),
-                "{seen:?}"
-            );
-        }
-    }
-
-    /// Rule 3 with nothing live: `migrate` runs the migrations, and a
-    /// background process's decision says they are pending, so its pass runs
-    /// `migrate` before it takes over.
-    #[test]
-    fn with_migrations_pending_and_nothing_live_migrate_takes_over() {
-        let seen = observed(vec![], StagingLock::Free, true);
-        assert_eq!(decide(OWN, &seen, Asker::Migrate), Verdict::TakeOver);
-        assert_eq!(
-            decide(OWN, &seen, Asker::Background),
-            Verdict::StandBy(StandBy::MigrationsPending)
-        );
-    }
-
-    /// A call never reads pending migrations; if handed them, only rule 2
-    /// applies to it.
-    #[test]
-    fn a_call_ignores_pending_migrations() {
-        let seen = observed(vec![row("same", Some(OWN), false)], StagingLock::Free, true);
-        assert_eq!(decide(OWN, &seen, Asker::Call), Verdict::TakeOver);
-    }
-
-    /// The refusal names this binary's version, every other version once,
-    /// each worker id, and the TTL a killed process's row delays takeover by.
-    #[test]
-    fn the_message_names_the_versions_and_workers() {
-        let refusal = blocked(
-            vec![
-                other("trellis-a-1-00", Some("0.1.9")),
-                other("trellis-b-2-00", None),
-                other("trellis-c-3-00", Some("0.1.9")),
-            ],
-            true,
-            false,
-        );
-        assert_eq!(
-            refusal.other_versions(),
-            ["0.1.9", "a release before 0.2.0"]
-        );
-        let text = refusal.to_string();
+    fn the_message_names_the_owner_and_the_remedy() {
+        let text = live(owned_by("0.6.0")).not_owner(OWN).to_string();
         for needle in [
-            "this binary is version 0.2.0",
-            "(0.1.9, a release before 0.2.0)",
-            "worker trellis-a-1-00 at 0.1.9",
-            "worker trellis-b-2-00 at a release before 0.2.0",
-            "a staging worker that registers no version",
-            "at most 30 seconds",
+            "this binary (version 0.5.0)",
+            "version 0.6.0 owns it",
+            "live: worker w",
+            "run `migrate` with this version to claim it",
         ] {
             assert!(text.contains(needle), "{needle:?} missing from {text}");
         }
-        let pending = blocked(vec![other("w", Some("0.1.0"))], false, true).to_string();
-        assert!(pending.contains("migrations are pending"), "{pending}");
     }
 }

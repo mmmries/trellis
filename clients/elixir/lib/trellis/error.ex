@@ -30,12 +30,11 @@ defmodule Trellis.Error do
     timeout behind another transaction's lock), or a call ran out of its
     30-second deadline (the server stopped what the call started and rolled
     it back). Expected, not a bug: retry, or allow longer.
-  - `:version_handover`: a Trellis process of another version is live on the
-    instance, so this call changed nothing (a state-changing call, or
-    `migrate/1` with migrations pending, during a deploy that crosses a
-    version boundary). Read-only calls keep working. Retry once the other
-    version's processes have stopped; the message names the versions and
-    their worker ids.
+  - `:version_handover`: another Trellis version owns the instance, so this
+    state-changing call changed nothing (during a deploy that crosses a
+    version boundary). Read-only calls keep working. Retry under the owner's
+    version, or run `migrate/1` with this one to claim the instance; the
+    message names the versions and the owner's worker ids.
   - `:version_floor`: this Trellis version is below a compatibility floor
     the database records: the catalog floor, the oldest version that can
     read the instance's catalog, so `migrate/1` or a state-changing call

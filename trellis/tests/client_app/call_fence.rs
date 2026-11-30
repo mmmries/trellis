@@ -1,16 +1,16 @@
-//! A state-changing call's fence (issue #1637; ADR-0023 rule 6, ADR-0024
-//! rule 2): each write transaction of a call takes the handover lock shared
-//! as its first lock and checks the catalog floor and for another live
-//! version again under it, so a newer release's `migrate` or takeover can't
-//! land between the call's pre-check and its writes.
+//! A state-changing call's fence (issue #1637; ADR-0023 rules 8 and 10,
+//! ADR-0024 rule 2): each write transaction of a call runs the owner
+//! function as its first lock (the handover lock shared, then the owner) and
+//! checks the catalog floor under it, so a claim can't land between the
+//! call's pre-check and its writes.
 //!
 //! The windows are forced with `staging::interleave`'s
 //! `BeforeCallFence`/`AfterCallFence` gates, whose target `call-fence-<n>`
 //! names the call's `n`th fenced transaction. A `migrate` that raises the
 //! floor is stood in for by what it does under the handover lock: a raw
 //! session takes the lock exclusive, raises `catalog_floor`, and lets go.
-//! A takeover is a hand-stepped `handover_pass_as` of another version. No
-//! test sleeps or polls for convergence.
+//! A claim is a hand-stepped `handover_pass_as` of a newer version. No test
+//! sleeps or polls for convergence.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -34,6 +34,9 @@ const OTHER: &str = "9.9.9-call-fence-test";
 
 /// The floor a newer release's migration raises the catalog to.
 const RAISED_FLOOR: &str = "9.9.9";
+
+/// The claim grace period a hand-stepped pass runs with.
+const GRACE: Duration = Duration::from_secs(600);
 
 /// The advisory lock a gated call blocks on.
 const GATE: i64 = 1637;
@@ -239,11 +242,17 @@ async fn another_version_taking_over_after_the_pre_check_refuses_the_write() {
     let parked = park(&db, PausePoint::BeforeCallFence, 1, call).await;
     let pool = trellis::pool::Pool::new(&config(&db)).expect("pool");
     assert!(
-        handover_pass_as(&pool, &config(&db).with_binary_version(OTHER), "other")
-            .await
-            .expect("pass")
-            .took_over,
-        "the other version takes over: no process of this one is live"
+        handover_pass_as(
+            &pool,
+            &config(&db).with_binary_version(OTHER),
+            "other",
+            GRACE,
+            async || {}
+        )
+        .await
+        .expect("pass")
+        .works,
+        "the newer version claims (rule 5)"
     );
     refused_with(parked.release().await, ErrorCode::VersionHandover);
     assert_eq!(status_of(&raw, "m_copy").await, before);
@@ -277,13 +286,20 @@ async fn a_takeover_pass_waits_for_a_call_holding_its_fence() {
         let db_config = config(&db);
         tokio::spawn(async move {
             let pool = trellis::pool::Pool::new(&db_config).expect("pool");
-            handover_pass_as(&pool, &db_config.with_binary_version(OTHER), "other").await
+            handover_pass_as(
+                &pool,
+                &db_config.with_binary_version(OTHER),
+                "other",
+                GRACE,
+                async || {},
+            )
+            .await
         })
     };
     parked.release().await.expect("the call commits first");
     assert!(
-        pass.await.expect("pass task").expect("pass").took_over,
-        "then the other version takes over"
+        pass.await.expect("pass task").expect("pass").works,
+        "then the other version claims"
     );
     assert_eq!(status_of(&raw, "m_copy").await, "paused");
     refused_with(
@@ -332,6 +348,7 @@ async fn a_column_pause_overtaken_between_its_transactions_refuses_on_the_next()
     assert_eq!(column_pause(&raw, "m_sum", "total").await, None);
 
     let newer = definer(config(&db).with_binary_version(RAISED_FLOOR)).await;
+    newer.migrate().await.expect("the new release claims");
     newer
         .apply("PAUSE TRANSFORM m_copy.v")
         .await
