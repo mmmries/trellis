@@ -202,10 +202,15 @@ pub async fn has_live_workers(
 /// of the version that owns the instance (ADR-0023) whose drain threads run
 /// and that don't stand by. A process of another version, standing by or
 /// killed just after a claim, doesn't count, however fresh its heartbeat.
+/// Read through `to_jsonb`, so a catalog an older release left, before the
+/// registry's version columns (V9) or the owner record (V21), counts nothing
+/// instead of failing: no version owns it yet.
 pub(crate) const LIVE_DRAIN_WORKER_SQL: &str = "\
+    cross join lateral to_jsonb(w) j \
     where w.last_seen > now() - (interval '1 second' * $1) \
-      and w.version = (select attached_version from trellis_instance limit 1) \
-      and w.drain and not w.standby";
+      and j->>'version' = \
+          (select to_jsonb(m)->>'attached_version' from trellis_instance m limit 1) \
+      and (j->>'drain')::boolean and not (j->>'standby')::boolean";
 
 /// A row whose `staging_pid` session holds the instance's staging-worker lock
 /// (`$2`, matched in this database as `crate::handover::observe` matches it)

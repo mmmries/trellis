@@ -74,29 +74,29 @@ both kinds of case, and every other change the claim makes to a definition
 (one it pauses because it keys a table differently, or rebuilds because it
 stores it differently), with the remedy. Every other definition carries on.
 
+For an embedded fleet, [Rolling deploys](embedding.md#rolling-deploys) covers
+the claim in detail, and
+[Migrations and transactions](embedding.md#migrations-and-transactions) the
+order of migrations and defines.
+
 ### The quiet window
 
 Between a claim and the owner's first background process nothing stages,
 drains or builds: the old release's processes stand by, and the new one's
-haven't started. Writes are unaffected, capture keeps staging them, and
-targets are exact once the owner's worker catches up. When the owner's
+haven't started. Writes are unaffected: capture triggers keep recording
+them, and targets are exact once the owner's worker catches up. When the owner's
 processes are gone and no `migrate` hands the instance on (a rollback with no
 `migrate` step, say), the window lasts until the grace period runs out and a
 standing-by process claims.
 
 Statuses don't change in the window: a `live` transform stays `live`, since
 the status describes the transform, not the delay. `await_converged` on a
-write made in the window times out
-([T0189](errors.md#t0189-convergencetimeout)), and
+write made in the window waits it out, or times out
+([T0189](errors.md#t0189-convergencetimeout)) first, and
 `ring_oldest_undrained_age_seconds` climbs: the processes standing by keep
 reporting the ring's gauges
 ([observability](observability.md#metrics)). Alert on the ring's age, not on
 a status.
-
-For an embedded fleet, [Rolling deploys](embedding.md#rolling-deploys) covers
-the claim in detail, and
-[Migrations and transactions](embedding.md#migrations-and-transactions) the
-order of migrations and defines.
 
 ## Rolling back
 

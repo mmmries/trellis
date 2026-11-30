@@ -251,7 +251,9 @@ async fn acquire_singleton(client: &Client, schema: &str) -> Result<(), StagingE
 /// until its next standby poll after a claim, doesn't count.
 ///
 /// Like the lock, this needs no heartbeat: a crashed worker's connection
-/// closes, and Postgres frees the lock with it.
+/// closes, and Postgres frees the lock with it. Read through `to_jsonb`, as
+/// `LIVE_DRAIN_WORKER_SQL` is, so a catalog an older release left reads as
+/// no leader instead of failing.
 pub(crate) async fn owner_leads(
     client: &impl GenericClient,
     schema: &str,
@@ -259,12 +261,14 @@ pub(crate) async fn owner_leads(
     let leads: bool = client
         .query_one(
             "select exists(select 1 from pg_locks l \
-             join worker_registry w on (to_jsonb(w)->>'staging_pid')::int4 = l.pid \
-             where l.locktype = 'advisory' and l.granted and l.objsubid = 1 \
+             join worker_registry w on true cross join lateral to_jsonb(w) j \
+             where (j->>'staging_pid')::int4 = l.pid \
+               and l.locktype = 'advisory' and l.granted and l.objsubid = 1 \
                and l.database = (select oid from pg_database where datname = current_database()) \
                and ((l.classid::int8 << 32) | l.objid::int8) = $1 \
-               and w.version = (select attached_version from trellis_instance limit 1) \
-               and not w.standby)",
+               and j->>'version' = \
+                   (select to_jsonb(m)->>'attached_version' from trellis_instance m limit 1) \
+               and not (j->>'standby')::boolean)",
             &[&producer_singleton_lock_key(schema)],
         )
         .await?

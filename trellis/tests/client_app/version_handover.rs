@@ -845,6 +845,29 @@ async fn has_live_drain_workers_counts_only_the_owners_running_drain_threads() {
     trellis.shutdown().await.expect("shutdown");
 }
 
+/// On a catalog a release before 0.2.0 left (no registry versions, so no
+/// version owns it), both health checks read nothing live instead of
+/// failing: its drain worker's row is not the owner's.
+#[tokio::test]
+async fn the_health_checks_read_an_older_releases_catalog_as_nothing_live() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = raw(&db).await;
+    let trellis = Trellis::connect(config(&db), TrellisOptions::default())
+        .await
+        .expect("connect");
+    rewind_to_v8(&raw).await;
+    raw.execute(
+        "insert into worker_registry (worker_id) values ('trellis-old-1-00')",
+        &[],
+    )
+    .await
+    .expect("a pre-0.2.0 drain worker's row");
+    assert!(!trellis.has_live_drain_workers().await.expect("read"));
+    assert!(!trellis.has_live_staging_worker().await.expect("read"));
+    trellis.shutdown().await.expect("shutdown");
+}
+
 /// `has_live_staging_worker` counts a lock holder of the owner's version
 /// only: a leader whose version lost the instance holds the lock until its
 /// next pass, and stages nothing meanwhile.

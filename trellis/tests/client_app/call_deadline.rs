@@ -193,7 +193,7 @@ impl Fixture {
 async fn a_call_stuck_on_a_lock_ends_at_its_deadline_and_the_server_drops_it() {
     let f = fixture().await;
     // Taken before the catalog is locked: `watermark_token` reads no table
-    // (it and `has_live_staging_worker` are covered by the pool-wait test).
+    // (it is covered by the pool-wait test).
     let token = f.trellis.watermark_token().await.expect("a token");
     let holder = f.hold(None, "access exclusive").await;
     stuck!(f, "migrate", t => t.migrate());
@@ -215,6 +215,7 @@ async fn a_call_stuck_on_a_lock_ends_at_its_deadline_and_the_server_drops_it() {
     stuck!(f, "sample_quarantined", t => t.sample_quarantined("widget_totals", None, 10));
     stuck!(f, "release_key", t => t.release_key("widget_totals", "public.widgets", "1"));
     stuck!(f, "has_live_drain_workers", t => t.has_live_drain_workers());
+    stuck!(f, "has_live_staging_worker", t => t.has_live_staging_worker());
     // Capped to the deadline: an hour's wait is one call's 700 ms.
     stuck!(f, "await_converged", t => t.await_converged(token, Duration::from_secs(3600)));
     // A start and a poll read the catalog and nothing else: the comparison is
@@ -257,9 +258,9 @@ async fn a_define_that_times_out_registers_nothing() {
 }
 
 /// The budget includes the wait for a pooled connection: with the pool's only
-/// connection held, the two calls that read no table (`watermark_token` reads
-/// the WAL position, `has_live_staging_worker` `pg_locks`), and so have no lock
-/// to be stuck on, still end at the deadline.
+/// connection held, `watermark_token`, which reads no table (only the WAL
+/// position) and so has no lock to be stuck on, and `has_live_staging_worker`
+/// still end at the deadline.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_wait_for_a_pooled_connection_counts() {
     let cluster = TestCluster::start();
