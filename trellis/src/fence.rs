@@ -344,10 +344,13 @@ pub(crate) async fn in_transaction<T, E: From<tokio_postgres::Error>>(
     client: &mut tokio_postgres::Client,
     step: impl AsyncFnOnce(&tokio_postgres::Transaction<'_>) -> Result<T, E>,
 ) -> Result<T, E> {
-    let txn = begin(client).await?;
+    let mut txn = begin(client).await?;
     // On the heap: the step is often a large future, and inlined here it
     // would grow every caller's future, polled on a worker thread's stack.
-    let out = Box::pin(step(&txn)).await?;
+    let out = Box::pin(step(&txn)).await;
+    // A step behind a refused fence fails with `25P02`: report the refusal.
+    txn.fence_passed().await?;
+    let out = out?;
     txn.commit().await?;
     Ok(out)
 }
@@ -368,7 +371,8 @@ pub(crate) async fn write(
 /// background process's task it is wrapped in `BEGIN`, the fence and
 /// `COMMIT`; anywhere else it runs as the autocommit statement it is. For a
 /// caller that can't take the session `&mut` (the seal's phase 2, whose
-/// other statements must stay autocommit).
+/// other statements must stay autocommit). Not cancel-safe: dropped between
+/// its `BEGIN` and `COMMIT`, it leaves the session in the transaction.
 pub(crate) async fn execute(
     client: &tokio_postgres::Client,
     sql: &str,
@@ -685,6 +689,41 @@ mod tests {
         assert_eq!(written(&db).await, 0);
     }
 
+    /// Rule 4 of #2300 for the autocommit wrappers: a refused
+    /// [`execute`] (textual `BEGIN`/`COMMIT` on a shared session) and
+    /// [`write`] return the fence's refusal, nothing lands, and the session
+    /// is left out of any transaction for its next statement.
+    #[tokio::test]
+    async fn a_refused_autocommit_write_reports_the_refusal() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        scratch(&db).await;
+        owned_by(&db, OWNER).await;
+        let mut client = pool(&db).connect_unpooled().await.expect("connect");
+        let insert = "insert into public.fenced values (1)";
+        in_background(crate::config::DEFAULT_SCHEMA, OTHER, async {
+            let err = execute(&client, insert, &[]).await.expect_err("refused");
+            assert_eq!(
+                sqlstate(&err),
+                Some(crate::locks::CALL_FENCE_REFUSED_SQLSTATE),
+                "{err:?}"
+            );
+            let err = write(&mut client, insert, &[]).await.expect_err("refused");
+            assert_eq!(
+                sqlstate(&err),
+                Some(crate::locks::CALL_FENCE_REFUSED_SQLSTATE),
+                "{err:?}"
+            );
+        })
+        .await;
+        assert_eq!(written(&db).await, 0);
+        in_background(crate::config::DEFAULT_SCHEMA, OWNER, async {
+            assert_eq!(execute(&client, insert, &[]).await.expect("the owner's"), 1);
+        })
+        .await;
+        assert_eq!(written(&db).await, 1);
+    }
+
     /// Rule 5 of #2300: a fenced transaction at REPEATABLE READ is refused,
     /// at once: its snapshot would predate the lock it waits for.
     #[tokio::test]
@@ -868,8 +907,8 @@ mod tests {
 
     /// Rule 3 of #2300, structurally: `clippy.toml` disallows every way to
     /// begin a transaction but this module's, so a site that bypasses the
-    /// fence fails `clippy -D warnings`; and nothing in `src` but this file
-    /// allows the lint.
+    /// fence fails `clippy -D warnings`; nothing in `src` but this file
+    /// allows the lint; and no statement outside it begins one as text.
     #[test]
     fn only_the_fence_module_begins_transactions() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -880,6 +919,7 @@ mod tests {
             "tokio_postgres::GenericClient::transaction",
             "deadpool_postgres::ClientWrapper::transaction",
             "deadpool_postgres::ClientWrapper::build_transaction",
+            "deadpool_postgres::GenericClient::transaction",
         ] {
             assert!(
                 config.contains(&format!("path = \"{method}\"")),
@@ -916,6 +956,29 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "begin transactions through crate::fence: {offenders:?}"
+        );
+        // The lint can't see a transaction begun as SQL text: no statement
+        // outside this module's (and the tests') starts with one.
+        let textual = regex::Regex::new(
+            r#"(?i)(execute|query)[a-z_]*\(\s*"\s*(begin|start\s+transaction)\b"#,
+        )
+        .expect("regex");
+        let textual: Vec<String> = files
+            .iter()
+            .filter_map(|path| {
+                let rel = path.strip_prefix(&src).expect("under src");
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel == "fence.rs" || rel.ends_with("tests.rs") {
+                    return None;
+                }
+                let text = std::fs::read_to_string(path).expect("read a source");
+                let code = text.split("#[cfg(test)]\nmod ").next().unwrap_or(&text);
+                textual.is_match(code).then_some(rel)
+            })
+            .collect();
+        assert!(
+            textual.is_empty(),
+            "begin transactions through crate::fence, not as SQL text: {textual:?}"
         );
     }
 }
