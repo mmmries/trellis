@@ -1,13 +1,15 @@
-//! `trellis run` stands by like an embedded handle when its claim's
-//! `migrate` is refused (ADR-0023): the binary spawned under a role that can
+//! `trellis run` claims like an embedded handle, by its background process
+//! (ADR-0023): it runs no `migrate` of its own, and stands by when the claim's
+//! migrations are refused: the binary spawned under a role that can
 //! read and write Trellis's tables but not alter them, against a database
 //! with migrations pending.
 //!
 //! - it stays up and logs why, then starts its pipeline once a role that can
 //!   migrate has run `migrate`, and a signal stops it cleanly
 //!   (`run_stands_by_while_its_role_cannot_migrate_then_takes_over`)
-//! - on a fresh database (no Trellis tables at all) it migrates before its
-//!   staging worker reads the catalog, and runs
+//! - on a fresh database (no Trellis tables at all) its first handover pass
+//!   creates and claims the schema before its staging worker reads the
+//!   catalog, and it runs
 //!   (`run_migrates_a_fresh_database_before_it_stages`)
 //!
 //! The standby poll is driven down to 100 ms with
