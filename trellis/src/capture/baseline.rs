@@ -69,7 +69,11 @@
 //! or a file node that moved alone becomes the next pass's baseline, and a
 //! response that fails is tried again. A node or a column gone since is
 //! forgotten (a column renamed or dropped is
-//! `staging::schema_change::pause_readers_of_missing`'s). A row recorded
+//! `staging::schema_change::pause_readers_of_missing`'s), except a column a
+//! reader still reads that no node has: dropped after the pass's
+//! missing-column check, it keeps its row and holds the table for the next
+//! pass, which pauses its readers or, the column added again in between,
+//! finds its new `attnum` (#2312). A row recorded
 //! before the baseline kept a column's expression is written back without
 //! acting on it, as a newly recorded row is.
 //!
@@ -791,9 +795,10 @@ enum Response {
 }
 
 /// The capture pass's check of `table`'s read columns against their
-/// baseline (see the module doc). Returns whether it paused any definition,
-/// in which case the caller leaves the table for the next pass, whose
-/// catalog no longer counts it. A rebuild alone doesn't: the pass goes on to
+/// baseline (see the module doc). Returns whether it paused any definition
+/// or found a read column gone, in which case the caller leaves the table
+/// for the next pass, whose catalog no longer counts a paused one. A
+/// rebuild alone doesn't: the pass goes on to
 /// bring the table's capture current.
 ///
 /// Costs two catalog reads for a table whose columns didn't change.
@@ -823,9 +828,21 @@ pub(crate) async fn check(
         .into_iter()
         .collect();
     let live = live(&*client, table, &columns).await?;
-    let found = compare_all(&baseline, &live);
+    let mut found = compare_all(&baseline, &live);
+    // A column the table no longer has that a reader still reads was
+    // dropped after this pass's missing-column check read the catalog. Its
+    // row is kept, and the table left for the next pass: that pass's check
+    // pauses its readers, or, the column added again, finds its new
+    // `attnum` here. A node gone alone is forgotten.
+    let held = if found.gone.is_empty() {
+        BTreeSet::new()
+    } else {
+        let (own, _) = crate::capture::columns::live_columns(&*client, table).await?;
+        gone_but_read(catalog, table, &found.gone, &own)
+    };
+    found.gone.retain(|(_, name)| !held.contains(name));
     if found.rewrite.is_empty() && found.gone.is_empty() {
-        return Ok(false);
+        return Ok(!held.is_empty());
     }
 
     let txn = crate::fence::begin(client).await?;
@@ -964,7 +981,34 @@ pub(crate) async fn check(
              rebuilding the table's readers"
         );
     }
-    Ok(!pauses.is_empty())
+    Ok(!pauses.is_empty() || !held.is_empty())
+}
+
+/// The columns of `gone` that `table` itself no longer has (`own`, its
+/// live columns; none for a table gone from its name, which is another
+/// check's) and that some reader in `catalog` still reads: dropped since
+/// the pass's missing-column check, which pauses their readers next pass.
+fn gone_but_read(
+    catalog: &CaptureCatalog,
+    table: &str,
+    gone: &[(u32, String)],
+    own: &std::collections::HashMap<String, i16>,
+) -> BTreeSet<String> {
+    if own.is_empty() {
+        return BTreeSet::new();
+    }
+    gone.iter()
+        .map(|(_, name)| name)
+        .filter(|name| !own.contains_key(*name))
+        .filter(|name| {
+            let read_by = readers_of(catalog, table, &BTreeSet::from([(*name).clone()]), false);
+            catalog
+                .definitions
+                .iter()
+                .any(|r| !r.capture_failed && read_by.contains(&r.id))
+        })
+        .cloned()
+        .collect()
 }
 
 /// What `reader` needs for `change` to `column` of `table` (an identity or type change), by the
@@ -1632,5 +1676,105 @@ mod tests {
             .map(|row| row.get(0))
             .collect();
         assert_eq!(statuses, ["backfilling", "backfilling"], "both rebuilt");
+    }
+
+    /// #2312: a read column dropped after the pass's missing-column check
+    /// read the catalog, and added again before the next pass. The check
+    /// that finds it gone keeps its row, so the next pass's check finds the
+    /// new `attnum` and rebuilds the reader; forgetting the row left the
+    /// reader live over the old values.
+    #[tokio::test]
+    async fn a_read_column_dropped_inside_a_pass_and_added_again_rebuilds_its_reader() {
+        use std::collections::HashMap;
+
+        use crate::defs::ast::ValueType;
+
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let config = crate::config::Config::from_dsn(db.dsn().to_string()).expect("config");
+        let pool = crate::pool::Pool::new(&config).expect("pool");
+        let (mut checker, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        checker
+            .batch_execute(&format!(
+                "set search_path to {}, public; \
+                 create table public.s (id bigint primary key, x numeric); \
+                 insert into public.s values (1, 5)",
+                crate::config::DEFAULT_SCHEMA
+            ))
+            .await
+            .expect("source");
+        let columns: HashMap<String, ValueType> = ["id", "x"]
+            .iter()
+            .map(|name| (name.to_string(), ValueType::Numeric))
+            .collect();
+        let text = "TRANSFORM r FROM public.s SELECT x AS v";
+        let def = crate::defs::catalog::create_definition(&pool, text, &columns)
+            .await
+            .expect(text);
+        checker
+            .execute(
+                "update transform_definitions set status = 'live' where id = $1",
+                &[&def.id],
+            )
+            .await
+            .expect("live");
+        record(&checker, "public.s", &["x".to_string()])
+            .await
+            .expect("baseline");
+        let floors = crate::defs::floor::Floors::of_this_binary();
+        let catalog = crate::capture::columns::load_catalog(&checker)
+            .await
+            .expect("catalog");
+
+        // The pass's missing-column check saw `x`; the drop commits before
+        // its baseline check reads the live catalog.
+        checker
+            .batch_execute("alter table public.s drop column x")
+            .await
+            .expect("drop x");
+        check(
+            &mut checker,
+            crate::config::DEFAULT_SCHEMA,
+            &floors,
+            &catalog,
+            "public.s",
+        )
+        .await
+        .expect("the check inside the drop");
+        checker
+            .batch_execute("alter table public.s add column x numeric")
+            .await
+            .expect("add x again");
+
+        let catalog = crate::capture::columns::load_catalog(&checker)
+            .await
+            .expect("catalog");
+        let paused = check(
+            &mut checker,
+            crate::config::DEFAULT_SCHEMA,
+            &floors,
+            &catalog,
+            "public.s",
+        )
+        .await
+        .expect("the next pass's check");
+        assert!(!paused, "a re-added column pauses nobody");
+        let status: String = checker
+            .query_one(
+                "select status from transform_definitions where id = $1",
+                &[&def.id],
+            )
+            .await
+            .expect("status")
+            .get(0);
+        assert_eq!(
+            status, "backfilling",
+            "the re-added column rebuilds its reader"
+        );
     }
 }
