@@ -191,28 +191,28 @@ class ValuesTest < Minitest::Test
     assert_nil status.version_handover
   end
 
-  def test_a_version_handover_becomes_a_value_naming_the_other_processes
+  def test_a_version_handover_becomes_a_value_naming_the_owner_its_processes_and_the_claim_time
     status = Trellis::Status.from_native(
       status: :live, backfill_failure: nil, capture_wait: nil, capture_failure: nil,
       held_keys: nil, drain_failure: nil, source_index_gaps: [], extreme_index_gaps: [],
       correcting: [], paused_upstream_columns: [], build_wait_xid: nil,
       version_handover: {
-        this_version: "0.2.0",
+        this_version: "0.2.0", owner: "0.1.0", by_rollback: true,
         processes: [{ worker_id: "trellis-host-17-ab12", version: "0.1.0" },
                     { worker_id: "trellis-host-18-cd34", version: nil }],
-        unregistered_staging_worker: true, migrations_pending: false
+        claims_at_micros: 1_727_222_400_000_007
       },
       join: nil,
       floor: "0.2.0", filter: nil
     )
     assert_nil status.build_wait_xid
     assert_equal Trellis::VersionHandover.new(
-      this_version: "0.2.0",
+      this_version: "0.2.0", owner: "0.1.0", by_rollback: true,
       processes: [
         Trellis::OtherProcess.new(worker_id: "trellis-host-17-ab12", version: "0.1.0"),
         Trellis::OtherProcess.new(worker_id: "trellis-host-18-cd34", version: nil)
       ],
-      unregistered_staging_worker: true, migrations_pending: false
+      claims_at: Trellis::EpochMicros.to_time(1_727_222_400_000_007)
     ), status.version_handover
   end
 

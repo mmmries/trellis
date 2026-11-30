@@ -138,7 +138,7 @@ with PgBouncer:
   by, targets go stale, and `status` still says `live`. Nothing reports it.
 * `migrate`'s locks strand on a pooled backend after the process exits. They
   then fail direct processes: `trellis run` refuses (T0219), a running worker's
-  registry row ages out, and calls are refused with T0220.
+  registry row ages out, and calls wait and time out (T0219).
 * Trellis's session settings leak into the application's own pooled
   connections.
 * `LISTEN` notifications are dropped.

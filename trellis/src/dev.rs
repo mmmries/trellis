@@ -254,10 +254,10 @@ pub mod fixtures {
     use crate::{
         BackfillFailure, BelowCatalogFloor, CaptureFailure, CaptureFailureKind, CaptureWait,
         CorrectingNode, DefinitionStatus, DefinitionSummary, DrainFailure, ExtremeIndexGap,
-        FanOutWarning, HeldKeys, HiddenTableSize, IndexRole, JoinStatus, OtherProcess,
-        OtherVersionLive, PartialsWarning, PoisonEntry, PoisonSample, QuarantineEntry,
-        QuarantineState, QuarantineTarget, RefusedStep, SelfCheckJob, SelfCheckJobState,
-        SelfCheckMode, SelfCheckOutcome, SelfCheckReport, SourceIndexGap, TransformStatus,
+        FanOutWarning, HeldKeys, HiddenTableSize, IndexRole, JoinStatus, NotOwner, OtherProcess,
+        PartialsWarning, PoisonEntry, PoisonSample, QuarantineEntry, QuarantineState,
+        QuarantineTarget, RefusedStep, SelfCheckJob, SelfCheckJobState, SelfCheckMode,
+        SelfCheckOutcome, SelfCheckReport, SourceIndexGap, TransformStatus,
     };
 
     #[allow(non_snake_case)]
@@ -356,13 +356,13 @@ pub mod fixtures {
     }
 
     #[allow(non_snake_case)]
-    pub fn OtherVersionLive() -> OtherVersionLive {
-        OtherVersionLive {
+    pub fn NotOwner() -> NotOwner {
+        NotOwner {
             this_version: String::new(),
             owner: None,
+            by_rollback: false,
             processes: Vec::new(),
-            unregistered_staging_worker: false,
-            migrations_pending: false,
+            claims_at: None,
         }
     }
 

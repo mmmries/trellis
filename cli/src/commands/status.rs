@@ -131,7 +131,7 @@ async fn report(trellis: &Trellis) -> Result<String, String> {
     // sparse `column_status` table. A paused column leaves its definition
     // `live`, so the definition's own status can't show it.
     let quarantined = trellis.quarantined().await.map_err(|err| err.to_string())?;
-    // ADR-0023: set while a process of another Trellis version is live.
+    // ADR-0023: set while another Trellis version owns the instance.
     let mut handover = None;
     // ADR-0024: set while this binary is below the catalog floor.
     let mut below_floor = None;

@@ -332,7 +332,9 @@ pub(crate) async fn pause_unrunnable_in(
     current: i32,
 ) -> Result<Vec<UnrunnableDefinition>, crate::Error> {
     let mut paused = Vec::new();
-    for definition in unrunnable_definitions(txn, floors, current).await? {
+    let unrunnable = unrunnable_definitions(txn, floors, current).await?;
+    restate_runnable_in(txn, &unrunnable).await?;
+    for definition in unrunnable {
         if super::lifecycle::pause_for_unrunnable(
             txn,
             definition.id,
@@ -346,6 +348,38 @@ pub(crate) async fn pause_unrunnable_in(
         }
     }
     Ok(paused)
+}
+
+/// Gives each definition an earlier release paused because it couldn't run
+/// it, and which this binary can run (none of `unrunnable`), the reason that
+/// says to `RESUME` it ([`super::floor::put_runnable_reason`]). It stays
+/// paused: a resume rebuilds it, so the operator chooses when.
+async fn restate_runnable_in(
+    txn: &tokio_postgres::Transaction<'_>,
+    unrunnable: &[UnrunnableDefinition],
+) -> Result<(), crate::Error> {
+    let rows = txn
+        .query(
+            "select d.id, d.target_table from transform_definitions d \
+             where d.status = 'paused' and exists ( \
+                 select 1 from capture_failure_reasons r \
+                 where r.transform_id = d.id and starts_with(r.reason, $1))",
+            &[&super::floor::UNRUNNABLE_PREFIX],
+        )
+        .await?;
+    for row in rows {
+        let id: i64 = row.get(0);
+        if unrunnable.iter().any(|definition| definition.id == id) {
+            continue;
+        }
+        let target: String = row.get(1);
+        crate::staging::pause_message::rewrite_reasons(txn, id, |reasons| {
+            super::floor::put_runnable_reason(reasons, &target);
+        })
+        .await
+        .map_err(incompatible)?;
+    }
+    Ok(())
 }
 
 /// A catalog failure of the attach's pauses, as the attach reports it.

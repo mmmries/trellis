@@ -403,19 +403,15 @@ mod tests {
             "{refused}"
         );
 
-        let seen = crate::OtherVersionLive {
+        let seen = crate::NotOwner {
             this_version: "0.4.0".to_string(),
             owner: Some("0.5.0".to_string()),
+            by_rollback: false,
             processes: Vec::new(),
-            unregistered_staging_worker: false,
-            migrations_pending: false,
+            claims_at: None,
         };
-        let refused = crate::TrellisError::OtherVersionLive(seen.clone());
+        let refused = crate::TrellisError::NotOwner(seen);
         assert_eq!(refused.error_id().to_string(), "T0220");
-        assert_eq!(
-            crate::Error::OtherVersionLive(seen).error_id(),
-            refused.error_id()
-        );
 
         // Leaves of different enums that mean one condition share its code.
         use crate::{CatalogError, TrellisError, ValidationError};

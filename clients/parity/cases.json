@@ -59,9 +59,10 @@
     },
     "VersionHandover": {
       "this_version": "string",
+      "owner": {"nullable": "string"},
+      "by_rollback": "boolean",
       "processes": {"list_of": {"record": "OtherProcess"}},
-      "unregistered_staging_worker": "boolean",
-      "migrations_pending": "boolean"
+      "claims_at": {"nullable": "time"}
     },
     "BelowCatalogFloor": {
       "floor": "string",
@@ -342,6 +343,7 @@
 
     {"about": "Version handover: another version owns the instance (it claimed last), so every state-changing call refuses and two versions never change one instance side by side. This handle runs nothing in the background, so only the owner record is in the way; the refusal comes after the statement parses and before its transform is looked up.", "op": "sql", "args": ["create table parity_saved_owner as select attached_version, claimed_at from trellis.trellis_instance", "update trellis.trellis_instance set attached_version = '9.9.9', claimed_at = now()"]},
     {"op": "apply", "args": ["PAUSE TRANSFORM parity_nowhere"], "expect": {"error": "version_handover"}},
+    {"op": "status", "args": ["parity_pets_named"], "expect": {"record": "Status", "fields": {"version_handover": {"record": "VersionHandover", "fields": {"owner": {"eq": "9.9.9"}, "by_rollback": {"eq": false}}}}}},
     {"about": "Once this version owns the instance again the same call goes ahead (and finds nothing to pause), so the refusal above was the owner's.", "op": "sql", "args": ["update trellis.trellis_instance set attached_version = (select attached_version from parity_saved_owner), claimed_at = (select claimed_at from parity_saved_owner)", "drop table parity_saved_owner"]},
     {"op": "apply", "args": ["PAUSE TRANSFORM parity_nowhere"], "expect": {"error": "not_found"}},
 
@@ -598,10 +600,10 @@
       "expect": {"record": "Status", "fields": {"status": {"word": "backfilling"}, "build_wait_xid": {"eq": 4294967301}, "version_handover": null, "floor": {"eq": "0.3.1"}}}
     },
     {
-      "about": "A version handover in a status, which needs a process of another version live beside the suite's own: this version, the other processes by worker id with their version (nil for a release before 0.2.0), the unregistered-staging-worker flag and the migrations-pending flag cross as they are.",
+      "about": "A version handover in a status, which needs another version to own the instance: this version, the owner, the rollback flag, the owner's processes by worker id with their version (nil for a release before 0.2.0) and the self-claim time cross as they are",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": {"this_version": "0.2.0", "processes": [{"worker_id": "trellis-host-17-ab12", "version": "0.1.0"}, {"worker_id": "trellis-host-18-cd34", "version": null}], "unregistered_staging_worker": true, "migrations_pending": false}, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
-      "expect": {"record": "Status", "fields": {"build_wait_xid": null, "version_handover": {"record": "VersionHandover", "fields": {"this_version": {"eq": "0.2.0"}, "processes": {"list": [{"record": "OtherProcess", "fields": {"worker_id": {"eq": "trellis-host-17-ab12"}, "version": {"eq": "0.1.0"}}}, {"record": "OtherProcess", "fields": {"worker_id": {"eq": "trellis-host-18-cd34"}, "version": null}}]}, "unregistered_staging_worker": {"eq": true}, "migrations_pending": {"eq": false}}}}}
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": {"this_version": "0.2.0", "owner": "0.1.0", "by_rollback": true, "processes": [{"worker_id": "trellis-host-17-ab12", "version": "0.1.0"}, {"worker_id": "trellis-host-18-cd34", "version": null}], "claims_at_micros": 1727222400000007}, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "expect": {"record": "Status", "fields": {"build_wait_xid": null, "version_handover": {"record": "VersionHandover", "fields": {"this_version": {"eq": "0.2.0"}, "processes": {"list": [{"record": "OtherProcess", "fields": {"worker_id": {"eq": "trellis-host-17-ab12"}, "version": {"eq": "0.1.0"}}}, {"record": "OtherProcess", "fields": {"worker_id": {"eq": "trellis-host-18-cd34"}, "version": null}}]}, "owner": {"eq": "0.1.0"}, "by_rollback": {"eq": true}, "claims_at": {"time_micros": 1727222400000007}}}}}
     },
     {
       "about": "A catalog floor in a status: the floor and this binary's version cross as strings, checked exactly here since a live run's version is the build's own.",

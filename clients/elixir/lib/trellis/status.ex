@@ -77,12 +77,11 @@ defmodule Trellis.Status do
   at or below it; the wait clears on its own when that transaction ends.
   `nil` when the build waits on nothing.
 
-  `version_handover` is set while a process of another Trellis version is
-  live on the instance (a `Trellis.VersionHandover`): this process stands by
-  (it stages, drains and builds nothing) and its state-changing calls
-  refuse with a `version_handover` error until the other version is gone. A
-  process killed without a clean shutdown keeps its row live, and so delays
-  the takeover, for at most 30 seconds. `nil` when none is.
+  `version_handover` is set while another Trellis version owns the instance
+  (a `Trellis.VersionHandover`): this process stands by (it stages, drains
+  and builds nothing) and its state-changing calls refuse with a
+  `version_handover` error until this version claims the instance. `nil`
+  when this version owns it.
 
   `below_catalog_floor` is set while this binary's version is below the
   instance's catalog floor, the oldest Trellis version that can read its
@@ -396,39 +395,41 @@ end
 
 defmodule Trellis.VersionHandover do
   @moduledoc """
-  Another Trellis version is live on the instance, so this process changes
-  nothing until it is gone, as `Trellis.status/2` reports it: this binary's
-  version (`this_version`), the live processes holding it back
-  (`processes`, each a `Trellis.OtherProcess`), whether the staging-worker
-  lock is held by a session no registered process names, which is a staging
-  worker of a release before 0.2.0 (`unregistered_staging_worker`), and
-  whether the migrations this binary carries are pending
-  (`migrations_pending`), in which case every live process holds it back,
-  whatever its version.
+  Another Trellis version owns the instance, so this process changes
+  nothing until this version claims it, as `Trellis.status/2` reports it:
+  this binary's version (`this_version`), the owner's version (`owner`,
+  `nil` while no version has claimed the instance), whether an explicit
+  rollback set the owner (`by_rollback`), the owner's live processes
+  (`processes`, each a `Trellis.OtherProcess`), and when a background
+  process of this version claims the instance by itself (`claims_at`, a
+  `DateTime`; `nil` while only this version's `migrate` does).
   """
 
   @type t :: %__MODULE__{
           this_version: String.t(),
+          owner: String.t() | nil,
+          by_rollback: boolean(),
           processes: [Trellis.OtherProcess.t()],
-          unregistered_staging_worker: boolean(),
-          migrations_pending: boolean()
+          claims_at: DateTime.t() | nil
         }
 
-  @enforce_keys [:this_version, :processes, :unregistered_staging_worker, :migrations_pending]
+  @enforce_keys [:this_version, :owner, :by_rollback, :processes, :claims_at]
   defstruct @enforce_keys
 
   @doc false
   def from_native(%{
         this_version: this_version,
+        owner: owner,
+        by_rollback: by_rollback,
         processes: processes,
-        unregistered_staging_worker: unregistered_staging_worker,
-        migrations_pending: migrations_pending
+        claims_at_micros: claims_at
       }) do
     %__MODULE__{
       this_version: this_version,
+      owner: owner,
+      by_rollback: by_rollback,
       processes: Enum.map(processes, &Trellis.OtherProcess.from_native/1),
-      unregistered_staging_worker: unregistered_staging_worker,
-      migrations_pending: migrations_pending
+      claims_at: claims_at && Trellis.Time.from_micros(claims_at)
     }
   end
 end
@@ -480,7 +481,7 @@ end
 
 defmodule Trellis.OtherProcess do
   @moduledoc """
-  A live process of another Trellis version, in a `Trellis.VersionHandover`:
+  A live process of the owner's Trellis version, in a `Trellis.VersionHandover`:
   its worker id (`worker_id`, `trellis-<host>-<pid>-<random>`) and its
   binary's version (`version`, `nil` for a release before 0.2.0, which
   records none).

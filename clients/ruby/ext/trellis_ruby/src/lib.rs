@@ -1064,22 +1064,17 @@ fn join_build_step_hash(ruby: &Ruby, step: PlainJoinBuildStep) -> Result<RHash, 
     )
 }
 
-/// Another Trellis version is live, so this binary stands by.
+/// Another Trellis version owns the instance, so this binary stands by.
 fn version_handover_hash(ruby: &Ruby, seen: PlainVersionHandover) -> Result<RHash, Error> {
     let processes = array(ruby, seen.processes, other_process_hash)?;
     record(
         ruby,
         [
             ("this_version", ruby.into_value(seen.this_version)),
+            ("owner", ruby.into_value(seen.owner)),
+            ("by_rollback", ruby.into_value(seen.by_rollback)),
             ("processes", processes.as_value()),
-            (
-                "unregistered_staging_worker",
-                ruby.into_value(seen.unregistered_staging_worker),
-            ),
-            (
-                "migrations_pending",
-                ruby.into_value(seen.migrations_pending),
-            ),
+            ("claims_at_micros", ruby.into_value(seen.claims_at_micros)),
         ],
     )
 }

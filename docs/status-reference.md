@@ -577,8 +577,9 @@ explains why it is safe and how to clear it.
 
 Set while another Trellis version owns the instance: this binary's background
 processes stand by and its state-changing calls refuse with the
-`version_handover` code. It names this binary's version, the owner and the
-owner's live processes
+`version_handover` code. It names this binary's version, the owner, whether an
+explicit rollback set it, the owner's live processes, and when this version
+claims by itself (`claims_at`, unset while only its `migrate` does)
 ([observability — Another version owns the instance](observability.md#another-version-owns-the-instance)).
 The Elixir and Ruby bindings report it as `version_handover`.
 

@@ -17,9 +17,8 @@
 use trellis::{
     BackfillFailure, BelowCatalogFloor, BuildWait, CaptureFailure, CaptureFailureKind, CaptureWait,
     CorrectingNode, DefinitionStatus, DefinitionSummary, DrainFailure, ExtremeIndexGap,
-    FanOutWarning, HiddenTableSize, JoinBuildStep, JoinSide, JoinSidePart, JoinStatus,
-    OneToOneBuildStep, OtherProcess, OtherVersionLive, PartialsWarning, RefusedStep,
-    SourceIndexGap,
+    FanOutWarning, HiddenTableSize, JoinBuildStep, JoinSide, JoinSidePart, JoinStatus, NotOwner,
+    OneToOneBuildStep, OtherProcess, PartialsWarning, RefusedStep, SourceIndexGap,
 };
 
 use crate::{PlainHeldKeys, epoch_micros, transform_status};
@@ -217,21 +216,22 @@ pub const JOIN_SIDES: [&str; 3] = ["from", "joined", "unknown"];
 /// Every [`PlainJoinBuildStep::part`] word.
 pub const JOIN_SIDE_PARTS: [&str; 5] = ["whole", "leaf", "remainder", "unroutable", "unknown"];
 
-/// An [`OtherVersionLive`] flattened to plain data: another Trellis version
-/// is live on the instance, so this binary changes nothing until it is gone
-/// (ADR-0023).
+/// A [`NotOwner`] flattened to plain data: another Trellis version owns the
+/// instance, so this binary changes nothing until it claims it (ADR-0023).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainVersionHandover {
     /// This binary's version.
     pub this_version: String,
-    /// The live processes holding this binary back.
+    /// The version that owns the instance, `None` while none has claimed it.
+    pub owner: Option<String>,
+    /// The owner was set by an explicit rollback.
+    pub by_rollback: bool,
+    /// The owner's live processes.
     pub processes: Vec<PlainOtherProcess>,
-    /// The staging-worker lock is held by a session no registered process
-    /// names: a staging worker of a release before 0.2.0.
-    pub unregistered_staging_worker: bool,
-    /// Migrations this binary carries are pending, so every live process
-    /// holds it back, whatever its version.
-    pub migrations_pending: bool,
+    /// When a background process of this version claims the instance by
+    /// itself, as [`crate::epoch_micros`]; `None` while only its `migrate`
+    /// does.
+    pub claims_at_micros: Option<i64>,
 }
 
 /// A [`BelowCatalogFloor`] flattened to plain data: this binary's version is
@@ -291,13 +291,14 @@ pub struct PlainOtherProcess {
     pub version: Option<String>,
 }
 
-impl From<&OtherVersionLive> for PlainVersionHandover {
-    fn from(seen: &OtherVersionLive) -> Self {
+impl From<&NotOwner> for PlainVersionHandover {
+    fn from(seen: &NotOwner) -> Self {
         PlainVersionHandover {
             this_version: seen.this_version.clone(),
+            owner: seen.owner.clone(),
+            by_rollback: seen.by_rollback,
             processes: seen.processes.iter().map(PlainOtherProcess::from).collect(),
-            unregistered_staging_worker: seen.unregistered_staging_worker,
-            migrations_pending: seen.migrations_pending,
+            claims_at_micros: seen.claims_at.map(epoch_micros),
         }
     }
 }
@@ -1170,10 +1171,13 @@ mod tests {
     }
 
     #[test]
-    fn a_version_handover_crosses_with_its_processes_by_worker_id_and_version() {
+    fn a_version_handover_crosses_with_its_owner_processes_and_claim_time() {
         let status = trellis::fixture!(DefinitionStatus {
-            version_handover: Some(trellis::fixture!(OtherVersionLive {
+            version_handover: Some(trellis::fixture!(NotOwner {
                 this_version: "0.2.0".to_string(),
+                owner: Some("0.1.0".to_string()),
+                by_rollback: true,
+                claims_at: Some(UNIX_EPOCH + Duration::from_micros(1_727_222_400_000_007)),
                 processes: vec![
                     trellis::fixture!(OtherProcess {
                         worker_id: "trellis-host-17-ab12".to_string(),
@@ -1184,8 +1188,6 @@ mod tests {
                         version: None,
                     }),
                 ],
-                unregistered_staging_worker: true,
-                migrations_pending: false,
             })),
         });
 
@@ -1196,6 +1198,9 @@ mod tests {
             plain.version_handover,
             Some(PlainVersionHandover {
                 this_version: "0.2.0".to_string(),
+                owner: Some("0.1.0".to_string()),
+                by_rollback: true,
+                claims_at_micros: Some(1_727_222_400_000_007),
                 processes: vec![
                     PlainOtherProcess {
                         worker_id: "trellis-host-17-ab12".to_string(),
@@ -1206,8 +1211,6 @@ mod tests {
                         version: None,
                     },
                 ],
-                unregistered_staging_worker: true,
-                migrations_pending: false,
             })
         );
     }

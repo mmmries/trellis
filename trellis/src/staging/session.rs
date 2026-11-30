@@ -239,21 +239,37 @@ async fn acquire_singleton(client: &Client, schema: &str) -> Result<(), StagingE
     Ok(())
 }
 
-/// Whether some session holds `schema`'s producer singleton
-/// right now — that is, whether this instance's staging worker is running.
-/// The staging worker takes the lock in its setup, before
+/// Whether a staging worker of the owner's version leads `schema`'s
+/// instance right now (ADR-0023): some session holds the producer
+/// singleton, and the registry row naming that session (`staging_pid`) is of
+/// the version that owns the instance and doesn't stand by. The staging
+/// worker takes the lock in its setup, before
 /// [`crate::client::Client::start`] returns, and its maintenance loop holds
 /// it on its own connection for as long as it runs. It goes false while the
 /// loop reconnects after a failed step; triggers still capture meanwhile,
-/// but nothing seals.
+/// but nothing seals. A leader of another version, still holding the lock
+/// until its next standby poll after a claim, doesn't count.
 ///
 /// Like the lock, this needs no heartbeat: a crashed worker's connection
 /// closes, and Postgres frees the lock with it.
-pub(crate) async fn producer_is_running(
+pub(crate) async fn owner_leads(
     client: &impl GenericClient,
     schema: &str,
 ) -> Result<bool, StagingError> {
-    advisory_lock_held(client, producer_singleton_lock_key(schema)).await
+    let leads: bool = client
+        .query_one(
+            "select exists(select 1 from pg_locks l \
+             join worker_registry w on (to_jsonb(w)->>'staging_pid')::int4 = l.pid \
+             where l.locktype = 'advisory' and l.granted and l.objsubid = 1 \
+               and l.database = (select oid from pg_database where datname = current_database()) \
+               and ((l.classid::int8 << 32) | l.objid::int8) = $1 \
+               and w.version = (select attached_version from trellis_instance limit 1) \
+               and not w.standby)",
+            &[&producer_singleton_lock_key(schema)],
+        )
+        .await?
+        .get(0);
+    Ok(leads)
 }
 
 /// Whether any session in this database holds the session-level advisory
@@ -263,6 +279,7 @@ pub(crate) async fn producer_is_running(
 /// overflow, so a negative key round-trips bit for bit. Advisory locks are
 /// per database, so the `database` filter keeps another database's lock
 /// under the same key from counting.
+#[cfg(test)]
 async fn advisory_lock_held(client: &impl GenericClient, key: i64) -> Result<bool, StagingError> {
     let held: bool = client
         .query_one(

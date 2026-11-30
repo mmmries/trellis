@@ -10,9 +10,9 @@
 //! leaves the rest to the handle's background process, the one an embedded
 //! handle runs ([ADR-0023](../../../docs/decisions/0023-version-handover.md),
 //! rule 3): it stands by, says why and tries again, instead of exiting, while
-//! another version of Trellis is live, while the binary is below the catalog
-//! floor, and while the role can't alter Trellis's tables or the history
-//! doesn't fit ([`stands_by_on`]). It starts the pipeline once the refusal is
+//! another version of Trellis owns the instance, while the binary is below
+//! the catalog floor, and while the role can't alter Trellis's tables or the
+//! history doesn't fit ([`stands_by_on`]). It starts the pipeline once the refusal is
 //! gone. Any other `migrate` error exits. The process's log goes to stderr
 //! (see [`init_logging`]).
 //!
@@ -54,11 +54,11 @@ Usage: trellis run [--staging|--no-staging] [--drain-threads N]
 Runs the live CDC/apply pipeline (staging worker and/or drain workers) until
 interrupted with Ctrl-C. Migrates the database first if needed. Definitions
 registered later (via `trellis apply`) are picked up without a restart.
-Stands by (stages, drains and migrates nothing, and logs why) while a Trellis
-process of another version is live on the database, below the catalog floor
-(a later release's catalog it can't read), and while the migrations it
-needs can't run under this role. It starts the pipeline once that is
-resolved, for the last case after another role has run `trellis apply`.
+Stands by (stages, drains and builds nothing, and logs why) while another
+Trellis version owns the database and no claim rule lets this one take it,
+below the catalog floor (a later release's catalog it can't read), and while
+its claim's migrations fail. It starts the pipeline once this version owns
+the database.
 
 Options:
   --staging                  Run the staging worker: installs capture triggers
@@ -274,7 +274,7 @@ pub async fn run(args: Args, database_url: Option<String>) -> Result<String, Str
 }
 
 /// Whether `err`, from `migrate`, is a refusal the pipeline stands by on
-/// (ADR-0023, rule 3): another version is live, the binary is below the catalog
+/// (ADR-0023, rule 3): another version owns the instance, the binary is below the catalog
 /// floor, the role can't create or alter Trellis's tables, or the migration
 /// history doesn't fit. The pipeline's own pass tries `migrate` again and
 /// says why it stands by. Any other error ends `run`, as it always has.

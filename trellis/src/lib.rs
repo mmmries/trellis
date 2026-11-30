@@ -244,7 +244,7 @@ pub use config::Config;
 pub use dump::SchemaDump;
 pub use error::Error;
 pub use error_code::{ErrorCode, ErrorId};
-pub use handover::{MigrationsPending, OtherProcess, OtherVersionLive};
+pub use handover::{MigrationsPending, NotOwner, OtherProcess};
 pub use metrics::Metrics;
 pub use migrate::{Migrated, migrate};
 #[cfg(feature = "otlp")]

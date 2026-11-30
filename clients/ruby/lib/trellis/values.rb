@@ -109,12 +109,10 @@ module Trellis
   # or below it; the wait clears on its own when that transaction ends. nil
   # when the build waits on nothing.
   #
-  # version_handover is set while a process of another Trellis version is
-  # live on the instance (a VersionHandover): this process stands by (it
-  # stages, drains and builds nothing) and its state-changing calls raise
-  # VersionHandoverError until the other version is gone. A process killed
-  # without a clean shutdown keeps its row live, and so delays the takeover,
-  # for at most 30 seconds. nil when none is.
+  # version_handover is set while another Trellis version owns the instance
+  # (a VersionHandover): this process stands by (it stages, drains and builds
+  # nothing) and its state-changing calls raise VersionHandoverError until
+  # this version claims the instance. nil when this version owns it.
   #
   # below_catalog_floor is set while this binary's version is below the
   # instance's catalog floor, the oldest Trellis version that can read its
@@ -250,25 +248,26 @@ module Trellis
   # carry them.
   JoinBuildStep = Data.define(:step, :side, :part, :leaf, :remaining, :position)
 
-  # Another Trellis version is live on the instance, so this process changes
-  # nothing until it is gone, as Trellis.status reports it: this binary's
-  # version (this_version), the live processes holding it back (processes,
-  # OtherProcesses), whether the staging-worker lock is held by a session no
-  # registered process names, which is a staging worker of a release before
-  # 0.2.0 (unregistered_staging_worker), and whether the migrations this
-  # binary carries are pending (migrations_pending), in which case every
-  # live process holds it back, whatever its version.
-  VersionHandover = Data.define(:this_version, :processes, :unregistered_staging_worker,
-                                :migrations_pending) do
+  # Another Trellis version owns the instance, so this process changes
+  # nothing until this version claims it, as Trellis.status reports it: this
+  # binary's version (this_version), the owner's version (owner, nil while no
+  # version has claimed the instance), whether an explicit rollback set the
+  # owner (by_rollback), the owner's live processes (processes,
+  # OtherProcesses), and when a background process of this version claims
+  # the instance by itself (claims_at, a Time; nil while only this version's
+  # migrate does).
+  VersionHandover = Data.define(:this_version, :owner, :by_rollback, :processes, :claims_at) do
     def self.from_native(hash)
+      claims_at = hash.fetch(:claims_at_micros)
       new(this_version: hash.fetch(:this_version),
+          owner: hash.fetch(:owner),
+          by_rollback: hash.fetch(:by_rollback),
           processes: hash.fetch(:processes).map { |p| OtherProcess.new(**p) },
-          unregistered_staging_worker: hash.fetch(:unregistered_staging_worker),
-          migrations_pending: hash.fetch(:migrations_pending))
+          claims_at: claims_at && EpochMicros.to_time(claims_at))
     end
   end
 
-  # A live process of another Trellis version, in a VersionHandover: its
+  # A live process of the owner's Trellis version, in a VersionHandover: its
   # worker id (worker_id, trellis-<host>-<pid>-<random>) and its binary's
   # version (version, nil for a release before 0.2.0, which records none).
   OtherProcess = Data.define(:worker_id, :version)
