@@ -13,35 +13,30 @@ rollback design.
 The same steps work for the `trellis` CLI and for an application that embeds
 Trellis:
 
-1. **Start the new release,** beside the old one or after it. While a process
-   of the old release is live, every process of the new one stands by: it
-   stages, drains and builds nothing, and checks again every 5 seconds. Its
-   state-changing calls (`apply` with a define, `ALTER`, `PAUSE`, `RESUME` or
-   `DROP`, `request_backfill`, `release_key`, `detect_capture_disruptions`,
-   `self_check`) refuse with the `version_handover` error code. The old release
-   runs on, and capture never stops: the triggers keep staging changes in your
+1. **Run `migrate` with the new release** where the deploy runs its
+   migrations (`trellis migrate`, `bin/rails trellis:migrate`, an Elixir
+   release task that calls `Trellis.migrate!`). It claims the instance at
+   once, whatever is running: it runs the release's migrations and its
+   takeover work (pausing what the release can't run, converting stored
+   layouts, a queued restore) and records the new release as the owner.
+   Capture never stops: the triggers keep staging changes in your
    application's own transactions.
-2. **Stop the old release.** The new one takes over at its next poll, or up to
-   the 30-second reclaim TTL after a process killed without a clean shutdown.
-   When the new release carries a migration, it migrates first, by itself:
-   one of its background processes (a `trellis run`, or an embedded handle
-   with `staging` or `drain_threads`) runs `migrate`, logs which migrations
-   ran, and takes over in the same pass. It runs the release's takeover work
-   (pausing what the release can't run, converting stored layouts, a queued
-   restore) the same way, migration or not. While a process of the old
-   release is live, nothing migrates.
+2. **Roll out the new release.** Its first background process (a
+   `trellis run`, or an embedded handle with `staging` or `drain_threads`)
+   drains what was staged meanwhile; until it starts, targets don't update.
+   Each process of the old release stands by within a poll (5 seconds): it
+   stages, drains and builds nothing, and its state-changing calls (`apply`
+   with a define, `ALTER`, `PAUSE`, `RESUME` or `DROP`, `request_backfill`,
+   `release_key`, `detect_capture_disruptions`, `self_check`) refuse with the
+   `version_handover` error code.
 
-A deploy step that runs `migrate` (`bin/rails trellis:migrate`, an Elixir
-release task that calls `Trellis.migrate!`) still works, and is still how a
-release's migrations run without starting a worker. Run it after the old
-processes are gone: while one is live and a migration is pending, `migrate`
-refuses with the `version_handover` code. With no migration pending, `migrate`
-beside the old release changes nothing: it succeeds, or refuses with the same
-code when it would have to pause a definition. Run Trellis as
-[one role](recommendations.md#one-trellis-role): a process whose role can't
-alter Trellis's tables can't migrate. It logs why, `status()` carries it in
+A deploy with no `migrate` step needs none: the first background process of
+the new release claims the instance by itself, since it is newer than the
+owner, runs the migrations as it claims, and logs which ran. Run Trellis as
+[one role](recommendations.md#one-trellis-role): a claim whose role can't
+alter Trellis's tables fails. The process logs why, `status()` carries it in
 `migrations_pending.cannot_run`, `trellis run` stays up, and the process tries
-again every minute.
+again every 5 seconds.
 
 `migrate`, and the first capture pass under the new release, re-create any
 capture function the release generates differently, as the one Trellis role
@@ -51,38 +46,46 @@ definition, new ones included, runs on the older release's functions, and
 [T0255](errors.md#t0255-capturerefreshrefused).
 
 A state-changing call an old-release process is in the middle of when the new
-release takes over, or when `migrate` raises the [catalog
+release claims, or when `migrate` raises the [catalog
 floor](#the-catalog-floor), refuses at its next write with the
 `version_handover` or `version_floor` code, and keeps the steps it had already
 committed; making the call again under the new release finishes it.
 
-While the new release stands by, `status()` carries `version_handover`, naming
-this binary's version and each live process of the old release by worker id
-([observability](observability.md#another-version-is-live)); `trellis status`
-prints it as a `Standing by:` line above the definitions, and `trellis run`
-logs it to stderr. The definitions keep the statuses the old
-release gives them. While the new release's migrations are pending,
+While a release isn't the owner, `status()` carries `version_handover`, naming
+this binary's version, the owner and the owner's live processes by worker id
+([observability](observability.md#another-version-owns-the-instance));
+`trellis status` prints it as a `Standing by:` line above the definitions, and
+`trellis run` logs it to stderr. The definitions keep the statuses the owner
+gives them. While the new release's migrations are pending,
 `status()` carries `migrations_pending`, naming them; where the catalog can't
 be read until they run, `status()` and `definitions()` refuse with the
 `version_handover` code and the same names instead, and `trellis status`
 prints them on a `Migrations pending:` line.
 
-After the takeover, a definition whose stored text the new grammar can't parse
+After the claim, a definition whose stored text the new grammar can't parse
 pauses, with a `capture_failure` naming the refusal and the remedy: `DROP
 TRANSFORM`, then define it again in the current grammar. A definition that
 parses but fails one of the new release's define-time checks is left as the old
-release left it at the takeover, which does not run those checks again; rows
+release left it at the claim, which does not run those checks again; rows
 that arrive afterwards follow the new release's rules. Each release's notes list
-both kinds of case, and every other change the takeover makes to a definition
+both kinds of case, and every other change the claim makes to a definition
 (one it pauses because it keys a table differently, or rebuilds because it
 stores it differently), with the remedy. Every other definition carries on.
 
 For an embedded fleet, [Rolling deploys](embedding.md#rolling-deploys) covers
-the handover in detail, and
+the claim in detail, and
 [Migrations and transactions](embedding.md#migrations-and-transactions) the
 order of migrations and defines.
 
 ## Rolling back
+
+Roll back the same way, with the older release's `migrate`: it claims the
+instance from the newer one, and the claim sticks. A newer release's process
+started meanwhile (a container that restarts) stands by instead of claiming
+the instance back; the next `migrate` of a newer release ends it. A rollback
+with no `migrate` step stands the older release's processes by until the
+newer release has had no live process for the grace period
+(`claim_grace_period`, 10 minutes by default); then the first of them claims.
 
 An application defines its transforms in its own migrations, and rolling its
 code back doesn't roll those back: the definitions the newer release made, and
@@ -175,7 +178,7 @@ and forward.
 If you skip this step, the older release pauses those definitions and runs
 the rest. It never reads a definition above its own release, so one such
 definition never stops the others or the process. When it attaches (`migrate`),
-when its background process takes over, and before each state-changing call,
+when its background process claims, and before each state-changing call,
 it pauses each definition whose floor is above it, keeping any reason it was
 already paused for. `status()` reports it `paused`, with its `floor` and a
 `capture_failure` of kind `capture` naming the floor, the running release and

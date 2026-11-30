@@ -299,7 +299,7 @@ pub(crate) async fn claim_as_worker(
     .map(|attached| attached.ran))
 }
 
-/// What an attach that took over did.
+/// What an attach that claimed did.
 #[derive(Debug, Default)]
 struct Attached {
     /// The migrations it ran, by name, oldest first.

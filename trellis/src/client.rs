@@ -2096,7 +2096,7 @@ impl LockSchedule {
         }
     }
 
-    /// A process taking over from another version (ADR-0023): its first
+    /// A process that starts working after standing by (ADR-0023): its first
     /// attempt is due now, and a refused one waits a whole poll.
     fn immediately(now: Instant) -> Self {
         Self {

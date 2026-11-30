@@ -126,9 +126,13 @@ async fn park<T: Send + 'static>(
     Parked { gate, call }
 }
 
-fn refused_with<T: std::fmt::Debug>(result: Result<T, TrellisError>, code: ErrorCode) {
+fn refused_with<T: std::fmt::Debug>(
+    result: Result<T, TrellisError>,
+    code: ErrorCode,
+) -> TrellisError {
     let err = result.expect_err("refused");
     assert_eq!(err.code(), code, "{err}");
+    err
 }
 
 async fn definitions(raw: &Client) -> Vec<String> {
@@ -219,8 +223,8 @@ async fn a_call_holding_its_fence_holds_migrate_back_until_it_commits() {
     assert_eq!(definitions(&raw).await, ["m_copy"]);
 }
 
-/// Window B: another version takes over after a `PAUSE`'s pre-check passed
-/// and before its transaction's fence. The fence refuses with
+/// Window B: a newer worker claims after a `PAUSE`'s pre-check passed and
+/// before its transaction's fence. The fence refuses with
 /// `version_handover`, and the transform stays as it was.
 #[tokio::test]
 async fn another_version_taking_over_after_the_pre_check_refuses_the_write() {
@@ -258,9 +262,10 @@ async fn another_version_taking_over_after_the_pre_check_refuses_the_write() {
     assert_eq!(status_of(&raw, "m_copy").await, before);
 }
 
-/// Rule 6's takeover side: a takeover pass of another version waits behind a
-/// call parked after its fence; the call commits, the pass then takes over,
-/// and a call started after it refuses with `version_handover`.
+/// Rule 8's claim side: a newer worker's claim, under the handover lock
+/// taken exclusive, waits behind a call parked after its fence; the call
+/// commits, the claim then lands, and a call started after it refuses with
+/// `version_handover`.
 #[tokio::test]
 async fn a_takeover_pass_waits_for_a_call_holding_its_fence() {
     let cluster = TestCluster::start();
@@ -354,6 +359,60 @@ async fn a_column_pause_overtaken_between_its_transactions_refuses_on_the_next()
         .await
         .expect("a retry under the new release finishes the call");
     assert_eq!(column_pause(&raw, "m_copy", "v").await, Some(false));
+    assert_eq!(column_pause(&raw, "m_sum", "total").await, Some(false));
+}
+
+/// Rule 10, a call of several transactions overtaken by a claim: a column
+/// `PAUSE` that a newer worker's claim overtakes between its own pause and
+/// its cascade's first pair refuses on that pair with `version_handover`,
+/// the pause's own row committed. Retried under the owner, it finishes.
+#[tokio::test]
+async fn a_column_pause_overtaken_by_a_claim_refuses_on_the_next_transaction() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    source(&raw).await;
+    let caller = definer(config(&db)).await;
+    caller
+        .apply("TRANSFORM m_copy FROM m SELECT g AS g, v AS v")
+        .await
+        .expect("define the upstream");
+    bring_live_all(&mut raw, &db.pool).await;
+    caller
+        .apply("TRANSFORM m_sum FROM m_copy SELECT v + v AS total")
+        .await
+        .expect("define its reader");
+
+    let call = {
+        let caller = caller.clone();
+        async move { caller.apply("PAUSE TRANSFORM m_copy.v").await }
+    };
+    let parked = park(&db, PausePoint::BeforeCallFence, 2, call).await;
+    let pool = trellis::pool::Pool::new(&config(&db)).expect("pool");
+    let claim = handover_pass_as(
+        &pool,
+        &config(&db).with_binary_version(OTHER),
+        "other",
+        GRACE,
+        async || {},
+    )
+    .await
+    .expect("pass");
+    assert!(claim.works, "the newer worker claims: {claim:?}");
+    let err = refused_with(parked.release().await, ErrorCode::VersionHandover);
+    assert!(err.to_string().contains(OTHER), "names the owner: {err}");
+    assert_eq!(
+        column_pause(&raw, "m_copy", "v").await,
+        Some(true),
+        "the pause's own row committed, still owing its cascade"
+    );
+    assert_eq!(column_pause(&raw, "m_sum", "total").await, None);
+
+    let owner = definer(config(&db).with_binary_version(OTHER)).await;
+    owner
+        .apply("PAUSE TRANSFORM m_copy.v")
+        .await
+        .expect("a retry under the owner finishes the call");
     assert_eq!(column_pause(&raw, "m_sum", "total").await, Some(false));
 }
 

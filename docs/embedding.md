@@ -111,24 +111,30 @@ A preforking server such as Puma, started with `TRELLIS_WORKER=1`, connects
 once per forked worker, so every worker after the first is a standby. That is
 harmless; each one polls every 5 seconds.
 
-**Across a version boundary** the same deploy works, and the two versions never
-run side by side ([version handover](decisions/0023-version-handover.md)).
-Every process with `staging` or `drain_threads` registers its Trellis version,
-and versions match exactly: any change of release is a handover. When the old
-version's last process has gone, a process of the new one runs the new
-release's migrations, if it carries any, and takes over, with no deploy step.
-[Upgrading and rolling back](upgrading.md) gives the steps, including when a
-deploy step that runs `migrate` still helps, and what rolling the application
-back does to its definitions. While the new version stands by, the refusal of
-state-changing calls covers a web process's handle as much as the worker's;
-`status()`, the listings and the health checks keep working. A killed
-process's registry row stays live for up to the 30-second reclaim TTL.
-Once the new version owns the instance, every write of the old one refuses
+**Across a version boundary** the instance belongs to the release that last
+claimed it, and the two versions never run side by side
+([version handover](decisions/0023-version-handover.md)). Versions match
+exactly: any change of release is a claim. The new release's `migrate` claims
+at once, whatever is running; without a `migrate` step, the new release's
+first background process claims by itself, since it is newer, and runs the
+migrations as it does. The old release's processes stand by within a 5-second
+poll, and the new release's state-changing calls refuse until it owns the
+instance, a web process's handle as much as the worker's; `status()`, the
+listings and the health checks keep working. Between the claim and the new
+release's first background process nothing drains: targets catch up once it
+starts. [Upgrading and rolling back](upgrading.md) gives the steps, and what
+rolling the application back does to its definitions.
+
+Once the new release owns the instance, every write of the old one refuses
 ([write fence](glossary.md#fences)), so the claims an old process releases as
-it shuts down after that are reclaimed by the same TTL. An old
-web process's call that the takeover, or a `migrate` raising the catalog floor,
+it shuts down after that are reclaimed by the 30-second reclaim TTL. An old
+web process's call that the claim, or a `migrate` raising the catalog floor,
 overtakes part way refuses at its next write with the steps before it
 committed; making it again under the new release finishes it.
+
+An application that runs `migrate` at every process start, not once per
+deploy, makes every such start a claim: an old container that restarts
+mid-deploy takes the instance back until the next new one starts.
 
 **Rolled back below the catalog floor,** a worker that only connects, and
 never runs `migrate`, is covered too: every handle checks the
@@ -682,19 +688,19 @@ So keep Trellis out of the host's transaction, in this order:
 
 1. The host migrations that create or change source tables run and commit.
 2. `migrate` creates or upgrades Trellis's own tables. It's idempotent, so
-   running it on every deploy is fine. A worker of a new release runs it by
-   itself as it takes over, so a deploy only needs this step to create the
-   schema, or to define in step 3 before the worker has taken over.
+   running it on every deploy is fine. It claims the instance for the
+   release that runs it. A worker of a new release runs it by itself as it
+   claims, so a deploy only needs this step to create the schema, or to
+   define in step 3 before the worker has claimed.
 3. The transforms are defined, once each, outside any host transaction.
 4. The dedicated worker starts or restarts. It doesn't need the definitions
    to exist first; it picks each one up on its next pass.
 
-In a deploy that changes the Trellis release, steps 2 and 3 refuse with the
-`version_handover` code while a process of the old release is live: `migrate`
-when the new release carries a migration, and every define, `ALTER`, `PAUSE`,
-`RESUME` and `DROP` ([rolling deploys](#rolling-deploys)). Run them once the
-old release's processes have stopped, or leave step 2 to the new release's
-worker, which migrates as it takes over.
+In a deploy that changes the Trellis release, step 2 claims the instance for
+the new release, so step 3's defines go through beside the old release's live
+processes ([rolling deploys](#rolling-deploys)). Without step 2, step 3
+refuses with the `version_handover` code until the new release's worker has
+claimed.
 
 Step 3 can be a deploy step of its own, run after migrations, or a migration
 of its own with the host's transaction turned off (`@disable_ddl_transaction
@@ -875,8 +881,8 @@ where the dump was taken loads unpaused: the pause is runtime state.
   it reads from such a definition. A release that meets its floor rebuilds
   it on `RESUME`, except a 1-1 one: restored this way it has no ledger, so
   `RESUME` refuses it, and it is dropped and defined again.
-* The restore runs inside `migrate`, so it refuses beside a live process of
-  another version, as `migrate` does ([Rolling deploys](#rolling-deploys)).
+* The restore runs inside `migrate`, as part of its claim
+  ([Rolling deploys](#rolling-deploys)).
 * A file in the format written before the restore queue, which carries the
   Trellis schema and its catalog rows, still loads as plain SQL; `migrate`
   after it finds no queue.

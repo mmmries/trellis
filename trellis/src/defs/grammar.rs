@@ -324,7 +324,7 @@ pub(crate) fn log_unrunnable_pauses(paused: &[UnrunnableDefinition]) {
 /// once it commits ([`log_unrunnable_pauses`]).
 ///
 /// Attaching runs it ([`pause_unloadable_in`]), and so does every handle
-/// before it changes anything: a background process when it takes over, and
+/// before it changes anything: a background process when it works as owner, and
 /// each state-changing call (ADR-0024 rule 2).
 pub(crate) async fn pause_unrunnable_in(
     txn: &tokio_postgres::Transaction<'_>,

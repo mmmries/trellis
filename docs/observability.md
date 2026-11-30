@@ -394,31 +394,27 @@ by ending the pinning transaction (idle-in-transaction connections, long
 analytics queries, `pg_dump`, or workload on another database sharing the
 cluster).
 
-### Another version is live
+### Another version owns the instance
 
-While a Trellis process of another version is live on the instance (a deploy
-that crosses a release), `status().version_handover` is set: it names this
-binary's version and each live process of the other version by worker id and
-version (`None` for a release before 0.2.0, which records none), and whether a
-staging worker that registers no version holds the staging lock. Meanwhile
-this binary's background processes stage, drain and build nothing, its
-state-changing calls refuse with the `version_handover` error code, and each
-background process logs a warning once when it starts standing by and an info
-line when it takes over ([version handover](decisions/0023-version-handover.md)).
-A process killed without a clean shutdown keeps counting until its registry row
-ages out, up to the reclaim TTL of 30 seconds. The Elixir and Ruby bindings
-report it as `version_handover`.
+While another Trellis version owns the instance (it claimed last: a deploy
+that crosses a release), `status().version_handover` is set on this binary's
+handles: it names this binary's version, the owner and the owner's live
+processes by worker id. Meanwhile this binary's background processes stage,
+drain and build nothing, its state-changing calls refuse with the
+`version_handover` error code, and each background process logs a warning
+once when it starts standing by and an info line when it claims, naming the
+rule and the migrations it ran
+([version handover](decisions/0023-version-handover.md)). The Elixir and Ruby
+bindings report it as `version_handover`.
 
 While this binary's migrations haven't run on the instance,
 `status().migrations_pending` is set: it names them, and `cannot_run` says why
-this handle's background process couldn't run them, when it tried and was
-refused (its role can't alter Trellis's tables, say), with the remedy. A
-background process runs them itself once no process of another version is
-live, then logs an info line naming the migrations that ran as it takes over.
-Where the catalog can't be read until they run, `status()` and
-`definitions()` refuse with the `version_handover` code, naming them, and
-`trellis status` prints them on a `Migrations pending:` line. The Elixir and
-Ruby bindings report the refusal; they don't carry `migrations_pending` yet.
+this handle's background process couldn't run them, when its claim tried and
+was refused. A background process runs them itself as it claims. Where the
+catalog can't be read until they run, `status()` and `definitions()` refuse
+with the `version_handover` code, naming them, and `trellis status` prints
+them on a `Migrations pending:` line. The Elixir and Ruby bindings report the
+refusal; they don't carry `migrations_pending` yet.
 
 Every definition's status also carries its `floor`, the oldest Trellis release
 that can run it ([defining transforms — Floors](transforms.md#floors)), which
@@ -432,7 +428,7 @@ Trellis version that can read its catalog (a later release migrated it),
 version. Meanwhile this binary's background processes stage, drain and build
 nothing and register nowhere, `migrate` and its state-changing calls refuse
 with the `version_floor` error code, and each background process logs a
-warning once when it starts standing by and an info line when it takes over
+warning once when it starts standing by and an info line when it works again
 ([the catalog floor](upgrading.md#the-catalog-floor)). It checks again every
 standby poll (5 seconds). The Elixir and Ruby bindings report it as
 `below_catalog_floor`.
