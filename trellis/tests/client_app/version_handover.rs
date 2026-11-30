@@ -346,6 +346,69 @@ async fn an_older_worker_claims_after_the_grace_period() {
     );
 }
 
+/// #2321: a handle connected the way `trellis run` connects one (staging and
+/// drain threads, `--claim-grace-period`, no `migrate`) claims only by the
+/// background-process rules. Older than a live owner, it stands by and
+/// claims nothing, so no rollback is recorded; restarted once the owner has
+/// been silent for its own grace period (90 s here, not the default), it
+/// claims, and the claim doesn't stick.
+#[tokio::test]
+async fn a_run_shaped_handle_older_than_the_owner_claims_only_after_its_grace_period() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = raw(&db).await;
+    let grace = Duration::from_secs(90);
+    let run_options = || TrellisOptions {
+        staging: true,
+        drain_threads: 2,
+        claim_grace_period: grace,
+        ..Default::default()
+    };
+    migrate_as(&db, NEW).await;
+    let owner_worker = Trellis::connect(
+        at(&db, NEW),
+        TrellisOptions {
+            drain_threads: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the owner's worker");
+
+    let run = Trellis::connect(at(&db, OLD), run_options())
+        .await
+        .expect("an older `run` connects and stands by");
+    let marker = owner(&raw).await;
+    assert_eq!(marker.0.as_deref(), Some(NEW), "it didn't claim");
+    assert!(!marker.1, "no rollback recorded");
+    let rows = registry(&raw).await;
+    assert!(
+        rows.iter()
+            .any(|(_, version, standby)| version.as_deref() == Some(OLD) && *standby),
+        "{rows:?}"
+    );
+    run.shutdown().await.expect("shutdown");
+    owner_worker.shutdown().await.expect("the owner stops");
+
+    let clock = EngineClock::new();
+    let _entered = clock.enter();
+    clock.step(grace.as_secs() as i64 - 5);
+    let run = Trellis::connect(at(&db, OLD), run_options())
+        .await
+        .expect("a restart before the grace period");
+    assert_eq!(owner(&raw).await.0.as_deref(), Some(NEW), "not before it");
+    run.shutdown().await.expect("shutdown");
+
+    clock.step(10);
+    let run = Trellis::connect(at(&db, OLD), run_options())
+        .await
+        .expect("a restart after the grace period");
+    let marker = owner(&raw).await;
+    assert_eq!(marker.0.as_deref(), Some(OLD), "it claims");
+    assert!(!marker.1, "a claim after the grace period doesn't stick");
+    run.shutdown().await.expect("shutdown");
+}
+
 /// Rule 6 for a newer worker behind an explicit rollback: it claims once the
 /// rolled-back owner's version has been silent for the grace period.
 #[tokio::test]

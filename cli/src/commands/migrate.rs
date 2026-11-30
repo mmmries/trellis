@@ -1,8 +1,9 @@
 //! `trellis migrate` — applies Trellis's migrations and re-creates any
 //! out-of-date capture functions the role can ([`Trellis::migrate_with_report`]),
-//! then exits. `apply` and `run` migrate first too; this is the step on its
-//! own, for an upgrade whose staging worker runs as a role that doesn't own
-//! the sources (docs/upgrading.md).
+//! then exits. `apply` migrates first too, and `run`'s background process
+//! migrates when it claims; this is the step on its own, for an upgrade whose
+//! staging worker runs as a role that doesn't own the sources
+//! (docs/upgrading.md).
 
 use trellis::{Config, Trellis, TrellisOptions};
 

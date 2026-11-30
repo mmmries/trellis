@@ -39,8 +39,8 @@ older psql stops at them and loads nothing.
 A definition the restore refuses (a target_schema setting that resolves a
 bare name elsewhere, or a target it can't adopt) fails the command naming it.
 The definitions before it stay restored and the rest stay queued; fix the
-cause, then any command that migrates (`trellis run`, `trellis apply`) goes on
-with the rest.
+cause, then the next claim (`trellis apply`, or a `trellis run` of this
+version) goes on with the rest.
 
 Options:
   -d, --database-url <URL>  Postgres connection string of the database to

@@ -106,7 +106,9 @@ started meanwhile (a container that restarts) stands by instead of claiming
 the instance back; the next `migrate` of a newer release ends it. A rollback
 with no `migrate` step stands the older release's processes by until the
 newer release has had no live process for the grace period
-(`claim_grace_period`, 10 minutes by default); then the first of them claims.
+(`claim_grace_period`, 10 minutes by default; `trellis run --claim-grace-period
+<seconds>`); then the first of them claims. `trellis run` runs no `migrate`,
+so its start is never an explicit claim.
 
 An application defines its transforms in its own migrations, and rolling its
 code back doesn't roll those back: the definitions the newer release made, and
