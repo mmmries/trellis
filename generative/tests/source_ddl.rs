@@ -2868,7 +2868,11 @@ async fn a_joined_tables_rewrite_beside_a_default_is_the_listed_gap_for_a_join()
 async fn a_column_narrowed_beside_a_definition_that_does_not_read_it_converges() {
     let program = build_program_multi_with_shapes(
         &[TableSpec {
-            seed_values: vec![(Some(1), Some(24)), (Some(1), Some(22)), (Some(1), Some(95))],
+            seed_values: vec![
+                (Some(1), Some(24)),
+                (Some(1), Some(22)),
+                (Some(1), Some(95)),
+            ],
             text_values: vec![None; 3],
             bool_values: vec![None; 3],
             uuid_values: vec![None; 3],
@@ -2903,7 +2907,10 @@ async fn a_column_narrowed_beside_a_definition_that_does_not_read_it_converges()
         false,
     );
     for verdict in run_one(&program, event).await {
-        assert!(is_resumed(&verdict) || verdict == Verdict::Exact, "{verdict:?}");
+        assert!(
+            is_resumed(&verdict) || verdict == Verdict::Exact,
+            "{verdict:?}"
+        );
     }
 }
 
@@ -3007,7 +3014,10 @@ async fn column_and_attribute_changes_on_a_partitioned_source_behave_as_on_a_pla
     );
     for verdict in run_one(&program, fired).await {
         assert!(
-            matches!(verdict, Verdict::ListedGap(Gap::ColumnNameSwap) | Verdict::Exact),
+            matches!(
+                verdict,
+                Verdict::ListedGap(Gap::ColumnNameSwap) | Verdict::Exact
+            ),
             "{verdict:?}"
         );
     }
@@ -3064,7 +3074,10 @@ async fn column_and_attribute_changes_on_a_keyed_source_behave_as_on_a_plain_one
                 let event = event(&program, 2, action.clone(), 3, pass_inside);
                 for verdict in run_one(&program, event).await {
                     assert!(
-                        matches!(verdict, Verdict::Exact | Verdict::ListedGap(Gap::ColumnNameSwap)),
+                        matches!(
+                            verdict,
+                            Verdict::Exact | Verdict::ListedGap(Gap::ColumnNameSwap)
+                        ),
                         "nullable={nullable} {action:?} pass_inside={pass_inside}: {verdict:?}"
                     );
                 }
@@ -3104,15 +3117,20 @@ fn a_text_comparing_program_reads_the_text_column_as_a_field_and_a_key() {
         .iter()
         .take(3)
         .map(|op| match op {
-            generative::model::Op::Insert { row, .. } => {
-                row.iter().find(|(c, _)| *c == text).and_then(|(_, v)| v.clone())
-            }
+            generative::model::Op::Insert { row, .. } => row
+                .iter()
+                .find(|(c, _)| *c == text)
+                .and_then(|(_, v)| v.clone()),
             _ => None,
         })
         .collect();
     assert_eq!(
         seeded,
-        [Some("open".to_string()), Some("B".to_string()), Some("OPEN".to_string())]
+        [
+            Some("open".to_string()),
+            Some("B".to_string()),
+            Some("OPEN".to_string())
+        ]
     );
 }
 
@@ -3149,7 +3167,8 @@ async fn a_text_grouped_aggregate_pauses_where_a_comparing_1_1_is_the_listed_gap
         );
         // Only a pass inside the window sees the key column's collation.
         assert!(
-            is_resumed(&verdicts[1]) == pass_inside && (pass_inside || verdicts[1] == Verdict::Exact),
+            is_resumed(&verdicts[1]) == pass_inside
+                && (pass_inside || verdicts[1] == Verdict::Exact),
             "pass_inside={pass_inside}: {verdicts:?}"
         );
     }

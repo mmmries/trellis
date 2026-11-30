@@ -8,9 +8,8 @@ use trellis::dev::defs::ast::{Expr, FieldDef, KeySpace, Operator, TransformDef, 
 
 use super::wiring::with_wiring;
 use crate::model::{
-    Collation, ConcurrentPlan, IndexChange, Op, OpOutcome, Program, RetypeShape, SourceDdl,
-    SourceDdlEvent, SourceDdlPlan, SqlType, Table, columns_read_of, reads,
-    PartitionAction,
+    Collation, ConcurrentPlan, IndexChange, Op, OpOutcome, PartitionAction, Program, RetypeShape,
+    SourceDdl, SourceDdlEvent, SourceDdlPlan, SqlType, Table, columns_read_of, reads,
 };
 
 /// The most events one plan draws.
@@ -56,7 +55,10 @@ pub fn with_text_comparison(mut program: Program) -> Program {
                 && c.value_type == ValueType::Text
                 && !t.unique_cols.contains(&c.name)
                 && !t.unique_sets.iter().any(|set| set.contains(&c.name))
-                && !t.source_key.as_ref().is_some_and(|k| k.columns.contains(&c.name))
+                && !t
+                    .source_key
+                    .as_ref()
+                    .is_some_and(|k| k.columns.contains(&c.name))
         })?;
         let one_to_one = program
             .defs
@@ -265,10 +267,14 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
         // would collide with the rows later ops write.
         let unique = |c: &str| {
             table.unique_cols.iter().any(|u| u == c)
-                || table.unique_sets.iter().any(|set| set.iter().any(|u| u == c))
+                || table
+                    .unique_sets
+                    .iter()
+                    .any(|set| set.iter().any(|u| u == c))
         };
         let rewritable: Vec<&str> = numeric.iter().copied().filter(|c| !unique(c)).collect();
-        let column = (!rewritable.is_empty()).then(|| rewritable[pick % rewritable.len()].to_string());
+        let column =
+            (!rewritable.is_empty()).then(|| rewritable[pick % rewritable.len()].to_string());
         let readers: Vec<&str> = program
             .defs
             .iter()
@@ -298,8 +304,9 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
                 )
                 .unwrap_or(SourceDdl::VacuumFull)
             }
-            (Menu::Maintenance, 9..=15) => columns(action, &numeric, &declared, op, pick)
-                .unwrap_or(SourceDdl::VacuumFull),
+            (Menu::Maintenance, 9..=15) => {
+                columns(action, &numeric, &declared, op, pick).unwrap_or(SourceDdl::VacuumFull)
+            }
             (Menu::Maintenance, 16..=18) => {
                 attributes(action, program, table, &numeric, pick).unwrap_or(SourceDdl::VacuumFull)
             }
@@ -551,7 +558,7 @@ fn attributes(
                 .filter(|c| !writes_null(program, &table.name, c))
                 .collect();
             // A keyed table's flip takes a key column half the time.
-            let key = !key_columns.is_empty() && (plain.is_empty() || (pick / 5) % 2 == 0);
+            let key = !key_columns.is_empty() && (plain.is_empty() || (pick / 5).is_multiple_of(2));
             let columns = if key { &key_columns } else { &plain };
             if columns.is_empty() {
                 set_default()
@@ -740,10 +747,10 @@ fn retype(
         .iter()
         .filter(|c| (c.name == table.pk_col) == key)
         .filter(|c| {
-            !table
+            table
                 .partitioning
                 .as_ref()
-                .is_some_and(|p| p.column == c.name)
+                .is_none_or(|p| p.column != c.name)
         })
         .filter_map(|c| Some((c.name.as_str(), declared(&c.name)?)))
         .collect();
@@ -757,7 +764,10 @@ fn retype(
         .unwrap_or(columns[pick % columns.len()]);
     let rest = pick / columns.len();
     let unique = table.unique_cols.iter().any(|u| u == column)
-        || table.unique_sets.iter().any(|set| set.iter().any(|u| u == column));
+        || table
+            .unique_sets
+            .iter()
+            .any(|set| set.iter().any(|u| u == column));
     let using = (rest / 4) % 2 == 1 && !unique;
     // `integer` holds no `NaN`: the re-type, or a later write, would fail.
     // And no plain definition over the table may leave the column unread: a
@@ -767,8 +777,7 @@ fn retype(
         .iter()
         .filter(|d| reads(d, &table.name) && !is_join(d))
         .all(|d| columns_read_of(d, &table.name).iter().any(|c| c == column));
-    let integer =
-        |shape| (all_read && !writes_nan(program, &table.name, column)).then_some(shape);
+    let integer = |shape| (all_read && !writes_nan(program, &table.name, column)).then_some(shape);
     let wider = |precision: u8| SqlType::Numeric {
         precision: precision + 2,
         scale: 2,

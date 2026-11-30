@@ -1626,12 +1626,16 @@ mod tests {
             program,
             0,
             &[
-                draw(MaintenanceKind::Detach { concurrently: false }),
+                draw(MaintenanceKind::Detach {
+                    concurrently: false,
+                }),
                 draw(MaintenanceKind::Create {
                     rows: 0,
                     standalone: false,
                 }),
-                draw(MaintenanceKind::Widen { concurrently: false }),
+                draw(MaintenanceKind::Widen {
+                    concurrently: false,
+                }),
             ],
         );
         let attaches = program
@@ -1647,7 +1651,12 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(attaches, 0, "{:?}", program.ops.iter().map(describe).collect::<Vec<_>>());
+        assert_eq!(
+            attaches,
+            0,
+            "{:?}",
+            program.ops.iter().map(describe).collect::<Vec<_>>()
+        );
     }
 
     /// A revival of a row moved to another partition no longer
