@@ -70,8 +70,9 @@
 //! response that fails is tried again. A node or a column gone since is
 //! forgotten (a column renamed or dropped is
 //! `staging::schema_change::pause_readers_of_missing`'s), except a row of a
-//! node still in the table, or of a table gone from its name, whose column
-//! a reader still reads (a key column counts as read by every reader). The
+//! node still in the table whose column a reader still reads (a key column
+//! counts as read by every reader), or any row of a table gone from its
+//! name while a reader still reads the table. The
 //! earlier checks read the catalog before it changed, so nothing has acted
 //! on it: the row is kept and the table held for the next pass, which
 //! pauses the readers or compares the column again. A row recorded
@@ -1014,9 +1015,10 @@ pub(crate) async fn check(
 }
 
 /// The rows of `gone` to keep: each whose node is still one of `table`'s
-/// (`nodes`, read after `gone`; every row of a table gone from its name)
-/// and whose column a reader in `catalog` still reads, a column of `key`
-/// counting as read by every reader. Each was dropped, renamed away or
+/// (`nodes`, read after `gone`) and whose column a reader in `catalog`
+/// still reads, a column of `key` counting as read by every reader. A table
+/// gone from its name (no `nodes`) has no key to read, so each of its rows
+/// counts as read by every reader. Each was dropped, renamed away or
 /// added again since the pass's missing-column check, so the next pass
 /// pauses its readers or compares the column again. A row of a node gone
 /// alone (a leaf dropped or detached) is forgotten.
@@ -1030,7 +1032,7 @@ fn gone_but_read(
     gone.iter()
         .filter(|(node, _)| nodes.is_empty() || nodes.contains(node))
         .filter(|(_, name)| {
-            let in_key = key.iter().any(|k| k == name);
+            let in_key = nodes.is_empty() || key.iter().any(|k| k == name);
             let read_by = readers_of(catalog, table, &BTreeSet::from([name.clone()]), in_key);
             catalog
                 .definitions
@@ -1871,6 +1873,28 @@ mod tests {
         );
     }
 
+    /// A table renamed away inside a pass keeps its key column's row too,
+    /// though no reader names it and the key can't be read at a name that
+    /// is gone: back under its name with the key dropped and added again,
+    /// every row's key is new.
+    #[tokio::test]
+    async fn a_table_renamed_away_inside_a_pass_keeps_its_key_column_baseline() {
+        let status = status_after_a_change_inside_a_pass(
+            "create table public.s (id bigint primary key, x numeric); \
+             insert into public.s values (7, 5)",
+            "TRANSFORM r FROM public.s SELECT x AS v",
+            "alter table public.s rename to s_away",
+            "alter table public.s_away rename to s; \
+             alter table public.s drop column id; \
+             alter table public.s add column id bigserial primary key",
+        )
+        .await;
+        assert_eq!(
+            status, "backfilling",
+            "the re-added key rebuilds its reader"
+        );
+    }
+
     /// A key column no field names, dropped and added again as the key
     /// between two passes, rebuilds its readers: every row's key is new.
     #[tokio::test]
@@ -1988,5 +2012,74 @@ mod tests {
             let rows = recorded(&checker, "public.s").await.expect("rows");
             assert!(!rows.keys().any(|(_, c)| c == "x"), "{status}: x forgotten");
         }
+    }
+
+    /// A table left with no columns at all is not a silent stall: a pass
+    /// pauses its readers for the missing columns, as for any other dropped
+    /// read column, instead of holding the table for a check that never
+    /// pauses them.
+    #[tokio::test]
+    async fn a_table_with_every_column_dropped_pauses_its_readers() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let config = crate::config::Config::from_dsn(db.dsn().to_string()).expect("config");
+        let pool = crate::pool::Pool::new(&config).expect("pool");
+        let (mut checker, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let schema = crate::config::DEFAULT_SCHEMA;
+        checker
+            .batch_execute(&format!(
+                "set search_path to {schema}, public; \
+                 create table public.s (id bigint primary key, x numeric)"
+            ))
+            .await
+            .expect("source");
+        let columns: std::collections::HashMap<String, crate::defs::ast::ValueType> = ["id", "x"]
+            .iter()
+            .map(|name| (name.to_string(), crate::defs::ast::ValueType::Numeric))
+            .collect();
+        let text = "TRANSFORM r FROM public.s SELECT x AS v";
+        let def = crate::defs::catalog::create_definition(&pool, text, &columns)
+            .await
+            .expect(text);
+        let desired = ["public.s".to_string()];
+        let pass = async |checker: &mut Client| {
+            crate::capture::reconcile::reconcile(
+                checker,
+                schema,
+                &desired,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await
+            .expect("pass")
+        };
+        let outcome = pass(&mut checker).await;
+        assert!(outcome.captured.contains("public.s"), "{outcome:?}");
+        checker
+            .execute(
+                "update transform_definitions set status = 'live' where id = $1",
+                &[&def.id],
+            )
+            .await
+            .expect("live");
+
+        checker
+            .batch_execute("alter table public.s drop column x, drop column id")
+            .await
+            .expect("drop every column");
+        for _ in 0..3 {
+            let _ = pass(&mut checker).await;
+        }
+        let catalog = crate::capture::columns::load_catalog(&checker)
+            .await
+            .expect("catalog");
+        assert!(
+            catalog.definitions.iter().all(|r| r.capture_failed),
+            "the reader is paused for its missing columns"
+        );
     }
 }
