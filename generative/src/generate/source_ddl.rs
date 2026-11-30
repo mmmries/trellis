@@ -511,21 +511,27 @@ fn attributes(
     // the table has, but not a key column: a key's collation is the pass's
     // to check.
     if action == 18 {
+        let column = table
+            .columns
+            .iter()
+            .find(|c| {
+                c.name != table.pk_col
+                    && c.value_type == ValueType::Text
+                    && !table
+                        .source_key
+                        .as_ref()
+                        .is_some_and(|key| key.columns.contains(&c.name))
+            })?
+            .name
+            .clone();
+        // A case-insensitive collation on a `UNIQUE` column holding `k0` and
+        // `K0` makes Postgres refuse the change (23505), so it draws only `C`.
+        let unique = table.unique_cols.contains(&column)
+            || table.unique_sets.iter().any(|set| set.contains(&column));
         return Some(SourceDdl::Collate {
-            column: table
-                .columns
-                .iter()
-                .find(|c| {
-                    c.name != table.pk_col
-                        && c.value_type == ValueType::Text
-                        && !table
-                            .source_key
-                            .as_ref()
-                            .is_some_and(|key| key.columns.contains(&c.name))
-                })?
-                .name
-                .clone(),
+            column,
             collation: if pick.is_multiple_of(2)
+                || unique
                 || calls_collation_refusing_function(program, table)
             {
                 Collation::C

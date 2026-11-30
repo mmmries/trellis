@@ -1881,6 +1881,33 @@ fn a_table_read_through_a_collation_refusing_function_draws_only_c() {
     );
 }
 
+/// A `UNIQUE` text column can hold values that differ only by case, which a
+/// case-insensitive collation would collide (23505), so it draws only `C`.
+#[test]
+fn a_unique_text_column_draws_only_c() {
+    let mut program = one_to_one_and_aggregate_program();
+    let text = text_column(&program);
+    program.tables[0].unique_cols.push(text);
+    let mut runner = TestRunner::deterministic();
+    let strategy = source_ddl_plan_for(&program);
+    let mut collations = std::collections::BTreeSet::new();
+    for _ in 0..2000 {
+        let plan = strategy
+            .new_tree(&mut runner)
+            .expect("strategy must produce a value")
+            .current();
+        for event in plan.events {
+            if let SourceDdl::Collate { collation, .. } = event.action {
+                collations.insert(format!("{collation:?}"));
+            }
+        }
+    }
+    assert_eq!(
+        collations,
+        std::collections::BTreeSet::from(["C".to_string()])
+    );
+}
+
 /// One source table, `LIST`-partitioned by its grain (one leaf per value),
 /// with a `SUM`/`COUNT` aggregate grouped by it, and the same ops as
 /// [`one_to_one_and_aggregate_program`].
