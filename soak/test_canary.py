@@ -207,3 +207,24 @@ class Weekly(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoadedBox(unittest.TestCase):
+    """Another run's load on the box only waives the first-write latency gate."""
+
+    def test_only_a_ratio_breach_of_the_first_write_is_a_latency_breach(self):
+        self.assertTrue(canary.latency_breach("first write after idle (segment 4) took 4.30x steady p50, over 2.0x"))
+        self.assertFalse(canary.latency_breach("first write after idle (segment 2) never reached its target: timeout"))
+        self.assertFalse(canary.latency_breach("idle WAL (segment 2) 7.00 MB/h settled, over 6.5 MB/h"))
+        self.assertFalse(canary.latency_breach("backend_xmin hold (idle segment 2) 3s settled, over 2s"))
+
+    def test_box_loaded_asks_the_logbook_for_any_active_reservation(self):
+        with (
+            mock.patch.object(canary.chaos, "logbook_path", return_value=__file__),
+            mock.patch.object(canary.subprocess, "run") as run,
+        ):
+            run.return_value.returncode = 0
+            self.assertTrue(canary.box_loaded())
+            self.assertEqual(run.call_args[0][0], [__file__, "busy"])
+            run.return_value.returncode = 1
+            self.assertFalse(canary.box_loaded())

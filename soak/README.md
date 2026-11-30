@@ -111,7 +111,9 @@ soak/canary.py clear                                        # after a failure wa
   hold the box.
 - **Quiet points.** After every round, churn and upgrade: every definition `live`, the oracle at
   no differences, no worker lost, worker RSS under 1 GB, and a round's profile gates. Each is a
-  line in `history.tsv`.
+  line in `history.tsv`. A first write after idle fails a round only when it is over 2.0x the
+  steady p50 and slower than 0.5 s, and not when another logbook reservation was active during
+  the round (another run's load slows it; the round's summary says so).
 - **Churn.** Once a day it pauses a definition under a minute of load and resumes it, drops and
   redefines another, and runs the next migration in `MIGRATIONS`.
 - **Weekly summary.** `summaries/<date>.md`: quiet points, rows, ring laps, sizes and RSS by day.
