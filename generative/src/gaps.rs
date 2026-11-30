@@ -43,6 +43,8 @@ pub enum Gap {
     RepeatableReadOldKey,
     /// `docs/known-correctness-gaps.md#transaction-pooler`
     TransactionPooler,
+    /// `docs/known-correctness-gaps.md#pre-claim-build-chunk`
+    PreClaimBuildChunk,
 }
 
 /// The repair an entry documents, as the harness runs it: through library
@@ -67,7 +69,7 @@ pub enum Repair {
 
 impl Gap {
     /// Every entry, in the register's order.
-    pub const ALL: [Gap; 15] = [
+    pub const ALL: [Gap; 16] = [
         Gap::AlterTypeRewrite,
         Gap::EnumLabelReadded,
         Gap::ColumnNameSwap,
@@ -83,6 +85,7 @@ impl Gap {
         Gap::PartialRestore,
         Gap::RepeatableReadOldKey,
         Gap::TransactionPooler,
+        Gap::PreClaimBuildChunk,
     ];
 
     /// The entry's stable anchor in `docs/known-correctness-gaps.md`.
@@ -103,6 +106,7 @@ impl Gap {
             Gap::PartialRestore => "partial-restore",
             Gap::RepeatableReadOldKey => "repeatable-read-old-key",
             Gap::TransactionPooler => "transaction-pooler",
+            Gap::PreClaimBuildChunk => "pre-claim-build-chunk",
         }
     }
 
@@ -126,7 +130,8 @@ impl Gap {
             | Gap::ColumnNameSwap
             | Gap::CaptureDisruptedBetweenPasses
             | Gap::UnloggedSourceReset
-            | Gap::RepeatableReadOldKey => Repair::RequestBackfill,
+            | Gap::RepeatableReadOldKey
+            | Gap::PreClaimBuildChunk => Repair::RequestBackfill,
         }
     }
 }

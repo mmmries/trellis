@@ -51,6 +51,8 @@ Postgres, hidden tables included, detects and never repairs
 | [An old key deleted and re-created under `REPEATABLE READ`](#an-old-key-deleted-and-re-created-under-repeatable-read) | `self_check` | documented |
 | **Connections through a pooler** | | |
 | [A Trellis process behind a transaction-mode pooler](#a-trellis-process-behind-a-transaction-mode-pooler) | nothing | configuration |
+| **Upgrades** | | |
+| [An old release's build chunk after the claim](#an-old-releases-build-chunk-after-the-claim) | `self_check` | closed from 0.4.0 on |
 
 ## Preconditions
 
@@ -627,6 +629,29 @@ Trellis process, and restart them. Resume anything that paused.
 
 **Ends with:** configuration. Detection is research,
 [#2123](https://github.com/salesforce-misc/trellis/issues/2123).
+
+## Upgrades
+
+<a id="pre-claim-build-chunk"></a>
+
+### An old release's build chunk after the claim
+
+**When:** upgrading from a release before 0.4.0, while a build is in
+progress ([from a release before 0.4.0](upgrading.md#from-a-release-before-040)).
+
+**What goes wrong:** an old drain thread whose drain made no progress just as
+the takeover stops waiting runs one build chunk (a re-derive or a 1-1 `JOIN`
+fan-out) after the claim, with the old code against the migrated catalog.
+Build chunks commit without a claim check. Into 0.4.0 the chunk writes what
+0.4.0 would: its migrations don't change chunk bookkeeping, target layout or
+how existing keys are encoded.
+
+**Detected by:** `self_check`.
+
+**Repair:** `request_backfill` the definition's source.
+
+**Ends with:** closed for every upgrade from 0.4.0 or later: the owner fence
+makes a trailing write commit before the claim or roll back.
 
 ## Repairing a gap
 

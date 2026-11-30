@@ -10,7 +10,12 @@
 //! 2. It waits until no live registry row of another version is anything but
 //!    standby and the staging-worker lock is free ([`Holdouts`]). A release
 //!    before the claim writes no standby row, so this is its rows' registry
-//!    TTL.
+//!    TTL. It also waits until no drain or build claim (`seg_claims`, a
+//!    `backfill_chunks` claim) has been refreshed within [`CLAIM_QUIET`]: an
+//!    old drain paging a large share runs one transaction per page and checks
+//!    for standby only between shares, so its pages would otherwise go on
+//!    committing after the claim. A dead process's claims go quiet and don't
+//!    hold the wait; the takeover reclaims nothing.
 //! 3. It then waits for every transaction that held a lock on a relation of
 //!    the instance schema at that moment to end: an old drain page or build
 //!    chunk started before its process stood by would otherwise commit after
@@ -49,6 +54,13 @@ const OWNER_FENCE_MIGRATION: i32 = 23;
 /// be in (`lock_timeout`).
 pub(crate) const BUDGET: Duration =
     Duration::from_secs(crate::handover::LIVE_TTL.as_secs() + crate::locks::LOCK_TIMEOUT.as_secs());
+
+/// How recently a claim must have been refreshed to hold a takeover: twice
+/// the heartbeat interval of releases before the claim (5 s, which also
+/// paces their in-flight build chunks' refresh), below their reclaim TTL
+/// (30 s). A drain in progress refreshes its claims at least that often; a
+/// dead process's claims go quiet within it.
+pub(crate) const CLAIM_QUIET: Duration = Duration::from_secs(10);
 
 /// How often the wait reads `pg_locks` and the registry again.
 const POLL: Duration = Duration::from_millis(250);
@@ -109,6 +121,9 @@ pub(crate) struct Holdouts {
     /// A session holds the staging-worker lock that no registry row of this
     /// version names.
     pub(crate) staging_lock: bool,
+    /// Drain and build claims refreshed within [`CLAIM_QUIET`]: work an old
+    /// process started before it stood by and is still doing.
+    pub(crate) claims: usize,
     /// Transactions in flight from before the old release stood by.
     pub(crate) in_flight: usize,
 }
@@ -116,7 +131,7 @@ pub(crate) struct Holdouts {
 impl Holdouts {
     /// Nothing left to wait for.
     pub(crate) fn clear(&self) -> bool {
-        self.processes.is_empty() && !self.staging_lock && self.in_flight == 0
+        self.processes.is_empty() && !self.staging_lock && self.claims == 0 && self.in_flight == 0
     }
 }
 
@@ -137,6 +152,14 @@ impl fmt::Display for Holdouts {
         if self.staging_lock {
             parts.push("the staging-worker lock is held".to_string());
         }
+        if self.claims > 0 {
+            parts.push(format!(
+                "{} drain or build claim{} refreshed in the last {} s",
+                self.claims,
+                if self.claims == 1 { "" } else { "s" },
+                CLAIM_QUIET.as_secs()
+            ));
+        }
         if self.in_flight > 0 {
             parts.push(format!(
                 "{} transaction{} on Trellis's tables still in flight",
@@ -151,7 +174,7 @@ impl fmt::Display for Holdouts {
     }
 }
 
-/// The processes that keep a takeover by `own_version` waiting (steps 2 of
+/// The processes that keep a takeover by `own_version` waiting (step 2 of
 /// the module doc): live registry rows of another version not standing by,
 /// and the staging-worker lock held by a session no row of `own_version`
 /// names. Read through `to_jsonb`, so a registry from before 0.2.0's columns
@@ -213,8 +236,56 @@ pub(crate) async fn processes_holding_out(
     Ok(Holdouts {
         processes,
         staging_lock,
-        in_flight: 0,
+        ..Holdouts::default()
     })
+}
+
+/// How many drain claims (`seg_claims`) and build-chunk claims
+/// (`backfill_chunks`) of `schema` were refreshed within [`CLAIM_QUIET`]
+/// (step 2 of the module doc). Every one is another release's: before the
+/// claim, this release's processes don't work the instance.
+pub(crate) async fn claims_held(
+    client: &impl GenericClient,
+    schema: &str,
+) -> Result<usize, tokio_postgres::Error> {
+    let segs = format!("{}.seg_claims", quote_ident(schema));
+    let chunks = format!("{}.backfill_chunks", quote_ident(schema));
+    let present = client
+        .query_one(
+            "select to_regclass($1) is not null, to_regclass($2) is not null",
+            &[&segs, &chunks],
+        )
+        .await?;
+    let mut held = 0;
+    let quiet = CLAIM_QUIET.as_secs_f64();
+    if present.get::<_, bool>(0) {
+        let n: i64 = client
+            .query_one(
+                &format!(
+                    "select count(*) from {segs} \
+                     where claimed_at > clock_timestamp() - (interval '1 second' * $1)"
+                ),
+                &[&quiet],
+            )
+            .await?
+            .get(0);
+        held += n as usize;
+    }
+    if present.get::<_, bool>(1) {
+        let n: i64 = client
+            .query_one(
+                &format!(
+                    "select count(*) from {chunks} \
+                     where claimed_by is not null and not done \
+                       and claimed_at > clock_timestamp() - (interval '1 second' * $1)"
+                ),
+                &[&quiet],
+            )
+            .await?
+            .get(0);
+        held += n as usize;
+    }
+    Ok(held)
 }
 
 /// The sessions holding the staging-worker lock (`$1`) in this database,
@@ -283,7 +354,10 @@ pub(crate) async fn wait_for_yield(
     give_up: impl Fn() -> bool,
 ) -> Result<Result<(), Holdouts>, tokio_postgres::Error> {
     loop {
-        let holdouts = processes_holding_out(client, schema, own_version).await?;
+        let mut holdouts = processes_holding_out(client, schema, own_version).await?;
+        if holdouts.processes.is_empty() {
+            holdouts.claims = claims_held(client, schema).await?;
+        }
         if holdouts.clear() {
             break;
         }
@@ -354,6 +428,21 @@ mod tests {
             .clear()
         );
         assert_eq!(process.to_string(), "live: worker w at 0.3.1");
+        assert!(
+            !Holdouts {
+                claims: 1,
+                ..Holdouts::default()
+            }
+            .clear()
+        );
+        assert_eq!(
+            Holdouts {
+                claims: 1,
+                ..Holdouts::default()
+            }
+            .to_string(),
+            "1 drain or build claim refreshed in the last 10 s"
+        );
         assert_eq!(
             Holdouts {
                 staging_lock: true,
