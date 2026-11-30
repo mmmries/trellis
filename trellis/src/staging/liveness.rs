@@ -94,7 +94,7 @@ pub async fn release_segments(
 // Reclaim on TTL
 // ---------------------------------------------------------------------
 
-/// Sweeps every claim whose `claimed_at` is older than `ttl` (doc 04, "Two
+/// Sweeps every claim whose `claimed_at` is older than `ttl` (doc 04, "Three
 /// ways a claim comes back" — reclaimed): the backstop for a worker that
 /// *died* and could never release. A `WITH ... DELETE` so the row selection
 /// and the delete are one statement (matching [`super::claim::CLAIM_SQL`]'s

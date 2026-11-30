@@ -1303,7 +1303,7 @@ async fn a_version_with_no_new_migration_runs_the_takeover_work() {
 /// Rule 8 at the claim (#2324): the claim frees every lease a process of
 /// another version holds, a killed one's (no registry row) included, so the
 /// owner's processes take the work at once rather than after the reclaim
-/// TTL. A lease of the claiming version's own process stays.
+/// TTL. A lease of a registered process of the claiming version stays.
 #[tokio::test]
 async fn a_claim_frees_what_other_versions_hold() {
     let cluster = TestCluster::start();
@@ -1323,12 +1323,14 @@ async fn a_claim_frees_what_other_versions_hold() {
     old.shutdown().await.expect("shutdown");
 
     raw.batch_execute(&format!(
-        "insert into worker_registry (worker_id, version) \
-           values ('old-1', '{OLD}'), ('new-1', '{NEW}'); \
+        "insert into worker_registry (worker_id, version, standby) \
+           values ('old-1', '{OLD}', false), ('new-1', '{NEW}', false), \
+                  ('new-2', '{NEW}', true); \
          insert into segments (seg_seq, ring_slot, state, bucket_count) \
            values (9001, 0, 'draining', 8); \
          insert into seg_claims (seg_seq, bucket, claimed_by) values \
-           (9001, 0, 'old-1-app-0'), (9001, 1, 'new-1-app-0'), (9001, 2, 'killed-1-app-0'); \
+           (9001, 0, 'old-1-app-0'), (9001, 1, 'new-1-app-0'), (9001, 2, 'killed-1-app-0'), \
+           (9001, 3, 'new-10-app-0'), (9001, 4, 'new-2-app-0'); \
          insert into drainers (drainer_id) \
            values ('old-1-app-0'), ('new-1-app-0'), ('killed-1-app-0'); \
          insert into self_check_jobs \
@@ -1363,7 +1365,15 @@ async fn a_claim_frees_what_other_versions_hold() {
         .iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
-    assert_eq!(claims, [(1, "new-1-app-0".to_string())]);
+    // `new-10` is no registered process, though `new-1` is a prefix of it;
+    // a process of the claiming version standing by keeps its lease.
+    assert_eq!(
+        claims,
+        [
+            (1, "new-1-app-0".to_string()),
+            (4, "new-2-app-0".to_string())
+        ]
+    );
     let drainers: Vec<String> = raw
         .query("select drainer_id from drainers order by 1", &[])
         .await
