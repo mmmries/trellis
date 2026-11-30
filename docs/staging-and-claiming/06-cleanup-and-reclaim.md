@@ -270,4 +270,5 @@ them:
 | worker dies holding a claim already reclaimed | a second worker may claim the reclaimed buckets while the first still computes | the first's completion deletes zero claim rows → errors and rolls back; only the current claimant's apply commits |
 | process restart with `draining` batches | every claim is stale by definition | the first idle sweep reclaims them |
 | a staged row naming a dropped table | the batch can never drain | the targeted purge above |
+| a claim of the instance by another version, mid-drain | the old version's drain and its release are fenced out; its bucket claims stay | the claim deletes them in its takeover work, so the owner re-claims at once ([04](04-claiming-and-the-fold.md#three-ways-a-claim-comes-back)) |
 | reclaimer racing a reclaimer | — | the `ACCESS EXCLUSIVE NOWAIT` lock serializes, and the registry delete is the claim |

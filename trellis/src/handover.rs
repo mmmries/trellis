@@ -475,6 +475,104 @@ pub(crate) async fn observe(
     Ok(observed)
 }
 
+/// What [`release_other_versions`] freed, by kind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Released {
+    pub segment_claims: u64,
+    pub drainers: u64,
+    pub chunk_claims: u64,
+    pub self_check_jobs: u64,
+}
+
+impl Released {
+    pub(crate) fn any(&self) -> bool {
+        *self != Released::default()
+    }
+}
+
+/// Part of a claim's takeover work, in its transaction: frees every lease
+/// that a process of a version other than `version` holds, so the owner's
+/// processes take the work at once, not after the reclaim TTL. A holder's
+/// own release would be fenced out (rule 8 of ADR-0023), and a killed holder
+/// never releases. Freeing is safe here: the claim holds the handover lock
+/// exclusive, so every fenced transaction has ended, and none of another
+/// version commits after it.
+///
+/// A lease's holder is `{worker_id}-…`. Freed is every lease not held by a
+/// registered process of `version`, which takes in a killed holder whose
+/// registry row is gone: segment claims (`seg_claims`), the drainer rows
+/// that size claim shares, build and backfill chunk claims (a chunk held
+/// across its definition's resume is deleted, as the TTL sweep does) and
+/// running `self_check` jobs, which queue again with their progress.
+///
+/// Kept: the registry rows (rule 9: a process that stands by keeps writing
+/// its own, and they tell the owner who else is live), the bucket cursors and
+/// drain holdups, which describe committed work and not who does it, and the
+/// staging-worker lock, a session lock its holder drops when it stands by and
+/// Postgres drops with a killed holder's session.
+pub(crate) async fn release_other_versions(
+    client: &impl GenericClient,
+    version: &str,
+) -> Result<Released, tokio_postgres::Error> {
+    let other = |holder: &str| {
+        format!(
+            "not exists (select 1 from worker_registry w \
+             where w.version = $1 and starts_with({holder}, w.worker_id || '-'))"
+        )
+    };
+    let segment_claims = client
+        .execute(
+            &format!("delete from seg_claims c where {}", other("c.claimed_by")),
+            &[&version],
+        )
+        .await?;
+    let drainers = client
+        .execute(
+            &format!("delete from drainers r where {}", other("r.drainer_id")),
+            &[&version],
+        )
+        .await?;
+    let chunk_claims: i64 = client
+        .query_one(
+            &format!(
+                "with held as ( \
+                     select bc.id, {stale} as stale from backfill_chunks bc \
+                     join transform_definitions d on d.id = bc.definition_id \
+                     where bc.claimed_by is not null and not bc.done and {held} \
+                     for update of bc for share of d), \
+                 freed as ( \
+                     update backfill_chunks set claimed_by = null, claimed_at = null \
+                     where id in (select id from held where not stale) returning 1), \
+                 discarded as ( \
+                     delete from backfill_chunks \
+                     where id in (select id from held where stale) returning 1) \
+                 select (select count(*) from freed) + (select count(*) from discarded)",
+                stale = crate::defs::chunk_queue::STALE,
+                held = other("bc.claimed_by"),
+            ),
+            &[&version],
+        )
+        .await?
+        .get(0);
+    let self_check_jobs = client
+        .execute(
+            &format!(
+                "update self_check_jobs j \
+                 set state = 'queued', claimed_by = null, claimed_at = null \
+                 where j.state = 'running' and {}",
+                other("j.claimed_by")
+            ),
+            &[&version],
+        )
+        .await?;
+    Ok(Released {
+        segment_claims,
+        drainers,
+        chunk_claims: chunk_claims as u64,
+        self_check_jobs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

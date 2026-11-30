@@ -126,8 +126,9 @@ starts ([the quiet window](upgrading.md#the-quiet-window)). [Upgrading and rolli
 rolling the application back does to its definitions.
 
 Once the new release owns the instance, every write of the old one refuses
-([write fence](glossary.md#fences)), so the claims an old process releases as
-it shuts down after that are reclaimed by the 30-second reclaim TTL. An old
+([write fence](glossary.md#fences)). The claim frees the work the old processes
+held, so the new release's workers take it at once
+([claims](staging-and-claiming/04-claiming-and-the-fold.md#three-ways-a-claim-comes-back)). An old
 web process's call that the claim, or a `migrate` raising the catalog floor,
 overtakes part way refuses at its next write with the steps before it
 committed; making it again under the new release finishes it.

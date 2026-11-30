@@ -3,7 +3,7 @@
 //! harness (`testkit::TestCluster`).
 //!
 //! See docs/staging-and-claiming/04-claiming-and-the-fold.md, "Keeping a
-//! claim alive" and "Two ways a claim comes back" for the design these
+//! claim alive" and "Three ways a claim comes back" for the design these
 //! tests hold the implementation to. Staleness is made by backdating a
 //! claim's `claimed_at` rather than by waiting out a short TTL against a
 //! live heartbeat, and the daemon's timing is only ever waited on as a lower

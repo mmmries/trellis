@@ -437,8 +437,21 @@ async fn attach_under_handover(
     let txn = crate::fence::begin(pg_client).await?;
     let unrunnable = crate::defs::grammar::check_stored_versions(&txn, &config.floors()).await?;
     identity::seed_marker(&*txn, config, when == Attach::Always).await?;
+    // Rule 8: what another version's processes held is freed now, as their
+    // own releases would be fenced out.
+    let released = handover::release_other_versions(&*txn, config.binary_version()).await?;
     txn.commit().await?;
     crate::defs::grammar::log_unrunnable_pauses(&unrunnable);
+    if released.any() {
+        crate::instance_log::info!(
+            "the claim freed what other versions' processes held: {} segment claims, {} \
+             drainers, {} chunk claims, {} self_check jobs",
+            released.segment_claims,
+            released.drainers,
+            released.chunk_claims,
+            released.self_check_jobs
+        );
+    }
 
     // A database loaded from a schema dump has its definitions queued, not
     // defined (`crate::dump`): restore them now, with the catalog current.

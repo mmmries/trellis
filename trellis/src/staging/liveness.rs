@@ -1,9 +1,10 @@
 //! Claim liveness (stage 04's third piece): keeping a claim
-//! alive across a drain, the two ways a claim comes back (release on error,
-//! reclaim on TTL), and the loop's own backoff on consecutive fence misses.
-//! See docs/staging-and-claiming/04-claiming-and-the-fold.md, "Keeping a
-//! claim alive" and "Two ways a claim comes back" — this module implements
-//! each in that order below.
+//! alive across a drain, two of the ways a claim comes back (release on
+//! error, reclaim on TTL), and the loop's own backoff on consecutive fence
+//! misses. See docs/staging-and-claiming/04-claiming-and-the-fold.md,
+//! "Keeping a claim alive" and "Three ways a claim comes back" — this module
+//! implements those in that order below. The third, a claim of the instance
+//! freeing another version's claims, is `crate::handover::release_other_versions`.
 //!
 //! The fleet-wide pause lease that once lived here (`acquire_pause_lease`,
 //! `heartbeat_pause_lease`, `release_pause_lease`, `claiming_is_paused`,
@@ -36,7 +37,7 @@ use super::error::StagingError;
 // Release on error
 // ---------------------------------------------------------------------
 
-/// Releases a claim immediately (doc 04, "Two ways a claim comes back" —
+/// Releases a claim immediately (doc 04, "Three ways a claim comes back" —
 /// released), called by the worker itself on **any** drain error. Nothing
 /// was applied: a fold error precedes every write and an apply error rolls
 /// back, so the claim being released covers work that never happened. This
@@ -152,7 +153,7 @@ pub async fn reclaim_stale(
 /// consecutive miss. The very first miss waits `0` (that zero comes from
 /// [`FenceMissBackoff::next_delay`]'s `None` branch, not this constant), so
 /// read-your-writes stays fast on an isolated miss; only a run of misses
-/// throttles (doc 04, "Two ways a claim comes back": release removing the
+/// throttles (doc 04, "Three ways a claim comes back": release removing the
 /// TTL's accidental rate-limiter role means the loop must throttle *itself*
 /// on consecutive misses).
 pub const FENCE_MISS_INITIAL_DELAY: Duration = Duration::from_millis(10);
@@ -163,7 +164,7 @@ pub const FENCE_MISS_INITIAL_DELAY: Duration = Duration::from_millis(10);
 pub const FENCE_MISS_MAX_DELAY: Duration = Duration::from_secs(1);
 
 /// Pure, no-DB backoff state for a drain loop's own fence-miss retries
-/// (doc 04, "Two ways a claim comes back"). `0` on the first miss, then
+/// (doc 04, "Three ways a claim comes back"). `0` on the first miss, then
 /// doubling from [`FENCE_MISS_INITIAL_DELAY`] up to [`FENCE_MISS_MAX_DELAY`],
 /// reset by any clean drain. The drain's retry path (`staging::apply`)
 /// keeps one.

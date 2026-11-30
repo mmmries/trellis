@@ -368,9 +368,9 @@ it yields rather than waits on a row an in-flight apply holds.
 > that adds an uninterruptible step to the drain without checking the keepalive
 > still covers it reintroduces the reclaim livelock.
 
-## Two ways a claim comes back
+## Three ways a claim comes back
 
-Both clear the claimant and bump the claim epoch. Because the rows were never
+Each clears the claimant and bump the claim epoch. Because the rows were never
 consumed, either way the re-claim is a clean re-drain from the bucket's cursor:
 from scratch, unless a paged drain committed pages before it stopped.
 
@@ -397,6 +397,13 @@ could not release. The sweep takes its rows `FOR UPDATE SKIP LOCKED` for the
 mirror-image reason the keepalive does: a registry row locked by its own
 claimant's apply transaction is not a dead claimant, and the sweep must never block
 behind one.
+
+**Freed by a claim of the instance**, at once. The claim's takeover work deletes every
+claim not held by a registered process of its own version: the old version's
+releases are fenced out ([ADR-0023](../decisions/0023-version-handover.md) rule 8),
+and a killed holder never releases. It holds the handover lock exclusive, so no such
+holder has a transaction in flight. The same pass frees the old version's drainer
+rows, chunk claims and running `self_check` jobs.
 
 ## What is load-bearing here
 
