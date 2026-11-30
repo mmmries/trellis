@@ -176,7 +176,10 @@ pub(crate) async fn seed_marker(
         .query_opt("select attached_version from trellis_instance", &[])
         .await?
         .and_then(|row| row.get(0));
-    let rollback = explicit && previous.as_deref().is_some_and(|owner| newer(owner, own));
+    let rollback = explicit
+        && previous
+            .as_deref()
+            .is_some_and(|owner| crate::handover::newer(owner, own));
     client
         .execute(
             "insert into trellis_instance \
@@ -196,35 +199,6 @@ pub(crate) async fn seed_marker(
         )
         .await?;
     Ok(())
-}
-
-/// Whether release `a` is newer than release `b` by semver precedence. A
-/// version that doesn't parse is never newer.
-fn newer(a: &str, b: &str) -> bool {
-    match (
-        crate::release_version::ReleaseVersion::parse(a),
-        crate::release_version::ReleaseVersion::parse(b),
-    ) {
-        (Some(a), Some(b)) => a > b,
-        _ => false,
-    }
-}
-
-/// Whether [`seed_marker`] would write: the marker is missing, or records
-/// another target schema than `config`'s.
-pub(crate) async fn marker_would_change(
-    client: &mut tokio_postgres::Client,
-    config: &Config,
-) -> Result<bool, Error> {
-    let unchanged: bool = client
-        .query_one(
-            "select exists(select 1 from trellis_instance \
-             where target_schema is not distinct from $1)",
-            &[&config.target_schema()],
-        )
-        .await?
-        .get(0);
-    Ok(!unchanged)
 }
 
 /// Rules 1 and 2 of [`prepare_attach`], which read only `config`.

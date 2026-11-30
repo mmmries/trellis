@@ -201,6 +201,7 @@ pub use quarantine::HeldKeys;
 pub use self_check::{Divergence, SelfCheckMode, SelfCheckOutcome};
 pub use self_check_job::{SelfCheckJob, SelfCheckJobState, SelfCheckReport};
 pub use session::ProducerSession;
+pub(crate) use worker_registry::RECORD_OWNER_SEEN_SQL;
 pub use worker_registry::{
     Registration, clear_staging, deregister_worker, reclaim_stale_workers, register_worker,
 };

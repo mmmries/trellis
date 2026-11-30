@@ -1340,9 +1340,9 @@ report it as a bug.
 
 ### T0207 MigrationsPending
 
-A read failed because this version's migrations haven't run. A background
-process of this version runs them once no other version is live; or run
-`migrate` ([upgrading](upgrading.md#upgrading)).
+A read failed because this version's migrations haven't run. Run `migrate`
+with this version; a background process of this version also runs them as it
+claims the instance ([upgrading](upgrading.md#upgrading)).
 
 ### T0212 BlockingSpawn
 
@@ -1383,9 +1383,10 @@ converges, check [`held_keys`](status-reference.md#held_keys) and
 
 ### T0220 OtherVersionLive
 
-Another Trellis version is live on the instance, so `migrate` and
-state-changing calls change nothing until it stops
-([rolling deploys](embedding.md#rolling-deploys)). Finish the deploy.
+Another Trellis version owns the instance (it claimed last), so this
+version's state-changing calls change nothing
+([rolling deploys](embedding.md#rolling-deploys)). Make the call under the
+owner's version, or run `migrate` with this version to claim the instance.
 
 ### T0222 Config
 

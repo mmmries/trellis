@@ -95,8 +95,8 @@ pub struct PlainDefinitionStatus {
     /// [`BuildWait::Fence`]. A kind of wait that carries no id gets its own
     /// field beside this one.
     pub build_wait_xid: Option<i64>,
-    /// Set while a process of another Trellis version is live, so this
-    /// binary stands by; see [`DefinitionStatus::version_handover`].
+    /// Set while another Trellis version owns the instance, so this binary
+    /// stands by; see [`DefinitionStatus::version_handover`].
     pub version_handover: Option<PlainVersionHandover>,
     /// Set while this binary is below the catalog floor, so it stands by and
     /// its state-changing calls refuse; see

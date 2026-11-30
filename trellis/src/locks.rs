@@ -316,8 +316,7 @@ pub(crate) const CALL_FENCE_REFUSED_SQLSTATE: &str = "TRVFR";
 pub(crate) enum CallRefused {
     /// The binary is below the catalog floor (ADR-0024, rule 2).
     Floor(crate::catalog_floor::FloorRefused),
-    /// A process of another version is live on the instance (ADR-0023,
-    /// rule 6).
+    /// Another version owns the instance (ADR-0023, rule 10).
     Handover(crate::handover::OtherVersionLive),
 }
 
@@ -382,19 +381,18 @@ pub(crate) fn in_call() -> bool {
 }
 
 /// The fence of one write transaction of a state-changing call (ADR-0023,
-/// rule 6; ADR-0024, rule 2): the transaction's first statement takes the
-/// instance's handover lock shared, then it checks the catalog floor and
-/// for a live process of another version, under that lock and in that
+/// rules 8 and 10; ADR-0024, rule 2): the transaction's first statement is
+/// the instance's owner function (`trellis_fence`), which takes the handover
+/// lock shared and refuses unless this binary's version owns the instance;
+/// then it checks the catalog floor, under that lock and in that
 /// transaction. A no-op outside a state-changing call
 /// ([`in_state_changing_call`]).
 ///
-/// `migrate` and every handover pass take the handover lock exclusive, so
-/// neither can land between this check and the transaction's commit: a
-/// migration that raises the floor, or another version taking over, waits
-/// for the commit, and the call's next transaction refuses. The call's
-/// pre-check, before its body runs, stays for the fast refusal and for
-/// pausing what this release can't run; this closes the window between
-/// that check and each write.
+/// A claim takes the handover lock exclusive, so it can't land between this
+/// check and the transaction's commit: it waits for the commit, and the
+/// call's next transaction refuses. The call's pre-check, before its body
+/// runs, stays for the fast refusal and for pausing what this release can't
+/// run; this closes the window between that check and each write.
 ///
 /// On a refusal it records it for the call and aborts the transaction with
 /// [`CALL_FENCE_REFUSED_SQLSTATE`], so the error travels out through the
@@ -415,7 +413,7 @@ pub(crate) fn in_call() -> bool {
 /// 5. rows.
 ///
 /// Every exclusive holder of the handover lock takes it holding nothing
-/// else, so a fence waiting here (behind a queued `migrate` or pass) is in
+/// else, so a fence waiting here (behind a queued claim) is in
 /// no cycle. Taken after any of the others, a fence could wait on `migrate`
 /// while `migrate` waits on a row or table the transaction holds.
 pub(crate) async fn fence_call_txn(
@@ -441,26 +439,43 @@ pub(crate) async fn fence_call_txn(
         &gate,
     )
     .await?;
-    txn.execute(
-        "select pg_advisory_xact_lock_shared($1)",
-        &[&crate::handover::handover_lock_key(&scope.schema)],
-    )
-    .await?;
-    let (floor, observed) = tokio::try_join!(
-        crate::migrate::below_catalog_floor(txn, &scope.schema, &scope.binary_version),
-        crate::handover::observe(txn, &scope.schema, false),
-    )?;
-    let refused = match floor {
-        Some(refused) => Some(CallRefused::Floor(refused)),
-        None => match crate::handover::decide(
-            &scope.binary_version,
-            &observed,
-            crate::handover::Asker::Call,
-        ) {
-            crate::handover::Verdict::Refuse(seen) => Some(CallRefused::Handover(seen)),
-            crate::handover::Verdict::TakeOver | crate::handover::Verdict::StandBy(_) => None,
-        },
-    };
+    // The owner function: the handover lock shared, then the owner, in one
+    // call (ADR-0023, rule 8).
+    let fenced = txn
+        .execute(
+            &format!(
+                "select {}.trellis_fence($1, $2)",
+                crate::pool::quote_ident(&scope.schema)
+            ),
+            &[
+                &crate::handover::handover_lock_key(&scope.schema),
+                &scope.binary_version,
+            ],
+        )
+        .await;
+    if let Err(err) = fenced {
+        if let Some(db) = err.as_db_error()
+            && db.code().code() == CALL_FENCE_REFUSED_SQLSTATE
+        {
+            let owner = db.detail().filter(|owner| !owner.is_empty());
+            let seen = crate::handover::OtherVersionLive {
+                this_version: scope.binary_version.clone(),
+                owner: owner.map(str::to_string),
+                processes: Vec::new(),
+                unregistered_staging_worker: false,
+                migrations_pending: false,
+            };
+            scope
+                .refused
+                .lock()
+                .expect("call scope lock")
+                .get_or_insert(CallRefused::Handover(seen));
+        }
+        return Err(err);
+    }
+    let refused = crate::migrate::below_catalog_floor(txn, &scope.schema, &scope.binary_version)
+        .await?
+        .map(CallRefused::Floor);
     if let Some(refused) = refused {
         let message = refused.to_string();
         scope

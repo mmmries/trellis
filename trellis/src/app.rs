@@ -229,6 +229,11 @@ pub struct TrellisOptions {
     /// (`DEFAULT_CALL_POOL_WAIT_TIMEOUT`). A call's own deadline can cut the
     /// wait shorter.
     pub call_pool_wait_timeout: Duration,
+    /// How long the instance's owner version has to be silent before this
+    /// handle's background processes, standing by, claim the instance
+    /// (ADR-0023, rule 6). Default 10 minutes
+    /// ([`ClientOptions::claim_grace_period`]).
+    pub claim_grace_period: Duration,
 }
 
 impl Default for TrellisOptions {
@@ -241,6 +246,7 @@ impl Default for TrellisOptions {
             held_key_retry: None,
             max_call_pool_size: DEFAULT_CALL_POOL_MAX_SIZE,
             call_pool_wait_timeout: DEFAULT_CALL_POOL_WAIT_TIMEOUT,
+            claim_grace_period: crate::client::DEFAULT_CLAIM_GRACE_PERIOD,
         }
     }
 }
@@ -657,34 +663,34 @@ impl Trellis {
         }
     }
 
-    /// ADR-0023, rule 6: a state-changing call refuses while a process of
-    /// another Trellis version is live on the instance, from any handle, a
-    /// define-only one included, so two versions never change one instance's
-    /// state side by side. First, ADR-0024 rule 2: it refuses below the
+    /// ADR-0023, rule 10: a state-changing call refuses unless this binary's
+    /// version owns the instance, from any handle, a define-only one
+    /// included, so two versions never change one instance's state side by
+    /// side. First, ADR-0024 rule 2: it refuses below the
     /// catalog floor, with the error `migrate` returns there
     /// ([`ErrorCode::VersionFloor`]). Read-only calls ask neither.
     ///
     /// Then, as attaching does, it pauses each definition this release
     /// can't run (ADR-0024 rule 3), so a handle that never migrates pauses
     /// them before it changes anything too. Only when there is one, it
-    /// takes the handover lock and asks again whether another version is
-    /// live before it pauses, as a background process's takeover does: a
-    /// release that can run them, taking over meanwhile, is never paused
-    /// under. Once they are paused, that changes nothing.
+    /// takes the handover lock and asks again whether this version owns the
+    /// instance before it pauses: a release that can run them, claiming
+    /// meanwhile, is never paused under. Once they are paused, that changes
+    /// nothing.
     ///
     /// That pre-check runs before `body`, the call's work, on a connection of
     /// its own, so a newer release's `migrate` or takeover could land between
     /// it and the call's writes. So `body` runs as a state-changing call
     /// ([`crate::locks::in_state_changing_call`]): each of its write
-    /// transactions checks again under the handover lock, taken shared as its
-    /// first statement ([`crate::locks::fence_call_txn`], which `crate::fence`
-    /// runs for every write transaction begun in a call), and a refusal there
-    /// is the call's error.
+    /// transactions checks the owner again under the handover lock, taken
+    /// shared as its first statement ([`crate::locks::fence_call_txn`], which
+    /// `crate::fence` runs for every write transaction begun in a call), and a
+    /// refusal there is the call's error.
     async fn state_changing<T>(
         &self,
         body: impl std::future::Future<Output = Result<T, TrellisError>>,
     ) -> Result<T, TrellisError> {
-        self.refuse_while_another_version_is_live().await?;
+        self.refuse_unless_owner().await?;
         let (result, refused) = crate::locks::in_state_changing_call(
             self.config.schema(),
             self.config.binary_version(),
@@ -697,10 +703,10 @@ impl Trellis {
         }
     }
 
-    /// The pre-check of [`Trellis::state_changing`]: ADR-0023, rule 6, and
+    /// The pre-check of [`Trellis::state_changing`]: ADR-0023, rule 10, and
     /// ADR-0024, rule 2, before the call's body runs, and the pause of what
     /// this release can't run.
-    async fn refuse_while_another_version_is_live(&self) -> Result<(), TrellisError> {
+    async fn refuse_unless_owner(&self) -> Result<(), TrellisError> {
         let mut client = self.pool.get().await?;
         if let Some(refused) = crate::migrate::below_catalog_floor(
             &**client,
@@ -2191,6 +2197,7 @@ impl Trellis {
             application_threads: options.drain_threads,
             worker_threads: options.worker_threads,
             held_key_retry: options.held_key_retry,
+            claim_grace_period: options.claim_grace_period,
             ..Default::default()
         }
     }
@@ -2437,20 +2444,15 @@ const CAPTURE_REASONS_COLUMNS: &str = "\
           where r.transform_id = cf.transform_id order by r.position desc) as capture_reasons, \
     cf.resume_outcome as capture_resume_outcome";
 
-/// The live processes of another version that hold this binary back
-/// (ADR-0023), or `None` when there are none.
+/// Why this binary isn't the instance's owner (ADR-0023), or `None` when it
+/// is.
 async fn version_handover_on(
     client: &impl tokio_postgres::GenericClient,
     config: &Config,
 ) -> Result<Option<crate::handover::OtherVersionLive>, TrellisError> {
-    use crate::handover::{self, Asker, Verdict};
-    let observed = handover::observe(client, config.schema(), false).await?;
-    Ok(
-        match handover::decide(config.binary_version(), &observed, Asker::Call) {
-            Verdict::Refuse(seen) => Some(seen),
-            Verdict::TakeOver | Verdict::StandBy(_) => None,
-        },
-    )
+    let observed = crate::handover::observe(client, config.schema(), false).await?;
+    let own = config.binary_version();
+    Ok((!observed.owned_by(own)).then(|| observed.not_owner(own)))
 }
 
 /// One registered transform definition's status, as [`Trellis::status`]
@@ -2625,21 +2627,18 @@ pub struct DefinitionStatus {
     /// than its own work: see [`BuildWait`]. Cleared once the
     /// wait is over.
     pub build_wait: Option<BuildWait>,
-    /// Set while a process of another Trellis version is live on the
-    /// instance (ADR-0023, version handover): this binary's background
-    /// processes stand by (they stage, drain and build nothing) and its
-    /// state-changing calls refuse until it is gone. Names this binary's
-    /// version and the other processes, by worker id with their versions. A
-    /// process killed without a clean shutdown keeps its row live, and so
-    /// delays the takeover, for at most the reclaim TTL (30 seconds).
+    /// Set while another Trellis version owns the instance (ADR-0023,
+    /// version handover): this binary's background processes stand by (they
+    /// stage, drain and build nothing) and its state-changing calls refuse
+    /// until this version claims it. Names this binary's version, the owner
+    /// and the owner's live processes.
     pub version_handover: Option<crate::handover::OtherVersionLive>,
     /// Set while this binary's migrations haven't run on the instance
     /// (ADR-0023, rule 3): names them, and, when this handle's background
     /// process tried to run them and was refused (its role can't alter
-    /// Trellis's tables, say), why and the remedy. A background process of
-    /// this version runs them itself once no process of another version is
-    /// live ([`DefinitionStatus::version_handover`]), then takes over;
-    /// meanwhile it stands by.
+    /// Trellis's tables, say), why. A background process of this version
+    /// runs them itself when it claims the instance
+    /// ([`DefinitionStatus::version_handover`]); meanwhile it stands by.
     pub migrations_pending: Option<crate::handover::MigrationsPending>,
     /// Set while this binary's version is below the instance's catalog
     /// floor, the oldest Trellis version that can read its catalog
@@ -3126,9 +3125,9 @@ pub enum TrellisError {
     Parse(ParseError),
     /// A read (`status`, `definitions`) failed while this binary's
     /// migrations haven't run on the instance: the catalog likely lacks what
-    /// they add. Code `version_handover`. A background process of this
-    /// version runs them once no process of another version is live, or run
-    /// `migrate`.
+    /// they add. Code `version_handover`. Run `migrate` with this version,
+    /// or a background process of this version runs them when it claims the
+    /// instance.
     MigrationsPending {
         /// Which migrations are pending, and why this handle's background
         /// process couldn't run them, if it tried.
@@ -3232,11 +3231,12 @@ pub enum TrellisError {
         /// fires, but the call did not see it happen.
         abandoned: bool,
     },
-    /// Another Trellis version is live on the instance, so this
-    /// state-changing call (or `migrate` with migrations pending) refused and
-    /// changed nothing (ADR-0023, version handover). Read-only calls keep
-    /// working meanwhile. Retry once the other version's processes have
-    /// stopped. [`ErrorCode::VersionHandover`].
+    /// Another Trellis version owns the instance, so this state-changing
+    /// call refused (ADR-0023, version handover). A call of several
+    /// transactions keeps the ones that committed before the claim. Read-only
+    /// calls keep working meanwhile. Retry under the owner's version, or run
+    /// `migrate` with this version to claim the instance.
+    /// [`ErrorCode::VersionHandover`].
     OtherVersionLive(crate::handover::OtherVersionLive),
     /// [`crate::target_select_sql`] can't render the `SELECT` of the
     /// transform of `target`: the target has a column the definition
@@ -3495,7 +3495,7 @@ impl From<tokio_postgres::Error> for TrellisError {
 }
 
 /// A call's fence refuses with the error its pre-check returns for the same
-/// state ([`Trellis::refuse_while_another_version_is_live`]).
+/// state ([`Trellis::refuse_unless_owner`]).
 impl From<crate::locks::CallRefused> for TrellisError {
     fn from(refused: crate::locks::CallRefused) -> Self {
         match refused {

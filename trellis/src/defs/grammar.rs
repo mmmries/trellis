@@ -324,7 +324,7 @@ pub(crate) fn log_unrunnable_pauses(paused: &[UnrunnableDefinition]) {
 /// once it commits ([`log_unrunnable_pauses`]).
 ///
 /// Attaching runs it ([`pause_unloadable_in`]), and so does every handle
-/// before it changes anything: a background process when it takes over, and
+/// before it changes anything: a background process when it works as owner, and
 /// each state-changing call (ADR-0024 rule 2).
 pub(crate) async fn pause_unrunnable_in(
     txn: &tokio_postgres::Transaction<'_>,
@@ -371,20 +371,6 @@ pub(crate) async fn check_stored_versions(
 ) -> Result<Vec<UnrunnableDefinition>, crate::Error> {
     let (oldest, current) = (OLDEST_SUPPORTED_GRAMMAR_VERSION, CURRENT_GRAMMAR_VERSION);
     Ok(pause_unloadable_in(txn, floors, oldest, current).await?.1)
-}
-
-/// [`check_stored_versions`] rolled back: how many definitions it would
-/// pause, pausing none. `migrate` runs this while another version is live
-/// (ADR-0023), when it may change nothing.
-pub(crate) async fn check_stored_versions_dry_run(
-    client: &mut tokio_postgres::Client,
-    floors: &Floors,
-) -> Result<usize, crate::Error> {
-    let txn = crate::fence::begin(client).await?;
-    let (oldest, current) = (OLDEST_SUPPORTED_GRAMMAR_VERSION, CURRENT_GRAMMAR_VERSION);
-    let (paused, _) = pause_unloadable_in(&txn, floors, oldest, current).await?;
-    txn.rollback().await?;
-    Ok(paused)
 }
 
 #[cfg(test)]

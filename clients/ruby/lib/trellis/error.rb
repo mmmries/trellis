@@ -81,11 +81,11 @@ module Trellis
     CODE = :timeout
   end
 
-  # A Trellis process of another version is live on the instance, so this
-  # call changed nothing: a state-changing call, or Trellis.migrate with
-  # migrations pending, during a deploy that crosses a version boundary.
-  # Read-only calls keep working. Retry once the other version's processes
-  # have stopped; the message names the versions and their worker ids.
+  # Another Trellis version owns the instance, so this state-changing call
+  # changed nothing, during a deploy that crosses a version boundary.
+  # Read-only calls keep working. Retry under the owner's version, or run
+  # Trellis.migrate with this one to claim the instance; the message names
+  # the versions and the owner's worker ids.
   class VersionHandoverError < Error
     CODE = :version_handover
   end

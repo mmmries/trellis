@@ -575,21 +575,21 @@ explains why it is safe and how to clear it.
 
 ### `version_handover`
 
-Set while a Trellis process of another version is live on the instance: this
-binary's background processes stand by and its state-changing calls refuse
-with the `version_handover` code. It names this binary's version and each
-live process of the other version
-([observability — Another version is live](observability.md#another-version-is-live)).
+Set while another Trellis version owns the instance: this binary's background
+processes stand by and its state-changing calls refuse with the
+`version_handover` code. It names this binary's version, the owner and the
+owner's live processes
+([observability — Another version owns the instance](observability.md#another-version-owns-the-instance)).
 The Elixir and Ruby bindings report it as `version_handover`.
 
 ### `migrations_pending`
 
 Set while this binary's migrations haven't run on the instance: it names them,
 and `cannot_run` says why this handle's background process couldn't run them,
-when it tried and was refused, with the remedy. Also set, naming no
-migrations, while that process stands by because its `migrate` refused the
-takeover work (a role that can't run a restore or a conversion)
-([observability — Another version is live](observability.md#another-version-is-live)).
+when its claim tried and was refused. Also set, naming no migrations, while
+that process stands by because its claim refused the takeover work (a restore
+or a conversion that failed)
+([observability — Another version owns the instance](observability.md#another-version-owns-the-instance)).
 The Elixir and Ruby bindings don't carry it yet.
 
 ### `below_catalog_floor`
@@ -644,6 +644,6 @@ says so.
 | Build chunk attempts | 5 charged attempts | A chunk failure that is neither transient nor narrowed to a key, on its fifth charged attempt, pauses the definition ([`backfill_failure`](#backfill_failure)). The first retry waits 1 second, doubling after each further failure, capped at 5 seconds. |
 | `MIN`/`MAX` probe index grace | 5 minutes | How long a probe index can be missing on every staging worker pass before the definition is paused ([`extreme_index_gaps`](#extreme_index_gaps)). Wall-clock time, kept in the process's memory, so a restart starts it again. |
 | 1-1 `JOIN` fan-out warning | 250,000 rows per key | Set by `TRELLIS_ONE_TO_ONE_JOIN_FAN_OUT_WARNING` ([`join`](#join)). |
-| Reclaim TTL | 30 seconds | How long a process killed without a clean shutdown counts as live ([`version_handover`](#version_handover)). |
+| Reclaim TTL | 30 seconds | How long a process killed without a clean shutdown counts as live, holding off the claim grace period ([`version_handover`](#version_handover)). |
 | Standby poll | 5 seconds | How often a background process standing by checks again ([`version_handover`](#version_handover), [`migrations_pending`](#migrations_pending), [`below_catalog_floor`](#below_catalog_floor)). |
-| Refused `migrate` retry | 1 minute | How long a background process waits before running a `migrate` refused for a cause an operator must fix again ([`migrations_pending`](#migrations_pending)). |
+| Claim grace period | 10 minutes | How long the owner's version has to be silent (no live process, no claim) before a standing-by process of another version claims the instance. Set by `claim_grace_period` ([`version_handover`](#version_handover)). |

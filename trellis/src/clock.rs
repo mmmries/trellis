@@ -77,6 +77,25 @@ pub(crate) fn tokio_deadline(at: Instant) -> tokio::time::Instant {
     }
 }
 
+/// How far the current thread's engine clock is stepped from real time, in
+/// seconds: what a reading of the database's clock is moved by where the
+/// engine compares it with a period of its own (the claim grace period,
+/// `crate::handover::observe`). Zero in a production build.
+#[cfg(not(any(test, feature = "test-util")))]
+#[inline(always)]
+pub(crate) fn wall_skew_seconds() -> i64 {
+    0
+}
+
+/// How far the current thread's engine clock is stepped from real time, in
+/// seconds: what a reading of the database's clock is moved by where the
+/// engine compares it with a period of its own (the claim grace period,
+/// `crate::handover::observe`).
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) fn wall_skew_seconds() -> i64 {
+    stepped::current().map_or(0, |clock| clock.offset_seconds())
+}
+
 /// The current thread's clock, carried onto the threads a client starts.
 /// A zero-sized no-op in a production build.
 #[derive(Clone, Default)]

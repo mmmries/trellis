@@ -3,8 +3,8 @@
 //! version owns the instance and runs a worker; a raw session parks one of
 //! its writes after its fence by holding a lock the write needs (a drain's
 //! target, the ring a seal writes, a rebuild's target). A claim (a raw
-//! session standing in for `migrate`, which in this step changes nothing
-//! while the old process is live) waits for the parked write; once the
+//! session standing in for `migrate`, so the test can record what had
+//! committed under its exclusive lock) waits for the parked write; once the
 //! write commits or its backend is killed, the claim changes the owner while
 //! the old version's next write waits in its fence, then commits. That
 //! write refuses, and nothing the old version writes commits after the
@@ -14,8 +14,9 @@
 //! reports; nothing sleeps or polls for convergence.
 //!
 //! A multi-transaction call overtaken between two of its transactions is
-//! `call_fence::a_column_pause_overtaken_between_its_transactions_refuses_on_the_next`:
-//! calls check the handover, not the owner, until #2301.
+//! `call_fence::a_column_pause_overtaken_between_its_transactions_refuses_on_the_next`
+//! (a floor raise) and `call_fence::another_version_taking_over_after_the_pre_check_refuses_the_write`
+//! (a claim).
 
 use std::time::Duration;
 

@@ -71,12 +71,12 @@ pub enum ErrorCode {
     /// is `Connectivity`, and a Postgres `statement_timeout` that fires
     /// before it is classified by its SQLSTATE like any other server error.
     Timeout,
-    /// A process of another Trellis version is live on the instance, so this
-    /// binary changes nothing until it is gone (ADR-0023, version handover):
-    /// a state-changing call, and a `migrate` with migrations pending, refuse
-    /// with this. Expected during a deploy that crosses a version boundary,
-    /// and retryable once the other version's processes have stopped; the
-    /// message names this binary's version and the other versions seen.
+    /// Another Trellis version owns the instance, so this binary changes
+    /// nothing (ADR-0023, version handover): a state-changing call refuses
+    /// with this. Expected during a deploy that crosses a version boundary;
+    /// retry under the owner's version, or run `migrate` with this one to
+    /// claim the instance. The message names this binary's version and the
+    /// owner.
     VersionHandover,
     /// This binary's version is below a compatibility floor the database
     /// records (ADR-0024): `migrate`, and every state-changing call of any
@@ -405,8 +405,9 @@ mod tests {
 
         let seen = crate::OtherVersionLive {
             this_version: "0.4.0".to_string(),
+            owner: Some("0.5.0".to_string()),
             processes: Vec::new(),
-            unregistered_staging_worker: true,
+            unregistered_staging_worker: false,
             migrations_pending: false,
         };
         let refused = crate::TrellisError::OtherVersionLive(seen.clone());

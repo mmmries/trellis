@@ -27,7 +27,8 @@ async fn raw(db: &testkit::TestDatabase) -> Client {
 }
 
 /// A define-only handle running as release `version`, with each
-/// `(feature, since)` in `later` registered at that release.
+/// `(feature, since)` in `later` registered at that release. Its release
+/// owns the instance from here on ([`own`]).
 async fn handle(db: &testkit::TestDatabase, version: &str, later: &[(&str, &str)]) -> Trellis {
     let mut config = Config::from_dsn(db.dsn().to_string())
         .expect("config")
@@ -35,9 +36,26 @@ async fn handle(db: &testkit::TestDatabase, version: &str, later: &[(&str, &str)
     for &(feature, since) in later {
         config = config.with_feature_since(feature, since);
     }
-    Trellis::connect(config, TrellisOptions::default())
+    let trellis = Trellis::connect(config, TrellisOptions::default())
         .await
-        .expect("connect")
+        .expect("connect");
+    own(db, version).await;
+    trellis
+}
+
+/// Records `version` as the instance's owner (ADR-0023), as a claim does,
+/// without the takeover work a claim runs: what these tests check is what
+/// each call does itself, so a definition above the release stays as the
+/// newer release left it until a call of the owner meets it.
+async fn own(db: &testkit::TestDatabase, version: &str) {
+    raw(db)
+        .await
+        .execute(
+            "update trellis_instance set attached_version = $1",
+            &[&version],
+        )
+        .await
+        .expect("record the owner");
 }
 
 /// Runs every queued build to completion by hand, the stand-in for a drain
@@ -464,21 +482,25 @@ async fn drop_refuses_a_definition_above_the_running_release() {
     );
 
     // A qualified name, and a live definition, refuse the same way.
+    own(&db, "0.3.0").await;
     newer
         .apply("RESUME TRANSFORM by_region")
         .await
         .expect("resume under the newer release");
+    own(&db, "0.2.0").await;
     let err = older
         .apply("DROP TRANSFORM public.by_region")
         .await
         .expect_err("a live definition above the running release doesn't drop");
     assert_eq!(err.code(), trellis::ErrorCode::VersionFloor, "{err}");
+    own(&db, "0.3.0").await;
     newer
         .apply("PAUSE TRANSFORM by_region")
         .await
         .expect("pause again");
 
     // At or below the running release, a drop is as it always was.
+    own(&db, "0.2.0").await;
     older
         .apply("DROP TRANSFORM regions")
         .await
@@ -493,6 +515,7 @@ async fn drop_refuses_a_definition_above_the_running_release() {
 
     // Rolled forward, the same drop removes everything, once its reader
     // has gone first.
+    own(&db, "0.3.0").await;
     newer
         .apply("DROP TRANSFORM region_qty")
         .await
@@ -963,9 +986,9 @@ async fn paused_for(
 
 /// ADR-0024 rules 2 and 3 for a handle that never migrates: a read-only
 /// call neither pauses a definition above the running release nor fails on
-/// it; a state-changing call pauses it before it changes anything, unless a
-/// process of another version is live, when it refuses and pauses nothing;
-/// and a background process pauses it when it takes over.
+/// it; a state-changing call pauses it before it changes anything, unless
+/// another version owns the instance, when it refuses and pauses nothing;
+/// and a background process pauses it when it works as owner.
 #[tokio::test]
 async fn a_handle_that_never_migrates_pauses_what_it_cant_run_before_it_changes_anything() {
     let cluster = TestCluster::start();
@@ -996,18 +1019,18 @@ async fn a_handle_that_never_migrates_pauses_what_it_cant_run_before_it_changes_
     assert_eq!((floor.as_str(), reason), ("0.3.0", None));
     assert_eq!(older.definitions().await.expect("definitions").len(), 2);
 
-    // While the newer release's process is live, a state-changing call
+    // While the newer release owns the instance, a state-changing call
     // refuses and pauses nothing.
-    let newer_running = running(&db, "0.3.0").await;
+    own(&db, "0.3.0").await;
     let err = older
         .apply("PAUSE TRANSFORM t")
         .await
-        .expect_err("another version is live");
+        .expect_err("another version owns the instance");
     assert_eq!(err.code(), trellis::ErrorCode::VersionHandover, "{err}");
     assert_eq!(paused_for(&older, "held").await.2, None);
-    newer_running.shutdown().await.expect("shut 0.3.0 down");
 
-    // Once it is gone, the call pauses the definition first.
+    // Once the older release owns it, the call pauses the definition first.
+    own(&db, "0.2.0").await;
     older.apply("PAUSE TRANSFORM t").await.expect("pause t");
     let (status, _, reason) = paused_for(&older, "held").await;
     assert_eq!(status, paused);
@@ -1018,12 +1041,15 @@ async fn a_handle_that_never_migrates_pauses_what_it_cant_run_before_it_changes_
     );
 
     // Resumed under the newer release, then a background process of the
-    // older one that takes over without migrating pauses it again.
+    // older one, owning the instance without having migrated, pauses it
+    // again.
+    own(&db, "0.3.0").await;
     for statement in ["RESUME TRANSFORM held", "RESUME TRANSFORM t"] {
         newer.apply(statement).await.expect(statement);
     }
     build_everything(&newer).await;
     assert_eq!(paused_for(&newer, "held").await.2, None);
+    own(&db, "0.2.0").await;
     let older_running = running(&db, "0.2.0").await;
     wait_for(&older_running, &["held"], paused).await;
     wait_for(&older_running, &["t"], live).await;

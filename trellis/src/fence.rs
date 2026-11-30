@@ -139,9 +139,9 @@ pub(crate) async fn claiming<F: std::future::Future>(fut: F) -> F::Output {
 pub(crate) enum Exempt {
     /// A background process's handover pass (rule 9 of #2300): it writes the
     /// process's registry row, which a process standing by must keep fresh,
-    /// and, only when it takes over, pauses what this release can't run. It
-    /// takes the handover lock shared itself, and takes over only as the
-    /// owner.
+    /// and, only when it finds its version the owner, pauses what this
+    /// release can't run. It takes the handover lock shared itself, and reads
+    /// the owner under it.
     HandoverPass,
 }
 
