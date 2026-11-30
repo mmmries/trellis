@@ -54,6 +54,37 @@ pub async fn connect(dsn: &str) -> Client {
     connect_with(dsn, &format!("set search_path to {DEFAULT_SCHEMA}, public")).await
 }
 
+/// Runs a `DO` block that creates triggers on many tables while workers
+/// may be live. `create trigger` takes a lock on each table in `pg_class`
+/// order, which can cross a worker transaction's order and deadlock
+/// (`40P01`). The block is one atomic, idempotent statement, so a deadlock
+/// victim just runs it again.
+pub async fn install_triggers(raw: &Client, do_block: &str) {
+    for attempt in 0..20u64 {
+        match raw.batch_execute(do_block).await {
+            Ok(()) => return,
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED)
+                    && attempt < 19 =>
+            {
+                // Growing backoff plus clock jitter, so a victim does not
+                // re-enter the same lock order in step with the worker.
+                let jitter = u64::from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.subsec_nanos())
+                        % 50,
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    50 * (attempt + 1).min(10) + jitter,
+                ))
+                .await;
+            }
+            Err(e) => panic!("install triggers: {e}"),
+        }
+    }
+}
+
 /// A `Trellis` handle with default options: one that defines, alters and
 /// reads status, and runs no background work of its own here.
 pub async fn definer(dsn: &str) -> Trellis {

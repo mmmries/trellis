@@ -54,7 +54,7 @@ async fn probe_every_table(raw: &Client) {
         .map(|t| format!("'{t}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    raw.batch_execute(&format!(
+    let block = format!(
         "do $$ declare t regclass; begin \
            for t in select c.oid from pg_catalog.pg_class c \
                     join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
@@ -69,9 +69,8 @@ async fn probe_every_table(raw: &Client) {
                              execute function public.fence_probe()', t); \
            end loop; \
          end $$"
-    ))
-    .await
-    .expect("install the probe");
+    );
+    crate::support::pipeline::install_triggers(raw, &block).await;
 }
 
 async fn unfenced(raw: &Client) -> Vec<(String, String)> {
