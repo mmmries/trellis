@@ -1,7 +1,7 @@
-//! `trellis run` stands by like an embedded handle when `migrate` is refused
-//! (ADR-0023, rule 3): the binary spawned under a role that can read and write
-//! Trellis's tables but not alter them, against a database with migrations
-//! pending.
+//! `trellis run` stands by like an embedded handle when its claim's
+//! `migrate` is refused (ADR-0023): the binary spawned under a role that can
+//! read and write Trellis's tables but not alter them, against a database
+//! with migrations pending.
 //!
 //! - it stays up and logs why, then starts its pipeline once a role that can
 //!   migrate has run `migrate`, and a signal stops it cleanly
@@ -10,9 +10,9 @@
 //!   staging worker reads the catalog, and runs
 //!   (`run_migrates_a_fresh_database_before_it_stages`)
 //!
-//! The standby poll, and the wait after a refused `migrate`, are driven down
-//! to 100 ms with `TRELLIS_TEST_STANDBY_POLL_MS` instead of waiting out 5 and
-//! 60 seconds; the test waits on the process's log lines, not on a timer.
+//! The standby poll is driven down to 100 ms with
+//! `TRELLIS_TEST_STANDBY_POLL_MS` instead of waiting out 5 seconds; the test
+//! waits on the process's log lines, not on a timer.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -153,7 +153,10 @@ async fn run_stands_by_while_its_role_cannot_migrate_then_takes_over() {
 
     let timeout = Duration::from_secs(60);
     let standby = wait_for_log(&log, "standing by", timeout).unwrap_or_else(|e| panic!("{e}"));
-    assert!(standby.contains("this role cannot run them"), "{standby}");
+    assert!(
+        standby.contains("cannot create or alter Trellis's tables"),
+        "{standby}"
+    );
     assert!(
         run.try_wait().expect("try_wait").is_none(),
         "it stands by rather than exiting"
@@ -174,11 +177,9 @@ async fn run_stands_by_while_its_role_cannot_migrate_then_takes_over() {
     // The tables the migrations created need the role's grants too.
     raw.batch_execute(&grants).await.expect("grants");
 
-    let took_over = wait_for_log(&log, "taking over", timeout).unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        took_over.contains("no other Trellis version"),
-        "{took_over}"
-    );
+    let works = wait_for_log(&log, "this version owns the instance; working", timeout)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(works.contains("working"), "{works}");
     assert!(run.try_wait().expect("try_wait").is_none());
 
     let signalled = Command::new("kill")
