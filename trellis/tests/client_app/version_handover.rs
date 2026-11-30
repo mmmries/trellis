@@ -218,7 +218,15 @@ async fn an_explicit_migrate_claims_at_once_beside_a_live_owner() {
         "the old worker stands by: {rows:?}"
     );
 
+    // The old worker isn't the owner: its clean shutdown leaves the owner's
+    // last heartbeat (`owner_seen_at`) unset.
     old.shutdown().await.expect("shutdown");
+    let seen: Option<String> = raw
+        .query_one("select owner_seen_at::text from trellis_instance", &[])
+        .await
+        .expect("the marker")
+        .get(0);
+    assert_eq!(seen, None, "a non-owner's shutdown records nothing");
     new.shutdown().await.expect("shutdown");
 }
 
@@ -471,6 +479,43 @@ async fn the_owners_clean_shutdown_restarts_its_silence() {
         "silent only since the shutdown"
     );
     clock.step(GRACE.as_secs() as i64 + 1);
+    assert_eq!(
+        pass(&db, OLD, "old-1").await.claimed.as_deref(),
+        Some("Silent")
+    );
+}
+
+/// An owner whose last process was killed (no clean shutdown) leaves its
+/// registry row behind: once the row is past the TTL it is no longer live,
+/// but its last heartbeat still counts, so the owner's silence runs from it,
+/// not from the claim long before.
+#[tokio::test]
+async fn a_killed_owners_last_heartbeat_starts_its_silence() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = raw(&db).await;
+    migrate_as(&db, NEW).await;
+    raw.execute(
+        "update trellis_instance set claimed_at = claimed_at - interval '1 day'",
+        &[],
+    )
+    .await
+    .expect("the claim was a day ago");
+    raw.execute(
+        "insert into worker_registry (worker_id, version, drain, last_seen) \
+         values ('killed', $1, true, now() - interval '2 minutes')",
+        &[&NEW],
+    )
+    .await
+    .expect("a killed owner's row, past the TTL");
+
+    let clock = EngineClock::new();
+    let _entered = clock.enter();
+    assert!(
+        stands_by(&pass(&db, OLD, "old-1").await),
+        "silent only since the last heartbeat"
+    );
+    clock.step(GRACE.as_secs() as i64);
     assert_eq!(
         pass(&db, OLD, "old-1").await.claimed.as_deref(),
         Some("Silent")
