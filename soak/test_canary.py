@@ -205,26 +205,180 @@ class Weekly(unittest.TestCase):
             self.assertEqual(canary.read_history(os.path.join(d, "missing")), [])
 
 
+def metrics(after_idle=(0.1,), holds=(0.0,), steady=0.02, warn=None, error=None, spans=None, probe_error=None):
+    """A round's metrics dict: an idle segment per `holds` value, and the first writes after idle."""
+    segs = [
+        {
+            "segment": i + 1,
+            "profile": "idle",
+            "steps": [],
+            "xmin_hold_s_settled_max": h,
+            "warn": warn or {},
+            "warn_span_s": spans or {},
+            "error": error or {},
+        }
+        for i, h in enumerate(holds)
+    ]
+    return {
+        "segments": segs,
+        "steady_latency_p50": steady,
+        "steady_latency_p95": steady * 2,
+        "after_idle": [
+            {
+                "segment": i + 1,
+                "latency": lat,
+                "ratio": lat / steady if lat else None,
+                "error": probe_error or "TimeoutError: not in acct_view after 300s",
+            }
+            for i, lat in enumerate(after_idle)
+        ],
+    }
+
+
+class Gates(unittest.TestCase):
+    """Quiet points hold on correctness and non-recovery; performance is a metric."""
+
+    def test_a_latency_spike_and_a_short_xmin_hold_dont_hold(self):
+        m = metrics(after_idle=(9.0,), holds=(3.0, 59.0), steady=0.02)  # 450x steady, 3s and 59s holds
+        self.assertEqual(canary.round_breaches(m, 0), ([], 0))
+
+    def test_a_write_that_never_arrives_holds(self):
+        out, _ = canary.round_breaches(metrics(after_idle=(None,)), 0)
+        self.assertEqual(len(out), 1)
+        self.assertIn("never reached its target", out[0])
+
+    def test_one_very_long_xmin_hold_holds(self):
+        out, streak = canary.round_breaches(metrics(holds=(canary.XMIN_MAX_SECS + 1,)), 0)
+        self.assertIn("backend_xmin held", out[0])
+        self.assertEqual(streak, 0)
+
+    def test_a_persistent_xmin_hold_holds_across_rounds(self):
+        m = metrics(holds=(canary.XMIN_PERSIST_SECS + 1,))
+        streak = 0
+        for _ in range(canary.XMIN_PERSIST_ROUNDS - 1):
+            out, streak = canary.round_breaches(m, streak)
+            self.assertEqual(out, [])
+        out, streak = canary.round_breaches(m, streak)
+        self.assertIn("rounds running", out[0])
+        self.assertEqual(streak, 0)
+
+    def test_a_clean_round_resets_the_streak(self):
+        self.assertEqual(canary.round_breaches(metrics(holds=(1.0,)), 2), ([], 0))
+
+    def test_a_probe_that_couldnt_write_doesnt_hold(self):
+        m = metrics(after_idle=(None,), probe_error="OperationalError: timeout expired")
+        self.assertEqual(canary.round_breaches(m, 0), ([], 0))
+
+    def test_warn_in_a_quiet_idle_holds(self):
+        out, _ = canary.round_breaches(metrics(warn={"deadpool.postgres: Connection error: connection closed": 2}), 0)
+        self.assertIn("WARN in a quiet idle", out[0])
+
+    def test_a_retrying_warn_that_stops_doesnt_hold(self):
+        retry = {
+            "trellis::client: maintenance step failed; retrying step=… error=T0224: failed to acquire a connection": 3,
+            "trellis::client: LISTEN closed trellis_instance=… retry_in=…": 2,
+        }
+        spans = dict.fromkeys(retry, canary.RETRY_WARN_SPAN_S - 1)
+        self.assertEqual(canary.round_breaches(metrics(warn=retry, spans=spans), 0), ([], 0))
+
+    def test_a_retrying_warn_that_keeps_on_holds(self):
+        tpl = "trellis::client: maintenance step failed; retrying step=… error=T0224: boom"
+        out, _ = canary.round_breaches(metrics(warn={tpl: 11}, spans={tpl: canary.RETRY_WARN_SPAN_S}), 0)
+        self.assertIn("WARN in a quiet idle", out[0])
+
+    def test_retries_exhausted_and_errors_hold(self):
+        tpl = "trellis: transient failure retries exhausted; surfacing the failure"
+        self.assertTrue(canary.round_breaches(metrics(warn={tpl: 1}), 0)[0])
+        self.assertTrue(canary.round_breaches(metrics(error={"trellis: x; retrying": 1}), 0)[0])
+
+
+class Growth(unittest.TestCase):
+    def rows(self, values, version="0.4.0", key="schema_mb"):
+        now = 1_800_000_000
+        n = len(values)
+        return now, [
+            {"at": str(now - (n - 1 - i) * 3600), "version": version, key: str(v)} for i, v in enumerate(values)
+        ]
+
+    def test_steady_or_returning_sizes_dont_hold(self):
+        now, rows = self.rows([300, 310, 305, 900, 310, 300, 305, 310, 300, 305, 310, 300, 305])
+        self.assertEqual(canary.growth_breaches(rows, now), [])
+
+    def test_a_day_of_growth_holds(self):
+        now, rows = self.rows([300 + 60 * i for i in range(24)])
+        out = canary.growth_breaches(rows, now)
+        self.assertEqual(len(out), 1)
+        self.assertIn("trellis schema size", out[0])
+
+    def test_one_step_up_then_flat_doesnt_hold(self):
+        now, rows = self.rows([100] * 10 + [900] * 14)
+        self.assertEqual(canary.growth_breaches(rows, now), [])
+
+    def test_growth_across_a_release_change_is_ignored(self):
+        now, rows = self.rows([300 + 60 * i for i in range(24)])
+        rows[-1]["version"] = "0.4.1"
+        self.assertEqual(canary.growth_breaches(rows, now), [])
+
+    def test_too_few_points_never_hold(self):
+        now, rows = self.rows([100, 900, 2000])
+        self.assertEqual(canary.growth_breaches(rows, now), [])
+
+
+def rec(i, lat, secs=3600, version="0.4.0"):
+    return {"at": i * 3600.0, "round": i, "version": version, "secs": secs, "lat": lat}
+
+
+class Perf(unittest.TestCase):
+    def test_hourly_p50_pools_rounds_until_an_hour(self):
+        records = [rec(0, [0.1, 0.3], secs=1800), rec(1, [0.2], secs=1800), rec(2, [0.5], secs=3600), rec(3, [9], 900)]
+        windows, used = canary.complete_windows(records)
+        self.assertEqual(used, 3)  # the trailing 900 s round waits
+        self.assertEqual([(w["rounds"], w["samples"], w["p50"]) for w in windows], [(2, 3, 0.2), (1, 1, 0.5)])
+
+    def test_record_perf_appends_windows_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = canary.Canary(d)
+            for r in (rec(1, [0.1], secs=1800), rec(2, [0.3], secs=1800), rec(3, [0.2], secs=1800)):
+                c.record_perf(r)
+            self.assertEqual(len(canary.read_jsonl(c.perf_path)), 3)
+            self.assertEqual([w["p50"] for w in canary.read_jsonl(c.windows_path)], [0.3])
+            self.assertEqual(canary.Canary(d).state["perf_window_from"], 7200.0)
+
+    def test_a_torn_line_or_a_bad_state_file_isnt_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = canary.Canary(d)
+            c.record_perf(rec(1, [0.1], secs=1800))
+            with open(c.perf_path, "a") as f:
+                f.write('{"at": 72')  # killed mid-write
+            c.record_perf(rec(2, [0.3], secs=1800))
+            self.assertEqual([w["p50"] for w in canary.read_jsonl(c.windows_path)], [0.3])
+            with open(c.state_path, "w") as f:
+                f.write("[]")
+            self.assertEqual(canary.Canary(d).state, {})
+
+    def windows(self, p50s):
+        return [{"end": i * 3600.0, "p50": p} for i, p in enumerate(p50s)]
+
+    def test_a_sustained_regression_is_flagged(self):
+        w = self.windows([0.02] * 10 + [0.08, 0.09, 0.1])
+        self.assertIn("regressed", canary.regression(w))
+        self.assertIn("FLAG", canary.perf_line(w))
+
+    def test_one_spike_or_a_short_history_isnt(self):
+        self.assertIsNone(canary.regression(self.windows([0.02] * 10 + [0.5, 0.02, 0.5])))
+        self.assertIsNone(canary.regression(self.windows([0.02, 0.5, 0.5, 0.5])))
+        self.assertIn("no regression", canary.perf_line(self.windows([0.02] * 10)))
+
+    def test_small_absolute_changes_arent(self):
+        self.assertIsNone(canary.regression(self.windows([0.01] * 10 + [0.02, 0.02, 0.02])))
+
+    def test_weekly_summary_shows_the_trend(self):
+        now = 1_800_000_000
+        w = [{"end": now - 3600 * i, "p50": 0.02} for i in range(5)]
+        text = canary.weekly_summary([], now, now - 30 * DAY, now - 3600, "0.4.0", w)
+        self.assertIn("hourly windows", text)
+        self.assertIn("perf: write-to-target p50", text)
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-class LoadedBox(unittest.TestCase):
-    """Another run's load on the box only waives the first-write latency gate."""
-
-    def test_only_a_ratio_breach_of_the_first_write_is_a_latency_breach(self):
-        self.assertTrue(canary.latency_breach("first write after idle (segment 4) took 4.30x steady p50, over 2.0x"))
-        self.assertFalse(canary.latency_breach("first write after idle (segment 2) never reached its target: timeout"))
-        self.assertFalse(canary.latency_breach("idle WAL (segment 2) 7.00 MB/h settled, over 6.5 MB/h"))
-        self.assertFalse(canary.latency_breach("backend_xmin hold (idle segment 2) 3s settled, over 2s"))
-
-    def test_box_loaded_asks_the_logbook_for_any_active_reservation(self):
-        with (
-            mock.patch.object(canary.chaos, "logbook_path", return_value=__file__),
-            mock.patch.object(canary.subprocess, "run") as run,
-        ):
-            run.return_value.returncode = 0
-            self.assertTrue(canary.box_loaded())
-            self.assertEqual(run.call_args[0][0], [__file__, "busy"])
-            run.return_value.returncode = 1
-            self.assertFalse(canary.box_loaded())
