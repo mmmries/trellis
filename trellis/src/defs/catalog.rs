@@ -552,7 +552,7 @@ impl CatalogError {
     /// (`Ddl(DdlError::Db)`, `Backfill(IntakeError::Db)`, ...). A caller that
     /// revalidates inside a transaction must propagate such an error: the
     /// transaction is aborted, and reading it as a refusal would go on using it.
-    pub fn is_database_failure(&self) -> bool {
+    pub(crate) fn is_database_failure(&self) -> bool {
         use crate::intake::IntakeError;
         fn intake(err: &IntakeError) -> bool {
             match err {
@@ -580,7 +580,7 @@ impl CatalogError {
 
     /// The underlying `tokio_postgres` error of a database failure, if it has
     /// one (a pool failure has none).
-    pub fn db_error(&self) -> Option<&tokio_postgres::Error> {
+    pub(crate) fn db_error(&self) -> Option<&tokio_postgres::Error> {
         use crate::intake::IntakeError;
         match self {
             CatalogError::Db(err)
@@ -595,7 +595,7 @@ impl CatalogError {
     }
 
     /// [`CatalogError::db_error`] by value, or the error back when it holds none (a refusal, or a pool failure).
-    pub fn into_db_error(self) -> Result<tokio_postgres::Error, CatalogError> {
+    pub(crate) fn into_db_error(self) -> Result<tokio_postgres::Error, CatalogError> {
         use crate::intake::IntakeError;
         match self {
             CatalogError::Db(err)
