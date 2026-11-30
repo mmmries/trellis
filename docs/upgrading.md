@@ -254,9 +254,11 @@ Every target is a deterministic transform of its sources, so the newer
 release's state can be thrown away and rebuilt by the older one. Two steps:
 
 1. Stop every process of the newer release, and keep them stopped. Then run
-   its `rollback` (`trellis rollback --to <release>`, or `Trellis::rollback`
-   with `rollback_plan` to list first). It lists what it
-   drops and empties and asks to confirm (`--yes` without a terminal). It
+   its `rollback`: `trellis rollback --to <release>`, `mix trellis.rollback
+   --to <release>`, `bin/rails trellis:rollback TO=<release>`, or
+   `Trellis::rollback` with `rollback_plan` to list first. It lists what it
+   drops and empties and asks you to type `rollback` (`--yes`, or
+   `CONFIRM=yes` for Rails, without a terminal). It
    drops Trellis's schema, the capture triggers and the ledgers, empties every
    target (indexes, grants and triggers stay), and leaves a restore queue of
    the definitions ([schema dumps](embedding.md#schema-dumps)) and a version

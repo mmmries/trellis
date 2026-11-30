@@ -501,8 +501,10 @@ it:
 ## Uninstalling
 
 Stop every Trellis process, then run `uninstall` with the release that owns
-the instance (`trellis uninstall`, `Trellis::uninstall`). It lists what it
-drops and asks to confirm (`--yes` without a terminal), then drops Trellis's
+the instance (`trellis uninstall`, `mix trellis.uninstall`, `bin/rails
+trellis:uninstall`, `Trellis::uninstall`). It lists what it drops and asks you
+to type `uninstall` (`--yes`, or `CONFIRM=yes` for Rails, without a
+terminal), then drops Trellis's
 schema (the catalog, the ring, the capture functions), the capture triggers on
 the source tables, the ledgers and every target. The source tables and their
 rows stay. It uses [`rollback`](upgrading.md#below-the-catalog-floor)'s wipe,
