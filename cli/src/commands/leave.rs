@@ -140,7 +140,7 @@ async fn confirm_and_run(trellis: &Trellis, args: &Args) -> Result<String, Strin
         Command::Uninstall => trellis.uninstall_plan().await,
     }
     .map_err(|err| err.to_string())?;
-    println!("{}", describe_plan(args.command, &plan));
+    println!("{}", plan.describe());
     if !args.yes {
         let name = args.command.name();
         if !std::io::stdin().is_terminal() {
@@ -165,73 +165,6 @@ async fn confirm_and_run(trellis: &Trellis, args: &Args) -> Result<String, Strin
     }
     .map_err(|err| err.to_string())?;
     Ok(describe_done(args.command, &done))
-}
-
-/// What the command will do, for the operator to confirm.
-pub fn describe_plan(command: Command, plan: &LeavePlan) -> String {
-    let mut out = String::new();
-    list(
-        &mut out,
-        "Drops the capture triggers on",
-        &plan.captured_tables,
-    );
-    list(&mut out, "Drops the ledgers", &plan.ledgers);
-    match command {
-        Command::Rollback => {
-            list(
-                &mut out,
-                "Empties the targets (indexes, grants and triggers stay)",
-                &plan.targets,
-            );
-            out.push_str(&format!(
-                "Drops everything in schema {} and leaves in it a restore queue of {} \
-                 definitions and a version hold.\n",
-                plan.schema,
-                plan.definitions.len()
-            ));
-            let above = plan.above_to();
-            if !above.is_empty() {
-                match &plan.to {
-                    Some(to) => out.push_str(&format!(
-                        "Release {to} won't run these: it stores them paused, and their \
-                         targets stay empty until a release that meets the floor resumes them:\n"
-                    )),
-                    None => out.push_str(
-                        "Each definition's floor: a release below it stores the definition \
-                         paused, and its target stays empty:\n",
-                    ),
-                }
-                for definition in above {
-                    out.push_str(&format!(
-                        "  {} (floor {}){}\n",
-                        definition.target,
-                        definition.floor,
-                        if definition.one_to_one {
-                            ": 1-1, so after rolling forward it is dropped and defined again, \
-                             not resumed"
-                        } else {
-                            ""
-                        }
-                    ));
-                }
-            }
-        }
-        Command::Uninstall => {
-            list(&mut out, "Drops the targets", &plan.targets);
-            out.push_str(&format!("Drops schema {}.\n", plan.schema));
-        }
-    }
-    out.trim_end().to_string()
-}
-
-/// `items` under `heading`, one per line; nothing when there are none.
-fn list(out: &mut String, heading: &str, items: &[String]) {
-    if !items.is_empty() {
-        out.push_str(&format!("{heading}:\n"));
-        for item in items {
-            out.push_str(&format!("  {item}\n"));
-        }
-    }
 }
 
 /// What to print once the command ran.

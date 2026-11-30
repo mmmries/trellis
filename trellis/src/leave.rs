@@ -73,6 +73,8 @@ pub struct LeavePlan {
     pub definitions: Vec<LeftDefinition>,
     /// The release `rollback --to` named, if any.
     pub to: Option<String>,
+    /// It is `rollback`'s plan; `uninstall`'s otherwise.
+    pub rollback: bool,
 }
 
 /// One definition `rollback` queues for the earlier release.
@@ -104,6 +106,71 @@ impl LeavePlan {
                     .is_none_or(|to| handover::newer(&definition.floor, to))
             })
             .collect()
+    }
+
+    /// What the command does, for the operator to confirm before it runs:
+    /// every surface (the CLI, the Mix and Rake tasks) prints this.
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        list(
+            &mut out,
+            "Drops the capture triggers on",
+            &self.captured_tables,
+        );
+        list(&mut out, "Drops the ledgers", &self.ledgers);
+        if !self.rollback {
+            list(&mut out, "Drops the targets", &self.targets);
+            out.push_str(&format!("Drops schema {}.\n", self.schema));
+            return out.trim_end().to_string();
+        }
+        list(
+            &mut out,
+            "Empties the targets (indexes, grants and triggers stay)",
+            &self.targets,
+        );
+        out.push_str(&format!(
+            "Drops everything in schema {} and leaves in it a restore queue of {} \
+             definitions and a version hold.\n",
+            self.schema,
+            self.definitions.len()
+        ));
+        let above = self.above_to();
+        if !above.is_empty() {
+            match &self.to {
+                Some(to) => out.push_str(&format!(
+                    "Release {to} won't run these: it stores them paused, and their \
+                     targets stay empty until a release that meets the floor resumes them:\n"
+                )),
+                None => out.push_str(
+                    "Each definition's floor: a release below it stores the definition \
+                     paused, and its target stays empty:\n",
+                ),
+            }
+            for definition in above {
+                out.push_str(&format!(
+                    "  {} (floor {}){}\n",
+                    definition.target,
+                    definition.floor,
+                    if definition.one_to_one {
+                        ": 1-1, so after rolling forward it is dropped and defined again, \
+                         not resumed"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        out.trim_end().to_string()
+    }
+}
+
+/// `items` under `heading`, one per line; nothing when there are none.
+fn list(out: &mut String, heading: &str, items: &[String]) {
+    if !items.is_empty() {
+        out.push_str(&format!("{heading}:\n"));
+        for item in items {
+            out.push_str(&format!("  {item}\n"));
+        }
     }
 }
 
@@ -224,6 +291,7 @@ async fn read_plan(
         targets,
         definitions,
         to,
+        rollback: matches!(leave, Leave::Rollback { .. }),
     })
 }
 
@@ -515,6 +583,7 @@ mod tests {
                 definition("public.c", "0.5.0", false),
             ],
             to: to.map(str::to_string),
+            rollback: true,
         }
     }
 
@@ -526,5 +595,34 @@ mod tests {
         assert_eq!(targets(&plan(None)), ["public.a", "public.b", "public.c"]);
         assert_eq!(targets(&plan(Some("0.3.1"))), ["public.b", "public.c"]);
         assert_eq!(targets(&plan(Some("0.4.0"))), ["public.c"]);
+    }
+
+    #[test]
+    fn describe_names_what_each_command_drops_and_the_floors_above_to() {
+        let mut rollback = plan(Some("0.3.1"));
+        rollback.targets = vec!["public.a".to_string()];
+        let text = rollback.describe();
+        assert!(text.contains("Empties the targets"), "{text}");
+        assert!(text.contains("restore queue of 3 definitions"), "{text}");
+        assert!(text.contains("Release 0.3.1 won't run these"), "{text}");
+        assert!(!text.contains("public.a (floor"), "{text}");
+        assert!(
+            text.contains("public.b (floor 0.4.0): 1-1, so after rolling forward"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  public.c (floor 0.5.0)\n")
+                || text.ends_with("  public.c (floor 0.5.0)")
+        );
+
+        let uninstall = LeavePlan {
+            definitions: Vec::new(),
+            rollback: false,
+            ..rollback
+        };
+        let text = uninstall.describe();
+        assert!(text.contains("Drops the targets:\n  public.a"), "{text}");
+        assert!(text.ends_with("Drops schema trellis."), "{text}");
+        assert!(!text.contains("floor"), "{text}");
     }
 }
