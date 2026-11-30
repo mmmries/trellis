@@ -1596,7 +1596,7 @@ mod tests {
         );
         assert!(
             err.to_string()
-                .contains("1 drain or build claim refreshed in the last 10 s"),
+                .contains("1 drain or build claim refreshed in the last 20 s"),
             "{err}"
         );
         assert_eq!(
@@ -1622,6 +1622,38 @@ mod tests {
         .expect("old-builder went quiet");
         migrate().await.expect("stale claims don't hold the retry");
         assert_eq!(owner_and_floor(&raw).await.0, Some("0.4.0".to_string()));
+    }
+
+    /// #2337 rule 1, the window: an old release may refresh its claims as
+    /// rarely as half its default reclaim TTL (15 s), so a claim that old
+    /// still holds the takeover; one past the window, below the TTL, doesn't.
+    #[tokio::test]
+    async fn the_quiet_window_covers_the_slowest_old_heartbeat() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string())
+            .expect("dsn")
+            .with_binary_version("0.4.0");
+        let raw = pre_claim_catalog(&config).await;
+        raw.batch_execute(
+            "set session_replication_role = replica; \
+             insert into seg_claims (seg_seq, bucket, claimed_by, claimed_at) values \
+               (1, 0, 'slow-drainer', now() - interval '15 seconds'), \
+               (2, 0, 'dead-drainer', now() - interval '25 seconds'); \
+             insert into backfill_chunks (id, definition_id, kind, claimed_by, claimed_at) values \
+               (1, 1, 'sweep', 'slow-builder', now() - interval '15 seconds'), \
+               (2, 1, 'sweep', 'dead-builder', now() - interval '25 seconds'); \
+             set session_replication_role = origin",
+        )
+        .await
+        .expect("old claims");
+        assert_eq!(
+            takeover::claims_held(&raw, config.schema())
+                .await
+                .expect("claims"),
+            2,
+            "the slow heartbeat's claims hold; the dead ones don't"
+        );
     }
 
     /// #2302 rule 2: the staging-worker lock holds a takeover until no

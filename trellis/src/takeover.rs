@@ -55,12 +55,13 @@ const OWNER_FENCE_MIGRATION: i32 = 23;
 pub(crate) const BUDGET: Duration =
     Duration::from_secs(crate::handover::LIVE_TTL.as_secs() + crate::locks::LOCK_TIMEOUT.as_secs());
 
-/// How recently a claim must have been refreshed to hold a takeover: twice
-/// the heartbeat interval of releases before the claim (5 s, which also
-/// paces their in-flight build chunks' refresh), below their reclaim TTL
-/// (30 s). A drain in progress refreshes its claims at least that often; a
-/// dead process's claims go quiet within it.
-pub(crate) const CLAIM_QUIET: Duration = Duration::from_secs(10);
+/// How recently a claim must have been refreshed to hold a takeover. A
+/// release before the claim refreshes drain and build-chunk claims every
+/// heartbeat interval (5 s by default), which it accepts up to half its
+/// reclaim TTL: 15 s at the default TTL (30 s). The window covers that with
+/// a margin and stays below the TTL, so a dead process's claims go quiet
+/// within it. The old release records neither setting in the catalog.
+pub(crate) const CLAIM_QUIET: Duration = Duration::from_secs(20);
 
 /// How often the wait reads `pg_locks` and the registry again.
 const POLL: Duration = Duration::from_millis(250);
@@ -441,7 +442,7 @@ mod tests {
                 ..Holdouts::default()
             }
             .to_string(),
-            "1 drain or build claim refreshed in the last 10 s"
+            "1 drain or build claim refreshed in the last 20 s"
         );
         assert_eq!(
             Holdouts {

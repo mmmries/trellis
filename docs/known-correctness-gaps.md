@@ -644,7 +644,9 @@ the takeover stops waiting runs one build chunk (a re-derive or a 1-1 `JOIN`
 fan-out) after the claim, with the old code against the migrated catalog.
 Build chunks commit without a claim check. Into 0.4.0 the chunk writes what
 0.4.0 would: its migrations don't change chunk bookkeeping, target layout or
-how existing keys are encoded.
+how existing keys are encoded. An old release configured with a heartbeat
+interval over 15 seconds can also commit drain pages after the claim: the
+takeover counts a claim as live for 20 seconds after its last refresh.
 
 **Detected by:** `self_check`.
 
