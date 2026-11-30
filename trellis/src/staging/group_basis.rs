@@ -491,6 +491,11 @@ pub(crate) struct GroupShape {
     /// naming is unfiltered"): naming runs on images that may hold only the
     /// group columns, and a group whose rows all fail just counts zero.
     pub(super) predicate: Option<Membership>,
+    /// The source columns the definition reads, which capture images
+    /// (`crate::capture::columns`): an image is populated with these and
+    /// the source key only ([`super::populate_image`]). Empty for a
+    /// `JOIN`'s `T`, which reads no image.
+    pub(super) reads: Vec<String>,
 }
 
 /// A plain aggregate's `WHERE`, or a `JOIN` side's conjuncts of it,
@@ -718,6 +723,9 @@ pub(crate) fn route(
         aggs: Vec::new(),
         fields: Vec::new(),
         predicate,
+        reads: crate::capture::columns::columns_read(def, None)
+            .into_iter()
+            .collect(),
     };
     let arg_of = |arg: &Expr| distinct.iter().position(|d| d == arg);
     for field in &def.fields {
@@ -2407,6 +2415,20 @@ impl GroupTargetPlan {
         &self.source_row
     }
 
+    /// The source row populated from the jsonb `image` as this plan reads
+    /// it: its columns and the source key ([`super::populate_image`]).
+    fn populate(&self, image: &str) -> String {
+        super::populate_image(
+            &self.source_row,
+            image,
+            self.shape
+                .reads
+                .iter()
+                .chain(self.source_pk.iter().map(|c| &c.name))
+                .map(String::as_str),
+        )
+    }
+
     /// The hidden table, quoted and qualified.
     pub(super) fn hidden(&self) -> &str {
         &self.hidden_ident
@@ -2615,8 +2637,8 @@ impl GroupTargetPlan {
         format!(
             "insert into {rc} ({cols}) \
              select {values} from ( \
-                 select s.* from unnest($1::text[]) as i(x) \
-                 cross join lateral jsonb_populate_record(null::{src}, x::jsonb) as s \
+                 select s.* from unnest($1::text[]::jsonb[]) as i(x) \
+                 cross join lateral {image} as s \
                  union all \
                  select s.* from unnest({arrays}) as u({parts}) \
                  cross join lateral (select * from {src} s where {on}) as s \
@@ -2624,6 +2646,7 @@ impl GroupTargetPlan {
             rc = self.recomputed,
             values = self.group_values().join(", "),
             src = self.source_row,
+            image = self.populate("x"),
             arrays = arrays.join(", "),
             parts = parts.join(", "),
             on = on.join(" and "),
@@ -2738,14 +2761,14 @@ impl GroupTargetPlan {
                 "hinted as ( \
                      insert into {recomputed} ({cols}) \
                      select {group_values} from raw \
-                     cross join lateral jsonb_populate_record(null::{src}, raw.r -> 'o') as s \
+                     cross join lateral {image} as s \
                      where raw.r ->> 'op' = 'recompute' and jsonb_typeof(raw.r -> 'o') = 'object' \
                        and (select __bad from bad) = 0{filter} \
                  ),",
                 filter = self.stage_filter,
                 recomputed = self.recomputed,
                 group_values = self.group_values().join(", "),
-                src = self.source_row,
+                image = self.populate("raw.r -> 'o'"),
             )
         } else {
             String::new()
@@ -2764,7 +2787,7 @@ impl GroupTargetPlan {
              {hinted} \
              ev as ( \
                  select {values} \
-                 from sides sd cross join lateral jsonb_populate_record(null::{src}, sd.__i) as s \
+                 from sides sd cross join lateral {image} as s \
                  where jsonb_typeof(sd.__i) = 'object'{filter}{contributes} \
              ), \
              staged as ( \
@@ -2777,7 +2800,7 @@ impl GroupTargetPlan {
              select __bad, {flags} from bad",
             sides = Self::sides_sql(),
             values = values.join(", "),
-            src = self.source_row,
+            image = self.populate("sd.__i"),
             staged = self.staged,
             sums = sums.join(", "),
             hinted = hinted,
@@ -3981,10 +4004,10 @@ impl GroupTargetPlan {
         format!(
             "select {cols} from {hidden} h{hidden_filter}{target_branch}{own} \
              union all select {values} from ({images}) as r \
-                 cross join lateral jsonb_populate_record(null::{src}, r.__i) as s{image_filter}",
+                 cross join lateral {image} as s{image_filter}",
             hidden = self.hidden_ident,
             values = self.group_values().join(", "),
-            src = self.source_row,
+            image = self.populate("r.__i"),
             images = images.join(" union all "),
         )
     }

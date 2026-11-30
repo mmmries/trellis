@@ -243,6 +243,7 @@ impl Side {
             source_pk: &self.pk,
             transform_id: id,
             tag: &self.tag,
+            reads: self.columns.clone(),
         }
     }
 
@@ -256,10 +257,11 @@ impl Side {
               where not exists (select 1 from {pend} p where p.__k = {skey}) \
               union all \
               select r.* from {pend} p \
-              cross join lateral jsonb_populate_record(null::{ident}, p.__i) r \
+              cross join lateral {image} r \
               where jsonb_typeof(p.__i) = 'object')",
             ident = self.ident,
             skey = ddl::pk_key_sql_expr(&self.pk, Some("s")),
+            image = ring.populate("p.__i"),
         )
     }
 

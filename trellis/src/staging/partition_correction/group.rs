@@ -318,10 +318,11 @@ async fn routed_groups(
                 "select {o} from {schema}.{ring} r \
                  cross join lateral (values (r.old_image), (r.new_image), \
                      (r.transition_images -> 'old'), (r.transition_images -> 'new')) as i(img) \
-                 cross join lateral jsonb_populate_record(null::{source_row}, i.img) as s \
+                 cross join lateral {image} as s \
                  where r.src_table = $1 and r.op in ('insert', 'update', 'delete', 'recompute') \
                    and jsonb_typeof(i.img) = 'object' and {predicate}",
                 o = values("s"),
+                image = crate::staging::populate_image(&source_row, "i.img", names.iter().copied()),
             ));
         }
     }

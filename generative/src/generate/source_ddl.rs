@@ -9,7 +9,7 @@ use trellis::dev::defs::ast::{Expr, FieldDef, KeySpace, Operator, TransformDef, 
 use super::wiring::with_wiring;
 use crate::model::{
     Collation, ConcurrentPlan, IndexChange, Op, OpOutcome, PartitionAction, Program, RetypeShape,
-    SourceDdl, SourceDdlEvent, SourceDdlPlan, SqlType, Table, columns_read_of, reads,
+    SourceDdl, SourceDdlEvent, SourceDdlPlan, SqlType, Table, reads,
 };
 
 /// The most events one plan draws.
@@ -776,15 +776,7 @@ fn retype(
             .any(|set| set.iter().any(|u| u == column));
     let using = (rest / 4) % 2 == 1 && !unique;
     // `integer` holds no `NaN`: the re-type, or a later write, would fail.
-    // And no plain definition over the table may leave the column unread: a
-    // narrowing to `integer` beside one poisons its drain (#2313). Drop
-    // `all_read` once #2313 is fixed and its pin no longer `#[ignore]`d.
-    let all_read = program
-        .defs
-        .iter()
-        .filter(|d| reads(d, &table.name) && !is_join(d))
-        .all(|d| columns_read_of(d, &table.name).iter().any(|c| c == column));
-    let integer = |shape| (all_read && !writes_nan(program, &table.name, column)).then_some(shape);
+    let integer = |shape| (!writes_nan(program, &table.name, column)).then_some(shape);
     let wider = |precision: u8| SqlType::Numeric {
         precision: precision + 2,
         scale: 2,
