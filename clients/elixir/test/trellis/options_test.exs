@@ -38,6 +38,13 @@ defmodule Trellis.OptionsTest do
              Trellis.connect(url: @url, call_pool_wait_timeout_ms: -1)
 
     assert message =~ ":call_pool_wait_timeout_ms"
+
+    for bad <- [-1, 1.5, "10m"] do
+      assert {:error, %Error{code: :validation, message: message}} =
+               Trellis.connect(url: @url, claim_grace_period_ms: bad)
+
+      assert message =~ ":claim_grace_period_ms"
+    end
   end
 
   test "an invalid schema name is the engine's validation error" do

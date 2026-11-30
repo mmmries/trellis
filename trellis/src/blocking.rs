@@ -150,6 +150,9 @@ pub struct BlockingTrellis {
     /// [`Trellis`]'s pool ([`BlockingTrellis::max_call_pool_size`],
     /// [`BlockingTrellis::call_pool_wait_timeout`]).
     call_pool: CallPool,
+    /// [`TrellisOptions::claim_grace_period`], as connected
+    /// ([`BlockingTrellis::claim_grace_period`]).
+    claim_grace_period: Duration,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -174,6 +177,7 @@ impl BlockingTrellis {
         let (job_tx, job_rx) = mpsc::unbounded_channel::<Submitted>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<CallPool, TrellisError>>();
         let kept_config = config.clone();
+        let claim_grace_period = options.claim_grace_period;
         // A call's submit instant is read on the caller's thread and its
         // deadline on this thread's runtime, so both read the caller's engine
         // clock (`crate::clock`), as does any client the connect starts.
@@ -199,6 +203,7 @@ impl BlockingTrellis {
                 job_tx,
                 config: kept_config,
                 call_pool,
+                claim_grace_period,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
@@ -233,6 +238,13 @@ impl BlockingTrellis {
     /// ([`TrellisOptions::call_pool_wait_timeout`]), as the pool was built.
     pub fn call_pool_wait_timeout(&self) -> Duration {
         self.call_pool.wait_timeout
+    }
+
+    /// How long the owner version may be silent before this handle's
+    /// background processes, standing by, claim the instance
+    /// ([`TrellisOptions::claim_grace_period`]), as connected.
+    pub fn claim_grace_period(&self) -> Duration {
+        self.claim_grace_period
     }
 
     /// Applies Trellis's schema migrations. See [`Trellis::migrate`].

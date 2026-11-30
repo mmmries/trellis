@@ -138,6 +138,7 @@ Trellis.shutdown
 | `worker_threads:` | `2` | the threads of each Rust runtime a handle owns (its calls', and its background client's), invisible to Ruby's own sizing |
 | `max_call_pool_size:` | `20` | the most connections the handle's call pool opens; the background pool is sized by `staging:` and `drain_threads:` |
 | `call_pool_wait_timeout_ms:` | `30_000` | how long a call waits for a free call-pool connection before a `ConnectivityError` |
+| `claim_grace_period_ms:` | `600_000` | how long the owner version may be silent before a standing-by process of another version claims the instance ([sizing it](../../docs/embedding.md#configuration-from-the-environment)) |
 
 The defaults run nothing in the background. Some process in a fleet must set
 `staging: true` and some process must run drain threads, or no definition ever

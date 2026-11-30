@@ -197,6 +197,10 @@ defmodule Trellis do
     `:drain_threads`, not by this. Default `20`.
   - `:call_pool_wait_timeout_ms`: how long a call waits for a free call-pool
     connection before failing with a `:connectivity` error. Default `30_000`.
+  - `:claim_grace_period_ms`: how long the owner version may be silent
+    before a standing-by background process of another version claims the
+    instance (ADR-0023, rule 6; sized in `docs/embedding.md`). Default
+    `600_000` (10 minutes).
 
   The defaults (`staging: false, drain_threads: 0`) run nothing in the
   background, which is right for a web process or a migration run. Some
@@ -212,6 +216,7 @@ defmodule Trellis do
           | {:worker_threads, pos_integer()}
           | {:max_call_pool_size, pos_integer()}
           | {:call_pool_wait_timeout_ms, non_neg_integer()}
+          | {:claim_grace_period_ms, non_neg_integer()}
 
   # The largest `limit` and `timeout_ms` the engine takes (an `i64` and a
   # `u64` millisecond count); anything larger is refused as `:validation`
@@ -227,7 +232,8 @@ defmodule Trellis do
     drain_threads: 0,
     worker_threads: 2,
     max_call_pool_size: 20,
-    call_pool_wait_timeout_ms: 30_000
+    call_pool_wait_timeout_ms: 30_000,
+    claim_grace_period_ms: 600_000
   }
 
   @doc """
@@ -863,6 +869,13 @@ defmodule Trellis do
           invalid(
             ":call_pool_wait_timeout_ms must be a non-negative integer, got: " <>
               inspect(options.call_pool_wait_timeout_ms)
+          )
+
+        not (is_integer(options.claim_grace_period_ms) and
+                 options.claim_grace_period_ms in 0..@max_timeout_ms) ->
+          invalid(
+            ":claim_grace_period_ms must be a non-negative integer, got: " <>
+              inspect(options.claim_grace_period_ms)
           )
 
         true ->

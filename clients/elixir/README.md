@@ -145,6 +145,11 @@ Connect directly or through a session-mode pooler, never a transaction-mode one 
 :ok = Trellis.shutdown(trellis)
 ```
 
+`connect/1` also takes `:claim_grace_period_ms` (default `600_000`): how long
+the owner version may be silent before a standing-by process of another
+version claims the instance
+([sizing it](../../docs/embedding.md#configuration-from-the-environment)).
+
 `connect/1`'s defaults (`staging: false, drain_threads: 0`) run nothing in
 the background. For each instance (catalog schema), some connection in the
 fleet must set `staging: true` and some connection must run drain threads, or

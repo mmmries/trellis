@@ -195,7 +195,8 @@
       "schema": "string",
       "target_schema": "string",
       "max_call_pool_size": "integer",
-      "call_pool_wait_timeout_ms": "integer"
+      "call_pool_wait_timeout_ms": "integer",
+      "claim_grace_period_ms": "integer"
     }
   },
   "live": [
@@ -213,9 +214,9 @@
 
     {"about": "A connect option the host itself refuses, before the engine sees it.", "op": "connect", "opts": {"url": {"$dsn": {}}, "drain_threads": -1}, "expect": {"error": "validation"}},
 
-    {"about": "Phase one: a handle that runs nothing in the background, so nothing below changes under it.", "op": "connect", "opts": {"url": {"$dsn": {}}}, "expect": null},
+    {"about": "Phase one: a handle that runs nothing in the background, so nothing below changes under it.", "op": "connect", "opts": {"url": {"$dsn": {}}, "claim_grace_period_ms": 90000}, "expect": null},
     {"op": "migrate", "expect": null},
-    {"op": "config", "expect": {"record": "Config", "fields": {"schema": {"eq": "trellis"}, "target_schema": {"eq": "public"}}}},
+    {"op": "config", "expect": {"record": "Config", "fields": {"schema": {"eq": "trellis"}, "target_schema": {"eq": "public"}, "claim_grace_period_ms": {"eq": 90000}}}},
 
     {"about": "Every list read on an empty catalog is an empty list, not nil or an error.", "op": "definitions", "expect": {"list": []}},
     {"op": "quarantined", "expect": {"list": []}},
