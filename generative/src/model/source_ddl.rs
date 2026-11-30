@@ -595,6 +595,19 @@ impl SourceDdlEvent {
         }
     }
 
+    /// [`SourceDdlEvent::reaches`], also for a definition that reads the
+    /// target of one of `defs` that does (a chained reader): a gap in the
+    /// upstream's target is a gap in what reads it.
+    pub fn reaches_through(&self, defs: &[TransformDef], def: &TransformDef, gap: Gap) -> bool {
+        self.reaches(def, gap)
+            || defs.iter().any(|upstream| {
+                upstream.target != def.target
+                    && matches!(upstream.key_space, KeySpace::OneToOne)
+                    && reads(def, &upstream.target)
+                    && self.reaches_through(defs, upstream, gap)
+            })
+    }
+
     /// Whether the event's table is partitioned.
     pub fn partitioned(&self, program: &crate::model::Program) -> bool {
         program
@@ -887,4 +900,31 @@ pub struct SourceDdlPlan {
     /// `0` or `1` issues it in order on the run's own connection, as does
     /// an event whose action doesn't [`SourceDdl::issues_from_lanes`].
     pub lanes: usize,
+    /// How many ops, up to and including the one an event fires after, the
+    /// lanes issue together before the event opens, with no judged check
+    /// between them, so their changes are still in flight when it does (an
+    /// event starts no earlier than the op after the previous event's
+    /// window, so fewer ops lead it there). `0` leaves each op to the run's
+    /// own connection and a check. Without several lanes it is `0`.
+    pub lead: usize,
+    /// Whether an event's in-window pass ([`SourceDdlEvent::pass_inside`])
+    /// races the lanes issuing its window rather than running before them:
+    /// the pass lands before, among or after the window's ops, and every
+    /// order must stay inside the judge's verdicts. Without several lanes
+    /// it is `false`.
+    pub race_pass: bool,
+}
+
+impl SourceDdlPlan {
+    /// How many ops the lanes issue together before `events[index]`
+    /// opens, its own `op` the last of them: [`SourceDdlPlan::lead`], cut
+    /// to the ops after the previous event's window, and `0` for one op or
+    /// with fewer than two lanes, which has nothing to race.
+    pub fn lead_of(&self, index: usize) -> usize {
+        let free = index
+            .checked_sub(1)
+            .map_or(0, |previous| self.events[previous].last_op() + 1);
+        let lead = self.lead.min(self.events[index].op + 1 - free);
+        if self.lanes < 2 || lead < 2 { 0 } else { lead }
+    }
 }

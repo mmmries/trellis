@@ -88,6 +88,12 @@ pub enum FirstLook {
     },
     /// Live and wrong, as `gap` allows: `self_check` it, then repair it.
     Repair(Gap),
+    /// Live, differing from the recompute (or beyond it), and reporting
+    /// `catching_up`: it
+    /// reads an upstream that isn't `live`, which is how the engine says
+    /// its target may be missing changes. Not silently wrong while that
+    /// holds; the upstream's own `RESUME` decides it ([`after_catch_up`]).
+    CatchUp,
     Fail(String),
 }
 
@@ -111,6 +117,9 @@ pub fn first_look(state: &DefinitionState, diverged: Option<bool>, allowed: &[Ga
         ));
     }
     match diverged {
+        // The oracle can't recompute a reader whose upstream's source is
+        // gone, and a reader of a paused upstream is expected to differ.
+        None | Some(true) if state.reported == "catching_up" => FirstLook::CatchUp,
         None => FirstLook::Fail("live, but the oracle can't recompute it".to_string()),
         Some(false) => FirstLook::Done(Verdict::Exact),
         Some(true) => match repairable(allowed) {
@@ -172,6 +181,41 @@ pub fn after_resume(
         )),
         None => Err(format!(
             "paused ({reason}); its RESUME settled live but the oracle can't recompute it"
+        )),
+    }
+}
+
+/// The look after the upstream a [`FirstLook::CatchUp`] definition reads
+/// was resumed (`refused`: the code of an upstream's `RESUME` that
+/// refused, if one did) and everything settled: still `catching_up` is
+/// honest only while a refused `RESUME` leaves the upstream paused;
+/// otherwise it must be exact.
+pub fn after_catch_up(
+    refused: Option<&str>,
+    state: &DefinitionState,
+    diverged: Option<bool>,
+) -> Result<Verdict, String> {
+    const REASON: &str = "reads an upstream that wasn't live";
+    if state.status != "live" {
+        return Err(format!("{REASON}; afterwards it is {state}"));
+    }
+    if state.reported == "catching_up" {
+        return match refused {
+            Some(code) => Ok(Verdict::ResumeRefused {
+                reason: REASON.to_string(),
+                code: code.to_string(),
+            }),
+            None => Err(format!(
+                "{REASON}, and every upstream was resumed, but it still reports catching_up"
+            )),
+        };
+    }
+    match diverged {
+        Some(false) => Ok(Verdict::ResumedExact {
+            reason: REASON.to_string(),
+        }),
+        _ => Err(format!(
+            "{REASON}; once the upstream was live it still differs from the recompute"
         )),
     }
 }
@@ -501,6 +545,9 @@ pub async fn judge(
     // The definitions a second look decides.
     let mut to_resume: Vec<(usize, String)> = Vec::new();
     let mut to_repair: Vec<(usize, Gap)> = Vec::new();
+    // The definitions reporting `catching_up` that differ from the recompute:
+    // their upstream's resume decides them.
+    let mut to_follow: Vec<usize> = Vec::new();
     // Exact definitions the shape may have left wrong where the recompute
     // can't see it yet (a `JOIN`'s hidden tables), for `self_check`.
     let mut latent: Vec<(usize, Gap)> = Vec::new();
@@ -518,6 +565,7 @@ pub async fn judge(
             }
             FirstLook::Resume { reason } => to_resume.push((i, reason)),
             FirstLook::Repair(gap) => to_repair.push((i, gap)),
+            FirstLook::CatchUp => to_follow.push(i),
         }
     }
     // Every wrong definition is checked before anything is repaired: a
@@ -569,17 +617,16 @@ pub async fn judge(
     let mut backfilled: Vec<String> = Vec::new();
     for (i, gap, _) in &repaired {
         let def = &defs[*i];
+        // A definition reading another's target is rebuilt by backfilling
+        // the table at the head of the chain.
+        let source = root_source(defs, def);
         let repair = match gap.repair() {
-            Repair::RequestBackfill | Repair::UndoThenBackfill
-                if backfilled.contains(&def.source) =>
-            {
+            Repair::RequestBackfill | Repair::UndoThenBackfill if backfilled.contains(&source) => {
                 Vec::new()
             }
             Repair::RequestBackfill | Repair::UndoThenBackfill => {
-                backfilled.push(def.source.clone());
-                vec![BurstAction::RequestBackfill {
-                    table: def.source.clone(),
-                }]
+                backfilled.push(source.clone());
+                vec![BurstAction::RequestBackfill { table: source }]
             }
             Repair::PauseResume => vec![
                 BurstAction::Pause {
@@ -604,11 +651,20 @@ pub async fn judge(
             })?;
         }
     }
-    if !resumed.is_empty() || !repaired.is_empty() {
+    if !resumed.is_empty() || !repaired.is_empty() || !to_follow.is_empty() {
         let again = look(backend, passes, pool, program, defs).await?;
+        let refused = resumed
+            .iter()
+            .find_map(|(_, _, result)| result.as_ref().err().and_then(|error| error_code(error)));
         for (i, reason, result) in resumed {
             let (state, diverged, report) = &again[i];
             let verdict = after_resume(&reason, result, state, *diverged)
+                .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?;
+            judged[i] = Some(verdict);
+        }
+        for i in to_follow {
+            let (state, diverged, report) = &again[i];
+            let verdict = after_catch_up(refused.as_deref(), state, *diverged)
                 .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?;
             judged[i] = Some(verdict);
         }
@@ -627,6 +683,19 @@ pub async fn judge(
             verdict: verdict.expect("every definition is judged"),
         })
         .collect())
+}
+
+/// The table `def` ultimately reads: its source, or, where that is the
+/// target of a plain 1-1 definition among `defs` (a chained reader), that
+/// definition's own root.
+pub(super) fn root_source(defs: &[TransformDef], def: &TransformDef) -> String {
+    let mut source = def.source.clone();
+    while let Some(upstream) = defs.iter().find(|d| {
+        d.target == source && matches!(d.key_space, trellis::dev::defs::ast::KeySpace::OneToOne)
+    }) {
+        source = upstream.source.clone();
+    }
+    source
 }
 
 fn quote_ident(name: &str) -> String {
@@ -752,6 +821,31 @@ mod tests {
         assert!(after_repair(gap, false, &live, Some(false)).is_err());
         assert!(after_repair(gap, true, &live, Some(true)).is_err());
         assert!(after_repair(gap, true, &state("paused", Some("x")), Some(false)).is_err());
+    }
+
+    #[test]
+    fn a_catching_up_definition_is_decided_by_its_upstreams_resume() {
+        let mut catching = state("live", None);
+        catching.reported = "catching_up".to_string();
+        assert_eq!(first_look(&catching, Some(true), &[]), FirstLook::CatchUp);
+        assert_eq!(first_look(&catching, None, &[]), FirstLook::CatchUp);
+        // Not differing, it is exact as it stands.
+        assert_eq!(
+            first_look(&catching, Some(false), &[]),
+            FirstLook::Done(Verdict::Exact)
+        );
+        let live = state("live", None);
+        assert!(matches!(
+            after_catch_up(None, &live, Some(false)),
+            Ok(Verdict::ResumedExact { .. })
+        ));
+        assert!(after_catch_up(None, &live, Some(true)).is_err());
+        assert!(after_catch_up(None, &catching, Some(true)).is_err());
+        assert!(matches!(
+            after_catch_up(Some("T0054"), &catching, Some(true)),
+            Ok(Verdict::ResumeRefused { code, .. }) if code == "T0054"
+        ));
+        assert!(after_catch_up(None, &state("paused", Some("x")), Some(false)).is_err());
     }
 
     #[test]

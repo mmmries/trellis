@@ -49,6 +49,12 @@ pub struct SourceDdlRun {
     /// Every definition's state just after each event's in-window pass,
     /// before the close can take away the cause it paused for.
     pub pass_states: Vec<(SourceDdlEvent, Vec<DefinitionState>)>,
+    /// The ops the lanes issued together just before each event opened
+    /// ([`SourceDdlPlan::lead`]), by event.
+    pub leads: Vec<(SourceDdlEvent, Vec<usize>)>,
+    /// The events whose in-window pass raced the lanes issuing the window
+    /// ([`SourceDdlPlan::race_pass`]).
+    pub raced_passes: Vec<SourceDdlEvent>,
     /// The server the run probed, which decides the events' listed gaps.
     pub server: Server,
 }
@@ -120,7 +126,18 @@ pub async fn run_convergence_with_source_ddl_allowing(
     let mut model = program.clone();
     let mut op_index = 0;
     while op_index < program.ops.len() {
-        apply_and_check_outcome(backend, op_index, &program.ops[op_index], false).await?;
+        match lead_from(plan, op_index) {
+            Some((event, lead)) => {
+                let ops: Vec<(usize, Op)> =
+                    lead.clone().map(|i| (i, program.ops[i].clone())).collect();
+                apply_from_lanes(backend, program, event, &ops, plan.lanes).await?;
+                run.leads.push((event.clone(), lead.collect()));
+                op_index = event.op;
+            }
+            None => {
+                apply_and_check_outcome(backend, op_index, &program.ops[op_index], false).await?;
+            }
+        }
         let event = plan.events.iter().find(|e| e.op == op_index);
         if let Some(event) = event {
             let fired = |error: String| RunError::SourceDdl {
@@ -168,30 +185,36 @@ pub async fn run_convergence_with_source_ddl_allowing(
                     .await
                     .map_err(|e| fired(format!("write as {dsn}: {e:?}")))?;
             }
-            if event.pass_inside {
-                match passes.step().await {
-                    Ok(()) => {}
-                    // A pass refused what the change took away fails as
-                    // the engine's own loop's would; the judged check's
-                    // passes, after the close, must not.
-                    Err(error) if event.action.refuses_trellis() && refusal(&error) => {
-                        run.refused_passes.push((event.clone(), error));
-                    }
-                    Err(error) => return Err(fired(error)),
-                }
-                let states = backend
-                    .definition_states(&program.defs)
-                    .await
-                    .map_err(|e| fired(format!("read the states after the pass: {e:?}")))?;
-                run.pass_states.push((event.clone(), states));
-            }
             let window: Vec<usize> = (op_index + 1..=event.last_op()).collect();
-            if plan.lanes > 1 && event.action.issues_from_lanes() && window.len() > 1 {
-                apply_from_lanes(backend, program, event, &window, plan.lanes).await?;
+            let from_lanes = plan.lanes > 1 && event.action.issues_from_lanes() && window.len() > 1;
+            let ops: Vec<(usize, Op)> = window
+                .iter()
+                .map(|&i| (i, in_window(event, &program.ops[i])))
+                .collect();
+            if from_lanes && event.pass_inside && plan.race_pass {
+                // The pass lands before, among or after the window's ops.
+                let (pass, lanes) = tokio::join!(
+                    passes.step(),
+                    apply_from_lanes(backend, program, event, &ops, plan.lanes)
+                );
+                lanes?;
+                pass_seen(&mut run, backend, program, event, pass)
+                    .await
+                    .map_err(fired)?;
+                run.raced_passes.push(event.clone());
             } else {
-                for &window_op in &window {
-                    let op = in_window(event, &program.ops[window_op]);
-                    apply_and_check_outcome(backend, window_op, &op, false).await?;
+                if event.pass_inside {
+                    let pass = passes.step().await;
+                    pass_seen(&mut run, backend, program, event, pass)
+                        .await
+                        .map_err(fired)?;
+                }
+                if from_lanes {
+                    apply_from_lanes(backend, program, event, &ops, plan.lanes).await?;
+                } else {
+                    for (window_op, op) in &ops {
+                        apply_and_check_outcome(backend, *window_op, op, false).await?;
+                    }
                 }
             }
             if let Some(target) = event.action.refused_target() {
@@ -259,13 +282,51 @@ pub async fn run_convergence_with_source_ddl_allowing(
             &model.defs,
             op_index,
             &unindexed,
-            |def| allowed_for(event, def, &gaps),
+            |def| allowed_for(event, &model.defs, def, &gaps),
         )
         .await?;
         run.checks.push((event.cloned(), judged));
         op_index += 1;
     }
     Ok(run)
+}
+
+/// The event whose lead ([`SourceDdlPlan::lead_of`]) starts at `op_index`,
+/// with the ops of it.
+fn lead_from(
+    plan: &SourceDdlPlan,
+    op_index: usize,
+) -> Option<(&SourceDdlEvent, std::ops::RangeInclusive<usize>)> {
+    plan.events.iter().enumerate().find_map(|(i, event)| {
+        let lead = plan.lead_of(i);
+        (lead > 0 && event.op + 1 - lead == op_index).then_some((event, op_index..=event.op))
+    })
+}
+
+/// Records what the in-window pass `pass` did for `event`: a refusal of
+/// what the change took away fails as the engine's own loop's would, the
+/// judged check's passes after the close must not (any other error fails
+/// the run), and every definition's state just after it.
+async fn pass_seen(
+    run: &mut SourceDdlRun,
+    backend: &mut ManualBackend,
+    program: &Program,
+    event: &SourceDdlEvent,
+    pass: Result<(), String>,
+) -> Result<(), String> {
+    match pass {
+        Ok(()) => {}
+        Err(error) if event.action.refuses_trellis() && refusal(&error) => {
+            run.refused_passes.push((event.clone(), error));
+        }
+        Err(error) => return Err(error),
+    }
+    let states = backend
+        .definition_states(&program.defs)
+        .await
+        .map_err(|e| format!("read the states after the pass: {e:?}"))?;
+    run.pass_states.push((event.clone(), states));
+    Ok(())
 }
 
 /// Whether a pass's error is Postgres refusing Trellis's role something
@@ -286,18 +347,24 @@ fn refusal(error: &str) -> bool {
 /// those of `gaps` that reach it ([`SourceDdlEvent::reaches`]: it reads the
 /// event's table, and the columns the shape takes), none otherwise, so a
 /// shape's entry never excuses a definition the shape didn't touch.
-fn allowed_for(event: Option<&SourceDdlEvent>, def: &TransformDef, gaps: &[Gap]) -> Vec<Gap> {
+fn allowed_for(
+    event: Option<&SourceDdlEvent>,
+    defs: &[TransformDef],
+    def: &TransformDef,
+    gaps: &[Gap],
+) -> Vec<Gap> {
     match event {
         Some(event) => gaps
             .iter()
             .copied()
-            .filter(|gap| event.reaches(def, *gap))
+            .filter(|gap| event.reaches_through(defs, def, *gap))
             .collect(),
         None => Vec::new(),
     }
 }
 
-/// Issues `window`, `event`'s window, from up to `lanes` lanes at once,
+/// Issues `ops`, `event`'s window or the ops that lead it, from up to
+/// `lanes` lanes at once,
 /// each a task on its own application connection applying its ops in
 /// program order ([`deal_to_lanes`]; every op on a table with a unique
 /// key besides its primary key, a 1-1 `JOIN`'s joined table, in one lane,
@@ -309,9 +376,10 @@ async fn apply_from_lanes(
     backend: &ManualBackend,
     program: &Program,
     event: &SourceDdlEvent,
-    window: &[usize],
+    issued: &[(usize, Op)],
     lanes: usize,
 ) -> Result<(), RunError> {
+    let window: Vec<usize> = issued.iter().map(|(i, _)| *i).collect();
     let unique = |index: &usize| {
         let table = program.ops[*index].table();
         program
@@ -319,7 +387,7 @@ async fn apply_from_lanes(
             .iter()
             .any(|t| t.name == table && !(t.unique_cols.is_empty() && t.unique_sets.is_empty()))
     };
-    let mut dealt = deal_to_lanes(program, window, lanes);
+    let mut dealt = deal_to_lanes(program, &window, lanes);
     let mut together: Vec<usize> = dealt
         .iter_mut()
         .flat_map(|lane| lane.extract_if(.., |i| unique(i)))
@@ -336,7 +404,10 @@ async fn apply_from_lanes(
         })?;
         let ops: Vec<(usize, Op)> = ops
             .into_iter()
-            .map(|i| (i, in_window(event, &program.ops[i])))
+            .map(|i| {
+                let at = window.iter().position(|w| *w == i).expect("a dealt op");
+                (i, issued[at].1.clone())
+            })
             .collect();
         tasks.spawn(async move {
             for (index, op) in &ops {
@@ -908,8 +979,39 @@ mod tests {
         assert_ne!(program.defs[0].source, program.defs[1].source);
         let gaps = event.listed_gaps(&program, Server::default());
         assert_eq!(gaps, vec![Gap::AlterTypeRewrite]);
-        assert_eq!(allowed_for(Some(&event), &program.defs[0], &gaps), gaps);
-        assert!(allowed_for(Some(&event), &program.defs[1], &gaps).is_empty());
-        assert!(allowed_for(None, &program.defs[0], &gaps).is_empty());
+        assert_eq!(
+            allowed_for(Some(&event), &program.defs, &program.defs[0], &gaps),
+            gaps
+        );
+        assert!(allowed_for(Some(&event), &program.defs, &program.defs[1], &gaps).is_empty());
+        assert!(allowed_for(None, &program.defs, &program.defs[0], &gaps).is_empty());
+    }
+
+    /// A reader of another definition's target is excused the entries its
+    /// upstream is (a chained `JOIN`), and one of an unrelated table isn't.
+    #[test]
+    fn a_shapes_gaps_reach_a_reader_of_an_upstreams_target() {
+        let def = |text: &str| trellis::dev::defs::parse(text).expect("parses");
+        let defs = vec![
+            def("TRANSFORM ua FROM s SELECT id AS id, g AS g"),
+            def("TRANSFORM j FROM ua GROUP BY g SELECT g AS g, COUNT(*) AS n"),
+            def("TRANSFORM k FROM other GROUP BY g SELECT g AS g, COUNT(*) AS n"),
+        ];
+        let event = SourceDdlEvent {
+            op: 0,
+            table: "s".to_string(),
+            action: SourceDdl::RewriteBesideDefault {
+                column: "g".to_string(),
+            },
+            window: 0,
+            pass_inside: false,
+        };
+        let gaps = [Gap::AlterTypeRewrite];
+        assert_eq!(allowed_for(Some(&event), &defs, &defs[0], &gaps), gaps);
+        assert_eq!(allowed_for(Some(&event), &defs, &defs[1], &gaps), gaps);
+        assert!(allowed_for(Some(&event), &defs, &defs[2], &gaps).is_empty());
+        // The chain's head is where the repair backfills.
+        assert_eq!(super::super::judge::root_source(&defs, &defs[1]), "s");
+        assert_eq!(super::super::judge::root_source(&defs, &defs[2]), "other");
     }
 }

@@ -17,6 +17,8 @@ pub const MAX_SOURCE_DDL_EVENTS: usize = 2;
 
 /// The most ops one event's window spans.
 pub const MAX_SOURCE_DDL_WINDOW: usize = 3;
+/// The most ops a plan's lanes issue together just before an event.
+pub const MAX_SOURCE_DDL_LEAD: usize = 4;
 
 /// One drawn event before it is fitted to the program: where it falls as a
 /// share of the ops, which action, the table and column picks as indexes
@@ -162,15 +164,21 @@ fn plan_for(program: &Program, menu: Menu) -> impl Strategy<Value = SourceDdlPla
     );
     // A privilege change's window is the application's own session's.
     let lanes = match menu {
-        Menu::Maintenance => prop_oneof![Just(1), 2..=super::MAX_LANES].boxed(),
-        Menu::Privilege => Just(1).boxed(),
+        Menu::Maintenance => prop_oneof![
+            Just((1, 0, false)),
+            (2..=super::MAX_LANES, 0..=MAX_SOURCE_DDL_LEAD, any::<bool>()),
+        ]
+        .boxed(),
+        Menu::Privilege => Just((1, 0, false)).boxed(),
     };
     (
         prop::collection::vec(draw, 0..=MAX_SOURCE_DDL_EVENTS),
         lanes,
     )
-        .prop_map(move |(draws, lanes)| SourceDdlPlan {
+        .prop_map(move |(draws, (lanes, lead, race_pass))| SourceDdlPlan {
             lanes,
+            lead,
+            race_pass,
             ..fit(&program, &draws, menu)
         })
 }
@@ -428,14 +436,25 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
                         scale: 2,
                     }
                 },
-                using: last.op % 2 == 1,
+                // A value-changing rewrite would collide on a `UNIQUE` column.
+                using: last.op % 2 == 1
+                    && !program.tables.iter().any(|t| {
+                        t.name == last.table
+                            && (t.unique_cols.contains(column)
+                                || t.unique_sets.iter().any(|set| set.contains(column)))
+                    }),
                 shape: RetypeShape::Outgrow,
             },
             window: 0,
             pass_inside: !last.pass_inside,
         });
     }
-    SourceDdlPlan { events, lanes: 1 }
+    SourceDdlPlan {
+        events,
+        lanes: 1,
+        lead: 0,
+        race_pass: false,
+    }
 }
 
 /// The maintenance action `action` names, on `column` where it takes one.
