@@ -59,13 +59,15 @@ class RailsTest < Minitest::Test
   # without starting the app; trellis:migrate connects one of its own and
   # shuts it down.
   def test_a_rake_task_gets_no_boot_handle_and_trellis_migrate_runs_on_its_own
-    assert_equal({ "connected" => false, "connected_after_migrate" => false }, boot("rake"))
+    assert_equal({ "connected" => false, "connected_after_migrate" => false, "uninstall_refused" => true },
+                 boot("rake"))
   end
 
   # Trellis.migrate needs no ActiveRecord, so neither does the task: it
   # mustn't load the migration helpers, which do.
   def test_trellis_migrate_runs_in_an_app_without_active_record
-    assert_equal({ "connected" => false, "connected_after_migrate" => false, "active_record" => false },
+    assert_equal({ "connected" => false, "connected_after_migrate" => false, "uninstall_refused" => true,
+                   "active_record" => false },
                  boot("rake_without_active_record"))
   end
 

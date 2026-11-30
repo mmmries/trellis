@@ -91,6 +91,9 @@ Nothing in the binding uses it.
   and `self_check_job` returns `nil` for the replaced job or one whose
   transform was dropped. With no drain worker anywhere in the fleet a job
   stays `:queued`.
+- `Trellis.rollback(to:)`, `Trellis.uninstall` and their `_plan` variants,
+  which change nothing: leave this release (see
+  [Rolling back and uninstalling](#rolling-back-and-uninstalling)).
 - `Trellis::Metrics.render_prometheus`: the process-wide metrics registry as
   Prometheus text (the binding opens no port; `Trellis::Metrics::RackApp` is a
   mountable route and `Trellis::Metrics::Middleware` appends it to an
@@ -635,6 +638,23 @@ Account.find(42).event_counts.sum(:n) # with has_many :event_counts on Account
 running instance and how to roll back. In a Rails app the migration tasks run
 Trellis's `migrate` ("Rake task hooks"), so a deploy that runs `db:migrate`
 or `db:prepare` upgrades the instance, with or without a Trellis migration.
+
+### Rolling back and uninstalling
+
+Both are destructive, run by the release being left with every Trellis
+process stopped. Each prints what it drops and empties, then asks you to
+type its name; with no terminal, `CONFIRM=yes` stands in for it.
+
+- `bin/rails trellis:rollback [TO=0.3.1]` hands the database to an earlier
+  release, below the catalog floor included. Then deploy that release and
+  run its migrate; it rebuilds every target. Until then, a Rails task with
+  the newer gem that runs the [hooks](#rake-task-hooks) (`db:prepare` at a
+  container's boot, `db:migrate`, `db:rollback`) takes the database back. See
+  [below the catalog floor](../../docs/upgrading.md#below-the-catalog-floor).
+- `bin/rails trellis:uninstall` removes everything Trellis has in the
+  database, targets included ([uninstalling](../../docs/operations.md#uninstalling)).
+
+Each runs on the default instance and every one in `config.trellis.instances`.
 
 ## Testing
 

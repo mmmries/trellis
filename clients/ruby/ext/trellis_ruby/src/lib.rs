@@ -260,6 +260,33 @@ impl Handle {
             .map_err(|err| raise(ruby, err.into()))
     }
 
+    /// What `rollback` would do, read now; changes nothing
+    /// ([`BlockingTrellis::rollback_plan`]).
+    fn rollback_plan(ruby: &Ruby, rb_self: &Self, to: Option<String>) -> Result<RHash, Error> {
+        let plan = rb_self.call(ruby, |trellis| trellis.start_rollback_plan(to.as_deref()))?;
+        leave_plan_hash(ruby, plan)
+    }
+
+    /// Leaves this release for an earlier one ([`BlockingTrellis::rollback`]).
+    fn rollback(ruby: &Ruby, rb_self: &Self, to: Option<String>) -> Result<RHash, Error> {
+        let plan = rb_self.call(ruby, |trellis| trellis.start_rollback(to.as_deref()))?;
+        leave_plan_hash(ruby, plan)
+    }
+
+    /// What `uninstall` would do, read now; changes nothing
+    /// ([`BlockingTrellis::uninstall_plan`]).
+    fn uninstall_plan(ruby: &Ruby, rb_self: &Self) -> Result<RHash, Error> {
+        let plan = rb_self.call(ruby, BlockingTrellis::start_uninstall_plan)?;
+        leave_plan_hash(ruby, plan)
+    }
+
+    /// Removes everything Trellis has in the database
+    /// ([`BlockingTrellis::uninstall`]).
+    fn uninstall(ruby: &Ruby, rb_self: &Self) -> Result<RHash, Error> {
+        let plan = rb_self.call(ruby, BlockingTrellis::start_uninstall)?;
+        leave_plan_hash(ruby, plan)
+    }
+
     /// Rebuilds every applying definition that reads `source_table`
     /// (`live -> backfilling`).
     fn request_backfill(ruby: &Ruby, rb_self: &Self, source_table: String) -> Result<(), Error> {
@@ -883,6 +910,50 @@ fn record<const N: usize>(ruby: &Ruby, fields: [(&str, Value); N]) -> Result<RHa
         hash.aset(ruby.sym_new(name), value)?;
     }
     Ok(hash)
+}
+
+/// A `trellis::LeavePlan`, with `above_to` and the text every surface
+/// prints for confirmation (`description`).
+fn leave_plan_hash(ruby: &Ruby, plan: trellis::LeavePlan) -> Result<RHash, Error> {
+    let definitions = |list: Vec<&trellis::LeftDefinition>| {
+        array(ruby, list, |ruby, definition| {
+            record(
+                ruby,
+                [
+                    ("target", ruby.into_value(definition.target.as_str())),
+                    ("floor", ruby.into_value(definition.floor.as_str())),
+                    ("one_to_one", ruby.into_value(definition.one_to_one)),
+                ],
+            )
+        })
+    };
+    let above_to = definitions(plan.above_to())?;
+    let all = definitions(plan.definitions.iter().collect())?;
+    record(
+        ruby,
+        [
+            ("schema", ruby.into_value(plan.schema.as_str())),
+            (
+                "captured_tables",
+                ruby.ary_from_iter(plan.captured_tables.iter().map(String::as_str))
+                    .as_value(),
+            ),
+            (
+                "ledgers",
+                ruby.ary_from_iter(plan.ledgers.iter().map(String::as_str))
+                    .as_value(),
+            ),
+            (
+                "targets",
+                ruby.ary_from_iter(plan.targets.iter().map(String::as_str))
+                    .as_value(),
+            ),
+            ("definitions", all.as_value()),
+            ("above_to", above_to.as_value()),
+            ("to", ruby.into_value(plan.to.as_deref())),
+            ("description", ruby.into_value(plan.describe())),
+        ],
+    )
 }
 
 /// `items`, each turned into a Ruby value by `convert`.
@@ -1593,6 +1664,10 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     )?;
     handle.define_method("schema_dump", method!(Handle::schema_dump, 0))?;
     handle.define_method("filter_schema_dump", method!(Handle::filter_schema_dump, 1))?;
+    handle.define_method("rollback_plan", method!(Handle::rollback_plan, 1))?;
+    handle.define_method("rollback", method!(Handle::rollback, 1))?;
+    handle.define_method("uninstall_plan", method!(Handle::uninstall_plan, 0))?;
+    handle.define_method("uninstall", method!(Handle::uninstall, 0))?;
     handle.define_method("request_backfill", method!(Handle::request_backfill, 1))?;
     handle.define_method("release_key", method!(Handle::release_key, 3))?;
     handle.define_method("poisoned_since", method!(Handle::poisoned_since, 1))?;

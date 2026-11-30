@@ -105,6 +105,22 @@ module Trellis
         task migrate: :environment do
           Trellis::Railtie.migrate_all
         end
+
+        desc "Leave this trellis-pg release for an earlier one (destructive; TO=release, CONFIRM=yes)"
+        task rollback: :environment do
+          require "trellis/leave_task"
+          Trellis::LeaveTask.run(:rollback, to: ENV["TO"], confirm: ENV["CONFIRM"])
+        rescue Trellis::LeaveTask::NotConfirmed => e
+          abort e.message
+        end
+
+        desc "Remove everything Trellis has in the database, targets included (destructive; CONFIRM=yes)"
+        task uninstall: :environment do
+          require "trellis/leave_task"
+          Trellis::LeaveTask.run(:uninstall, confirm: ENV["CONFIRM"])
+        rescue Trellis::LeaveTask::NotConfirmed => e
+          abort e.message
+        end
       end
     end
 

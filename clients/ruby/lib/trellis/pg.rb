@@ -48,6 +48,7 @@ require_relative "metrics"
 #   dump_definitions_sql.
 # - Quarantine: quarantined, quarantine_status, sample_quarantined,
 #   poisoned_since, release_key.
+# - Leaving: rollback, uninstall, rollback_plan, uninstall_plan.
 # - Operations: request_backfill, detect_capture_disruptions, has_live_drain_workers?,
 #   has_live_staging_worker?, watermark_token, await_converged, self_check,
 #   self_check_job.
