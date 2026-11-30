@@ -1396,6 +1396,16 @@ says which remedy applies:
 - The owner is live, or an explicit rollback set it: run `migrate` with this
   version to claim it, or make the call under the owner's version.
 
+### T0256 TakeoverTimeout
+
+`migrate` was taking the instance over from a release before 0.4.0 and ran
+out of its 60-second budget waiting for that release to stand by
+([from a release before 0.4.0](upgrading.md#from-a-release-before-040)). It
+raised the catalog floor and changed nothing else, so the old release drains
+nothing. Run `migrate` again: it doesn't wait again for what has stood by. If
+it keeps timing out, the message names what it waits on: an old process still
+live, or a long transaction on Trellis's tables.
+
 ### T0222 Config
 
 The configuration is invalid; the message names the setting. Fix it

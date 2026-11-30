@@ -96,6 +96,7 @@ use crate::error::Error;
 use crate::handover;
 use crate::identity;
 use crate::pool::{Pool, quote_ident};
+use crate::takeover;
 
 /// The migrations a binary carries, and the catalog floor they leave.
 pub(crate) struct Migrations {
@@ -336,22 +337,185 @@ async fn attach_with_lock(
     migrations: &Migrations,
     when: Attach,
 ) -> Result<Option<Attached>, Error> {
-    // One attach at a time per database: the instance-conflict check reads
-    // the markers other attaches write. The attach runs on the lock's own
-    // session, so the lock can't end before it. See `identity::AttachLock`.
-    //
     // A claim (`crate::fence::claiming`): its transactions are unfenced. It
     // holds the handover lock exclusive while it changes anything, and
     // records this binary as the owner first, so no other version's fenced
     // write commits meanwhile, and a fence on another of its connections (a
     // restore's) would wait on the claim itself.
     crate::fence::claiming(async {
-        let mut lock = identity::AttachLock::acquire(pool).await?;
-        let attached = attach(lock.client(), pool, config, migrations, when).await;
-        lock.release().await;
-        attached
+        if take_over_pre_claim(pool, config, migrations, when).await? == TakeOver::NoClaim {
+            return Ok(None);
+        }
+        attach_locked(pool, config, migrations, when).await
     })
     .await
+}
+
+/// `migrate` as a public call ([`crate::Trellis::migrate_with_report`]): the
+/// takeover from a release before the claim, when the catalog needs one,
+/// within its own budget ([`takeover::BUDGET`]), then the claim within the
+/// call's `budget`, from `submitted` or from the end of the takeover's wait.
+pub(crate) async fn migrate_call(
+    pool: &Pool,
+    config: &Config,
+    submitted: std::time::Instant,
+    budget: Duration,
+) -> Result<Migrated, crate::TrellisError> {
+    migrate_call_carrying(
+        pool,
+        config,
+        &Migrations::embedded(),
+        submitted,
+        budget,
+        takeover::BUDGET,
+    )
+    .await
+}
+
+/// [`migrate_call`] for a binary carrying `migrations`, with the takeover's
+/// budget `takeover_budget`: a test stands in for another release, and waits
+/// less.
+async fn migrate_call_carrying(
+    pool: &Pool,
+    config: &Config,
+    migrations: &Migrations,
+    submitted: std::time::Instant,
+    budget: Duration,
+    takeover_budget: Duration,
+) -> Result<Migrated, crate::TrellisError> {
+    use crate::TrellisError;
+    crate::fence::claiming(async {
+        let took_over = crate::deadline::bounded(crate::clock::now(), takeover_budget, async {
+            take_over_pre_claim(pool, config, migrations, Attach::Always)
+                .await
+                .map_err(TrellisError::Engine)
+        })
+        .await?;
+        let from = match took_over {
+            TakeOver::Waited => crate::clock::now(),
+            TakeOver::NotNeeded | TakeOver::NoClaim => submitted,
+        };
+        crate::deadline::bounded(from, budget, async {
+            attach_locked(pool, config, migrations, Attach::Always)
+                .await
+                .map(|attached| attached.unwrap_or_default().migrated)
+                .map_err(TrellisError::Engine)
+        })
+        .await
+    })
+    .await
+}
+
+/// [`attach`] under the attach lock.
+async fn attach_locked(
+    pool: &Pool,
+    config: &Config,
+    migrations: &Migrations,
+    when: Attach,
+) -> Result<Option<Attached>, Error> {
+    // One attach at a time per database: the instance-conflict check reads
+    // the markers other attaches write. The attach runs on the lock's own
+    // session, so the lock can't end before it. See `identity::AttachLock`.
+    let mut lock = identity::AttachLock::acquire(pool).await?;
+    let attached = attach(lock.client(), pool, config, migrations, when).await;
+    lock.release().await;
+    attached
+}
+
+/// What [`take_over_pre_claim`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeOver {
+    /// A release with the claim attached last, or none has: nothing to do.
+    NotNeeded,
+    /// A release before the claim yielded: the claim goes ahead.
+    Waited,
+    /// A background process's claim no longer holds: it changes nothing.
+    NoClaim,
+}
+
+/// The start of every claim (ADR-0023, rule 11; `crate::takeover`): when a
+/// release before the claim attached last, and this binary can read the
+/// catalog, and the claim still holds ([`claim_holds`]), it commits the
+/// catalog floor raised to the first claim release and waits for that
+/// release to yield. The wait gives up only inside a deadline, with
+/// [`Error::TakeoverTimeout`], leaving the raised floor; a retry finishes.
+async fn take_over_pre_claim(
+    pool: &Pool,
+    config: &Config,
+    migrations: &Migrations,
+    when: Attach,
+) -> Result<TakeOver, Error> {
+    // Its own session, as the attach's: `migrate` never waits on the pool.
+    let client = pool.connect_unpooled().await?;
+    let schema = config.schema();
+    if !takeover::predates_claim(&client, schema).await? {
+        return Ok(TakeOver::NotNeeded);
+    }
+    // Nothing is raised on a catalog this binary would refuse.
+    catalog_floor::check(
+        &client,
+        schema,
+        config.binary_version(),
+        &migrations.floor,
+        &migrations.records(),
+    )
+    .await?;
+    if !claim_holds(&client, config, when).await? {
+        return Ok(TakeOver::NoClaim);
+    }
+    if takeover::raise_floor(&client, schema).await? {
+        crate::instance_log::info!(
+            "a Trellis release before {first} attached to this instance last: raised the catalog \
+             floor to {first}, so its processes stand by; claiming once they have and their \
+             transactions in flight have ended",
+            first = takeover::FIRST_CLAIM_RELEASE
+        );
+    }
+    let started = crate::clock::now();
+    let give_up = || {
+        crate::deadline::current().is_some_and(|deadline| deadline.remaining() <= TAKEOVER_MARGIN)
+    };
+    match takeover::wait_for_yield(&client, schema, config.binary_version(), give_up).await? {
+        Ok(()) => {
+            crate::instance_log::info!(
+                "the release before {} yielded this instance after {} ms; claiming",
+                takeover::FIRST_CLAIM_RELEASE,
+                started.elapsed().as_millis()
+            );
+            Ok(TakeOver::Waited)
+        }
+        Err(holdouts) => Err(Error::TakeoverTimeout {
+            budget: crate::deadline::current()
+                .map(|deadline| deadline.budget())
+                .unwrap_or_default(),
+            waiting_on: holdouts.to_string(),
+        }),
+    }
+}
+
+/// How much of its budget a takeover's wait leaves when it gives up, so it
+/// reports what it waited on before the server's `statement_timeout` cuts a
+/// poll off.
+const TAKEOVER_MARGIN: Duration = Duration::from_millis(500);
+
+/// Whether a claim still holds: an explicit `migrate` (rule 3) claims every
+/// time; a background process's claim only while the rules still say so, with
+/// its grace period. Every claim asks this before it changes anything: as it
+/// starts the takeover from a release before the claim, and under the
+/// handover lock.
+async fn claim_holds(
+    client: &impl tokio_postgres::GenericClient,
+    config: &Config,
+    when: Attach,
+) -> Result<bool, Error> {
+    let Attach::Worker { grace } = when else {
+        return Ok(true);
+    };
+    let observed = handover::observe(client, config.schema(), true).await?;
+    Ok(matches!(
+        handover::decide(config.binary_version(), &observed, grace),
+        handover::Verdict::Claim(_)
+    ))
 }
 
 async fn attach(
@@ -403,14 +567,8 @@ async fn attach_under_handover(
     migrations: &Migrations,
     when: Attach,
 ) -> Result<Option<Attached>, Error> {
-    if let Attach::Worker { grace } = when {
-        let observed = handover::observe(&*pg_client, config.schema(), true).await?;
-        if !matches!(
-            handover::decide(config.binary_version(), &observed, grace),
-            handover::Verdict::Claim(_)
-        ) {
-            return Ok(None);
-        }
+    if !claim_holds(&*pg_client, config, when).await? {
+        return Ok(None);
     }
 
     // No runner when nothing is pending: refinery's `create table if not
@@ -1137,6 +1295,316 @@ mod tests {
         assert!(
             paused().await,
             "an explicit migrate runs the work every time"
+        );
+    }
+
+    /// A catalog a release before the claim left (ADR-0023, rule 11):
+    /// migrated through V21, the last migration 0.3.x carries, and owned by
+    /// 0.3.1. Returns a session on it.
+    async fn pre_claim_catalog(config: &Config) -> tokio_postgres::Client {
+        let pool = Pool::new(config).expect("pool");
+        let mut client = pool.connect_unpooled().await.expect("connect");
+        identity::prepare_attach(&mut client, config)
+            .await
+            .expect("prepare");
+        run_up_to(&mut client, &Migrations::embedded(), 21)
+            .await
+            .expect("migrate as 0.3.1 did");
+        client
+            .execute(
+                "insert into trellis_instance (schema_name, target_schema, attached_version) \
+                 values ($1, $2, '0.3.1')",
+                &[&config.schema(), &config.target_schema()],
+            )
+            .await
+            .expect("0.3.1's marker");
+        client
+    }
+
+    async fn owner_and_floor(client: &tokio_postgres::Client) -> (Option<String>, String) {
+        let row = client
+            .query_one(
+                "select (select attached_version from trellis_instance), \
+                        (select version from catalog_floor)",
+                &[],
+            )
+            .await
+            .expect("owner and floor");
+        (row.get(0), row.get(1))
+    }
+
+    /// #2302 rules 1, 2, 5 and 6: an explicit `migrate` from a release
+    /// before the claim raises the floor first, then waits for that
+    /// release's live, not-standing-by registry rows. Out of budget, it fails
+    /// with its own timeout code naming what it waited on, and leaves only
+    /// the raised floor: no migration ran and the owner is unchanged. Once
+    /// the old rows have aged out, a retry claims and migrates, and a define
+    /// in the same deploy goes through.
+    #[tokio::test]
+    async fn a_takeover_from_a_release_before_the_claim_waits_for_it_and_retries() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string())
+            .expect("dsn")
+            .with_binary_version("0.4.0");
+        let pool = Pool::new(&config).expect("pool");
+        let raw = pre_claim_catalog(&config).await;
+        raw.batch_execute(
+            "create table public.src (id bigint primary key, v int); \
+             insert into worker_registry (worker_id, version, standby) values \
+               ('old-live', '0.3.1', false), ('old-standby', '0.3.1', true), \
+               ('new-live', '0.4.0', false); \
+             insert into worker_registry (worker_id, version, last_seen) values \
+               ('old-gone', '0.3.1', now() - interval '1 minute')",
+        )
+        .await
+        .expect("the old release's processes");
+        let migrate = async || {
+            migrate_call_carrying(
+                &pool,
+                &config,
+                &Migrations::embedded(),
+                crate::clock::now(),
+                Duration::from_secs(30),
+                Duration::from_secs(2),
+            )
+            .await
+        };
+
+        let err = migrate().await.expect_err("old-live never stands by");
+        assert_eq!(err.code(), crate::ErrorCode::Timeout, "{err}");
+        assert!(
+            matches!(
+                &err,
+                crate::TrellisError::Engine(Error::TakeoverTimeout { .. })
+            ),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("live: worker old-live at 0.3.1)")
+                && message.contains("raised the catalog floor to 0.4.0"),
+            "{message}"
+        );
+        assert_eq!(
+            owner_and_floor(&raw).await,
+            (Some("0.3.1".to_string()), "0.4.0".to_string()),
+            "only the floor moved"
+        );
+        assert_eq!(history(&raw).await.last(), Some(&21), "no migration ran");
+
+        raw.batch_execute(
+            "update worker_registry set last_seen = now() - interval '1 minute' \
+             where worker_id = 'old-live'",
+        )
+        .await
+        .expect("old-live stood by and aged out");
+        migrate().await.expect("the retry claims");
+        assert_eq!(
+            owner_and_floor(&raw).await,
+            (
+                Some("0.4.0".to_string()),
+                catalog_floor::CATALOG_FLOOR.to_string()
+            )
+        );
+        assert_eq!(
+            history(&raw).await.last(),
+            Migrations::embedded()
+                .list
+                .iter()
+                .map(|migration| migration.version())
+                .max()
+                .as_ref()
+        );
+        let handle = crate::Trellis::connect(config.clone(), crate::TrellisOptions::default())
+            .await
+            .expect("connect");
+        handle
+            .apply("TRANSFORM src_copy FROM src SELECT v AS v")
+            .await
+            .expect("a define in the same deploy");
+        handle.shutdown().await.expect("shutdown");
+    }
+
+    /// #2302 rule 2: once the old release's processes have stood by, the
+    /// takeover waits for every transaction that held a lock on an instance
+    /// relation, so an old drain page in flight across the yield commits
+    /// before the claim, not after it.
+    #[tokio::test]
+    async fn a_takeover_waits_for_the_old_releases_transactions_in_flight() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string())
+            .expect("dsn")
+            .with_binary_version("0.4.0");
+        let pool = Pool::new(&config).expect("pool");
+        let raw = pre_claim_catalog(&config).await;
+        let old = pool.connect_unpooled().await.expect("connect");
+        old.batch_execute("begin; select count(*) from segments")
+            .await
+            .expect("an old drain page");
+        let page = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let last: std::time::SystemTime = old
+                .query_one("select clock_timestamp()", &[])
+                .await
+                .expect("its last statement")
+                .get(0);
+            old.batch_execute("commit").await.expect("it commits");
+            last
+        });
+
+        migrate_call_carrying(
+            &pool,
+            &config,
+            &Migrations::embedded(),
+            crate::clock::now(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("migrate");
+        let page_ended = page.await.expect("the page");
+        let claimed_at: std::time::SystemTime = raw
+            .query_one("select claimed_at from trellis_instance", &[])
+            .await
+            .expect("the claim")
+            .get(0);
+        assert!(
+            claimed_at > page_ended,
+            "the claim ({claimed_at:?}) came after the old page ended ({page_ended:?})"
+        );
+    }
+
+    /// #2302 rule 2: the staging-worker lock holds a takeover until no
+    /// session but one a registry row of this version names holds it; a
+    /// row of another version naming the holder doesn't count.
+    #[tokio::test]
+    async fn the_staging_lock_holds_a_takeover_unless_this_version_holds_it() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string()).expect("dsn");
+        let raw = pre_claim_catalog(&config).await;
+        let holds = async || {
+            takeover::processes_holding_out(&raw, config.schema(), "0.4.0")
+                .await
+                .expect("read")
+                .staging_lock
+        };
+        assert!(!holds().await, "nobody holds it");
+
+        let leader = Pool::new(&config)
+            .expect("pool")
+            .connect_unpooled()
+            .await
+            .expect("connect");
+        let pid: i32 = leader
+            .query_one(
+                "select pg_backend_pid() from (select pg_advisory_lock($1)) l",
+                &[&crate::staging::session::producer_singleton_lock_key(
+                    config.schema(),
+                )],
+            )
+            .await
+            .expect("take the staging lock")
+            .get(0);
+        assert!(
+            holds().await,
+            "a release before 0.2.0's leader, with no row"
+        );
+        raw.execute(
+            "insert into worker_registry (worker_id, version, staging_pid) \
+             values ('old', '0.3.1', $1)",
+            &[&pid],
+        )
+        .await
+        .expect("an old leader's row");
+        assert!(holds().await, "the old release's leader");
+        raw.execute(
+            "update worker_registry set version = '0.4.0' where worker_id = 'old'",
+            &[],
+        )
+        .await
+        .expect("this version's row");
+        assert!(!holds().await, "this version's own leader");
+    }
+
+    /// #2302 rules 1 and 4: a background process's claim from a release
+    /// before the claim asks the claim rules before it raises anything, and
+    /// then takes over with no budget.
+    #[tokio::test]
+    async fn a_background_takeover_raises_the_floor_only_when_it_claims() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let base = Config::from_dsn(db.dsn().to_string()).expect("dsn");
+        let pool = Pool::new(&base).expect("pool");
+        let raw = pre_claim_catalog(&base).await;
+        raw.batch_execute(
+            "insert into worker_registry (worker_id, version) values ('old', '0.3.1')",
+        )
+        .await
+        .expect("0.3.1 is live");
+
+        let older = base.clone().with_binary_version("0.3.0");
+        let ran = claim_as_worker(&pool, &older, Duration::from_secs(600))
+            .await
+            .expect("an older process beside a live owner");
+        assert_eq!(ran, None);
+        assert_eq!(
+            owner_and_floor(&raw).await,
+            (Some("0.3.1".to_string()), "0.2.0".to_string()),
+            "it raised nothing"
+        );
+
+        raw.batch_execute("update worker_registry set standby = true")
+            .await
+            .expect("the old process stands by");
+        let newer = base.clone().with_binary_version("0.4.0");
+        let ran = claim_as_worker(&pool, &newer, Duration::from_secs(600))
+            .await
+            .expect("a newer process claims")
+            .expect("it claimed");
+        assert!(
+            ran.first().is_some_and(|name| name.starts_with("V22__")),
+            "{ran:?}"
+        );
+        assert_eq!(
+            owner_and_floor(&raw).await,
+            (
+                Some("0.4.0".to_string()),
+                catalog_floor::CATALOG_FLOOR.to_string()
+            )
+        );
+    }
+
+    /// A catalog a release with the claim migrated never waits, and one no
+    /// release has migrated has no one to wait for.
+    #[tokio::test]
+    async fn only_a_catalog_before_the_claim_predates_it() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string()).expect("dsn");
+        let raw = Pool::new(&config)
+            .expect("pool")
+            .connect_unpooled()
+            .await
+            .expect("connect");
+        assert!(
+            !takeover::predates_claim(&raw, config.schema())
+                .await
+                .expect("read")
+        );
+        let pre = pre_claim_catalog(&config).await;
+        assert!(
+            takeover::predates_claim(&pre, config.schema())
+                .await
+                .expect("read")
+        );
+        migrate(&config).await.expect("migrate");
+        assert!(
+            !takeover::predates_claim(&pre, config.schema())
+                .await
+                .expect("read")
         );
     }
 }
