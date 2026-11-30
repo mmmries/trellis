@@ -111,6 +111,7 @@ struct ConnectOptions {
     worker_threads: usize,
     max_call_pool_size: usize,
     call_pool_wait_timeout_ms: u64,
+    claim_grace_period_ms: u64,
 }
 
 /// One connected Trellis instance, owned by the BEAM as a resource.
@@ -869,6 +870,7 @@ fn connect(options: ConnectOptions) -> NifReply<ResourceArc<Handle>> {
             call_pool_wait_timeout: std::time::Duration::from_millis(
                 options.call_pool_wait_timeout_ms,
             ),
+            claim_grace_period: std::time::Duration::from_millis(options.claim_grace_period_ms),
             ..Default::default()
         },
     )
@@ -1200,6 +1202,7 @@ struct ConfigTerm {
     target_schema: String,
     max_call_pool_size: u64,
     call_pool_wait_timeout_ms: u64,
+    claim_grace_period_ms: u64,
 }
 
 /// The configuration the handle connected with. Read from memory, so it
@@ -1212,6 +1215,7 @@ fn config(handle: ResourceArc<Handle>) -> NifReply<ConfigTerm> {
         target_schema: config.target_schema,
         max_call_pool_size: config.max_call_pool_size,
         call_pool_wait_timeout_ms: config.call_pool_wait_timeout_ms,
+        claim_grace_period_ms: config.claim_grace_period_ms,
     })
 }
 

@@ -128,7 +128,8 @@ defmodule TrellisTest do
         url: url,
         target_schema: "reporting",
         max_call_pool_size: 7,
-        call_pool_wait_timeout_ms: 2_500
+        call_pool_wait_timeout_ms: 2_500,
+        claim_grace_period_ms: 90_000
       )
 
     on_exit(fn -> Trellis.shutdown(trellis) end)
@@ -139,7 +140,9 @@ defmodule TrellisTest do
               schema: "trellis",
               target_schema: "reporting",
               max_call_pool_size: 7,
-              call_pool_wait_timeout_ms: 2_500
+              call_pool_wait_timeout_ms: 2_500,
+              # The engine was built with it, not the 10-minute default.
+              claim_grace_period_ms: 90_000
             } = config} = Trellis.config(trellis)
 
     # A config is the kind of value that gets logged whole.

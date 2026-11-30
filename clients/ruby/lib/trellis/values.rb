@@ -557,10 +557,12 @@ module Trellis
 
   # The configuration this process's handle connected with, as Trellis.config
   # returns it: connect's schema and target_schema, and the handle's call pool
-  # as it was built: max_call_pool_size and call_pool_wait_timeout_ms.
+  # as it was built: max_call_pool_size and call_pool_wait_timeout_ms, and
+  # connect's claim_grace_period_ms.
   #
   # Not the url: a connection string can carry a password, and a Config is
   # the kind of value that ends up in a log line whole. The caller already
   # has the url it connected with.
-  Config = Data.define(:schema, :target_schema, :max_call_pool_size, :call_pool_wait_timeout_ms)
+  Config = Data.define(:schema, :target_schema, :max_call_pool_size, :call_pool_wait_timeout_ms,
+                        :claim_grace_period_ms)
 end

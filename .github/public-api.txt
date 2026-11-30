@@ -40,6 +40,7 @@ function ApplyError::error_id
 function BlockingTrellis::apply
 function BlockingTrellis::await_converged
 function BlockingTrellis::call_pool_wait_timeout
+function BlockingTrellis::claim_grace_period
 function BlockingTrellis::config
 function BlockingTrellis::connect
 function BlockingTrellis::definitions

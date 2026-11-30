@@ -407,12 +407,14 @@ next to `staging` and `drain_threads`:
 |---|---|---|
 | `max_call_pool_size` | The most physical connections the handle's call pool opens, at least 1. The background pool is sized by the handle's roles, not by this; the staging session, the `LISTEN`, the claim keep-alive and a paged drain's session are outside both pools ([what a handle uses](#what-a-handle-uses)). | `20` |
 | `call_pool_wait_timeout` (`call_pool_wait_timeout_ms` in Ruby and Elixir) | How long a call waits for a free call-pool connection before failing with a connectivity error rather than waiting forever. A call's own 30-second deadline can cut the wait short. | 30 seconds |
+| `claim_grace_period` (`claim_grace_period_ms` in Ruby and Elixir) | How long the owner version has to be silent before a standing-by process of another version claims the instance ([`TrellisOptions::claim_grace_period`](../trellis/src/app.rs)). Keep it longer than a deploy's gap between `migrate` and its first background process. | 10 minutes |
 
 In Rust they are `TrellisOptions::max_call_pool_size` and
 `TrellisOptions::call_pool_wait_timeout`; Ruby's `Trellis.connect` and
 `Trellis::Instance.connect` take `max_call_pool_size:` and
 `call_pool_wait_timeout_ms:`, and Elixir's `Trellis.connect` takes
-`:max_call_pool_size` and `:call_pool_wait_timeout_ms`.
+`:max_call_pool_size` and `:call_pool_wait_timeout_ms`. The claim grace
+period is `claim_grace_period_ms:` and `:claim_grace_period_ms`.
 
 A schema name that is empty, holds a NUL byte or is over 63 bytes, is a configuration error at startup; it is not
 ignored. An empty connection string, passed or in `TRELLIS_DATABASE_URL`, fails

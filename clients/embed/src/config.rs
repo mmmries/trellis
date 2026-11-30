@@ -25,6 +25,9 @@ pub struct PlainConfig {
     /// How long a call waits for a free call-pool connection before failing,
     /// in milliseconds, saturating at `u64::MAX`.
     pub call_pool_wait_timeout_ms: u64,
+    /// How long a version's claim survives its owner going silent, in
+    /// milliseconds, saturating at `u64::MAX`.
+    pub claim_grace_period_ms: u64,
 }
 
 impl PlainConfig {
@@ -34,12 +37,15 @@ impl PlainConfig {
         config: &Config,
         max_call_pool_size: usize,
         call_pool_wait_timeout: Duration,
+        claim_grace_period: Duration,
     ) -> Self {
         PlainConfig {
             schema: config.schema().to_string(),
             target_schema: config.target_schema().to_string(),
             max_call_pool_size: u64::try_from(max_call_pool_size).unwrap_or(u64::MAX),
             call_pool_wait_timeout_ms: u64::try_from(call_pool_wait_timeout.as_millis())
+                .unwrap_or(u64::MAX),
+            claim_grace_period_ms: u64::try_from(claim_grace_period.as_millis())
                 .unwrap_or(u64::MAX),
         }
     }
@@ -52,6 +58,7 @@ impl From<&BlockingTrellis> for PlainConfig {
             trellis.config(),
             trellis.max_call_pool_size(),
             trellis.call_pool_wait_timeout(),
+            trellis.claim_grace_period(),
         )
     }
 }
@@ -67,13 +74,19 @@ mod tests {
             .with_target_schema("reporting")
             .unwrap();
         assert_eq!(
-            PlainConfig::new(&config, 7, Duration::from_micros(2_500_999)),
+            PlainConfig::new(
+                &config,
+                7,
+                Duration::from_micros(2_500_999),
+                Duration::from_secs(90)
+            ),
             PlainConfig {
                 schema: "trellis_app".to_string(),
                 target_schema: "reporting".to_string(),
                 max_call_pool_size: 7,
                 // Truncated to whole milliseconds.
                 call_pool_wait_timeout_ms: 2_500,
+                claim_grace_period_ms: 90_000,
             }
         );
     }
@@ -82,7 +95,7 @@ mod tests {
     fn a_wait_past_u64_milliseconds_saturates() {
         let config = Config::with_schema("host=/tmp dbname=app", "trellis").unwrap();
         assert_eq!(
-            PlainConfig::new(&config, 1, Duration::MAX).call_pool_wait_timeout_ms,
+            PlainConfig::new(&config, 1, Duration::MAX, Duration::MAX).call_pool_wait_timeout_ms,
             u64::MAX
         );
     }
@@ -93,7 +106,12 @@ mod tests {
             Config::with_schema("postgresql://alice:s3cret@db.example.com/app", "trellis").unwrap();
         let plain = format!(
             "{:?}",
-            PlainConfig::new(&config, 20, Duration::from_secs(30))
+            PlainConfig::new(
+                &config,
+                20,
+                Duration::from_secs(30),
+                Duration::from_secs(600)
+            )
         );
         assert!(!plain.contains("s3cret"), "{plain}");
         assert!(!plain.contains("db.example.com"), "{plain}");

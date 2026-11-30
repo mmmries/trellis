@@ -139,6 +139,11 @@ module Trellis
       #   sized by staging and drain_threads, not by this.
       # - call_pool_wait_timeout_ms: how long a call waits for a free call-pool
       #   connection before failing with a ConnectivityError.
+      # - claim_grace_period_ms: how long a version's claim on the instance
+      #   survives its owner going silent before a standby version takes
+      #   over. Default 600_000 (10 minutes). Keep it longer than a deploy's
+      #   gap between migrate and its first staging process; see
+      #   `TrellisOptions::claim_grace_period` in the Rust API docs.
       #
       # The defaults (staging: false, drain_threads: 0) run nothing in the
       # background, which is what a migration step or a console wants. The
@@ -146,7 +151,7 @@ module Trellis
       # connect to an unmigrated schema fails: migrate first.
       def connect(url:, schema: "trellis", target_schema: "public", staging: false,
                   drain_threads: 0, worker_threads: 2, max_call_pool_size: 20,
-                  call_pool_wait_timeout_ms: 30_000)
+                  call_pool_wait_timeout_ms: 30_000, claim_grace_period_ms: 600_000)
         string_option!(:url, url)
         string_option!(:schema, schema)
         string_option!(:target_schema, target_schema)
@@ -173,9 +178,17 @@ module Trellis
                 "#{call_pool_wait_timeout_ms.inspect}"
         end
 
+        unless claim_grace_period_ms.is_a?(Integer) &&
+               claim_grace_period_ms.between?(0, MAX_TIMEOUT_MS)
+          raise ValidationError,
+                "claim_grace_period_ms must be a non-negative Integer, got: " \
+                "#{claim_grace_period_ms.inspect}"
+        end
+
         LogBridge.ensure_running
         handle = Native.connect(url, schema, target_schema, staging, drain_threads, worker_threads,
-                                max_call_pool_size, call_pool_wait_timeout_ms)
+                                max_call_pool_size, call_pool_wait_timeout_ms,
+                                claim_grace_period_ms)
         instance = new(handle, schema)
         register(instance)
         instance
