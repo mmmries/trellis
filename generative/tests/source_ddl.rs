@@ -119,16 +119,18 @@ fn for_source_ddl(mut program: Program) -> Program {
     program
 }
 
-/// A `JOIN`, 1-1 `JOIN` or star program from those tiers' strategies
+/// A `JOIN`, 1-1 `JOIN`, star or chained `JOIN` program from those tiers' strategies
 /// ([`for_source_ddl`]), with a source-DDL plan over the tables it reads,
 /// joined ones included.
 fn join_program_with_source_ddl_plan() -> impl Strategy<Value = (Program, SourceDdlPlan)> {
     use generative::generate::join::join_case_strategy;
+    use generative::generate::join_chained::chained_case_strategy;
     use generative::generate::join_one_to_one::{one_to_one_case_strategy, star_case_strategy};
     prop_oneof![
         join_case_strategy().prop_map(|case| case.program),
         one_to_one_case_strategy().prop_map(|case| case.program),
         star_case_strategy().prop_map(|star| star.case.program),
+        chained_case_strategy().prop_map(|case| case.program),
     ]
     .prop_map(for_source_ddl)
     .prop_flat_map(|program| {
@@ -507,8 +509,13 @@ fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
     ] {
         assert!(seen.contains(&want), "never drew {want:?}: {seen:?}");
     }
+    // A widening takes a `numeric` column, which few programs have: either
+    // form counts.
+    assert!(
+        seen.contains(&("retype_widen", true)) || seen.contains(&("retype_widen_using", true)),
+        "a widening never drew on a joined table: {seen:?}"
+    );
     for kind in [
-        "retype_widen",
         "retype_narrow",
         "retype_outgrow",
         "rename_column",
@@ -697,6 +704,8 @@ async fn run_one(program: &Program, event: SourceDdlEvent) -> Vec<Verdict> {
     let cluster = TestCluster::start();
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![event.clone()],
     };
     let run = run(&cluster, program, &plan)
@@ -748,6 +757,8 @@ async fn table_maintenance_with_changes_in_flight_keeps_every_definition_exact()
     let cluster = TestCluster::start();
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![
             event(&program, 0, SourceDdl::VacuumFull, 1, false),
             event(&program, 2, SourceDdl::Cluster, 0, false),
@@ -849,6 +860,8 @@ async fn a_rewrite_beside_a_default_is_reread_through_a_later_read_column_where_
     );
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![event.clone()],
     };
     let run = run(&cluster, &program, &plan)
@@ -889,6 +902,8 @@ async fn the_same_shape_without_its_register_entry_fails_as_silently_wrong() {
     let column = grain(&program);
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![event(
             &program,
             3,
@@ -1092,6 +1107,8 @@ async fn a_pure_widening_of_a_read_column_keeps_every_definition_exact() {
     let grain = grain(&program);
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![
             event(
                 &program,
@@ -1159,6 +1176,8 @@ async fn a_narrower_scale_is_reread() {
     };
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![
             event(
                 &program,
@@ -1198,6 +1217,8 @@ async fn a_widening_that_outgrows_a_copy_pauses_its_readers() {
     for using in [false, true] {
         let plan = SourceDdlPlan {
             lanes: 1,
+            lead: 0,
+            race_pass: false,
             events: vec![
                 event(
                     &program,
@@ -1325,6 +1346,8 @@ async fn a_group_by_key_narrowing_rewrite_is_reread() {
     let grain = grain(&program);
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![
             event(
                 &program,
@@ -1442,6 +1465,8 @@ async fn a_group_by_column_dropped_and_added_again_before_a_swap_is_self_checked
     );
     let plan = SourceDdlPlan {
         lanes: 1,
+        lead: 0,
+        race_pass: false,
         events: vec![drop_and_add, swap.clone()],
     };
     let cluster = TestCluster::start();
@@ -2109,6 +2134,8 @@ async fn key_index_verdicts(program: &Program, table: &str, columns: &[&str]) ->
             let cluster = TestCluster::start();
             let plan = SourceDdlPlan {
                 lanes: 1,
+                lead: 0,
+                race_pass: false,
                 events: vec![event.clone()],
             };
             let run = run(&cluster, program, &plan)
@@ -2326,6 +2353,32 @@ fn drawn_join_program(space: JoinSpace, want: impl Fn(&Program) -> bool) -> Prog
     panic!("no {space:?} draw fits the pins");
 }
 
+/// The first deterministic draw of the chained tier ([`for_source_ddl`]) of
+/// `kind` (`"aggregate"` or `"1-1"`, the readers' key space) with at least
+/// `ops` ops.
+fn drawn_chained_program(kind: &str, ops: usize) -> Program {
+    use generative::generate::join_chained::chained_case_strategy;
+    let mut runner = TestRunner::deterministic();
+    let strategy = chained_case_strategy();
+    for _ in 0..2000 {
+        let program = for_source_ddl(
+            strategy
+                .new_tree(&mut runner)
+                .expect("strategy must produce a value")
+                .current()
+                .program,
+        );
+        let reader = match &program.defs[1].key_space {
+            KeySpace::Join(_) => "aggregate",
+            _ => "1-1",
+        };
+        if reader == kind && program.ops.len() >= ops {
+            return program;
+        }
+    }
+    panic!("no chained {kind} draw fits the pin");
+}
+
 /// Runs `action` on `jb` of `program` after op 1, ops 2 to 5 in its
 /// window issued from three lanes, and returns each definition's verdict
 /// at the check after it.
@@ -2359,6 +2412,8 @@ async fn run_join_event(
     };
     let plan = SourceDdlPlan {
         lanes: 3,
+        lead: 0,
+        race_pass: false,
         events: vec![event.clone()],
     };
     let run = run(cluster, program, &plan)
@@ -2463,13 +2518,16 @@ async fn a_joined_tables_on_column_retyped_pauses_its_join_and_its_resume_refuse
         let columns = jb_columns(&program);
         let (column, readers) = integer_column(&program, &columns.on, &columns)
             .expect("a joined table's integer join column");
-        for pass_inside in [false, true] {
-            let action = retype(&column, SqlType::Int8, false, RetypeShape::Outgrow);
-            for (i, (target, verdict)) in run_on_jb(&cluster, &program, action, pass_inside)
-                .await
-                .into_iter()
-                .enumerate()
-            {
+        // Pass or no pass run at once: each is a database of its own, and
+        // run in turn the pin took the half minute the load-sensitive
+        // pins' timeout allows.
+        let action = || retype(&column, SqlType::Int8, false, RetypeShape::Outgrow);
+        let (without, with) = tokio::join!(
+            run_on_jb(&cluster, &program, action(), false),
+            run_on_jb(&cluster, &program, action(), true)
+        );
+        for (pass_inside, verdicts) in [(false, without), (true, with)] {
+            for (i, (target, verdict)) in verdicts.into_iter().enumerate() {
                 let on_it = columns.on.contains(&(i, column.clone()));
                 if on_it {
                     pinned += 1;
@@ -2781,6 +2839,108 @@ async fn a_joined_tables_capture_disabled_from_several_lanes_pauses_its_joins() 
             }
         }
     }
+}
+
+/// The lanes issue the ops just before an event too, so changes from
+/// several transactions are in flight when it opens (no judged check
+/// between them), and the in-window pass races the lanes issuing the
+/// window. `jb`'s capture triggers disabled, over the `JOIN` key spaces:
+/// every reader pauses and resumes exact whichever way the pass and the
+/// window's ops interleave, and the run records the lead and the race.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_racing_the_lanes_after_a_lead_from_the_lanes_keeps_the_verdicts() {
+    let cluster = TestCluster::start();
+    for space in JOIN_SPACES {
+        let program = drawn_join_program(space, |_| true);
+        let event = SourceDdlEvent {
+            op: 3,
+            table: "jb".to_string(),
+            action: SourceDdl::DisableCaptureTriggers,
+            window: 2,
+            pass_inside: true,
+        };
+        let plan = SourceDdlPlan {
+            lanes: 3,
+            lead: 4,
+            race_pass: true,
+            events: vec![event.clone()],
+        };
+        assert_eq!(plan.lead_of(0), 4);
+        let ran = run(&cluster, &program, &plan)
+            .await
+            .unwrap_or_else(|e| panic!("{space:?}: {e}"));
+        assert_eq!(
+            ran.leads,
+            vec![(event.clone(), vec![0, 1, 2, 3])],
+            "{space:?}"
+        );
+        assert_eq!(ran.raced_passes, vec![event.clone()], "{space:?}");
+        // The ops that led the event were issued with no check between
+        // them: the first check is after the event's window.
+        assert_eq!(ran.checks.len(), 1 + (program.ops.len() - 6), "{space:?}");
+        let (fired, judged) = &ran.checks[0];
+        assert_eq!(fired.as_ref(), Some(&event), "{space:?}");
+        assert!(!judged.is_empty());
+        for j in judged {
+            assert!(
+                matches!(&j.verdict, Verdict::ResumedExact { reason }
+                    if reason.contains("capture of public.jb")),
+                "{space:?} {}: {:?}",
+                j.target,
+                j.verdict
+            );
+        }
+    }
+}
+
+/// No database: a plan's lead is cut to the ops after the previous event's
+/// window, is `0` with one op or fewer than two lanes, and drawn plans
+/// reach a lead and a racing pass only with several lanes.
+#[test]
+fn a_plans_lead_stops_at_the_previous_events_window_and_is_drawn_with_lanes() {
+    let event = |op: usize, window: usize| SourceDdlEvent {
+        op,
+        table: "t".to_string(),
+        action: SourceDdl::VacuumFull,
+        window,
+        pass_inside: true,
+    };
+    let plan = |lanes: usize, lead: usize| SourceDdlPlan {
+        lanes,
+        lead,
+        race_pass: false,
+        events: vec![event(1, 2), event(7, 0), event(8, 0)],
+    };
+    // Op 1 has ops 0 and 1 before it; op 7 has 4 to 7 after the first
+    // window (ops 2 and 3); op 8 only itself.
+    let p = plan(3, 4);
+    assert_eq!((p.lead_of(0), p.lead_of(1), p.lead_of(2)), (2, 4, 0));
+    let p = plan(3, 3);
+    assert_eq!(p.lead_of(1), 3);
+    assert_eq!(plan(1, 4).lead_of(1), 0);
+    assert_eq!(plan(3, 1).lead_of(1), 0);
+
+    let mut runner = TestRunner::deterministic();
+    let strategy = program_with_source_ddl_plan();
+    let (mut led, mut raced) = (false, false);
+    for _ in 0..3000 {
+        let (_, plan) = strategy
+            .new_tree(&mut runner)
+            .expect("strategy must produce a value")
+            .current();
+        assert!(
+            plan.lanes > 1 || (plan.lead == 0 && !plan.race_pass),
+            "{plan:?}"
+        );
+        led |= (0..plan.events.len()).any(|i| plan.lead_of(i) > 1);
+        raced |= plan.race_pass
+            && plan
+                .events
+                .iter()
+                .any(|e| e.pass_inside && e.window > 1 && e.action.issues_from_lanes());
+    }
+    assert!(led, "no event drew ops that lead it from several lanes");
+    assert!(raced, "no event's in-window pass raced its lanes");
 }
 
 /// Table maintenance and the key's index rebuilt on a joined table, with
@@ -3239,4 +3399,67 @@ async fn a_collation_change_around_a_leaf_truncate_settles_before_its_close() {
     for verdict in run_one(&program, event).await {
         assert_eq!(verdict, Verdict::Exact);
     }
+}
+
+/// A chained `JOIN` reads another definition's target, so a source renamed
+/// and back pauses the upstream (by the pass, or by the drain's purge) and
+/// leaves its readers `catching_up`: reporting that their upstream isn't
+/// live is no silent wrong, and once the upstream's `RESUME` rebuilds it
+/// they follow it exact. Renamed away for good, the upstream's `RESUME`
+/// refuses (T0126) and the readers stay `catching_up`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chained_readers_upstream_paused_leaves_it_catching_up_until_the_upstream_resumes() {
+    let cluster = TestCluster::start();
+    let mut followed = false;
+    for kind in ["aggregate", "1-1"] {
+        let program = drawn_chained_program(kind, 6);
+        let last = program.ops.len() - 1;
+        let renamed = |pass_inside| {
+            run_join_event(
+                &cluster,
+                &program,
+                "ja",
+                SourceDdl::RenameTable,
+                1,
+                0,
+                pass_inside,
+            )
+        };
+        // At once: each run is a database of its own.
+        let (inside_one_interval, across_a_pass, away) = tokio::join!(
+            renamed(false),
+            renamed(true),
+            run_join_event(
+                &cluster,
+                &program,
+                "ja",
+                SourceDdl::RenameTableAway,
+                last,
+                0,
+                false
+            )
+        );
+        for verdicts in [inside_one_interval, across_a_pass] {
+            for (target, verdict) in &verdicts {
+                match verdict {
+                    Verdict::Exact => {}
+                    Verdict::ResumedExact { reason } if target == "ua" => {
+                        assert!(reason.contains("no longer exists at that name"), "{reason}");
+                    }
+                    Verdict::ResumedExact { reason } => {
+                        assert!(reason.contains("upstream"), "{kind} {target}: {reason}");
+                        followed = true;
+                    }
+                    other => panic!("{kind} {target}: {other:?}"),
+                }
+            }
+        }
+        for (target, verdict) in &away {
+            assert!(
+                matches!(verdict, Verdict::ResumeRefused { code, .. } if code == "T0126"),
+                "{kind} {target}: {verdict:?}"
+            );
+        }
+    }
+    assert!(followed, "no reader followed its upstream's RESUME");
 }

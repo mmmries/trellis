@@ -1212,14 +1212,23 @@ The actions, cheapest-first (every one below is built):
    until a later write carries it into the target.
    A plan issues each event's window from up to four lanes on their own
    connections, as the concurrent tier deals a burst, with as many drain
-   workers. A second property draws the `JOIN`, 1-1 `JOIN` and star tiers'
-   programs, cut to their first ops; a table a `JOIN` reads, `FROM` or
-   joined, draws every change, a column or attribute change taking any
+   workers. With several lanes a plan also issues up to four ops just before
+   an event from the lanes, with no judged check between them, so their
+   changes are in flight when it opens, and may let the event's in-window
+   pass race the lanes issuing its window: every order stays inside the
+   judge's verdicts. A second property draws the `JOIN`, 1-1 `JOIN`, star
+   and chained `JOIN` tiers' programs, cut to their first ops; a table a
+   `JOIN` reads, `FROM` or joined, draws every change, a column or attribute change taking any
    `integer` or `numeric` column (the `ON` and `GROUP BY` columns too) and a
    collation change the `text` column; the key being a 1-1 `JOIN`'s unique
    key on its `ON` columns or the primary key. A name swap or collation
    gap excuses only the definitions that read the column, and a collation
-   gap not one that keys by it.
+   gap not one that keys by it. A chained `JOIN` reads another definition's
+   target: the change is on the upstream's source, and an entry that excuses
+   the upstream excuses its readers, whose repair backfills the head of the
+   chain. A reader that reports `catching_up` because its upstream is paused
+   isn't silently wrong: it is judged once the upstream's `RESUME` has run,
+   and stays excused only while that `RESUME` refuses.
    An `ALTER COLUMN TYPE` changes the model's column type with it, which the
    oracle reads; a key column's value-changing rewrite, a column renamed
    away, dropped or made generated, and the table renamed away for good, are
@@ -1244,7 +1253,8 @@ The actions, cheapest-first (every one below is built):
    `integer` is drawn only where every plain definition over the table
    reads it (#2313).
    `tests/coverage.rs` counts the verdicts per action and floors `listed_gap`,
-   `resumed_exact` and `resume_refused`. The `capture_skip_trigger_state` plant (the capture
+   `resumed_exact` and `resume_refused`, for the `JOIN` key spaces per
+   space. The `capture_skip_trigger_state` plant (the capture
    audit not reading a trigger's state) needs a disabled trigger, so no
    planted-bug sweep tier runs it; the `capture_disabled_*` pins catch it.
 
