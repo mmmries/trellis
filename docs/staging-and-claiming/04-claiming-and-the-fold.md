@@ -370,7 +370,7 @@ it yields rather than waits on a row an in-flight apply holds.
 
 ## Three ways a claim comes back
 
-Each clears the claimant and bumps the claim epoch. Because the rows were never
+Each frees the claim. Because the rows were never
 consumed, the re-claim is a clean re-drain from the bucket's cursor:
 from scratch, unless a paged drain committed pages before it stopped.
 
