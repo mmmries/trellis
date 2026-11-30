@@ -2521,11 +2521,12 @@ fn the_joined_key_tier_always_draws_a_nullable_joined_key() {
 ///   `self_check` finds and `request_backfill` repairs: a same-type rewrite
 ///   beside a `SET DEFAULT` inside one reconcile interval, and a widening
 ///   that changes values; and its `column-name-swap` shapes, a read
-///   column's name taken and given back inside one interval. Only a draw
-///   the register lists on the server counts toward it
-///   (`SourceDdlEvent::listed_gaps`). The partitioned
-///   `source-rename-roundtrip` shape has no floor: a pin in
-///   `tests/source_ddl.rs` covers it.
+///   column's name taken and given back inside one interval, a read
+///   column made case-insensitive (`nondeterministic-collation`: a 1-1
+///   comparing the `text` column, `with_text_comparison`), and a
+///   partitioned source renamed or moved and back inside one interval
+///   (`source-rename-roundtrip`). Only a draw the register lists on the
+///   server counts toward it (`SourceDdlEvent::listed_gaps`).
 /// - `resumed_exact`: disabling the capture triggers pauses the readers by
 ///   the capture audit; a narrowing that changes the type a reader evaluates
 ///   the column as, and a widening that outgrows a copy, pause them by the
@@ -2542,26 +2543,22 @@ fn the_joined_key_tier_always_draws_a_nullable_joined_key() {
 ///   primary key's) pauses its readers at a pass, or halts them at a
 ///   drained change.
 ///
-/// `collate_nondeterministic` has no floor: its `nondeterministic-collation`
-/// gap needs a definition comparing the `text` column, which drawn
-/// definitions hardly ever have. A pin in `tests/source_ddl.rs` covers it.
-///
 /// Draws are deterministic. Only a draw with an event a floor still waits
 /// for is run, until every floor holds, so this costs a few dozen cases
 /// rather than a sweep.
 #[tokio::test(flavor = "multi_thread")]
 async fn source_ddl_actions_reach_their_verdict_floors() {
     use generative::backend::{CaseDatabase, ManualBackend};
-    use generative::generate::source_ddl::source_ddl_plan_for;
-    use generative::generate::source_key::trivial_or_keyed_program;
+    use generative::gaps::Gap;
+    use generative::generate::source_ddl::{source_ddl_plan_for, source_ddl_program};
     use generative::model::Server;
     use generative::run::run_convergence_with_source_ddl;
     use std::collections::BTreeMap;
     use trellis::Config;
     use trellis::dev::pool::Pool;
 
-    const DRAWS: usize = 3000;
-    const MAX_RUNS: usize = 40;
+    const DRAWS: usize = 30000;
+    const MAX_RUNS: usize = 100;
     /// The actions a floor counts, and the verdict one of them must reach.
     const FLOORS: &[(&[&str], &str)] = &[
         (&["rewrite_beside_default"], "listed_gap"),
@@ -2577,7 +2574,23 @@ async fn source_ddl_actions_reach_their_verdict_floors() {
         ),
         (&["rename_table_away"], "resume_refused"),
         (&["drop_key_index"], "resumed_exact"),
+        (&["collate_nondeterministic"], "listed_gap"),
+        (&["rename_table", "move_schema"], "listed_gap"),
     ];
+    // A collation or a table name taken only costs a write the window makes
+    // to the table: an event with none is exact.
+    let writes_in_window = |program: &generative::model::Program,
+                            e: &generative::model::SourceDdlEvent| {
+        use generative::model::Op;
+        program.ops[e.op + 1..=e.last_op()].iter().any(|o| {
+            o.table() == e.table
+                && *o.expect() == generative::model::OpOutcome::Succeeds
+                && matches!(
+                    o.write(),
+                    Op::Insert { .. } | Op::Update { .. } | Op::BulkInsert { .. }
+                )
+        })
+    };
     let cluster = testkit::TestCluster::start();
     let server = {
         let db = CaseDatabase::provision(&cluster).await;
@@ -2588,7 +2601,7 @@ async fn source_ddl_actions_reach_their_verdict_floors() {
         Server::probe(&client).await.expect("probe the server")
     };
     let mut runner = TestRunner::deterministic();
-    let strategy = trivial_or_keyed_program().prop_flat_map(|program| {
+    let strategy = source_ddl_program().prop_flat_map(|program| {
         let plan = source_ddl_plan_for(&program);
         (proptest::strategy::Just(program), plan)
     });
@@ -2615,7 +2628,14 @@ async fn source_ddl_actions_reach_their_verdict_floors() {
         let wanted = plan.events.iter().any(|e| {
             waiting.iter().any(|(actions, verdict)| {
                 actions.contains(&e.action.kind())
-                    && (*verdict != "listed_gap" || !e.listed_gaps(&program, server).is_empty())
+                    && (*verdict != "listed_gap"
+                        || (!e.listed_gaps(&program, server).is_empty()
+                            && writes_in_window(&program, e)
+                            && (e.action.kind() != "collate_nondeterministic"
+                                || program.defs.iter().any(|d| {
+                                    e.reaches(d, Gap::NondeterministicCollation)
+                                        && d.fields.iter().any(|f| f.name == "is_open")
+                                }))))
             })
         });
         if !wanted {

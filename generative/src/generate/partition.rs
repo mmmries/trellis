@@ -1255,6 +1255,10 @@ fn maintenance(
             let t = sim.table_named(&leaf);
             let mut bound = sim.tables[t].slots.clone();
             bound.insert(free[pick % free.len()]);
+            // A leaf took the table's own bound while it was detached.
+            if !sim.free(&bound) {
+                return;
+            }
             let bound = sim.layout.bound(&bound);
             emit(sim, partition(PartitionAction::Attach { leaf, bound }), out);
         }
@@ -1598,6 +1602,52 @@ mod tests {
             Op::BulkInsert { .. } => "bulk insert".into(),
             Op::Upsert { op, .. } | Op::Merge { op, .. } | Op::Cte { op, .. } => describe(op),
         }
+    }
+
+    /// A `LIST` leaf detached, its bound taken by a new leaf, then widened
+    /// by a value: its own bound is no longer free, so there is nothing to
+    /// attach it under (it once asserted).
+    #[test]
+    fn a_widen_of_a_table_whose_own_bound_was_taken_draws_no_attach() {
+        let program = program(
+            PartitionStrategy::List {
+                values: 3,
+                default: false,
+            },
+            &[0, 1, 2],
+            Vec::new(),
+        );
+        let draw = |kind| PartitionDraw::Maintenance {
+            at: 0,
+            pick: 0,
+            kind,
+        };
+        let program = add_partition_maintenance(
+            program,
+            0,
+            &[
+                draw(MaintenanceKind::Detach { concurrently: false }),
+                draw(MaintenanceKind::Create {
+                    rows: 0,
+                    standalone: false,
+                }),
+                draw(MaintenanceKind::Widen { concurrently: false }),
+            ],
+        );
+        let attaches = program
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::Partition {
+                        action: PartitionAction::Attach { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(attaches, 0, "{:?}", program.ops.iter().map(describe).collect::<Vec<_>>());
     }
 
     /// A revival of a row moved to another partition no longer

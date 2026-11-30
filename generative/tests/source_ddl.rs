@@ -10,7 +10,9 @@
 
 use generative::backend::{CaseDatabase, ManualBackend};
 use generative::gaps::Gap;
-use generative::generate::source_ddl::{calls_collation_refusing_function, source_ddl_plan_for};
+use generative::generate::source_ddl::{
+    calls_collation_refusing_function, source_ddl_plan_for, with_text_comparison,
+};
 use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
     partition_table,
@@ -89,11 +91,12 @@ async fn run(
     }
 }
 
-/// A [`trivial_program`], or one time in four one whose first
-/// definition's source is read through a `KEY (…)`, so the key's index has
-/// something to change.
+/// A program from [`source_ddl_program`]: a plain one, one whose first
+/// definition's source is read through a `KEY (…)`, a partitioned source
+/// with its maintenance, or one with a definition comparing the `text`
+/// column.
 fn program_with_source_ddl_plan() -> impl Strategy<Value = (Program, SourceDdlPlan)> {
-    generative::generate::source_key::trivial_or_keyed_program().prop_flat_map(|program| {
+    generative::generate::source_ddl::source_ddl_program().prop_flat_map(|program| {
         let plan = source_ddl_plan_for(&program);
         (Just(program), plan)
     })
@@ -175,6 +178,7 @@ fn drawn_plans_stay_in_bounds_and_cover_every_action() {
     let mut seen = std::collections::BTreeSet::new();
     let mut windows = false;
     let mut from_lanes = false;
+    let mut partitioned_column_changes = 0;
     for _ in 0..3000 {
         let (program, plan) = strategy
             .new_tree(&mut runner)
@@ -234,9 +238,55 @@ fn drawn_plans_stay_in_bounds_and_cover_every_action() {
                     "a write the key's index refuses inside its drop: {event:?}"
                 );
             }
+            let window = &program.ops[event.op + 1..=event.last_op()];
+            if event.partitioned(&program) {
+                assert!(
+                    window
+                        .iter()
+                        .all(|o| !matches!(o, generative::model::Op::Partition { .. })),
+                    "partition maintenance inside a partitioned table's window: {event:?}"
+                );
+                if event.action.changes_columns() {
+                    assert!(
+                        !program.ops[event.op + 1..].iter().any(|o| matches!(
+                            o,
+                            generative::model::Op::Partition {
+                                action: generative::model::PartitionAction::Attach { .. },
+                                ..
+                            }
+                        )),
+                        "a column change on a partitioned table before an attach: {event:?}"
+                    );
+                    partitioned_column_changes += 1;
+                }
+            }
+            if let SourceDdl::FlipNotNull {
+                column, key: true, ..
+            } = &event.action
+            {
+                let keyed = program.tables.iter().find(|t| t.name == event.table);
+                assert!(
+                    keyed
+                        .and_then(|t| t.source_key.as_ref())
+                        .is_some_and(|key| key.columns.contains(column)),
+                    "{event:?} flips a column that isn't a key column"
+                );
+            }
+            if let SourceDdl::ShadowVirtualColumn { column } = &event.action {
+                assert!(
+                    window.iter().all(|o| o.table() != event.table
+                        || matches!(o, generative::model::Op::Update { changes, .. }
+                            if changes.iter().all(|(c, _)| c != column))),
+                    "a virtual column's window writes the table other than by an update that leaves it alone: {event:?}"
+                );
+            }
             seen.insert((event.action.kind(), event.pass_inside));
         }
     }
+    assert!(
+        partitioned_column_changes > 0,
+        "no column or attribute change drawn on a partitioned table"
+    );
     for kind in [
         "vacuum_full",
         "cluster",
@@ -259,8 +309,10 @@ fn drawn_plans_stay_in_bounds_and_cover_every_action() {
         "add_column",
         "swap_column_names",
         "shadow_column",
+        "shadow_virtual_column",
         "generated_column",
         "flip_not_null",
+        "flip_key_not_null",
         "set_default",
         "set_default_beside_vacuum",
         "collate_c",
@@ -378,7 +430,7 @@ fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
     let mut runner = TestRunner::deterministic();
     let strategy = join_program_with_source_ddl_plan();
     let mut seen = std::collections::BTreeSet::new();
-    for _ in 0..1500 {
+    for _ in 0..4000 {
         let (program, plan) = strategy
             .new_tree(&mut runner)
             .expect("strategy must produce a value")
@@ -395,6 +447,21 @@ fn drawn_join_plans_reach_joined_tables_from_several_lanes() {
                 !readers.is_empty(),
                 "{event:?} on a table no definition reads"
             );
+            if let SourceDdl::RewriteColumn { column }
+            | SourceDdl::RewriteBesideDefault { column }
+            | SourceDdl::Retype {
+                column,
+                using: true,
+                ..
+            } = &event.action
+                && let Some(table) = program.tables.iter().find(|t| t.name == event.table)
+            {
+                assert!(
+                    !table.unique_cols.contains(column)
+                        && !table.unique_sets.iter().any(|set| set.contains(column)),
+                    "a value-changing rewrite of a unique column: {event:?}"
+                );
+            }
             let kind = event.action.kind();
             let space = match &readers[0].key_space {
                 KeySpace::Join(_) => "join",
@@ -584,10 +651,12 @@ const SERVERS: [Server; 2] = [
     Server {
         versions_attributes: false,
         sets_expressions: true,
+        virtual_generated: true,
     },
     Server {
         versions_attributes: true,
         sets_expressions: true,
+        virtual_generated: true,
     },
 ];
 
@@ -2787,6 +2856,301 @@ async fn a_joined_tables_rewrite_beside_a_default_is_the_listed_gap_for_a_join()
         assert!(
             pass_inside || verdicts.iter().any(|(_, v)| *v == gap),
             "no JOIN reading jb.y was left wrong: {verdicts:?}"
+        );
+    }
+}
+
+/// A column narrowed to `integer` beside a definition that doesn't read it:
+/// that definition's drain poisons a key (`invalid input syntax for type
+/// integer: "24.00"`) and the run never converges (#2313). Fails today.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "engine bug #2313: a definition not reading a narrowed column is poisoned"]
+async fn a_column_narrowed_beside_a_definition_that_does_not_read_it_converges() {
+    let program = build_program_multi_with_shapes(
+        &[TableSpec {
+            seed_values: vec![(Some(1), Some(24)), (Some(1), Some(22)), (Some(1), Some(95))],
+            text_values: vec![None; 3],
+            bool_values: vec![None; 3],
+            uuid_values: vec![None; 3],
+            grain_values: vec![
+                Some("0".to_string()),
+                Some("1".to_string()),
+                Some("0".to_string()),
+            ],
+            mutates: vec![],
+        }],
+        &[
+            (
+                0,
+                DefShape::Aggregate {
+                    functions: vec![AggregateFn::Sum(AggregateColumn::C1), AggregateFn::Count],
+                },
+            ),
+            (
+                0,
+                DefShape::Aggregate {
+                    functions: vec![AggregateFn::Sum(AggregateColumn::C2), AggregateFn::Count],
+                },
+            ),
+        ],
+    );
+    let c2 = program.tables[0].columns[2].name.clone();
+    let event = event(
+        &program,
+        0,
+        retype(&c2, SqlType::Int4, false, RetypeShape::Narrow),
+        1,
+        false,
+    );
+    for verdict in run_one(&program, event).await {
+        assert!(is_resumed(&verdict) || verdict == Verdict::Exact, "{verdict:?}");
+    }
+}
+
+/// Whether `cluster`'s server has virtual generated columns ([`Server`]).
+async fn server_has_virtual_columns(cluster: &TestCluster) -> bool {
+    let db = CaseDatabase::provision(cluster).await;
+    let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+        .await
+        .expect("connect the probe");
+    tokio::spawn(connection);
+    Server::probe(&client)
+        .await
+        .expect("probe the server")
+        .virtual_generated
+}
+
+/// [`swap_reading_program`] whose op 3 updates only `c2`, so a virtual
+/// column named `c1` takes no write.
+fn virtual_shadow_program() -> Program {
+    let mut program = swap_reading_program();
+    let c1 = c1(&program);
+    let generative::model::Op::Update { changes, .. } = &mut program.ops[3] else {
+        panic!("op 3 updates");
+    };
+    changes.retain(|(c, _)| *c != c1);
+    program
+}
+
+/// The register's `column-name-swap`, its virtual shape (PostgreSQL 18): a
+/// virtual generated column renamed onto `c1`, an update in between that
+/// leaves it alone, and the names given back with no pass in between. The
+/// update stages `c1` as `NULL`, so the 1-1 keeps a wrong value (the aggregate, whose read columns the
+/// update leaves alone, stays exact), and
+/// after the close the pass sees only `xmin` moved. A pass while the
+/// virtual column has the name pauses the readers instead, and their
+/// `RESUME` makes them exact. Without virtual columns the same event adds a
+/// plain column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_virtual_column_renamed_onto_a_read_column_is_the_listed_gap_or_a_pause() {
+    let program = virtual_shadow_program();
+    let virtual_columns = server_has_virtual_columns(&TestCluster::start()).await;
+    let action = SourceDdl::ShadowVirtualColumn {
+        column: c1(&program),
+    };
+    let gap = event(&program, 2, action.clone(), 1, false);
+    assert_eq!(
+        gap.listed_gaps(&program, Server::default()),
+        vec![Gap::ColumnNameSwap]
+    );
+    let verdicts = run_one(&program, gap).await;
+    let across = event(&program, 2, action, 1, true);
+    assert!(across.listed_gaps(&program, Server::default()).is_empty());
+    let paused = run_one(&program, across).await;
+    if virtual_columns {
+        assert_eq!(
+            verdicts,
+            [Verdict::ListedGap(Gap::ColumnNameSwap), Verdict::Exact]
+        );
+        assert!(
+            paused.iter().all(
+                |v| matches!(v, Verdict::ResumedExact { reason } if reason.contains("virtual"))
+            ),
+            "{paused:?}"
+        );
+    } else {
+        // A plain column in its place: the verdicts of
+        // `ShadowColumn`, which the judge decides.
+        assert_eq!(verdicts.len() + paused.len(), 4);
+    }
+}
+
+/// Slice 4b: column and attribute changes on a partitioned source behave as
+/// on a plain one. A read column renamed or dropped pauses its reader and
+/// the `RESUME` refuses (T0044); its name taken and given back inside one
+/// interval is the listed gap, across a pass it is re-read; a `NOT NULL`
+/// flip and a default keep it exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn column_and_attribute_changes_on_a_partitioned_source_behave_as_on_a_plain_one() {
+    let program = partitioned_aggregate_program();
+    let c1 = c1(&program);
+    for action in [
+        SourceDdl::RenameColumn { column: c1.clone() },
+        SourceDdl::DropColumn { column: c1.clone() },
+    ] {
+        for pass_inside in [false, true] {
+            let verdicts = run_table_action(&program, action.clone(), pass_inside).await;
+            assert!(!verdicts.is_empty());
+            for verdict in &verdicts {
+                assert!(
+                    matches!(verdict, Verdict::ResumeRefused { code, .. } if code == "T0044"),
+                    "{action:?} pass_inside={pass_inside}: {verdicts:?}"
+                );
+            }
+        }
+    }
+    let shadow = SourceDdl::ShadowColumn { column: c1.clone() };
+    let fired = event(&program, 3, shadow.clone(), 2, false);
+    assert_eq!(
+        fired.listed_gaps(&program, Server::default()),
+        vec![Gap::ColumnNameSwap]
+    );
+    for verdict in run_one(&program, fired).await {
+        assert!(
+            matches!(verdict, Verdict::ListedGap(Gap::ColumnNameSwap) | Verdict::Exact),
+            "{verdict:?}"
+        );
+    }
+    for action in [
+        shadow,
+        SourceDdl::FlipNotNull {
+            column: c1.clone(),
+            key: false,
+        },
+        SourceDdl::SetDefault {
+            column: c1.clone(),
+            rewrite: true,
+        },
+        SourceDdl::DropAndAddColumn { column: c1.clone() },
+        SourceDdl::AddColumn {
+            column: "added".to_string(),
+        },
+    ] {
+        let event = event(&program, 3, action.clone(), 2, true);
+        for verdict in run_one(&program, event).await {
+            assert_eq!(verdict, Verdict::Exact, "{action:?}");
+        }
+    }
+}
+
+/// The same on a table read through a `KEY (…)`: its readers key by `k0`,
+/// not the primary key, and a column change leaves that alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn column_and_attribute_changes_on_a_keyed_source_behave_as_on_a_plain_one() {
+    for nullable in [true, false] {
+        let program = keyed_program(nullable);
+        let c1 = c1(&program);
+        for pass_inside in [false, true] {
+            let verdicts = run_table_action(
+                &program,
+                SourceDdl::DropColumn { column: c1.clone() },
+                pass_inside,
+            )
+            .await;
+            for verdict in &verdicts {
+                assert!(
+                    matches!(verdict, Verdict::ResumeRefused { code, .. } if code == "T0044"),
+                    "nullable={nullable} pass_inside={pass_inside}: {verdicts:?}"
+                );
+            }
+            for action in [
+                SourceDdl::SetDefault {
+                    column: c1.clone(),
+                    rewrite: true,
+                },
+                SourceDdl::DropAndAddColumn { column: c1.clone() },
+                SourceDdl::ShadowColumn { column: c1.clone() },
+            ] {
+                let event = event(&program, 2, action.clone(), 3, pass_inside);
+                for verdict in run_one(&program, event).await {
+                    assert!(
+                        matches!(verdict, Verdict::Exact | Verdict::ListedGap(Gap::ColumnNameSwap)),
+                        "nullable={nullable} {action:?} pass_inside={pass_inside}: {verdict:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// [`one_to_one_and_aggregate_program`] after [`with_text_comparison`]: the
+/// 1-1 also computes `text = 'open'`, the aggregate groups by the `text`
+/// column, and the seeds write `open`, `B` and `OPEN`.
+fn text_comparing_program() -> Program {
+    let mut program = one_to_one_and_aggregate_program();
+    let text = text_column(&program);
+    for op in program.ops.iter_mut().take(3) {
+        let generative::model::Op::Insert { row, .. } = op else {
+            panic!("ops 0-2 seed: {op:?}");
+        };
+        row.iter_mut().find(|(c, _)| *c == text).expect("text").1 = Some("x".to_string());
+    }
+    with_text_comparison(program)
+}
+
+/// No database: [`with_text_comparison`] gives the 1-1 a `text = 'open'`
+/// field, groups the aggregate by the column, and writes the values a
+/// collation decides.
+#[test]
+fn a_text_comparing_program_reads_the_text_column_as_a_field_and_a_key() {
+    let program = text_comparing_program();
+    let text = text_column(&program);
+    assert!(program.defs[0].fields.iter().any(|f| f.name == "is_open"));
+    assert!(
+        matches!(&program.defs[1].key_space, KeySpace::Aggregate { group_by } if group_by.as_slice() == std::slice::from_ref(&text))
+    );
+    let seeded: Vec<_> = program
+        .ops
+        .iter()
+        .take(3)
+        .map(|op| match op {
+            generative::model::Op::Insert { row, .. } => {
+                row.iter().find(|(c, _)| *c == text).and_then(|(_, v)| v.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seeded,
+        [Some("open".to_string()), Some("B".to_string()), Some("OPEN".to_string())]
+    );
+}
+
+/// The text column given a case-insensitive collation under a 1-1 that
+/// compares it and an aggregate that groups by it: the 1-1 is the register's
+/// `nondeterministic-collation`, and the aggregate, whose key column's
+/// collation every pass checks, is paused by a pass inside the window and
+/// resumes exact; with none it stays exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_grouped_aggregate_pauses_where_a_comparing_1_1_is_the_listed_gap() {
+    let program = text_comparing_program();
+    for pass_inside in [false, true] {
+        let event = event(
+            &program,
+            2,
+            SourceDdl::Collate {
+                column: text_column(&program),
+                collation: Collation::CaseInsensitive,
+            },
+            3,
+            pass_inside,
+        );
+        assert_eq!(
+            event.listed_gaps(&program, Server::default()),
+            vec![Gap::NondeterministicCollation]
+        );
+        assert!(event.reaches(&program.defs[0], Gap::NondeterministicCollation));
+        assert!(!event.reaches(&program.defs[1], Gap::NondeterministicCollation));
+        let verdicts = run_one(&program, event).await;
+        assert_eq!(
+            verdicts[0],
+            Verdict::ListedGap(Gap::NondeterministicCollation),
+            "pass_inside={pass_inside}"
+        );
+        // Only a pass inside the window sees the key column's collation.
+        assert!(
+            is_resumed(&verdicts[1]) == pass_inside && (pass_inside || verdicts[1] == Verdict::Exact),
+            "pass_inside={pass_inside}: {verdicts:?}"
         );
     }
 }

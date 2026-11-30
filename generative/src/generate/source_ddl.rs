@@ -4,12 +4,13 @@
 
 use proptest::prelude::*;
 use trellis::dev::defs::IntWidth;
-use trellis::dev::defs::ast::{KeySpace, TransformDef, ValueType};
+use trellis::dev::defs::ast::{Expr, FieldDef, KeySpace, Operator, TransformDef, ValueType};
 
 use super::wiring::with_wiring;
 use crate::model::{
     Collation, ConcurrentPlan, IndexChange, Op, OpOutcome, Program, RetypeShape, SourceDdl,
-    SourceDdlEvent, SourceDdlPlan, SqlType, Table, reads,
+    SourceDdlEvent, SourceDdlPlan, SqlType, Table, columns_read_of, reads,
+    PartitionAction,
 };
 
 /// The most events one plan draws.
@@ -22,6 +23,97 @@ pub const MAX_SOURCE_DDL_WINDOW: usize = 3;
 /// share of the ops, which action, the table and column picks as indexes
 /// taken modulo what the program has, the window and the pass.
 type Draw = (u16, u8, usize, usize, usize, bool);
+
+/// The programs this tier draws: a plain one, one read through a `KEY (…)`,
+/// a partitioned source with its maintenance, and one with a definition
+/// comparing the `text` column ([`with_text_comparison`]).
+pub fn source_ddl_program() -> impl Strategy<Value = Program> {
+    prop_oneof![
+        2 => super::trivial_program().boxed(),
+        2 => super::source_key::keyed_program(false).boxed(),
+        3 => super::partitioned_program().boxed(),
+        3 => super::trivial_program().prop_map(with_text_comparison).boxed(),
+    ]
+}
+
+/// The text values [`with_text_comparison`] writes: two a case-insensitive
+/// collation decides between (`'OPEN' = 'open'`), and two it orders apart
+/// from `"C"`.
+const TEXT_VALUES: [&str; 4] = ["open", "B", "OPEN", "OPEN"];
+
+/// `program` with a definition that compares a `text` column, which a
+/// collation change decides (the register's "A read column given a
+/// nondeterministic collation"): on its first table with a 1-1 definition
+/// and a `text` column nothing keys or makes unique, every 1-1 definition
+/// also computes `text = 'open'`, an aggregate over the table groups by the
+/// column (a key to the collation check, not a field), and the seeded and
+/// inserted values are [`TEXT_VALUES`]. A program with no such table is
+/// returned as it is.
+pub fn with_text_comparison(mut program: Program) -> Program {
+    let found = program.tables.iter().find_map(|t| {
+        let text = t.columns.iter().find(|c| {
+            c.name != t.pk_col
+                && c.value_type == ValueType::Text
+                && !t.unique_cols.contains(&c.name)
+                && !t.unique_sets.iter().any(|set| set.contains(&c.name))
+                && !t.source_key.as_ref().is_some_and(|k| k.columns.contains(&c.name))
+        })?;
+        let one_to_one = program
+            .defs
+            .iter()
+            .any(|d| d.source == t.name && d.key_space == KeySpace::OneToOne);
+        (t.partitioning.is_none() && one_to_one).then(|| (t.name.clone(), text.name.clone()))
+    });
+    let Some((table, text)) = found else {
+        return program;
+    };
+    for def in program.defs.iter_mut().filter(|d| d.source == table) {
+        match &mut def.key_space {
+            KeySpace::OneToOne => def.fields.push(FieldDef {
+                name: "is_open".to_string(),
+                expr: Expr::BinaryOp {
+                    op: Operator::Equal,
+                    lhs: Box::new(Expr::Column(text.clone())),
+                    rhs: Box::new(Expr::StringLiteral("open".to_string())),
+                },
+            }),
+            KeySpace::Aggregate { group_by } => {
+                let old = std::mem::replace(group_by, vec![text.clone()]);
+                for field in &mut def.fields {
+                    if old.contains(&field.name) {
+                        *field = FieldDef {
+                            name: text.clone(),
+                            expr: Expr::Column(text.clone()),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut written = 0;
+    let mut next = |value: &mut Option<String>| {
+        if value.is_some() {
+            *value = Some(TEXT_VALUES[written % TEXT_VALUES.len()].to_string());
+            written += 1;
+        }
+    };
+    for op in program.ops.iter_mut().filter(|o| o.table() == table) {
+        match op {
+            Op::Insert { row, .. } => row
+                .iter_mut()
+                .filter(|(c, _)| *c == text)
+                .for_each(|(_, v)| next(v)),
+            Op::BulkInsert { rows, .. } => rows
+                .iter_mut()
+                .flatten()
+                .filter(|(c, _)| *c == text)
+                .for_each(|(_, v)| next(v)),
+            _ => {}
+        }
+    }
+    program
+}
 
 /// A plan for `program`: up to [`MAX_SOURCE_DDL_EVENTS`] events, in op
 /// order and never overlapping, each on one of the program's tables that a
@@ -50,7 +142,7 @@ enum Menu {
 impl Menu {
     fn actions(self) -> u8 {
         match self {
-            Menu::Maintenance => 26,
+            Menu::Maintenance => 27,
             Menu::Privilege => 11,
         }
     }
@@ -169,7 +261,14 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
             })
             .map(|c| c.name.as_str())
             .collect();
-        let column = (!numeric.is_empty()).then(|| numeric[pick % numeric.len()].to_string());
+        // A value-changing rewrite of a column a `UNIQUE` constraint holds
+        // would collide with the rows later ops write.
+        let unique = |c: &str| {
+            table.unique_cols.iter().any(|u| u == c)
+                || table.unique_sets.iter().any(|set| set.iter().any(|u| u == c))
+        };
+        let rewritable: Vec<&str> = numeric.iter().copied().filter(|c| !unique(c)).collect();
+        let column = (!rewritable.is_empty()).then(|| rewritable[pick % rewritable.len()].to_string());
         let readers: Vec<&str> = program
             .defs
             .iter()
@@ -199,13 +298,14 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
                 )
                 .unwrap_or(SourceDdl::VacuumFull)
             }
-            (Menu::Maintenance, 9..=15) => columns(action, table, &numeric, &declared, op, pick)
+            (Menu::Maintenance, 9..=15) => columns(action, &numeric, &declared, op, pick)
                 .unwrap_or(SourceDdl::VacuumFull),
             (Menu::Maintenance, 16..=18) => {
                 attributes(action, program, table, &numeric, pick).unwrap_or(SourceDdl::VacuumFull)
             }
             (Menu::Maintenance, 19..=22) => whole_table(action, table),
-            (Menu::Maintenance, 23..) => key_index(action, program, table, pick),
+            (Menu::Maintenance, 23..=25) => key_index(action, program, table, pick),
+            (Menu::Maintenance, 26) => shadow_virtual(table, &numeric, pick),
             (Menu::Maintenance, _) => maintenance(action, column, pick),
             (Menu::Privilege, _) => privilege(action, target),
         };
@@ -226,15 +326,40 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
         } else {
             (op, window.min(ops - 1 - op))
         };
+        // A column or attribute change on a partitioned root that a table
+        // attached later (a leaf detached meanwhile, or its own) wouldn't
+        // match fires as a rewrite instead: Postgres refuses the attach.
+        let action = if table.partitioning.is_some()
+            && action.changes_columns()
+            && attaches_after(program, &table.name, op)
+        {
+            SourceDdl::VacuumFull
+        } else {
+            action
+        };
         // Partition maintenance names the root, which a table moved away
-        // doesn't answer to: the window ends before the table's first.
-        let window = if action.moves_table() {
+        // doesn't answer to: the window ends before the table's first. On
+        // a partitioned table it ends there for every action, so a leaf
+        // brought into the tree is never removed again with no reconcile
+        // pass between (a documented gap: "A short-lived leaf beside a
+        // `DEFAULT` partition"), as the other tiers keep it.
+        let window = if action.moves_table() || table.partitioning.is_some() {
             program.ops[op + 1..=op + window]
                 .iter()
                 .position(|o| matches!(o, Op::Partition { table: t, .. } if t == &table.name))
                 .unwrap_or(window)
         } else {
             window
+        };
+        // A virtual column takes no write and has no value in a transition
+        // table: the window ends before the first op on the table other
+        // than an update that leaves the column alone.
+        let window = match &action {
+            SourceDdl::ShadowVirtualColumn { column } => program.ops[op + 1..=op + window]
+                .iter()
+                .position(|o| o.table() == table.name && !leaves_column_alone(o, column))
+                .unwrap_or(window),
+            _ => window,
         };
         // A write the key's index refuses would go through while it is
         // dropped, and an `ON CONFLICT (<key>)` upsert has no arbiter index
@@ -323,20 +448,18 @@ fn maintenance(action: u8, column: Option<String>, pick: usize) -> SourceDdl {
 }
 
 /// The column change `action` names (#2184 slice 4) on one of `numeric`,
-/// `table`'s numeric columns other than its key, `declared` giving each
+/// a table's numeric columns other than its key, `declared` giving each
 /// column's type now. A swap takes a second column of the same type, or
 /// shadows the first where there is none. `None` where the table has no
-/// such column, or is partitioned or read through a `KEY (…)`, as
-/// [`retype`] has it.
+/// such column.
 fn columns(
     action: u8,
-    table: &Table,
     numeric: &[&str],
     declared: &dyn Fn(&str) -> Option<SqlType>,
     op: usize,
     pick: usize,
 ) -> Option<SourceDdl> {
-    if table.partitioning.is_some() || table.source_key.is_some() || numeric.is_empty() {
+    if numeric.is_empty() {
         return None;
     }
     let column = numeric[pick % numeric.len()].to_string();
@@ -367,8 +490,9 @@ fn columns(
 /// columns other than its key, that no op writes `NULL` to (a default set
 /// on one where none is free of them), a default set on one, beside a
 /// `VACUUM FULL` or not, or the table's `text` column given `"C"` or a
-/// case-insensitive collation. `None` where the table has no such column,
-/// or is partitioned or read through a `KEY (…)`, as [`retype`] has it.
+/// case-insensitive collation. On a table read through a `KEY (…)` the flip
+/// also takes a key column no op writes `NULL` to. `None` where the table
+/// has no such column.
 fn attributes(
     action: u8,
     program: &Program,
@@ -376,17 +500,22 @@ fn attributes(
     numeric: &[&str],
     pick: usize,
 ) -> Option<SourceDdl> {
-    if table.partitioning.is_some() || table.source_key.is_some() {
-        return None;
-    }
     // A collation change takes the table's `text` column, whatever else
-    // the table has.
+    // the table has, but not a key column: a key's collation is the pass's
+    // to check.
     if action == 18 {
         return Some(SourceDdl::Collate {
             column: table
                 .columns
                 .iter()
-                .find(|c| c.name != table.pk_col && c.value_type == ValueType::Text)?
+                .find(|c| {
+                    c.name != table.pk_col
+                        && c.value_type == ValueType::Text
+                        && !table
+                            .source_key
+                            .as_ref()
+                            .is_some_and(|key| key.columns.contains(&c.name))
+                })?
                 .name
                 .clone(),
             collation: if pick.is_multiple_of(2)
@@ -398,30 +527,72 @@ fn attributes(
             },
         });
     }
-    if numeric.is_empty() {
+    // A key column's flip is the `KEY (…)` tier's (`FlipNotNull::key`).
+    let key_columns: Vec<&str> = table
+        .source_key
+        .iter()
+        .flat_map(|key| key.columns.iter().map(String::as_str))
+        .filter(|c| !writes_null(program, &table.name, c))
+        .collect();
+    if numeric.is_empty() && key_columns.is_empty() {
         return None;
     }
-    let set_default = || SourceDdl::SetDefault {
-        column: numeric[pick % numeric.len()].to_string(),
-        rewrite: (pick / numeric.len()) % 2 == 1,
+    let set_default = || {
+        (!numeric.is_empty()).then(|| SourceDdl::SetDefault {
+            column: numeric[pick % numeric.len()].to_string(),
+            rewrite: (pick / numeric.len()) % 2 == 1,
+        })
     };
-    Some(match action {
+    match action {
         16 => {
-            let never_null: Vec<&&str> = numeric
+            let plain: Vec<&str> = numeric
                 .iter()
+                .copied()
                 .filter(|c| !writes_null(program, &table.name, c))
                 .collect();
-            if never_null.is_empty() {
+            // A keyed table's flip takes a key column half the time.
+            let key = !key_columns.is_empty() && (plain.is_empty() || (pick / 5) % 2 == 0);
+            let columns = if key { &key_columns } else { &plain };
+            if columns.is_empty() {
                 set_default()
             } else {
-                SourceDdl::FlipNotNull {
-                    column: never_null[pick % never_null.len()].to_string(),
-                    key: false,
-                }
+                Some(SourceDdl::FlipNotNull {
+                    column: columns[pick % columns.len()].to_string(),
+                    key,
+                })
             }
         }
         17 => set_default(),
         _ => unreachable!("action 18 returned above"),
+    }
+}
+
+/// The virtual generated column that takes a read column's name
+/// ([`SourceDdl::ShadowVirtualColumn`]): one of `numeric`, on a table that
+/// isn't partitioned; `VACUUM FULL` otherwise.
+fn shadow_virtual(table: &Table, numeric: &[&str], pick: usize) -> SourceDdl {
+    if table.partitioning.is_some() || numeric.is_empty() {
+        return SourceDdl::VacuumFull;
+    }
+    SourceDdl::ShadowVirtualColumn {
+        column: numeric[pick % numeric.len()].to_string(),
+    }
+}
+
+/// Whether `op`, an op on a table whose column `column` is a virtual
+/// generated column, is an update that doesn't write it.
+fn leaves_column_alone(op: &Op, column: &str) -> bool {
+    matches!(op, Op::Update { changes, .. } if changes.iter().all(|(c, _)| c != column))
+}
+
+/// Whether one of `program`'s ops after `op` attaches a table to the
+/// partitioned `table`.
+fn attaches_after(program: &Program, table: &str, op: usize) -> bool {
+    program.ops[op + 1..].iter().any(|o| {
+        matches!(
+            o,
+            Op::Partition { table: t, action: PartitionAction::Attach { .. }, .. } if t == table
+        )
     })
 }
 
@@ -545,9 +716,9 @@ fn declared_type(table: &Table, column: &str) -> Option<SqlType> {
 /// else of another numeric-family column, `declared` giving each column's
 /// type now, and `prefer` the column to take where it is one. A key re-type changes values (`USING`) only when `last`, the
 /// event firing after the program's last op, since later ops address the
-/// keys. `None` where the table has no such column: a partitioned table (a
-/// partition key can't be re-typed, and a leaf detached meanwhile wouldn't
-/// attach again) or one read through a `KEY (…)` isn't re-typed at all.
+/// keys. `None` where the table has no such column: a partitioned table's
+/// partition key can't be re-typed, and a primary key read through a
+/// `KEY (…)` isn't re-typed.
 fn retype(
     program: &Program,
     table: &Table,
@@ -557,13 +728,23 @@ fn retype(
     last: bool,
     pick: usize,
 ) -> Option<SourceDdl> {
-    if table.partitioning.is_some() || table.source_key.is_some() {
+    // A key's re-type changes what every reader and the table's own
+    // constraints name: a partitioned table's partition key can't be
+    // re-typed, and a `KEY (…)` table's primary key isn't what its readers
+    // key by.
+    if key && (table.partitioning.is_some() || table.source_key.is_some()) {
         return None;
     }
     let columns: Vec<(&str, SqlType)> = table
         .columns
         .iter()
         .filter(|c| (c.name == table.pk_col) == key)
+        .filter(|c| {
+            !table
+                .partitioning
+                .as_ref()
+                .is_some_and(|p| p.column == c.name)
+        })
         .filter_map(|c| Some((c.name.as_str(), declared(&c.name)?)))
         .collect();
     if columns.is_empty() {
@@ -575,9 +756,19 @@ fn retype(
         .copied()
         .unwrap_or(columns[pick % columns.len()]);
     let rest = pick / columns.len();
-    let using = (rest / 4) % 2 == 1;
+    let unique = table.unique_cols.iter().any(|u| u == column)
+        || table.unique_sets.iter().any(|set| set.iter().any(|u| u == column));
+    let using = (rest / 4) % 2 == 1 && !unique;
     // `integer` holds no `NaN`: the re-type, or a later write, would fail.
-    let integer = |shape| (!writes_nan(program, &table.name, column)).then_some(shape);
+    // And no plain definition over the table may leave the column unread: a
+    // narrowing to `integer` beside one poisons its drain (#2313).
+    let all_read = program
+        .defs
+        .iter()
+        .filter(|d| reads(d, &table.name) && !is_join(d))
+        .all(|d| columns_read_of(d, &table.name).iter().any(|c| c == column));
+    let integer =
+        |shape| (all_read && !writes_nan(program, &table.name, column)).then_some(shape);
     let wider = |precision: u8| SqlType::Numeric {
         precision: precision + 2,
         scale: 2,
@@ -616,7 +807,8 @@ fn retype(
             (SqlType::Int4, 0 | 1) => (RetypeShape::Outgrow, SqlType::Int8),
             (SqlType::Int4, _) => (RetypeShape::Outgrow, wider(14)),
             (SqlType::Int8, 0 | 1) => (RetypeShape::Outgrow, wider(16)),
-            (SqlType::Int8, _) => (RetypeShape::Narrow, SqlType::Int4),
+            (SqlType::Int8, _) => integer((RetypeShape::Narrow, SqlType::Int4))
+                .unwrap_or((RetypeShape::Outgrow, wider(16))),
         };
         (shape, to, using)
     };
