@@ -317,7 +317,7 @@ pub(crate) enum CallRefused {
     /// The binary is below the catalog floor (ADR-0024, rule 2).
     Floor(crate::catalog_floor::FloorRefused),
     /// Another version owns the instance (ADR-0023, rule 10).
-    Handover(crate::handover::OtherVersionLive),
+    Handover(crate::handover::NotOwner),
 }
 
 impl std::fmt::Display for CallRefused {
@@ -458,12 +458,14 @@ pub(crate) async fn fence_call_txn(
             && db.code().code() == CALL_FENCE_REFUSED_SQLSTATE
         {
             let owner = db.detail().filter(|owner| !owner.is_empty());
-            let seen = crate::handover::OtherVersionLive {
+            // The fence names the owner alone; the call's refusal reads
+            // the rest again (`Trellis::state_changing`).
+            let seen = crate::handover::NotOwner {
                 this_version: scope.binary_version.clone(),
                 owner: owner.map(str::to_string),
+                by_rollback: false,
                 processes: Vec::new(),
-                unregistered_staging_worker: false,
-                migrations_pending: false,
+                claims_at: None,
             };
             scope
                 .refused

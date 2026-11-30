@@ -54,8 +54,8 @@ Four rules sit behind that table, and they hold for each instance separately:
   staging worker reads Trellis's own tables as it starts, so a
   `staging: true` connect to a schema `migrate` hasn't created yet fails with
   a `not_found` error. A worker connected to a schema an older release
-  migrated runs this release's migrations itself, once no process of the
-  older release is live ([rolling deploys](#rolling-deploys)).
+  migrated runs this release's migrations itself as it claims the instance
+  ([rolling deploys](#rolling-deploys)).
 * **Nothing errors when a rule is broken.** The transforms just never go
   `live` ([the silent-stall hazard](#the-silent-stall-hazard), and
   the health checks that catch it).
@@ -103,8 +103,8 @@ backfill dispatch wait for the new leader.
 
 A leader that loses its own session (the database restarted, a backend was
 terminated) retries the lock after about 0.5, 1 and 2 seconds, then falls back
-to the 5-second poll. `has_live_staging_worker` is `true` only while some worker
-holds the lock, so a standby does not count; a rolling deploy shows `false`
+to the 5-second poll. `has_live_staging_worker` is `true` only while a worker
+of the owning release holds the lock, so a standby does not count; a rolling deploy shows `false`
 only if the old worker goes before the new one's next poll.
 
 A preforking server such as Puma, started with `TRELLIS_WORKER=1`, connects
@@ -122,7 +122,7 @@ poll, and the new release's state-changing calls refuse until it owns the
 instance, a web process's handle as much as the worker's; `status()`, the
 listings and the health checks keep working. Between the claim and the new
 release's first background process nothing drains: targets catch up once it
-starts. [Upgrading and rolling back](upgrading.md) gives the steps, and what
+starts ([the quiet window](upgrading.md#the-quiet-window)). [Upgrading and rolling back](upgrading.md) gives the steps, and what
 rolling the application back does to its definitions.
 
 Once the new release owns the instance, every write of the old one refuses
@@ -552,7 +552,9 @@ only while at least one of those drain threads does, so a connection whose
 drain threads have all exited drops out within the same window. The staging
 worker counts as live while some connection holds the instance's
 staging-worker lock, which Postgres frees the moment a crashed worker's
-connection closes. It also reads `false` for the tick or so the worker takes
+connection closes. Both count only processes of the release that owns the
+instance: one of another release stands by, and drains or stages nothing
+([rolling deploys](#rolling-deploys)). It also reads `false` for the tick or so the worker takes
 to reconnect after a failed step, so page on it staying `false` across a few
 checks, not on one reading.
 
@@ -1153,7 +1155,9 @@ rows after it returns, which is why the poll comes first. When the timeout
 runs out first, it fails with a `timeout` error, not `internal`: the target is
 behind, not broken, so retry or allow longer. The wait never lasts past the
 call's [30-second deadline](#every-call-returns-within-30-seconds), whatever
-timeout is passed; call again to wait longer.
+timeout is passed; call again to wait longer. Across a release change, a
+write waits out the [quiet window](upgrading.md#the-quiet-window) with no
+status saying so.
 
 A repair is visible to the poll too. `request_backfill` (and a capture
 re-install) rebuilds each reader of the table in its own transaction: they

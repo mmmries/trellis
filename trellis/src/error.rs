@@ -30,10 +30,6 @@ pub enum Error {
     /// instance (a mismatched identity marker), or is a pre-existing,
     /// non-Trellis schema with no marker at all. See `crate::identity`.
     IncompatibleInstance(String),
-    /// Another Trellis version owns the instance, so the operation changed
-    /// nothing (ADR-0023, version handover). `migrate` claims the instance
-    /// and never returns this.
-    OtherVersionLive(crate::handover::OtherVersionLive),
     /// This binary's version is below the catalog floor, the oldest Trellis
     /// version that can read the catalog (ADR-0024), so it refuses to attach.
     /// The remedy is a version at or above `floor`.
@@ -85,7 +81,6 @@ impl Error {
             // A mismatched/incompatible/foreign schema marker is this
             // instance colliding with existing state.
             Error::IncompatibleInstance(_) => ErrorCode::Conflict,
-            Error::OtherVersionLive(_) => ErrorCode::VersionHandover,
             Error::BelowCatalogFloor { .. } => ErrorCode::VersionFloor,
             // Like a refinery refusal: a deployment problem.
             Error::MigrationHistory(_) => ErrorCode::Internal,
@@ -105,7 +100,6 @@ impl Error {
             Error::Connect(..) => ErrorId(225),
             Error::Migrate(..) => ErrorId(226),
             Error::IncompatibleInstance(..) => ErrorId(227),
-            Error::OtherVersionLive(seen) => seen.error_id(),
             Error::BelowCatalogFloor { .. } => ErrorId(229),
             Error::MigrationHistory(..) => ErrorId(230),
             Error::RestoreDefinition { .. } => ErrorId(231),
@@ -142,15 +136,14 @@ impl crate::error_code::Message for Error {
                 Ok(())
             }
             Error::IncompatibleInstance(msg) => write!(f, "refusing to attach: {msg}"),
-            Error::OtherVersionLive(seen) => write!(f, "refused: {seen}"),
             Error::BelowCatalogFloor {
                 floor,
                 this_version,
             } => write!(
                 f,
-                "refusing to attach: the catalog floor is {floor}, the oldest Trellis version \
-                 that can read this catalog, and this binary is version {this_version}; run \
-                 Trellis {floor} or later"
+                "refused: the catalog floor is {floor}, the oldest Trellis version that can \
+                 read this catalog, and this binary is version {this_version}, so it changes \
+                 nothing; run Trellis {floor} or later"
             ),
             Error::MigrationHistory(msg) => write!(f, "refusing to attach: {msg}"),
             Error::RestoreDefinition {
@@ -188,7 +181,6 @@ impl std::error::Error for Error {
             Error::Connect(err) => Some(err),
             Error::Migrate(err) => Some(err),
             Error::IncompatibleInstance(_) => None,
-            Error::OtherVersionLive(seen) => Some(seen),
             Error::BelowCatalogFloor { .. }
             | Error::MigrationHistory(_)
             | Error::RestoreDefinition { .. }

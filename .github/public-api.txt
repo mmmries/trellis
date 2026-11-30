@@ -117,7 +117,6 @@ function IntakeError::code
 function IntakeError::error_id
 function Metrics::new
 function Metrics::render_prometheus
-function OtherVersionLive::other_versions
 function ParseError::code
 function ParseError::error_id
 function PendingCall::wait
@@ -190,8 +189,8 @@ struct JoinStatus
 struct Metrics
 struct Migrated
 struct MigrationsPending
+struct NotOwner
 struct OtherProcess
-struct OtherVersionLive
 struct PartialsWarning
 struct PendingCall
 struct PoisonEntry

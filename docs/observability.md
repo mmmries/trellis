@@ -154,7 +154,10 @@ below, and the histograms above, also carries the `trellis_instance` label
 * `ring_rows`, `ring_bytes`, `ring_oldest_undrained_age_seconds` and
   `ring_undrained_bytes{source_table}` — the staging ring's backlog, read by the
   same 5 s housekeeping statement that counts the segments, so they add no
-  statement or transaction to the staging worker's idle load. The ring is the
+  statement or transaction to the staging worker's idle load. A process
+  standing by for another version reads the same statement at each of its
+  passes, so they keep reporting while no leader runs
+  ([the quiet window](upgrading.md#the-quiet-window)). The ring is the
   application's database's own disk: these are the numbers to size and alert on
   when capture outruns the drain
   ([recommendations — Ring sizing](recommendations.md#ring-sizing)).
@@ -398,8 +401,12 @@ cluster).
 
 While another Trellis version owns the instance (it claimed last: a deploy
 that crosses a release), `status().version_handover` is set on this binary's
-handles: it names this binary's version, the owner and the owner's live
-processes by worker id. Meanwhile this binary's background processes stage,
+handles: it names this binary's version, the owner, whether an explicit
+rollback set it (`by_rollback`), the owner's live processes by worker id, and
+`claims_at`, when a background process of this version claims by itself: at
+its next standby poll for a newer version no rollback holds back, or once the
+owner's version has been silent for the grace period. `claims_at` is unset
+while only this version's `migrate` claims. Meanwhile this binary's background processes stage,
 drain and build nothing, its state-changing calls refuse with the
 `version_handover` error code, and each background process logs a warning
 once when it starts standing by and an info line when it claims, naming the

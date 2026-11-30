@@ -291,7 +291,7 @@ defmodule Trellis.StatusTest do
     assert status.version_handover == nil
   end
 
-  test "a version handover becomes a struct naming the other processes" do
+  test "a version handover becomes a struct naming the owner, its processes and the claim time" do
     status =
       Trellis.Status.from_native(%{
         status: :live,
@@ -307,12 +307,13 @@ defmodule Trellis.StatusTest do
         build_wait_xid: nil,
         version_handover: %{
           this_version: "0.2.0",
+          owner: "0.1.0",
+          by_rollback: true,
           processes: [
             %{worker_id: "trellis-host-17-ab12", version: "0.1.0"},
             %{worker_id: "trellis-host-18-cd34", version: nil}
           ],
-          unregistered_staging_worker: true,
-          migrations_pending: false
+          claims_at_micros: 1_727_222_400_000_007
         },
         below_catalog_floor: nil,
         maintenance_refusals: [],
@@ -325,12 +326,13 @@ defmodule Trellis.StatusTest do
 
     assert status.version_handover == %Trellis.VersionHandover{
              this_version: "0.2.0",
+             owner: "0.1.0",
+             by_rollback: true,
              processes: [
                %Trellis.OtherProcess{worker_id: "trellis-host-17-ab12", version: "0.1.0"},
                %Trellis.OtherProcess{worker_id: "trellis-host-18-cd34", version: nil}
              ],
-             unregistered_staging_worker: true,
-             migrations_pending: false
+             claims_at: Trellis.Time.from_micros(1_727_222_400_000_007)
            }
   end
 

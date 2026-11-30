@@ -271,6 +271,9 @@ pub struct Trellis {
     /// [`TrellisOptions::held_key_retry`], which `status` and
     /// `sample_quarantined` read the next retry time under.
     held_key_retry: Option<HeldKeyRetry>,
+    /// [`TrellisOptions::claim_grace_period`], which a refusal and `status`
+    /// say when this version claims by under ([`crate::NotOwner::claims_at`]).
+    claim_grace_period: Duration,
     /// Keeps `trellis_instance_up` at 1 for this instance until the handle
     /// is dropped or shut down.
     _running: crate::metrics::RunningInstance,
@@ -305,6 +308,7 @@ impl Trellis {
                 .call_deadline
                 .unwrap_or(crate::deadline::DEFAULT_CALL_BUDGET),
             held_key_retry: options.held_key_retry,
+            claim_grace_period: options.claim_grace_period,
             config,
             pool,
             client,
@@ -399,12 +403,7 @@ impl Trellis {
         self.call(async {
             crate::migrate::migrate_with_report(&self.pool, &self.config)
                 .await
-                .map_err(|err| match err {
-                    crate::error::Error::OtherVersionLive(seen) => {
-                        TrellisError::OtherVersionLive(seen)
-                    }
-                    err => TrellisError::Engine(err),
-                })
+                .map_err(TrellisError::Engine)
         })
         .await
     }
@@ -698,6 +697,20 @@ impl Trellis {
         )
         .await;
         match refused {
+            // The fence names only the owner: what it says to do comes from
+            // the owner record and the registry, read again.
+            Some(crate::locks::CallRefused::Handover(seen)) => {
+                let observed = match self.pool.get().await {
+                    Ok(client) => {
+                        version_handover_on(&**client, &self.config, self.claim_grace_period)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    Err(_) => None,
+                };
+                Err(TrellisError::NotOwner(observed.unwrap_or(seen)))
+            }
             Some(refused) => Err(refused.into()),
             None => result,
         }
@@ -717,8 +730,10 @@ impl Trellis {
         {
             return Err(refused.into_error().into());
         }
-        if let Some(seen) = version_handover_on(&**client, &self.config).await? {
-            return Err(TrellisError::OtherVersionLive(seen));
+        if let Some(seen) =
+            version_handover_on(&**client, &self.config, self.claim_grace_period).await?
+        {
+            return Err(TrellisError::NotOwner(seen));
         }
         let current = crate::defs::grammar::CURRENT_GRAMMAR_VERSION;
         if crate::defs::grammar::unrunnable_definitions(&**client, self.pool.floors(), current)
@@ -729,8 +744,10 @@ impl Trellis {
         }
         let txn = client.transaction().await?;
         crate::client::lock_handover_xact(&*txn, self.config.schema()).await?;
-        if let Some(seen) = version_handover_on(&*txn, &self.config).await? {
-            return Err(TrellisError::OtherVersionLive(seen));
+        if let Some(seen) =
+            version_handover_on(&*txn, &self.config, self.claim_grace_period).await?
+        {
+            return Err(TrellisError::NotOwner(seen));
         }
         let paused =
             crate::defs::grammar::pause_unrunnable_in(&txn, self.pool.floors(), current).await?;
@@ -1346,7 +1363,7 @@ impl Trellis {
                 }
             }
             let version_handover = if row.is_some() {
-                version_handover_on(&*txn, &self.config).await?
+                version_handover_on(&*txn, &self.config, self.claim_grace_period).await?
             } else {
                 None
             };
@@ -1957,6 +1974,10 @@ impl Trellis {
     /// to have already run — a design that did would be wrong precisely in
     /// the all-`drain_threads: 0` fleet this method exists to catch, since
     /// nothing in such a fleet would ever run one.
+    ///
+    /// **Only the owner's processes count** (ADR-0023): a worker of another
+    /// version stands by, and one killed just after a claim drains nothing,
+    /// however fresh its heartbeat.
     pub async fn has_live_drain_workers(&self) -> Result<bool, TrellisError> {
         self.call(async {
             let client = self.pool.get().await?;
@@ -1990,14 +2011,13 @@ impl Trellis {
     /// triggers in the application's own transactions meanwhile,
     /// but nothing seals or dispatches a backfill. A connection that stands
     /// by (`staging: true`, but another worker holds the singleton) does not
-    /// count: the check is `true` only while some worker leads.
+    /// count, nor does a lock holder of a version that doesn't own the
+    /// instance (ADR-0023): the check is `true` only while a process of the
+    /// owner's version that doesn't stand by leads.
     pub async fn has_live_staging_worker(&self) -> Result<bool, TrellisError> {
         self.call(async {
             let client = self.pool.get().await?;
-            Ok(
-                crate::staging::session::producer_is_running(&**client, self.config.schema())
-                    .await?,
-            )
+            Ok(crate::staging::session::owner_leads(&**client, self.config.schema()).await?)
         })
         .await
     }
@@ -2444,15 +2464,16 @@ const CAPTURE_REASONS_COLUMNS: &str = "\
           where r.transform_id = cf.transform_id order by r.position desc) as capture_reasons, \
     cf.resume_outcome as capture_resume_outcome";
 
-/// Why this binary isn't the instance's owner (ADR-0023), or `None` when it
-/// is.
+/// Why this binary isn't the instance's owner (ADR-0023), with `grace` the
+/// grace period its background processes claim after, or `None` when it is.
 async fn version_handover_on(
     client: &impl tokio_postgres::GenericClient,
     config: &Config,
-) -> Result<Option<crate::handover::OtherVersionLive>, TrellisError> {
+    grace: Duration,
+) -> Result<Option<crate::handover::NotOwner>, TrellisError> {
     let observed = crate::handover::observe(client, config.schema(), false).await?;
     let own = config.binary_version();
-    Ok((!observed.owned_by(own)).then(|| observed.not_owner(own)))
+    Ok((!observed.owned_by(own)).then(|| observed.not_owner(own, grace)))
 }
 
 /// One registered transform definition's status, as [`Trellis::status`]
@@ -2632,7 +2653,7 @@ pub struct DefinitionStatus {
     /// stage, drain and build nothing) and its state-changing calls refuse
     /// until this version claims it. Names this binary's version, the owner
     /// and the owner's live processes.
-    pub version_handover: Option<crate::handover::OtherVersionLive>,
+    pub version_handover: Option<crate::handover::NotOwner>,
     /// Set while this binary's migrations haven't run on the instance
     /// (ADR-0023, rule 3): names them, and, when this handle's background
     /// process tried to run them and was refused (its role can't alter
@@ -3234,10 +3255,10 @@ pub enum TrellisError {
     /// Another Trellis version owns the instance, so this state-changing
     /// call refused (ADR-0023, version handover). A call of several
     /// transactions keeps the ones that committed before the claim. Read-only
-    /// calls keep working meanwhile. Retry under the owner's version, or run
-    /// `migrate` with this version to claim the instance.
-    /// [`ErrorCode::VersionHandover`].
-    OtherVersionLive(crate::handover::OtherVersionLive),
+    /// calls keep working meanwhile. The refusal says whether this version
+    /// claims the instance by itself and when; otherwise run `migrate` with
+    /// this version to claim it. [`ErrorCode::VersionHandover`].
+    NotOwner(crate::handover::NotOwner),
     /// [`crate::target_select_sql`] can't render the `SELECT` of the
     /// transform of `target`: the target has a column the definition
     /// computes no value for, or its fields can't be inlined (which define
@@ -3291,7 +3312,7 @@ impl TrellisError {
             TrellisError::Staging(err) => err.code(),
             TrellisError::SelfCheck(err) => err.code(),
             TrellisError::CallTimeout { .. } => ErrorCode::Timeout,
-            TrellisError::OtherVersionLive(_) | TrellisError::MigrationsPending { .. } => {
+            TrellisError::NotOwner(_) | TrellisError::MigrationsPending { .. } => {
                 ErrorCode::VersionHandover
             }
         }
@@ -3324,7 +3345,7 @@ impl TrellisError {
             TrellisError::Staging(err) => err.error_id(),
             TrellisError::SelfCheck(err) => err.error_id(),
             TrellisError::CallTimeout { .. } => ErrorId(219),
-            TrellisError::OtherVersionLive(seen) => seen.error_id(),
+            TrellisError::NotOwner(seen) => seen.error_id(),
             TrellisError::TargetSelect { .. } => ErrorId(221),
         }
     }
@@ -3415,7 +3436,7 @@ impl crate::error_code::Message for TrellisError {
                  the work it started",
                 budget.as_secs_f64()
             ),
-            TrellisError::OtherVersionLive(seen) => write!(f, "refused: {seen}"),
+            TrellisError::NotOwner(seen) => write!(f, "refused: {seen}"),
             TrellisError::TargetSelect { target, reason } => {
                 write!(f, "can't render the SELECT of transform {target}: {reason}")
             }
@@ -3452,7 +3473,7 @@ impl std::error::Error for TrellisError {
             TrellisError::TransformNotFound(_) | TrellisError::ColumnNotFound { .. } => None,
             TrellisError::Staging(err) => Some(err),
             TrellisError::SelfCheck(err) => Some(err),
-            TrellisError::OtherVersionLive(seen) => Some(seen),
+            TrellisError::NotOwner(seen) => Some(seen),
             TrellisError::MigrationsPending { error, .. } => Some(error.as_ref()),
         }
     }
@@ -3500,7 +3521,7 @@ impl From<crate::locks::CallRefused> for TrellisError {
     fn from(refused: crate::locks::CallRefused) -> Self {
         match refused {
             crate::locks::CallRefused::Floor(refused) => refused.into_error().into(),
-            crate::locks::CallRefused::Handover(seen) => TrellisError::OtherVersionLive(seen),
+            crate::locks::CallRefused::Handover(seen) => TrellisError::NotOwner(seen),
         }
     }
 }

@@ -363,27 +363,29 @@ impl JoinBuildStepTerm {
     }
 }
 
-/// Another Trellis version is live, so this binary stands by, as `status/2`
-/// reports it.
+/// Another Trellis version owns the instance, so this binary stands by, as
+/// `status/2` reports it.
 #[derive(NifMap)]
 struct VersionHandoverTerm {
     this_version: String,
+    owner: Option<String>,
+    by_rollback: bool,
     processes: Vec<OtherProcessTerm>,
-    unregistered_staging_worker: bool,
-    migrations_pending: bool,
+    claims_at_micros: Option<i64>,
 }
 
 impl From<PlainVersionHandover> for VersionHandoverTerm {
     fn from(seen: PlainVersionHandover) -> Self {
         VersionHandoverTerm {
             this_version: seen.this_version,
+            owner: seen.owner,
+            by_rollback: seen.by_rollback,
             processes: seen
                 .processes
                 .into_iter()
                 .map(OtherProcessTerm::from)
                 .collect(),
-            unregistered_staging_worker: seen.unregistered_staging_worker,
-            migrations_pending: seen.migrations_pending,
+            claims_at_micros: seen.claims_at_micros,
         }
     }
 }

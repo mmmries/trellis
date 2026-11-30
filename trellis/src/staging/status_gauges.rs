@@ -328,10 +328,12 @@ mod tests {
              values ('public.orders', now(), 'install', 'ShareRowExclusiveLock', now(), '{}'); \
              insert into capture_holdups (table_name, since, error, columns) \
              values ('public.other', now(), 'no primary key', '{}'); \
+             update trellis_instance set attached_version = '0.2.0'; \
              insert into worker_registry (worker_id, version, staging, drain, standby, last_seen) \
              values ('drain-a', '0.2.0', false, true, false, now()), \
                     ('drain-quiet', '0.2.0', false, true, false, now() - interval '10 minutes'), \
-                    ('stand-by', '0.3.0', false, true, true, now()), \
+                    ('stand-by', '0.2.0', false, true, true, now()), \
+                    ('not-owner', '0.3.0', false, true, false, now()), \
                     ('stager', '0.2.0', true, false, false, now())",
         )
         .await

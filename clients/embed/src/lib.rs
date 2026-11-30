@@ -20,7 +20,7 @@
 //! | [`trellis::SourceIndexGap`] | fields + its role as a word + the fix as a `create index` statement | [`PlainSourceIndexGap`] |
 //! | [`trellis::ExtremeIndexGap`] | fields + the fix as a `create index` statement | [`PlainExtremeIndexGap`] |
 //! | [`trellis::CorrectingNode`] | fields + queue time | [`PlainCorrectingNode`] |
-//! | [`trellis::OtherVersionLive`] / [`trellis::OtherProcess`] | this version + the other processes by worker id and version + two flags | [`PlainVersionHandover`] / [`PlainOtherProcess`] |
+//! | [`trellis::NotOwner`] / [`trellis::OtherProcess`] | this version + the owner + the rollback flag + the owner's processes by worker id and version + the self-claim time | [`PlainVersionHandover`] / [`PlainOtherProcess`] |
 //! | [`trellis::BelowCatalogFloor`] | the floor + this version | [`PlainBelowCatalogFloor`] |
 //! | [`trellis::RefusedStep`] | fields | [`PlainRefusedStep`] |
 //! | [`trellis::JoinStatus`] | hidden table sizes + the `P` warning + the fan-out warnings per position + the build step as words and data | [`PlainJoinStatus`] / [`PlainJoinBuildStep`] |

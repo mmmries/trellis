@@ -645,13 +645,10 @@ impl SubprocessBackend {
     /// here makes the release happen before the fresh engine's acquire (and
     /// `ManualBackend::restart` waits the same way).
     async fn wait_for_producer_release(&self) -> Result<(), SubprocessBackendError> {
-        let trellis = trellis::Trellis::connect(
-            Config::from_dsn(self.dsn.clone())?,
-            trellis::TrellisOptions::default(),
-        )
-        .await?;
+        let config = Config::from_dsn(self.dsn.clone())?;
+        let pool = trellis::dev::pool::Pool::new(&config)?;
         let deadline = Instant::now() + PRODUCER_RELEASE_TIMEOUT;
-        while trellis.has_live_staging_worker().await? {
+        while super::singleton_held::<SubprocessBackendError>(&pool, config.schema()).await? {
             if Instant::now() >= deadline {
                 return Err(SubprocessBackendError::ProducerNotReleased {
                     waited: PRODUCER_RELEASE_TIMEOUT,

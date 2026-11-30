@@ -23,7 +23,8 @@ Trellis:
    application's own transactions.
 2. **Roll out the new release.** Its first background process (a
    `trellis run`, or an embedded handle with `staging` or `drain_threads`)
-   drains what was staged meanwhile; until it starts, targets don't update.
+   drains what was staged meanwhile; until it starts, targets don't update
+   ([the quiet window](#the-quiet-window)).
    Each process of the old release stands by within a poll (5 seconds): it
    stages, drains and builds nothing, and its state-changing calls (`apply`
    with a define, `ALTER`, `PAUSE`, `RESUME` or `DROP`, `request_backfill`,
@@ -52,8 +53,9 @@ floor](#the-catalog-floor), refuses at its next write with the
 committed; making the call again under the new release finishes it.
 
 While a release isn't the owner, `status()` carries `version_handover`, naming
-this binary's version, the owner and the owner's live processes by worker id
-([observability](observability.md#another-version-owns-the-instance));
+this binary's version, the owner, whether an explicit rollback set it, the
+owner's live processes by worker id, and when this release claims by itself,
+if it will ([observability](observability.md#another-version-owns-the-instance));
 `trellis status` prints it as a `Standing by:` line above the definitions, and
 `trellis run` logs it to stderr. The definitions keep the statuses the owner
 gives them. While the new release's migrations are pending,
@@ -76,6 +78,25 @@ For an embedded fleet, [Rolling deploys](embedding.md#rolling-deploys) covers
 the claim in detail, and
 [Migrations and transactions](embedding.md#migrations-and-transactions) the
 order of migrations and defines.
+
+### The quiet window
+
+Between a claim and the owner's first background process nothing stages,
+drains or builds: the old release's processes stand by, and the new one's
+haven't started. Writes are unaffected: capture triggers keep recording
+them, and targets are exact once the owner's worker catches up. When the owner's
+processes are gone and no `migrate` hands the instance on (a rollback with no
+`migrate` step, say), the window lasts until the grace period runs out and a
+standing-by process claims.
+
+Statuses don't change in the window: a `live` transform stays `live`, since
+the status describes the transform, not the delay. `await_converged` on a
+write made in the window waits it out, or times out
+([T0189](errors.md#t0189-convergencetimeout)) first, and
+`ring_oldest_undrained_age_seconds` climbs: the processes standing by keep
+reporting the ring's gauges
+([observability](observability.md#metrics)). Alert on the ring's age, not on
+a status.
 
 ## Rolling back
 
@@ -121,7 +142,7 @@ floor changes nothing:
   the floor and its own version:
 
   ```
-  T0229: refusing to attach: the catalog floor is 0.5.0, the oldest Trellis version that can read this catalog, and this binary is version 0.4.0; run Trellis 0.5.0 or later
+  T0229: refused: the catalog floor is 0.5.0, the oldest Trellis version that can read this catalog, and this binary is version 0.4.0, so it changes nothing; run Trellis 0.5.0 or later
   ```
 
 - Its background processes connect and stand by: they stage, drain and

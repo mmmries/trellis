@@ -819,7 +819,31 @@ pub(crate) enum Unrunnable {
 
 /// How every [`Unrunnable::reason`] starts, so a later attach finds the one
 /// an earlier attach recorded and replaces it rather than adding another.
-const UNRUNNABLE_PREFIX: &str = "this release can't run transform ";
+pub(crate) const UNRUNNABLE_PREFIX: &str = "this release can't run transform ";
+
+/// How every [`runnable_reason`] starts, for the same reason.
+const RUNNABLE_PREFIX: &str = "an earlier release couldn't run transform ";
+
+/// The reason a definition paused by a release that couldn't run it carries
+/// once a release that can owns the instance: it stays paused until
+/// `RESUME`, which rebuilds it, and nothing resumes it by itself.
+fn runnable_reason(target: &str) -> String {
+    format!(
+        "{RUNNABLE_PREFIX}{target} and paused it; this release can run it: RESUME it, which \
+         rebuilds it, or DROP it"
+    )
+}
+
+/// Replaces the [`Unrunnable::reason`] among `reasons` of definition
+/// `target`, which this binary can run, with [`runnable_reason`], keeping
+/// every other reason and their order.
+pub(crate) fn put_runnable_reason(reasons: &mut [Reason], target: &str) {
+    for reason in reasons {
+        if reason.text.starts_with(UNRUNNABLE_PREFIX) {
+            reason.text = runnable_reason(target);
+        }
+    }
+}
 
 impl Unrunnable {
     /// The `capture_failure` of definition `target` paused because this
@@ -910,7 +934,8 @@ pub(crate) fn put_unrunnable_reason(reasons: &mut Vec<Reason>, source_table: &st
     if reasons.last().is_some_and(|r| r.text == reason) {
         return;
     }
-    reasons.retain(|r| !r.text.starts_with(UNRUNNABLE_PREFIX));
+    reasons
+        .retain(|r| !r.text.starts_with(UNRUNNABLE_PREFIX) && !r.text.starts_with(RUNNABLE_PREFIX));
     reasons.push(Reason::standing(source_table, &[], reason));
 }
 

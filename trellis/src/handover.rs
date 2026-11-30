@@ -18,7 +18,7 @@
 //! [`observe`] reads its input in one place.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio_postgres::GenericClient;
 
@@ -69,6 +69,9 @@ pub(crate) struct Observed {
     /// The instance has a registry to register in (it has been migrated).
     /// Not read by [`decide`].
     pub(crate) registry_exists: bool,
+    /// The database's clock at the read, which [`NotOwner::claims_at`] is
+    /// told by. Not read by [`decide`].
+    pub(crate) observed_at: SystemTime,
 }
 
 impl Observed {
@@ -77,17 +80,43 @@ impl Observed {
         self.owner.as_deref() == Some(version)
     }
 
-    /// The refusal a binary of `version` that doesn't own the instance
-    /// reports.
-    pub(crate) fn not_owner(&self, version: &str) -> OtherVersionLive {
-        OtherVersionLive {
+    /// Why a binary of `version` that doesn't own the instance stands by and
+    /// refuses, with `grace` the grace period it claims after.
+    pub(crate) fn not_owner(&self, version: &str, grace: Duration) -> NotOwner {
+        NotOwner {
             this_version: version.to_string(),
             owner: self.owner.clone(),
+            by_rollback: self.by_rollback,
             processes: self.owner_processes.clone(),
-            unregistered_staging_worker: false,
-            migrations_pending: false,
+            claims_at: claims_in(version, self, grace).map(|wait| self.observed_at + wait),
         }
     }
+}
+
+/// How long until a background process of `own_version`, which doesn't own
+/// the instance, claims it by itself (rules 5 and 6): zero when its next
+/// pass claims, the rest of the grace period while the owner's version is
+/// silent, and `None` while no rule lets it claim. [`decide`] claims exactly
+/// where this is zero.
+pub(crate) fn claims_in(
+    own_version: &str,
+    observed: &Observed,
+    grace: Duration,
+) -> Option<Duration> {
+    let Some(owner) = observed.owner.as_deref() else {
+        return Some(Duration::ZERO);
+    };
+    if newer(own_version, owner) && !observed.by_rollback {
+        return Some(Duration::ZERO);
+    }
+    if !observed.owner_processes.is_empty() {
+        return None;
+    }
+    Some(
+        observed
+            .silent_for
+            .map_or(Duration::ZERO, |silent| grace.saturating_sub(silent)),
+    )
 }
 
 /// What a background process does.
@@ -121,8 +150,9 @@ pub(crate) enum Claim {
 /// Why a background process stands by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StandBy {
-    /// Another version owns the instance, and no rule lets this one claim.
-    NotOwner(OtherVersionLive),
+    /// Another version owns the instance, and no rule lets this one claim
+    /// yet.
+    NotOwner(NotOwner),
     /// Its claim's `migrate` refused: it tries again next standby poll.
     CannotClaim(MigrationsPending),
     /// This binary is below the catalog floor (ADR-0024): it can't read the
@@ -155,7 +185,7 @@ pub(crate) fn decide(own_version: &str, observed: &Observed, grace: Duration) ->
     if silent {
         return Verdict::Claim(Claim::Silent);
     }
-    Verdict::StandBy(StandBy::NotOwner(observed.not_owner(own_version)))
+    Verdict::StandBy(StandBy::NotOwner(observed.not_owner(own_version, grace)))
 }
 
 /// Whether release `a` is newer than release `b` by semver precedence. A
@@ -171,26 +201,35 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
 }
 
 /// Another Trellis version owns the instance, so this binary changes nothing
-/// (ADR-0023, version handover). Carried by the refusal of a state-changing
-/// call ([`crate::ErrorCode::VersionHandover`]) and by
+/// (ADR-0023, version handover): its background processes stage, drain and
+/// build nothing, and its state-changing calls refuse, until this version
+/// claims the instance. Carried by the refusal of a state-changing call
+/// ([`crate::ErrorCode::VersionHandover`]) and by
 /// [`crate::DefinitionStatus::version_handover`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct OtherVersionLive {
+pub struct NotOwner {
     /// This binary's version.
     pub this_version: String,
     /// The version that owns the instance: `None` while no version has
     /// claimed it.
     pub owner: Option<String>,
+    /// The owner was set by an explicit rollback (a `migrate` of an older
+    /// version): a newer background process doesn't claim the instance by
+    /// itself until an explicit `migrate` (ADR-0023, rule 4).
+    pub by_rollback: bool,
     /// The owner's live processes, each by worker id with its version.
     pub processes: Vec<OtherProcess>,
-    /// Always false: the owner, not a staging lock, decides who runs.
-    pub unregistered_staging_worker: bool,
-    /// Always false: migrations run beside live processes.
-    pub migrations_pending: bool,
+    /// When a background process of this version claims the instance by
+    /// itself, by the database's clock: at its next standby poll when this
+    /// version is newer than the owner and no rollback set it, or once the
+    /// owner's version has been silent for the grace period (rules 5 and 6).
+    /// `None` while the owner's version is live and no rule lets this one
+    /// claim: only this version's `migrate` claims it then.
+    pub claims_at: Option<SystemTime>,
 }
 
-/// One live process of another version (see [`OtherVersionLive`]).
+/// One live process of another version (see [`NotOwner`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct OtherProcess {
@@ -200,59 +239,35 @@ pub struct OtherProcess {
     pub version: Option<String>,
 }
 
-impl OtherVersionLive {
-    /// The other versions seen, each once, in order: the owner first, then
-    /// any other version a live process runs.
-    pub fn other_versions(&self) -> Vec<String> {
-        let mut versions: Vec<String> = self.owner.iter().cloned().collect();
-        let mut push = |v: String| {
-            if !versions.contains(&v) {
-                versions.push(v);
-            }
-        };
-        for process in &self.processes {
-            push(version_name(process.version.as_deref()));
-        }
-        if self.unregistered_staging_worker {
-            push(version_name(None));
-        }
-        versions
-    }
-}
-
-fn version_name(version: Option<&str>) -> String {
-    match version {
-        Some(version) => version.to_string(),
-        None => "a release before 0.2.0".to_string(),
-    }
-}
-
-impl OtherVersionLive {
-    /// The code of the error variants that carry this, one in each of
-    /// `TrellisError` and `Error`: one condition, one code. Written as a `match` arm,
-    /// the form `error_code::assigned`'s test reads.
+impl NotOwner {
+    /// The code of the error variant that carries this: one condition, one
+    /// code. Written as a `match` arm, the form `error_code::assigned`'s
+    /// test reads.
     #[allow(clippy::match_single_binding)]
     pub(crate) fn error_id(&self) -> ErrorId {
         match self {
-            OtherVersionLive { .. } => ErrorId(220),
+            NotOwner { .. } => ErrorId(220),
         }
     }
 }
 
-impl fmt::Display for OtherVersionLive {
+impl fmt::Display for NotOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.owner {
-            Some(owner) => write!(
+        let this = &self.this_version;
+        let Some(owner) = &self.owner else {
+            return write!(
                 f,
-                "this binary (version {}) is not the owner of this Trellis instance: version \
-                 {owner} owns it",
-                self.this_version
-            )?,
-            None => write!(
-                f,
-                "no Trellis version has claimed this instance; this binary is version {}",
-                self.this_version
-            )?,
+                "no Trellis version has claimed this instance, so this binary (version {this}) \
+                 changes nothing until it claims it: a background process of this version \
+                 claims it at its next standby poll, or run `migrate` with this version"
+            );
+        };
+        write!(
+            f,
+            "this binary (version {this}) doesn't own this Trellis instance: version {owner} owns it"
+        )?;
+        if self.by_rollback {
+            write!(f, ", set by an explicit rollback")?;
         }
         if !self.processes.is_empty() {
             let live: Vec<String> = self
@@ -264,13 +279,52 @@ impl fmt::Display for OtherVersionLive {
         }
         write!(
             f,
-            ". It changes nothing until it owns the instance: run `migrate` with this version \
-             to claim it"
-        )
+            ". This version's changes refuse, and its background processes stand by, until it \
+             owns the instance. "
+        )?;
+        let remaining = self.claims_at.map(|at| {
+            at.duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO)
+        });
+        match remaining {
+            Some(wait) if !wait.is_zero() => write!(
+                f,
+                "Version {owner} has no live process, so a background process of this version \
+                 claims the instance by itself in about {}, once the grace period runs out; to \
+                 claim it now, run `migrate` with this version",
+                about(wait)
+            ),
+            Some(_) => write!(
+                f,
+                "A background process of this version claims the instance by itself at its next \
+                 standby poll; to claim it now, run `migrate` with this version"
+            ),
+            None if self.by_rollback => write!(
+                f,
+                "An explicit rollback holds the instance for version {owner}: this version's \
+                 background processes don't claim it while version {owner} is live. To roll \
+                 forward, run `migrate` with this version"
+            ),
+            None => write!(
+                f,
+                "Version {owner} is live, so this version claims the instance only by its \
+                 `migrate`: run `migrate` with this version to claim it"
+            ),
+        }
     }
 }
 
-impl std::error::Error for OtherVersionLive {}
+/// `wait`, rounded up to the second, as "4 min 12 s" or "12 s".
+fn about(wait: Duration) -> String {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
+}
+
+impl std::error::Error for NotOwner {}
 
 /// This binary's migrations haven't run on the instance yet (ADR-0023,
 /// rule 3). A `migrate` of this version runs them, and so does a background
@@ -347,7 +401,7 @@ pub(crate) async fn observe(
     let present = client
         .query_one(
             "select to_regclass($1) is not null, to_regclass($2) is not null, \
-                    to_regclass($3) is not null",
+                    to_regclass($3) is not null, now()",
             &[&marker, &registry, &restore_queue],
         )
         .await?;
@@ -361,6 +415,7 @@ pub(crate) async fn observe(
         migrations_pending,
         restore_queued,
         registry_exists,
+        observed_at: present.get(3),
     };
     if !has_marker {
         return Ok(observed);
@@ -436,6 +491,7 @@ mod tests {
             migrations_pending: false,
             restore_queued: false,
             registry_exists: true,
+            observed_at: SystemTime::now(),
         }
     }
 
@@ -565,18 +621,145 @@ mod tests {
         }
     }
 
-    /// The refusal names this binary's version, the owner, its live
-    /// workers and the remedy.
-    #[test]
-    fn the_message_names_the_owner_and_the_remedy() {
-        let text = live(owned_by("0.6.0")).not_owner(OWN).to_string();
-        for needle in [
-            "this binary (version 0.5.0)",
-            "version 0.6.0 owns it",
-            "live: worker w",
-            "run `migrate` with this version to claim it",
-        ] {
+    fn message(observed: &Observed) -> String {
+        observed.not_owner(OWN, GRACE).to_string()
+    }
+
+    fn assert_says(text: &str, needles: &[&str], absent: &[&str]) {
+        for needle in needles {
             assert!(text.contains(needle), "{needle:?} missing from {text}");
         }
+        for needle in absent {
+            assert!(!text.contains(needle), "{needle:?} in {text}");
+        }
+    }
+
+    /// No message keeps the old handover's wording: the instance waits for
+    /// no process to stop, and for no fixed 30 seconds.
+    const OLD_WORDING: &[&str] = &["stop the other", "30 seconds", "is live on"];
+
+    /// Behind a live owner (rule 2, the first state): names this version,
+    /// the owner and its workers, and the one remedy, this version's
+    /// `migrate`. Nothing claims by itself.
+    #[test]
+    fn behind_a_live_owner_the_remedy_is_migrate() {
+        let observed = live(owned_by("0.6.0"));
+        let seen = observed.not_owner(OWN, GRACE);
+        assert_eq!(seen.claims_at, None);
+        assert!(!seen.by_rollback);
+        assert_says(
+            &message(&observed),
+            &[
+                "this binary (version 0.5.0) doesn't own this Trellis instance",
+                "version 0.6.0 owns it",
+                "live: worker w",
+                "This version's changes refuse",
+                "run `migrate` with this version to claim it",
+            ],
+            &[OLD_WORDING, &["by itself", "rollback"]].concat(),
+        );
+    }
+
+    /// Behind a sticky rollback (the second state): names the rollback and
+    /// the remedy, this version's `migrate`.
+    #[test]
+    fn behind_a_rollback_names_it_and_migrate() {
+        let observed = live(sticky(owned_by("0.4.0")));
+        let seen = observed.not_owner(OWN, GRACE);
+        assert_eq!(seen.claims_at, None);
+        assert!(seen.by_rollback);
+        assert_says(
+            &message(&observed),
+            &[
+                "version 0.4.0 owns it, set by an explicit rollback",
+                "An explicit rollback holds the instance for version 0.4.0",
+                "run `migrate` with this version",
+            ],
+            &[OLD_WORDING, &["by itself in"]].concat(),
+        );
+    }
+
+    /// Waiting out the grace period (the third state): names when a
+    /// background process of this version claims by itself, the rollback
+    /// too when one set the owner.
+    #[test]
+    fn waiting_out_the_grace_period_names_when_it_claims() {
+        for owner in [owned_by("0.6.0"), sticky(owned_by("0.4.0"))] {
+            let observed = silent_for(owner, 348);
+            let seen = observed.not_owner(OWN, GRACE);
+            assert_eq!(
+                seen.claims_at,
+                Some(observed.observed_at + Duration::from_secs(252))
+            );
+            assert_says(
+                &message(&observed),
+                &[
+                    "has no live process",
+                    "claims the instance by itself in about 4 min",
+                    "once the grace period runs out",
+                    "to claim it now, run `migrate` with this version",
+                ],
+                OLD_WORDING,
+            );
+        }
+    }
+
+    /// A newer process with no rollback in its way claims at its next pass,
+    /// so its refusal says nothing needs doing; so does an unclaimed
+    /// instance's.
+    #[test]
+    fn a_newer_version_claims_by_itself() {
+        let observed = live(owned_by("0.4.0"));
+        let seen = observed.not_owner(OWN, GRACE);
+        assert_eq!(seen.claims_at, Some(observed.observed_at));
+        assert_says(
+            &message(&observed),
+            &["claims the instance by itself at its next standby poll"],
+            OLD_WORDING,
+        );
+        let mut none = owned_by(OWN);
+        none.owner = None;
+        assert_says(
+            &message(&none),
+            &[
+                "no Trellis version has claimed this instance",
+                "next standby poll",
+            ],
+            OLD_WORDING,
+        );
+    }
+
+    /// [`claims_in`] is zero exactly where [`decide`] claims, for a process
+    /// that doesn't own the instance.
+    #[test]
+    fn claims_in_agrees_with_decide() {
+        for owner in ["0.4.0", "0.6.0", "nonsense"] {
+            for rollback in [false, true] {
+                for live_owner in [false, true] {
+                    for silent in [None, Some(0), Some(599), Some(600), Some(6_000)] {
+                        let mut observed = owned_by(owner);
+                        observed.by_rollback = rollback;
+                        observed.silent_for = silent.map(Duration::from_secs);
+                        if live_owner {
+                            observed = live(observed);
+                        }
+                        let claims = matches!(decide(OWN, &observed, GRACE), Verdict::Claim(_));
+                        assert_eq!(
+                            claims_in(OWN, &observed, GRACE) == Some(Duration::ZERO),
+                            claims,
+                            "{observed:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn about_rounds_up_to_the_second() {
+        assert_eq!(about(Duration::from_millis(1)), "1 s");
+        assert_eq!(about(Duration::from_secs(59)), "59 s");
+        assert_eq!(about(Duration::from_secs(120)), "2 min");
+        assert_eq!(about(Duration::from_secs(252)), "4 min 12 s");
     }
 }

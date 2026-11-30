@@ -175,10 +175,8 @@ pub async fn deregister_worker(
 pub(crate) const RECORD_OWNER_SEEN_SQL: &str =
     "update trellis_instance set owner_seen_at = now() where attached_version = $1";
 
-/// Whether at least one drain worker's `last_seen` is within `ttl` of now
-/// (a row with drain threads running that doesn't stand by for another
-/// version, or a row of a release before 0.2.0, where only drain workers
-/// registered) — the
+/// Whether at least one drain worker of the owner's version has a `last_seen`
+/// within `ttl` of now (its drain threads run and it doesn't stand by) — the
 /// single, cheap `exists(...)` query (no joins) `Trellis::has_live_drain_workers`
 /// sits behind, meant to run behind an application health check on a timer.
 /// See the module doc comment for why this is a read-time comparison rather
@@ -188,8 +186,6 @@ pub async fn has_live_workers(
     ttl: Duration,
 ) -> Result<bool, StagingError> {
     let ttl_secs = ttl.as_secs_f64();
-    // Read through `to_jsonb`, so a registry migration V9 hasn't reached yet
-    // reads as rows of a release before it, each one a drain worker.
     let live: bool = client
         .query_one(
             &format!("select exists(select 1 from worker_registry w {LIVE_DRAIN_WORKER_SQL})"),
@@ -200,16 +196,21 @@ pub async fn has_live_workers(
     Ok(live)
 }
 
-/// The join and filter that pick the live drain workers (the ones
-/// [`has_live_workers`] and the staging worker's `trellis_drain_workers` count) out of
-/// `worker_registry w`, with the TTL in seconds as `$1`. Read through
-/// `to_jsonb`, so a registry migration V9 hasn't reached yet reads as rows of a
-/// release before it, each one a drain worker.
+/// The filter that picks the live drain workers (the ones
+/// [`has_live_workers`] and the staging worker's `trellis_drain_workers`
+/// count) out of `worker_registry w`, with the TTL in seconds as `$1`: rows
+/// of the version that owns the instance (ADR-0023) whose drain threads run
+/// and that don't stand by. A process of another version, standing by or
+/// killed just after a claim, doesn't count, however fresh its heartbeat.
+/// Read through `to_jsonb`, so a catalog an older release left, before the
+/// registry's version columns (V9) or the owner record (V21), counts nothing
+/// instead of failing: no version owns it yet.
 pub(crate) const LIVE_DRAIN_WORKER_SQL: &str = "\
     cross join lateral to_jsonb(w) j \
     where w.last_seen > now() - (interval '1 second' * $1) \
-      and (j->>'version' is null \
-           or ((j->>'drain')::boolean and not (j->>'standby')::boolean))";
+      and j->>'version' = \
+          (select to_jsonb(m)->>'attached_version' from trellis_instance m limit 1) \
+      and (j->>'drain')::boolean and not (j->>'standby')::boolean";
 
 /// A row whose `staging_pid` session holds the instance's staging-worker lock
 /// (`$2`, matched in this database as `crate::handover::observe` matches it)

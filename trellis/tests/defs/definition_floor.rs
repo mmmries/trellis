@@ -807,7 +807,8 @@ async fn a_definition_above_the_running_release_pauses_and_the_rest_keep_running
     assert_eq!(err.code(), trellis::ErrorCode::VersionFloor, "{err}");
     older.shutdown().await.expect("shut 0.2.0 down");
 
-    // Rolled forward to 0.3.0: still paused, until `RESUME` rebuilds it.
+    // Rolled forward to 0.3.0: still paused, until `RESUME` rebuilds it,
+    // and the reason says so rather than to roll forward.
     let forward = running(&db, "0.3.0").await;
     converge(&forward).await;
     for target in HELD {
@@ -817,6 +818,15 @@ async fn a_definition_above_the_running_release_pauses_and_the_rest_keep_running
             .expect("status")
             .expect("defined");
         assert_eq!(status.status, trellis::TransformStatus::Paused, "{target}");
+        let reason = status.capture_failure.expect("a reason").error;
+        assert!(
+            reason.contains(&format!(
+                "couldn't run transform public.{target} and paused it; this release can run \
+                 it: RESUME it"
+            )),
+            "{reason}"
+        );
+        assert!(!reason.contains("roll forward"), "{reason}");
     }
     for target in HELD {
         forward

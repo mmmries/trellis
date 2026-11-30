@@ -799,41 +799,151 @@ async fn the_staging_lock_holder_keeps_its_row_through_a_sweep_after_an_outage()
     trellis.shutdown().await.expect("shutdown");
 }
 
-/// `has_live_drain_workers` counts the live rows whose drain threads run and
-/// don't stand by, and a row with no version (a release before 0.2.0, where
-/// only drain workers registered), but not a staging-only process or one that
-/// stands by.
+/// `has_live_drain_workers` counts the owner's live rows whose drain
+/// threads run and that don't stand by: not a staging-only row, a row that
+/// stands by, a row of another version however fresh its heartbeat (one
+/// killed just after a claim), or a row with no version.
 #[tokio::test]
-async fn has_live_drain_workers_counts_running_drain_threads() {
+async fn has_live_drain_workers_counts_only_the_owners_running_drain_threads() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let raw = raw(&db).await;
     let trellis = Trellis::connect(config(&db), TrellisOptions::default())
         .await
         .expect("connect");
+    let own = owner(&raw)
+        .await
+        .0
+        .expect("the build that migrated owns it");
     raw.batch_execute(&format!(
         "insert into worker_registry (worker_id, version, staging, drain, standby) values \
-           ('staging-only', '{OTHER}', true, false, false), \
-           ('standing-by', '{OTHER}', false, true, true)"
+           ('staging-only', '{own}', true, false, false), \
+           ('standing-by', '{own}', false, true, true), \
+           ('other-version', '{OTHER}', false, true, false); \
+         insert into worker_registry (worker_id) values ('trellis-old-1-00')"
     ))
     .await
-    .expect("rows that drain nothing");
+    .expect("rows that drain nothing for the owner");
     assert!(!trellis.has_live_drain_workers().await.expect("read"));
+    raw.execute(
+        "update trellis_instance set attached_version = $1",
+        &[&OTHER],
+    )
+    .await
+    .expect("the other version owns the instance");
+    assert!(
+        trellis.has_live_drain_workers().await.expect("read"),
+        "the owner's drain worker counts"
+    );
+    raw.batch_execute(&format!(
+        "update trellis_instance set attached_version = '{own}'; \
+         update worker_registry set standby = false where worker_id = 'standing-by'"
+    ))
+    .await
+    .expect("the owner's drain worker takes over");
+    assert!(trellis.has_live_drain_workers().await.expect("read"));
+    trellis.shutdown().await.expect("shutdown");
+}
+
+/// On a catalog a release before 0.2.0 left (no registry versions, so no
+/// version owns it), both health checks read nothing live instead of
+/// failing: its drain worker's row is not the owner's.
+#[tokio::test]
+async fn the_health_checks_read_an_older_releases_catalog_as_nothing_live() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = raw(&db).await;
+    let trellis = Trellis::connect(config(&db), TrellisOptions::default())
+        .await
+        .expect("connect");
+    rewind_to_v8(&raw).await;
     raw.execute(
         "insert into worker_registry (worker_id) values ('trellis-old-1-00')",
         &[],
     )
     .await
     .expect("a pre-0.2.0 drain worker's row");
-    assert!(trellis.has_live_drain_workers().await.expect("read"));
-    raw.batch_execute(
-        "delete from worker_registry where version is null; \
-         update worker_registry set standby = false where worker_id = 'standing-by'",
+    assert!(!trellis.has_live_drain_workers().await.expect("read"));
+    assert!(!trellis.has_live_staging_worker().await.expect("read"));
+    trellis.shutdown().await.expect("shutdown");
+}
+
+/// `has_live_staging_worker` counts a lock holder of the owner's version
+/// only: a leader whose version lost the instance holds the lock until its
+/// next pass, and stages nothing meanwhile.
+#[tokio::test]
+async fn has_live_staging_worker_counts_only_a_leader_of_the_owners_version() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = raw(&db).await;
+    let leader = Trellis::connect(
+        config(&db),
+        TrellisOptions {
+            staging: true,
+            ..Default::default()
+        },
     )
     .await
-    .expect("the drain worker takes over");
-    assert!(trellis.has_live_drain_workers().await.expect("read"));
-    trellis.shutdown().await.expect("shutdown");
+    .expect("connect a staging worker");
+    assert!(leader.has_live_staging_worker().await.expect("read"));
+    raw.execute(
+        "update trellis_instance set attached_version = $1",
+        &[&OTHER],
+    )
+    .await
+    .expect("another version claims the instance");
+    assert!(
+        !leader.has_live_staging_worker().await.expect("read"),
+        "a leader of a version that doesn't own the instance doesn't count"
+    );
+    leader.shutdown().await.expect("shutdown");
+}
+
+/// The ring gauges keep reporting from a process that stands by: with the
+/// owner's version not running, no staging leader sets them, and a process
+/// of another version reads them at its passes, the first in `connect`.
+#[tokio::test]
+async fn a_process_standing_by_reports_the_ring_gauges() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = raw(&db).await;
+    let database: String = raw
+        .query_one("select current_database()::text", &[])
+        .await
+        .expect("database name")
+        .get(0);
+    let label = format!(
+        "trellis_instance=\"{database}/{}\"",
+        trellis::config::DEFAULT_SCHEMA
+    );
+    let age = || {
+        trellis::Metrics::new()
+            .render_prometheus()
+            .lines()
+            .any(|line| {
+                line.starts_with("trellis_ring_oldest_undrained_age_seconds{")
+                    && line.contains(&label)
+            })
+    };
+    migrate_as(&db, NEW).await;
+    assert!(!age(), "no process has read the ring yet");
+    let worker = Trellis::connect(
+        at(&db, OLD),
+        TrellisOptions {
+            drain_threads: 1,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("a standby connects");
+    let rows = registry(&raw).await;
+    assert!(
+        rows.iter()
+            .any(|(_, version, standby)| version.as_deref() == Some(OLD) && *standby),
+        "{rows:?}"
+    );
+    assert!(age(), "the standing-by process set the ring's age");
+    worker.shutdown().await.expect("shutdown");
 }
 
 /// A background process's pass decides under the instance's handover lock

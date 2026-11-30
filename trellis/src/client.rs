@@ -3447,7 +3447,24 @@ async fn handover_pass(
     process: &BackgroundProcess,
     drain: bool,
 ) -> Result<PassOutcome, StagingError> {
-    handover_pass_with(process, drain, async || {}).await
+    handover_pass_reading_gauges(process, drain, async || {}).await
+}
+
+/// [`handover_pass_with`], then, for a process that stands by for another
+/// version, [`read_ring_gauges`].
+async fn handover_pass_reading_gauges(
+    process: &BackgroundProcess,
+    drain: bool,
+    between: impl AsyncFnOnce(),
+) -> Result<PassOutcome, StagingError> {
+    let outcome = handover_pass_with(process, drain, between).await?;
+    if matches!(
+        outcome.verdict,
+        Verdict::StandBy(handover::StandBy::NotOwner(_) | handover::StandBy::CannotClaim(_))
+    ) {
+        read_ring_gauges(&process.pool).await;
+    }
+    Ok(outcome)
 }
 
 /// [`handover_pass`], running `between` after the first decision and before
@@ -3511,7 +3528,7 @@ fn set_cannot_migrate(process: &BackgroundProcess, reason: Option<String>) {
 /// isn't.
 struct Decided {
     verdict: Verdict,
-    not_owner: handover::OtherVersionLive,
+    not_owner: handover::NotOwner,
 }
 
 impl Decided {
@@ -3549,12 +3566,12 @@ async fn decide_pass(process: &BackgroundProcess, drain: bool) -> Result<Decided
         txn.commit().await?;
         return Ok(Decided {
             verdict: Verdict::StandBy(handover::StandBy::BelowCatalogFloor(refused.seen)),
-            not_owner: handover::OtherVersionLive {
+            not_owner: handover::NotOwner {
                 this_version: process.version.clone(),
                 owner: None,
+                by_rollback: false,
                 processes: Vec::new(),
-                unregistered_staging_worker: false,
-                migrations_pending: false,
+                claims_at: None,
             },
         });
     }
@@ -3593,7 +3610,7 @@ async fn decide_pass(process: &BackgroundProcess, drain: bool) -> Result<Decided
     crate::defs::grammar::log_unrunnable_pauses(&paused);
     Ok(Decided {
         verdict,
-        not_owner: observed.not_owner(&process.version),
+        not_owner: observed.not_owner(&process.version, process.grace),
     })
 }
 
@@ -3637,7 +3654,7 @@ pub async fn handover_pass_as(
         cannot_migrate: CannotMigrate::default(),
         refused_steps: Default::default(),
     };
-    handover_pass_with(&process, true, between)
+    handover_pass_reading_gauges(&process, true, between)
         .await
         .map(|outcome| {
             let log = HandoverLog {
@@ -3749,7 +3766,7 @@ impl HandoverLog {
             };
             return Some(format!("claimed the instance: {why}; {ran}"));
         }
-        if self.last.as_ref() == Some(verdict) {
+        if self.last.as_ref().map(log_key) == Some(log_key(verdict)) {
             return None;
         }
         match verdict {
@@ -3778,6 +3795,16 @@ impl HandoverLog {
             )),
         }
     }
+}
+
+/// `verdict` as [`HandoverLog`] compares it with the last: a stand-by whose
+/// claim time moved on (each pass reads the clock again) logs nothing new.
+fn log_key(verdict: &Verdict) -> Verdict {
+    let mut key = verdict.clone();
+    if let Verdict::StandBy(handover::StandBy::NotOwner(seen)) = &mut key {
+        seen.claims_at = seen.claims_at.map(|_| std::time::UNIX_EPOCH);
+    }
+    key
 }
 
 /// The registry heartbeat and handover re-check of a background process
@@ -3814,6 +3841,34 @@ async fn handover_loop(
         let now_active = log.record(pass, was_active);
         if now_active != was_active {
             let _ = active.send(now_active);
+        }
+    }
+}
+
+/// The ring's gauges and segment counts, read by a process that stands by
+/// for another version, on each of its handover passes (ADR-0023). The staging
+/// leader's housekeeping pass sets them otherwise; between a claim and the
+/// owner's first background process no leader runs, and a gauge nobody sets
+/// is dropped (`metrics::GAUGE_IDLE_TIMEOUT`), so the ring's age would vanish
+/// just when it grows. Reading them is a read, which a process standing by
+/// may make. A read that fails sets nothing; the next pass reads again.
+async fn read_ring_gauges(pool: &Pool) {
+    let reading = match pool.get().await {
+        Ok(client) => {
+            let client: &tokio_postgres::Client = &client;
+            staging::ring_gauges::read(client).await
+        }
+        Err(err) => Err(err.into()),
+    };
+    match reading {
+        Ok(reading) => {
+            for (state, count) in reading.segments {
+                crate::metrics::set_staging_segments(state.as_sql(), count as u64);
+            }
+            crate::metrics::set_ring_gauges(reading.ring);
+        }
+        Err(error) => {
+            crate::instance_log::debug!(error = %error, "couldn't read the ring's gauges while standing by");
         }
     }
 }

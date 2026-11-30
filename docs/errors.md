@@ -1377,16 +1377,24 @@ Retry; if it keeps timing out, find the lock or load it waited on.
 
 `await_converged` ran out of time before the token's changes drained: the
 target is behind, not broken. Call again, or allow longer
-([reading your own writes](embedding.md#reading-your-own-writes)). If it never
+([reading your own writes](embedding.md#reading-your-own-writes)). Across a
+release change, nothing drains in the
+[quiet window](upgrading.md#the-quiet-window). If it never
 converges, check [`held_keys`](status-reference.md#held_keys) and
 [`drain_failure`](status-reference.md#drain_failure).
 
-### T0220 OtherVersionLive
+### T0220 NotOwner
 
 Another Trellis version owns the instance (it claimed last), so this
-version's state-changing calls change nothing
-([rolling deploys](embedding.md#rolling-deploys)). Make the call under the
-owner's version, or run `migrate` with this version to claim the instance.
+version's changes refuse and its background processes stand by until it owns
+it ([upgrading](upgrading.md#upgrading)). The message names the owner and
+says which remedy applies:
+
+- It names when a background process of this version claims by itself (a
+  newer version, or the owner's version silent for the grace period): wait,
+  or run `migrate` with this version to claim at once.
+- The owner is live, or an explicit rollback set it: run `migrate` with this
+  version to claim it, or make the call under the owner's version.
 
 ### T0222 Config
 
@@ -1606,5 +1614,5 @@ A retired code is no longer reported; the condition reports another code.
 | T0191 | [T0148](#t0148-transformnotfound) |
 | T0209 | [T0126](#t0126-sourcetablenotfound) |
 | T0217 | [T0148](#t0148-transformnotfound) |
-| T0228 | [T0220](#t0220-otherversionlive) |
+| T0228 | [T0220](#t0220-notowner) |
 | T0238 | None: every key space applies a `WHERE` |
