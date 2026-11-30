@@ -7641,39 +7641,39 @@ mod refused_readers_tests {
         let mut client = db.pool.get().await.expect("acquire connection");
         client
             .batch_execute(
-                "create table public.s (id bigint primary key, a bigint); \
-                 create table public.t (id bigint primary key, a bigint); \
+                "create table public.s_2315 (id bigint primary key, a bigint); \
+                 create table public.t_2315 (id bigint primary key, a bigint); \
                  insert into source_table_versions (source_table, version) \
-                 values ('public.s', 1), ('public.t', 1); \
+                 values ('public.s_2315', 1), ('public.t_2315', 1); \
                  insert into transform_definitions \
                  (target_table, source_table, source_version, definition_text, status) \
                  values \
-                 ('public.t', 'public.s', 1, 'TRANSFORM t FROM s SELECT a AS a', 'live'), \
-                 ('public.reader', 'public.t', 1, \
-                  'TRANSFORM reader FROM t SELECT a AS a_copy', 'live')",
+                 ('public.t_2315', 'public.s_2315', 1, 'TRANSFORM t_2315 FROM s_2315 SELECT a AS a', 'live'), \
+                 ('public.reader_2315', 'public.t_2315', 1, \
+                  'TRANSFORM reader_2315 FROM t_2315 SELECT a AS a_copy', 'live')",
             )
             .await
             .expect("seed definitions");
         let floors = Floors::of_this_binary();
 
-        // Without the lock the reader is a refusal-or-not of its own; the
-        // outcome is not an error.
+        // Without the hook the reader revalidates cleanly.
         let txn = client.transaction().await.expect("begin");
-        let refused = refused_readers(&txn, &floors, "other", "t", &["a".to_string()])
+        let refused = refused_readers(&txn, &floors, "other", "t_2315", &["a".to_string()])
             .await
-            .expect("no database failure without a lock");
+            .expect("no database failure without the hook");
         assert!(refused.is_empty(), "{refused:?}");
         txn.rollback().await.expect("rollback");
 
-        // The key read of the reader's source (`t`, another definition's
+        // The hook is process-global: a table name no other test reads.
+        // The key read of the reader's source (`t_2315`, another definition's
         // target) fails after its first statement: the error comes back
         // wrapped, as `Ddl(DdlError::Db)`.
         crate::defs::ddl::test_hooks::once_failing_between_key_reads(
-            "public.t",
+            "public.t_2315",
             "do $$ begin raise exception 'lock timeout' using errcode = '55P03'; end $$",
         );
         let txn = client.transaction().await.expect("begin");
-        let err = refused_readers(&txn, &floors, "other", "t", &["a".to_string()])
+        let err = refused_readers(&txn, &floors, "other", "t_2315", &["a".to_string()])
             .await
             .expect_err("a database failure is not a refusal");
         // The hook's failure aborted the transaction; the read's next
@@ -7688,7 +7688,24 @@ mod refused_readers_tests {
         let db = cluster.create_isolated_database().await;
         let client = db.pool.get().await.expect("acquire connection");
         let pg = || async { client.batch_execute("select 1/0").await.unwrap_err() };
-        assert!(!CatalogError::SourceTableNotFound("t".into()).is_database_failure());
+        // Refusals, bare and wrapped, are not database failures.
+        let refusals = [
+            CatalogError::SourceTableNotFound("t".into()),
+            CatalogError::Ddl(DdlError::NoPrimaryKey {
+                source_table: "t".into(),
+            }),
+            CatalogError::Backfill(IntakeError::NoIdentityKey { table: "t".into() }),
+            CatalogError::Backfill(IntakeError::Catalog(Box::new(
+                CatalogError::SourceTableNotFound("t".into()),
+            ))),
+            CatalogError::DirectBackfill(BackfillError::Unsupported("x".into())),
+        ];
+        for err in refusals {
+            assert!(!err.is_database_failure(), "{err:?}");
+            assert!(err.db_error().is_none(), "{err:?}");
+            err.into_db_error()
+                .expect_err("a refusal holds no Postgres error");
+        }
         let wrapped = [
             CatalogError::Db(pg().await),
             CatalogError::Ddl(DdlError::Db(pg().await)),
@@ -7696,10 +7713,19 @@ mod refused_readers_tests {
             CatalogError::Backfill(IntakeError::Catalog(Box::new(CatalogError::Ddl(
                 DdlError::Db(pg().await),
             )))),
+            CatalogError::Backfill(IntakeError::Staging(crate::staging::StagingError::Db(
+                pg().await,
+            ))),
+            CatalogError::DirectBackfill(BackfillError::Db(pg().await)),
             CatalogError::DirectBackfill(BackfillError::Ddl(DdlError::Db(pg().await))),
         ];
         for err in wrapped {
             assert!(err.is_database_failure(), "{err:?}");
+            assert_eq!(
+                err.db_error().and_then(|e| e.code()).map(|c| c.code()),
+                Some("22012"),
+                "{err:?}"
+            );
             let pg = err.into_db_error().expect("the Postgres error");
             assert_eq!(pg.code().map(|c| c.code()), Some("22012"));
         }
