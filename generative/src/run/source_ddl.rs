@@ -216,7 +216,10 @@ pub async fn run_convergence_with_source_ddl_allowing(
             // drain happens to win the race with the close.
             let away = event.action.moves_table() && !event.pass_inside;
             if event.action.drains_before_close() || away {
-                if event.pass_inside {
+                // A leaf truncated in a partitioned source's window waits
+                // for a pass to take it up, which a plain quiesce never runs
+                // (the settle before a table moves away has recorded it).
+                if event.pass_inside || (event.partitioned(program) && !away) {
                     passes.settle(backend).await
                 } else {
                     backend.quiesce().await.map_err(|e| format!("{e:?}"))
@@ -603,13 +606,21 @@ impl Statements {
                 ];
                 (swap.clone(), swap)
             }
-            SourceDdl::ShadowColumn { column } => {
+            SourceDdl::ShadowColumn { column } | SourceDdl::ShadowVirtualColumn { column } => {
                 let ty = column_type(passes, &table, column).await?;
                 let (quoted, away) = (quote(column), quote(&away(column)));
+                // The virtual column reads the column it took the name
+                // from; a server without them adds a plain one.
+                let added = match &event.action {
+                    SourceDdl::ShadowVirtualColumn { .. } if server.virtual_generated => {
+                        format!(" GENERATED ALWAYS AS ({away}) VIRTUAL")
+                    }
+                    _ => String::new(),
+                };
                 (
                     vec![
                         format!("ALTER TABLE {table} RENAME COLUMN {quoted} TO {away}"),
-                        format!("ALTER TABLE {table} ADD COLUMN {quoted} {ty}"),
+                        format!("ALTER TABLE {table} ADD COLUMN {quoted} {ty}{added}"),
                     ],
                     vec![
                         format!("ALTER TABLE {table} DROP COLUMN {quoted}"),

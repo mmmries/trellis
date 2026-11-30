@@ -19,6 +19,9 @@ pub struct Server {
     /// Whether the server has `ALTER COLUMN ... SET EXPRESSION`
     /// (PostgreSQL 17 and later).
     pub sets_expressions: bool,
+    /// Whether the server has virtual generated columns (PostgreSQL 18 and
+    /// later).
+    pub virtual_generated: bool,
 }
 
 impl Server {
@@ -54,6 +57,7 @@ impl Server {
         Ok(Self {
             versions_attributes,
             sets_expressions: version >= 170_000,
+            virtual_generated: version >= 180_000,
         })
     }
 }
@@ -120,6 +124,15 @@ pub enum SourceDdl {
     /// dropped and the name given back. The register's other
     /// [`Gap::ColumnNameSwap`] shape.
     ShadowColumn { column: String },
+    /// [`SourceDdl::ShadowColumn`] with a virtual generated column
+    /// (`GENERATED ALWAYS AS (<column>_away) VIRTUAL`, PostgreSQL 18) in
+    /// the added column's place: the register's other
+    /// [`Gap::ColumnNameSwap`] shape. Its window holds only updates that
+    /// don't write the column, since a virtual column has no value in a
+    /// transition table (an insert or a delete fails) and takes no write.
+    /// A server without virtual columns adds a plain one, as
+    /// [`SourceDdl::ShadowColumn`] does.
+    ShadowVirtualColumn { column: String },
     /// `column` dropped and added again as a stored generated column
     /// (`GENERATED ALWAYS AS (pk * 2) STORED`), the program's last DDL
     /// (later ops would write it); at the close, on a server that has it,
@@ -247,6 +260,7 @@ impl SourceDdl {
                 | SourceDdl::DisableCaptureTriggers
                 | SourceDdl::SwapColumnNames { .. }
                 | SourceDdl::ShadowColumn { .. }
+                | SourceDdl::ShadowVirtualColumn { .. }
                 | SourceDdl::GeneratedColumn { .. }
                 | SourceDdl::FlipNotNull { .. }
                 | SourceDdl::SetDefault { .. }
@@ -270,6 +284,28 @@ impl SourceDdl {
                 | SourceDdl::DropColumn { .. }
                 | SourceDdl::GeneratedColumn { .. }
                 | SourceDdl::RenameTableAway
+        )
+    }
+
+    /// Whether the change alters the table's columns or their attributes
+    /// (a re-type, a rename, a drop, an add, a swap, a generated column,
+    /// `NOT NULL`, a default or a collation): a table attached to a
+    /// partitioned root afterwards would no longer match it.
+    pub fn changes_columns(&self) -> bool {
+        matches!(
+            self,
+            SourceDdl::Retype { .. }
+                | SourceDdl::RenameColumn { .. }
+                | SourceDdl::DropColumn { .. }
+                | SourceDdl::DropAndAddColumn { .. }
+                | SourceDdl::AddColumn { .. }
+                | SourceDdl::SwapColumnNames { .. }
+                | SourceDdl::ShadowColumn { .. }
+                | SourceDdl::ShadowVirtualColumn { .. }
+                | SourceDdl::GeneratedColumn { .. }
+                | SourceDdl::FlipNotNull { .. }
+                | SourceDdl::SetDefault { .. }
+                | SourceDdl::Collate { .. }
         )
     }
 
@@ -415,6 +451,7 @@ impl SourceDdl {
             SourceDdl::AddColumn { .. } => "add_column",
             SourceDdl::SwapColumnNames { .. } => "swap_column_names",
             SourceDdl::ShadowColumn { .. } => "shadow_column",
+            SourceDdl::ShadowVirtualColumn { .. } => "shadow_virtual_column",
             SourceDdl::GeneratedColumn { .. } => "generated_column",
             SourceDdl::Retype { using, shape, .. } => shape.kind(*using),
             SourceDdl::FlipNotNull { key: false, .. } => "flip_not_null",
@@ -481,7 +518,9 @@ impl SourceDdlEvent {
         if matches!(
             (&self.action, self.pass_inside),
             (
-                SourceDdl::SwapColumnNames { .. } | SourceDdl::ShadowColumn { .. },
+                SourceDdl::SwapColumnNames { .. }
+                    | SourceDdl::ShadowColumn { .. }
+                    | SourceDdl::ShadowVirtualColumn { .. },
                 false
             )
         ) {
@@ -545,7 +584,10 @@ impl SourceDdlEvent {
             (SourceDdl::SwapColumnNames { column, other }, Gap::ColumnNameSwap) => {
                 read.contains(column) || read.contains(other)
             }
-            (SourceDdl::ShadowColumn { column }, Gap::ColumnNameSwap) => read.contains(column),
+            (
+                SourceDdl::ShadowColumn { column } | SourceDdl::ShadowVirtualColumn { column },
+                Gap::ColumnNameSwap,
+            ) => read.contains(column),
             (SourceDdl::Collate { column, .. }, Gap::NondeterministicCollation) => {
                 read.contains(column) && !keys_by(def, &self.table, column)
             }
@@ -782,7 +824,7 @@ fn joined(def: &TransformDef) -> impl Iterator<Item = &JoinedTable> {
 /// The columns of `table` that `def` reads. A definition without a `JOIN`
 /// reads only its `FROM`, by bare names; a `JOIN` names each column with
 /// its table, in its fields, filter, `ON` terms and `GROUP BY`.
-fn columns_read_of(def: &TransformDef, table: &str) -> Vec<String> {
+pub fn columns_read_of(def: &TransformDef, table: &str) -> Vec<String> {
     let (KeySpace::Join(spec) | KeySpace::JoinOneToOne(spec)) = &def.key_space else {
         return crate::generate::columns_read(def);
     };

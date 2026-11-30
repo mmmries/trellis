@@ -1228,10 +1228,21 @@ The actions, cheapest-first (every one below is built):
    back, the window's writes name it where it is, and with no pass inside,
    the window drains before the table comes back. A collation
    change drains its window before the collation goes back, since a
-   collation changes only what a drain computes. One program in four reads
-   a source through a `KEY (…)`; a key's index dropped settles the changes
-   before it, drains its window while it is gone, and ends the window
-   before a write the index would refuse.
+   collation changes only what a drain computes. Some programs read
+   a source through a `KEY (…)`, and some are partitioned sources
+   with their maintenance; column and attribute changes are drawn on both (a
+   keyed table's `NOT NULL` flip also takes its key columns). A change that
+   a table attached to the partitioned root later wouldn't match fires as a
+   rewrite when an attach follows, and a partitioned table's window ends
+   before its partition maintenance. Some have a definition
+   comparing the `text` column (`with_text_comparison`) and an aggregate
+   grouped by it. A virtual generated column renamed onto a read column
+   (PostgreSQL 18) is drawn with a window of updates that leave it alone;
+   other servers add a plain column. A key's index dropped settles the
+   changes before it, drains its window while it is gone, and ends the
+   window before a write the index would refuse. A column narrowed to
+   `integer` is drawn only where every plain definition over the table
+   reads it (#2313).
    `tests/coverage.rs` counts the verdicts per action and floors `listed_gap`,
    `resumed_exact` and `resume_refused`. The `capture_skip_trigger_state` plant (the capture
    audit not reading a trigger's state) needs a disabled trigger, so no
