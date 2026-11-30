@@ -228,6 +228,21 @@ def bench_active():
     return subprocess.run([script, "busy", "--kind", "bench"], capture_output=True).returncode == 0
 
 
+def box_loaded():
+    """Whether another logbook reservation (any kind, not a background one like the canary's own)
+    holds the box: its load can slow the canary's first write after an idle."""
+    script = chaos.logbook_path()
+    if not os.path.exists(script):
+        return False
+    return subprocess.run([script, "busy"], capture_output=True).returncode == 0
+
+
+def latency_breach(breach):
+    """A first-write-after-idle breach by ratio (not one whose write never arrived): the only gate
+    another run's load on the box can trip, since the others read the canary's own Postgres."""
+    return breach.startswith("first write after idle") and "never reached" not in breach
+
+
 class Canary:
     """Paths and persistent state under the canary's home (default ~/canary)."""
 
@@ -482,8 +497,10 @@ def run_round(c, h, n, schedule):
     prober.start()
     h.event(f"round {n}: {schedule} at {TPS} tps")
     yielded = False
+    loaded = box_loaded()
     while True:
         c.beat("running")
+        loaded = loaded or box_loaded()
         try:
             lg.wait(timeout=POLL_SECS)
             break
@@ -518,9 +535,18 @@ def run_round(c, h, n, schedule):
                 lines = chaos.metrics_lines(json.load(f))[0]
         except (OSError, ValueError, KeyError):
             lines = []
+        if loaded:
+            skipped = [b for b in breaches if latency_breach(b)]
+            breaches = [b for b in breaches if not latency_breach(b)]
+            for b in skipped:
+                h.event(f"another run held the box this round: not gating on: {b}")
         return [f"gate: {b}" for b in breaches], lines
 
-    detail = f"{n} {schedule}" + (" (yielded to a bench)" if yielded else "")
+    detail = (
+        f"{n} {schedule}"
+        + (" (yielded to a bench)" if yielded else "")
+        + (" (box loaded by another run: first-write latency not gated)" if loaded and not yielded else "")
+    )
     quiet_point(c, h, "round", detail, totals["rows"], gate=gate)
 
 
