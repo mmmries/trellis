@@ -78,6 +78,14 @@ class TaskHooksApp
     File.write(full, content)
   end
 
+  # Stdlib gems older Rails versions need beside Ruby 3.4+; Rails 8 and later
+  # depend on what they use, and CI vendors only those.
+  def extras
+    return "" if Gem::Version.new(@rails) >= Gem::Version.new("8.0")
+
+    %w[bigdecimal mutex_m base64 drb].map { |g| "gem \"#{g}\"" }.join("\n      ")
+  end
+
   def gemfile
     <<~RUBY
       source "https://rubygems.org"
@@ -85,10 +93,7 @@ class TaskHooksApp
       gem "railties", "~> #{@rails}.0"
       gem "rake"
       gem "pg", "~> 1.1"
-      gem "bigdecimal"
-      gem "mutex_m"
-      gem "base64"
-      gem "drb"
+      #{extras}
     RUBY
   end
 
