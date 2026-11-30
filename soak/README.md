@@ -98,6 +98,7 @@ soak/canary.py provision --bin ~/canary/bin/0.3.1/trellis   # once
 soak/canary.py run                                          # the daemon, under systemd
 soak/canary.py upgrade --bin ~/canary/bin/0.4.0/trellis     # at a tag or release candidate
 soak/canary.py clear                                        # after a failure was looked at
+soak/canary.py status                                       # status.json and the latency trend
 ```
 
 - **Instance.** Under `~/canary` (`--home`, `$TRELLIS_CANARY_HOME`), never under `/tmp` or a
@@ -109,14 +110,24 @@ soak/canary.py clear                                        # after a failure wa
   20 writes/s). While a logbook reservation of kind `bench` is active the load stops and the
   daemon waits. The daemon holds one `--background` logbook entry per release, which doesn't
   hold the box.
-- **Quiet points.** After every round, churn and upgrade: every definition `live`, the oracle at
-  no differences, no worker lost, worker RSS under 1 GB, and a round's profile gates. Each is a
-  line in `history.tsv`. A first write after idle fails a round only when it is over 2.0x the
-  steady p50 and slower than 0.5 s, and not when another logbook reservation was active during
-  the round (another run's load slows it; the round's summary says so).
+- **Quiet points.** After every round, churn and upgrade (each a line in `history.tsv`). A quiet
+  point holds only on correctness or a fault that doesn't recover:
+  - every definition `live` and the oracle at no differences within 15 minutes;
+  - a first write after idle reaches its target (however late);
+  - no worker lost, and worker RSS under 1 GB;
+  - no WARN or ERROR in a quiet idle segment (an idle system has nothing to report);
+  - `backend_xmin` held over 10 minutes, or over 1 minute in 3 rounds running (a stuck horizon,
+    not a slow drain);
+  - peak RSS or the trellis schema still growing after a day on one release (the last third of 12+
+    quiet points over 1.5x and 256 MB above the first third).
+- **Performance** is recorded, never a hold: each round's latency p50 and p95, after-idle
+  ratios, per-segment `backend_xmin` hold and WAL rate go to `perf.jsonl` and `metrics.json`. The
+  trend is write-to-target latency p50 over windows of at least an hour (`perf-windows.jsonl`),
+  shown by `status` and the weekly summary. Three windows running over 1.5x, and 50 ms above, the
+  median of the 24 before them are flagged there for the manager.
 - **Churn.** Once a day it pauses a definition under a minute of load and resumes it, drops and
   redefines another, and runs the next migration in `MIGRATIONS`.
-- **Weekly summary.** `summaries/<date>.md`: quiet points, rows, ring laps, sizes and RSS by day.
+- **Weekly summary.** `summaries/<date>.md`: quiet points, rows, ring laps, sizes, RSS and latency p50 by day.
 - **Upgrade.** `upgrade` queues the documented [handover](../docs/upgrading.md) for the next
   quiet point: the new release starts beside the old, the old stops, the new takes over.
 - **Failure.** A failed check or a harness error stops the load and the workers, leaves

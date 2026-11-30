@@ -5,9 +5,9 @@
   soak/canary.py run                    the daemon: rotating load, a check at every quiet point
   soak/canary.py upgrade --bin PATH     hand over to another release at the next quiet point
   soak/canary.py clear                  after a failure has been looked at: let `run` resume
-  soak/canary.py status                 print status.json
+  soak/canary.py status                 print status.json and the latency trend
 
-It reuses chaos.py's cluster, workers, load, monitor, oracle and profile gates. A failed
+It reuses chaos.py's cluster, workers, load, monitor and oracle. A failed
 check stops the load and the workers, keeps the database, writes a report, sets status.json
 to `failed` and holds until `clear`. See soak/README.md, "The canary".
 """
@@ -92,9 +92,24 @@ class Cleared(Exception):
     """`clear` ran while this daemon held: it exits non-zero, so systemd restarts it."""
 
 
-# A first write after idle fails the canary only when it is over chaos.GATE_AFTER_IDLE_RATIO and
-# slower than this: one sample against the canary's fast steady p50 is noisy (user, 2026-11-27).
-AFTER_IDLE_FLOOR_S = 0.5
+# Quiet points hold on correctness and non-recovery only (user, 2026-11-30); performance is a
+# metric. These bounds are generous enough that a loaded box can't trip them.
+XMIN_MAX_SECS = 600  # one settled backend_xmin hold this long
+XMIN_PERSIST_SECS = 60  # a settled hold over this in XMIN_PERSIST_ROUNDS rounds running
+XMIN_PERSIST_ROUNDS = 3
+GROWTH_WINDOW_S = 24 * 3600  # sustained growth is judged over this trailing window...
+GROWTH_MIN_POINTS = 12  # ...of at least this many quiet points...
+GROWTH_MIN_SPAN_S = 12 * 3600  # ...spanning at least this long
+GROWTH_FACTOR = 1.5  # the last third's minimum over the first third's maximum
+GROWTH_MIN_MB = 256  # and by at least this much
+# Performance trend: write-to-target latency p50 over windows of at least an hour; several
+# consecutive windows well above the trailing baseline are flagged, never held.
+PERF_WINDOW_S = 3600
+PERF_BASELINE_WINDOWS = 24
+PERF_BASELINE_MIN = 6
+REGRESS_WINDOWS = 3
+REGRESS_FACTOR = 1.5
+REGRESS_FLOOR_S = 0.05  # and above the baseline by this much
 
 
 def now_iso(t=None):
@@ -163,6 +178,19 @@ def status_doc(state, phase, checked_at, summary, report, version, weekly=None, 
     }
 
 
+def append_jsonl(path, obj):
+    with open(path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+
+def read_jsonl(path):
+    try:
+        with open(path) as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except (OSError, ValueError):
+        return []
+
+
 def read_history(path):
     try:
         with open(path) as f:
@@ -179,7 +207,7 @@ def fnum(row, key):
         return None
 
 
-def weekly_summary(rows, now, provisioned_at, started_at, version):
+def weekly_summary(rows, now, provisioned_at, started_at, version, windows=()):
     """The weekly summary's Markdown: per day, quiet points, rows, peak RSS, sizes and ring laps."""
     since = now - 7 * 86400
     week = [r for r in rows if (fnum(r, "at") or 0) >= since]
@@ -214,6 +242,21 @@ def weekly_summary(rows, now, provisioned_at, started_at, version):
             f"| {day} | {len(rs)} | {sum(int(fnum(r, 'rows') or 0) for r in rs)} | {max(rss) if rss else 'NA'}"
             f" | {last.get('schema_mb', 'NA')} | {last.get('target_mb', 'NA')} |"
         )
+    week_windows = [w for w in windows if w["end"] >= since and w.get("p50") is not None]
+    if week_windows:
+        out += [
+            "",
+            "Write-to-target latency p50, hourly windows:",
+            "",
+            "| day | windows | median p50 s | max p50 s |",
+            "|---|---|---|---|",
+        ]
+        by_day = {}
+        for w in week_windows:
+            by_day.setdefault(now_iso(w["end"])[:10], []).append(w["p50"])
+        for day, ps in sorted(by_day.items()):
+            out.append(f"| {day} | {len(ps)} | {percentile50(ps):.3f} | {max(ps):.3f} |")
+    out += ["", perf_line(list(windows))]
     flagged = [r for r in week if r.get("outcome") != "ok"]
     if flagged:
         out += ["", "Flagged:"] + [f"- {now_iso(fnum(r, 'at'))} {r['kind']} {r['detail']}" for r in flagged]
@@ -228,19 +271,108 @@ def bench_active():
     return subprocess.run([script, "busy", "--kind", "bench"], capture_output=True).returncode == 0
 
 
-def box_loaded():
-    """Whether another logbook reservation (any kind, not a background one like the canary's own)
-    holds the box: its load can slow the canary's first write after an idle."""
-    script = chaos.logbook_path()
-    if not os.path.exists(script):
-        return False
-    return subprocess.run([script, "busy"], capture_output=True).returncode == 0
+def round_breaches(m, xmin_streak):
+    """Correctness and non-recovery breaches in a round's metrics dict, and the new count of
+    consecutive rounds with a long settled backend_xmin hold. Latency, WAL rate and a short
+    hold are metrics only."""
+    out = []
+    for a in m["after_idle"]:
+        if a["latency"] is None:
+            out.append(f"first write after idle (segment {a['segment']}) never reached its target: {a['error']}")
+    holds = [s["xmin_hold_s_settled_max"] for s in m["segments"] if s.get("xmin_hold_s_settled_max") is not None]
+    worst = max(holds, default=0)
+    if worst > XMIN_MAX_SECS:
+        out.append(f"backend_xmin held {worst:.0f}s settled, over {XMIN_MAX_SECS}s")
+    streak = xmin_streak + 1 if worst > XMIN_PERSIST_SECS else 0
+    if streak >= XMIN_PERSIST_ROUNDS:
+        out.append(f"backend_xmin held over {XMIN_PERSIST_SECS}s settled in {streak} rounds running (now {worst:.0f}s)")
+    if any(s["profile"] == "idle" for s in m["segments"]):
+        for s in m["segments"]:
+            if s["profile"] == "idle" and not s["steps"]:
+                for lvl in ("WARN", "ERROR"):
+                    lines = s[lvl.lower()]
+                    if lines:
+                        n = sum(lines.values())
+                        out.append(
+                            f"{lvl} in a quiet idle (segment {s['segment']}): {n} lines, e.g. {next(iter(lines))}"
+                        )
+    return out, (0 if out else streak)
 
 
-def latency_breach(breach):
-    """A first-write-after-idle breach by ratio (not one whose write never arrived): the only gate
-    another run's load on the box can trip, since the others read the canary's own Postgres."""
-    return breach.startswith("first write after idle") and "never reached" not in breach
+def growth_breaches(rows, now):
+    """Peak RSS or trellis-schema size still growing after a trailing day on one release: the
+    last third's minimum is over GROWTH_FACTOR x the first third's maximum, and by GROWTH_MIN_MB."""
+    if not rows:
+        return []
+    version = rows[-1].get("version")
+    window = [r for r in rows if r.get("version") == version and now - (fnum(r, "at") or 0) <= GROWTH_WINDOW_S]
+    out = []
+    for key, label in (("peak_rss_mb", "worker RSS"), ("schema_mb", "trellis schema size")):
+        pts = [(fnum(r, "at"), fnum(r, key)) for r in window if fnum(r, key) is not None and fnum(r, "at")]
+        if len(pts) < GROWTH_MIN_POINTS or pts[-1][0] - pts[0][0] < GROWTH_MIN_SPAN_S:
+            continue
+        third = len(pts) // 3
+        first, last = [v for _, v in pts[:third]], [v for _, v in pts[-third:]]
+        if min(last) > max(first) * GROWTH_FACTOR and min(last) - max(first) >= GROWTH_MIN_MB:
+            out.append(
+                f"{label} grew for a day without returning: {max(first):.0f} MB to over {min(last):.0f} MB"
+                f" across {len(pts)} quiet points"
+            )
+    return out
+
+
+def percentile50(values):
+    return chaos.percentile(values, 0.5)
+
+
+def complete_windows(records, window_s=PERF_WINDOW_S):
+    """Group per-round perf records (oldest first) into windows of at least `window_s` of round
+    time. Returns (windows, how many records they consumed); a trailing partial window waits."""
+    out, used, cur = [], 0, None
+    for i, r in enumerate(records):
+        cur = cur or {"rounds": 0, "secs": 0.0, "lat": [], "version": r.get("version")}
+        cur["rounds"] += 1
+        cur["secs"] += r.get("secs", 0)
+        cur["lat"] += r.get("lat", [])
+        if cur["secs"] >= window_s:
+            out.append(
+                {
+                    "end": r["at"],
+                    "rounds": cur["rounds"],
+                    "samples": len(cur["lat"]),
+                    "p50": percentile50(cur["lat"]),
+                    "version": cur["version"],
+                }
+            )
+            used, cur = i + 1, None
+    return out, used
+
+
+def regression(windows):
+    """A message when the last REGRESS_WINDOWS windows are each well above the median of the
+    PERF_BASELINE_WINDOWS before them (at least PERF_BASELINE_MIN of those); else None."""
+    ps = [w["p50"] for w in windows if w.get("p50") is not None]
+    recent, base = ps[-REGRESS_WINDOWS:], ps[:-REGRESS_WINDOWS][-PERF_BASELINE_WINDOWS:]
+    if len(recent) < REGRESS_WINDOWS or len(base) < PERF_BASELINE_MIN:
+        return None
+    baseline = percentile50(base)
+    if all(p > baseline * REGRESS_FACTOR and p - baseline >= REGRESS_FLOOR_S for p in recent):
+        return (
+            f"write-to-target latency p50 regressed: last {REGRESS_WINDOWS} hourly windows"
+            f" {', '.join(f'{p:.3f}s' for p in recent)} vs trailing baseline {baseline:.3f}s"
+        )
+    return None
+
+
+def perf_line(windows):
+    """One status line: the latest window's p50, and the regression flag if any."""
+    ps = [w for w in windows if w.get("p50") is not None]
+    if not ps:
+        return "perf: no hourly window yet"
+    flag = regression(windows)
+    return f"perf: write-to-target p50 {ps[-1]['p50']:.3f}s in the latest hourly window ({len(ps)} windows)" + (
+        f"; FLAG: {flag}" if flag else "; no regression"
+    )
 
 
 class Canary:
@@ -256,6 +388,8 @@ class Canary:
         self.reports = os.path.join(home, "reports")
         self.summaries = os.path.join(home, "summaries")
         self.upgrade_path = os.path.join(home, "upgrade-request.json")
+        self.perf_path = os.path.join(home, "perf.jsonl")  # per-round metrics, never gated
+        self.windows_path = os.path.join(home, "perf-windows.jsonl")  # hourly p50 windows
         self.state = read_json(self.state_path, {})
         self.status = read_json(self.status_path, None) or status_doc("ok", "stopped", None, "", None, None)
         self.started_at = time.time()
@@ -332,6 +466,17 @@ class Canary:
                 self.h.event(f"logbook finish {entry} FAILED: finish it by hand")
         self.state["entry"], self.state["entry_rows"] = None, 0
         self.save_state()
+
+    def record_perf(self, record):
+        """Append a round's metrics, then the hourly windows they complete."""
+        append_jsonl(self.perf_path, record)
+        pending = [r for r in read_jsonl(self.perf_path) if r["at"] > self.state.get("perf_window_from", 0)]
+        windows, used = complete_windows(pending)
+        for w in windows:
+            append_jsonl(self.windows_path, w)
+        if used:
+            self.state["perf_window_from"] = pending[used - 1]["at"]
+            self.save_state()
 
     def add_rows(self, n):
         self.state["entry_rows"] = self.state.get("entry_rows", 0) + n
@@ -425,7 +570,11 @@ def quiet_point(c, h, kind, detail, rows=0, extra_failures=(), gate=None):
         gated.append(f"worker RSS {peak:.0f} MB > {MAX_RSS_MB} MB")
     failures = list(extra_failures) + gated + list(h.failures) + failures
     h.failures.clear()
-    c.history(kind, detail, rows, f"{peak:.0f}", sizes(h), waited, "fail" if failures else "ok")
+    sz = sizes(h)
+    now = time.time()
+    point = {"at": str(now), "version": c.version(h.bin), "peak_rss_mb": f"{peak:.0f}", "schema_mb": sz[0]}
+    failures += growth_breaches(read_history(c.history_path) + [point], now)
+    c.history(kind, detail, rows, f"{peak:.0f}", sz, waited, "fail" if failures else "ok")
     if failures:
         fail(c, h, kind, detail, failures, lines)
     msg = f"{kind} {detail}: oracle 0 diffs after {waited:.0f}s, {rows} rows, RSS {peak:.0f} MB"
@@ -497,10 +646,8 @@ def run_round(c, h, n, schedule):
     prober.start()
     h.event(f"round {n}: {schedule} at {TPS} tps")
     yielded = False
-    loaded = box_loaded()
     while True:
         c.beat("running")
-        loaded = loaded or box_loaded()
         try:
             lg.wait(timeout=POLL_SECS)
             break
@@ -522,32 +669,49 @@ def run_round(c, h, n, schedule):
         totals = chaos.load_totals(load_out)
 
     def gate():
-        """Stop the monitor once the oracle has converged, then apply the profile gates."""
+        """Stop the monitor once the oracle has converged, record the round's metrics and apply
+        the correctness gates."""
         stop_mon.set()
         mon.join()
         if yielded:
             return [], []
-        _, breaches = chaos.record_metrics(
-            h, start_at, segments, totals["segments"], round_dir, offsets, after_idle_floor_s=AFTER_IDLE_FLOOR_S
-        )
+        chaos.record_metrics(h, start_at, segments, totals["segments"], round_dir, offsets)
         try:
             with open(os.path.join(round_dir, "metrics.json")) as f:
-                lines = chaos.metrics_lines(json.load(f))[0]
+                m = json.load(f)
+            lines = chaos.metrics_lines(m)[0]
         except (OSError, ValueError, KeyError):
-            lines = []
-        if loaded:
-            skipped = [b for b in breaches if latency_breach(b)]
-            breaches = [b for b in breaches if not latency_breach(b)]
-            for b in skipped:
-                h.event(f"another run held the box this round: not gating on: {b}")
+            return [], []
+        breaches, c.state["xmin_streak"] = round_breaches(m, c.state.get("xmin_streak", 0))
+        c.save_state()
+        c.record_perf(perf_record(m, h.probes, time.time(), n, c.version(h.bin), sum(s[1] for s in segments)))
         return [f"gate: {b}" for b in breaches], lines
 
-    detail = (
-        f"{n} {schedule}"
-        + (" (yielded to a bench)" if yielded else "")
-        + (" (box loaded by another run: first-write latency not gated)" if loaded and not yielded else "")
-    )
+    detail = f"{n} {schedule}" + (" (yielded to a bench)" if yielded else "")
     quiet_point(c, h, "round", detail, totals["rows"], gate=gate)
+
+
+def perf_record(m, probes, at, n, version, secs):
+    """A round's metrics, appended to perf.jsonl: the steady-state write latencies the hourly
+    p50 pools, and the figures that used to be gates."""
+    segs = m["segments"]
+
+    def top(key):
+        vals = [s[key] for s in segs if s.get(key) is not None]
+        return max(vals) if vals else None
+
+    return {
+        "at": at,
+        "round": n,
+        "version": version,
+        "secs": secs,
+        "lat": [round(p["latency"], 4) for p in probes if p["tag"] == "steady" and p["latency"] is not None],
+        "p50": m["steady_latency_p50"],
+        "p95": m["steady_latency_p95"],
+        "after_idle_ratio_max": max((a["ratio"] for a in m["after_idle"] if a["ratio"] is not None), default=None),
+        "xmin_hold_s_max": top("xmin_hold_s_settled_max"),
+        "wal_bytes_per_hour_max": top("wal_bytes_per_hour_settled"),
+    }
 
 
 def yield_to_bench(c, h):
@@ -651,6 +815,7 @@ def weekly(c, h):
         c.state.get("provisioned_at", time.time()),
         c.started_at,
         c.version(h.bin),
+        read_jsonl(c.windows_path),
     )
     with open(path, "w") as f:
         f.write(text)
@@ -781,7 +946,9 @@ def cmd_clear(args):
 
 
 def cmd_status(args):
-    print(json.dumps(Canary(args.home, args.port).status, indent=1))
+    c = Canary(args.home, args.port)
+    print(json.dumps(c.status, indent=1))
+    print(perf_line(read_jsonl(c.windows_path)))
 
 
 def main(argv=None):
