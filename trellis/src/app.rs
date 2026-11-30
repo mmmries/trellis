@@ -116,6 +116,7 @@ use crate::defs::source_index::{ExtremeIndexGap, SourceIndexGap};
 use crate::defs::{self, CatalogError, ParseError, StoredStatus, TransformStatus, ValueType};
 use crate::error_code::{self, ErrorCode, ErrorId, Message as _, SharedCondition};
 use crate::intake::IntakeError;
+use crate::leave::LeavePlan;
 use crate::pool::Pool;
 use crate::staging::apply::ApplyError;
 use crate::staging::holdup::DrainFailure;
@@ -406,6 +407,96 @@ impl Trellis {
                 .map_err(TrellisError::Engine)
         })
         .await
+    }
+
+    /// What [`Trellis::rollback`] would do now, changing nothing: the capture
+    /// triggers, ledgers and schema it drops, the targets it empties, and
+    /// the definitions it queues, with their floors. `to` is the release
+    /// being rolled back to, if known: [`LeavePlan::above_to`] then names
+    /// the definitions it won't run. Refuses as `rollback` does.
+    pub async fn rollback_plan(&self, to: Option<&str>) -> Result<LeavePlan, TrellisError> {
+        let leave = crate::leave::Leave::Rollback {
+            to: to.map(str::to_string),
+        };
+        self.call(crate::leave::plan(
+            &self.pool,
+            &self.config,
+            &leave,
+            self.claim_grace_period,
+        ))
+        .await
+    }
+
+    /// Leaves this release for an earlier one, below the catalog floor
+    /// included ([upgrading](../docs/upgrading.md)): removes everything
+    /// Trellis has in the database but the targets, emptied, a restore queue
+    /// of the definitions and a version hold. The earlier release's ordinary
+    /// `migrate` then restores the definitions and rebuilds each target from
+    /// its source. Meanwhile no background process of this release or a
+    /// later one creates, migrates or claims the instance by itself; any
+    /// explicit `migrate` takes it and clears the hold (ADR-0023, rule 4).
+    ///
+    /// Destructive and never run implicitly: readers see empty, then
+    /// partial targets until the rebuild ends, and runtime state (pauses,
+    /// quarantined keys, `self_check` history) is gone. Run it with the
+    /// release being left, which must own the instance
+    /// ([`ErrorCode::VersionHandover`] otherwise) and meet the catalog
+    /// floor. `to` names the release being rolled back to, if known; one
+    /// that isn't an earlier release from 0.2.0 on refuses
+    /// ([`ErrorCode::Validation`]). Returns what it did.
+    pub async fn rollback(&self, to: Option<&str>) -> Result<LeavePlan, TrellisError> {
+        let leave = crate::leave::Leave::Rollback {
+            to: to.map(str::to_string),
+        };
+        self.call(crate::leave::leave(
+            &self.pool,
+            &self.config,
+            &leave,
+            self.claim_grace_period,
+        ))
+        .await
+    }
+
+    /// What [`Trellis::uninstall`] would do now, changing nothing. Refuses
+    /// as `uninstall` does.
+    pub async fn uninstall_plan(&self) -> Result<LeavePlan, TrellisError> {
+        self.call(crate::leave::plan(
+            &self.pool,
+            &self.config,
+            &crate::leave::Leave::Uninstall,
+            self.claim_grace_period,
+        ))
+        .await
+    }
+
+    /// Removes everything Trellis has in the database: its schema (the
+    /// catalog, the ring, the capture functions), the capture triggers on
+    /// the source tables, the ledgers and the targets. Destructive and never
+    /// run implicitly. Run it with the release that owns the instance
+    /// ([`ErrorCode::VersionHandover`] otherwise). Returns what it did.
+    pub async fn uninstall(&self) -> Result<LeavePlan, TrellisError> {
+        self.call(crate::leave::leave(
+            &self.pool,
+            &self.config,
+            &crate::leave::Leave::Uninstall,
+            self.claim_grace_period,
+        ))
+        .await
+    }
+
+    /// [`Trellis::rollback`], [`Trellis::uninstall`] or their plans (`run`
+    /// false), as one future: what the blocking facade submits.
+    pub(crate) async fn leave(
+        &self,
+        leave: crate::leave::Leave,
+        run: bool,
+    ) -> Result<LeavePlan, TrellisError> {
+        let grace = self.claim_grace_period;
+        if run {
+            crate::leave::leave(&self.pool, &self.config, &leave, grace).await
+        } else {
+            crate::leave::plan(&self.pool, &self.config, &leave, grace).await
+        }
     }
 
     /// **The** entrypoint for every definition-changing operation: parse one

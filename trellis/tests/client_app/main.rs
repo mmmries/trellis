@@ -26,6 +26,7 @@ mod cross_instance_target_source;
 mod dml_only_worker;
 mod identity;
 mod instance_metrics;
+mod leave;
 mod live_means_steady_state;
 mod liveness;
 mod logical_restore;

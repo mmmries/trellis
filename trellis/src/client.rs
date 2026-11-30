@@ -3572,6 +3572,7 @@ async fn decide_pass(process: &BackgroundProcess, drain: bool) -> Result<Decided
                 by_rollback: false,
                 processes: Vec::new(),
                 claims_at: None,
+                rollback_hold: None,
             },
         });
     }

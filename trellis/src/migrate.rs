@@ -437,11 +437,25 @@ async fn attach_under_handover(
     let txn = crate::fence::begin(pg_client).await?;
     let unrunnable = crate::defs::grammar::check_stored_versions(&txn, &config.floors()).await?;
     identity::seed_marker(&*txn, config, when == Attach::Always).await?;
+    // Rule 4: an explicit `migrate`, of any version, takes the instance and
+    // clears a `rollback`'s version hold. A background claim never gets
+    // here while the hold stops it (`handover::decide`).
+    let cleared = if when == Attach::Always {
+        handover::clear_rollback_hold(&*txn, config.schema()).await?
+    } else {
+        None
+    };
     // Rule 8: what another version's processes held is freed now, as their
     // own releases would be fenced out.
     let released = handover::release_other_versions(&*txn, config.binary_version()).await?;
     txn.commit().await?;
     crate::defs::grammar::log_unrunnable_pauses(&unrunnable);
+    if let Some(hold) = cleared {
+        crate::instance_log::info!(
+            "migrate took the instance and cleared the version hold version {hold}'s `rollback` \
+             left"
+        );
+    }
     if released.any() {
         crate::instance_log::info!(
             "the claim freed what other versions' processes held: {} segment claims, {} \

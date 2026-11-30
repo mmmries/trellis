@@ -503,16 +503,16 @@ fn joined_with(joined: &[&str]) -> String {
 
 /// One definition as the dump records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Recorded {
-    id: i64,
-    source_table: String,
-    target_table: String,
+pub(crate) struct Recorded {
+    pub(crate) id: i64,
+    pub(crate) source_table: String,
+    pub(crate) target_table: String,
     /// Its joined tables, by position: empty for a definition that isn't
     /// a `JOIN`.
-    joined: Vec<String>,
-    definition_text: String,
-    grammar_version: i32,
-    floor_version: String,
+    pub(crate) joined: Vec<String>,
+    pub(crate) definition_text: String,
+    pub(crate) grammar_version: i32,
+    pub(crate) floor_version: String,
 }
 
 /// `definitions` in restore order: each after every definition whose target
@@ -520,7 +520,7 @@ struct Recorded {
 /// order they were defined in. A cycle can't be stored, so every
 /// definition is placed; one that somehow is in a cycle goes last, in id
 /// order, and its define refuses it.
-fn restore_order(mut definitions: Vec<Recorded>) -> Vec<Recorded> {
+pub(crate) fn restore_order(mut definitions: Vec<Recorded>) -> Vec<Recorded> {
     definitions.sort_by_key(|d| d.id);
     let mut placed: Vec<Recorded> = Vec::with_capacity(definitions.len());
     let mut left = definitions;
@@ -550,7 +550,6 @@ fn restore_order(mut definitions: Vec<Recorded>) -> Vec<Recorded> {
 /// only where a definition did.
 pub async fn schema_dump(pool: &Pool, config: &Config) -> Result<SchemaDump, TrellisError> {
     let schema = config.schema();
-    let quoted_schema = quote_ident(schema);
     let mut client = pool.get().await?;
     let txn = client
         .build_transaction()
@@ -558,7 +557,32 @@ pub async fn schema_dump(pool: &Pool, config: &Config) -> Result<SchemaDump, Tre
         .read_only(true)
         .start()
         .await?;
-    let rows = txn
+    let definitions = recorded_definitions(&*txn, schema).await?;
+    let ledgers = existing_ledgers(&*txn, &definitions).await?;
+    txn.commit().await?;
+    let mut ledgers: Vec<String> = ledgers
+        .iter()
+        .map(|(target_schema, ledger)| {
+            format!("{}.{}", exact_pattern(target_schema), exact_pattern(ledger))
+        })
+        .collect();
+    ledgers.sort();
+
+    let mut pg_dump_args = vec![format!("--exclude-schema={}", exact_pattern(schema))];
+    pg_dump_args.extend(ledgers.into_iter().map(|l| format!("--exclude-table={l}")));
+    Ok(SchemaDump {
+        pg_dump_args,
+        appendix: queue_appendix(schema, definitions),
+    })
+}
+
+/// Every definition of `schema`'s instance, in id order.
+pub(crate) async fn recorded_definitions(
+    client: &impl tokio_postgres::GenericClient,
+    schema: &str,
+) -> Result<Vec<Recorded>, tokio_postgres::Error> {
+    let quoted_schema = quote_ident(schema);
+    let rows = client
         .query(
             &format!(
                 "select d.id, d.source_table, d.target_table, \
@@ -574,7 +598,7 @@ pub async fn schema_dump(pool: &Pool, config: &Config) -> Result<SchemaDump, Tre
             &[],
         )
         .await?;
-    let definitions: Vec<Recorded> = rows
+    Ok(rows
         .iter()
         .map(|row| Recorded {
             id: row.get(0),
@@ -585,16 +609,22 @@ pub async fn schema_dump(pool: &Pool, config: &Config) -> Result<SchemaDump, Tre
             grammar_version: row.get(5),
             floor_version: row.get(6),
         })
-        .collect();
-    let later_joins = definitions.iter().any(|d| d.joined.len() > 1);
-    // Each target's ledger that exists: a 1-1 target's.
-    let mut ledgers: Vec<String> = Vec::new();
-    for definition in &definitions {
+        .collect())
+}
+
+/// The ledger of each of `definitions`' targets that exists (a 1-1
+/// target's), as `(target schema, ledger name)`, in the definitions' order.
+pub(crate) async fn existing_ledgers(
+    client: &impl tokio_postgres::GenericClient,
+    definitions: &[Recorded],
+) -> Result<Vec<(String, String)>, tokio_postgres::Error> {
+    let mut ledgers = Vec::new();
+    for definition in definitions {
         let Some((target_schema, target)) = definition.target_table.split_once('.') else {
             continue;
         };
         let ledger = crate::defs::ledger::ledger_table_name(target);
-        let exists: bool = txn
+        let exists: bool = client
             .query_one(
                 "select pg_catalog.to_regclass($1) is not null",
                 &[&format!(
@@ -606,19 +636,18 @@ pub async fn schema_dump(pool: &Pool, config: &Config) -> Result<SchemaDump, Tre
             .await?
             .get(0);
         if exists {
-            ledgers.push(format!(
-                "{}.{}",
-                exact_pattern(target_schema),
-                exact_pattern(&ledger)
-            ));
+            ledgers.push((target_schema.to_string(), ledger));
         }
     }
-    txn.commit().await?;
-    ledgers.sort();
+    Ok(ledgers)
+}
 
-    let mut pg_dump_args = vec![format!("--exclude-schema={}", exact_pattern(schema))];
-    pg_dump_args.extend(ledgers.into_iter().map(|l| format!("--exclude-table={l}")));
-
+/// The SQL that creates `schema`'s restore queue ([`RESTORE_QUEUE`]) and
+/// inserts one row per definition, one row per line, in restore order: a
+/// schema dump's appendix, and what `rollback` leaves.
+pub(crate) fn queue_appendix(schema: &str, definitions: Vec<Recorded>) -> String {
+    let quoted_schema = quote_ident(schema);
+    let later_joins = definitions.iter().any(|d| d.joined.len() > 1);
     let queue = format!("{quoted_schema}.{RESTORE_QUEUE}");
     let later_column = if later_joins {
         format!(", {LATER_JOIN_TABLES} text[] not null")
@@ -659,10 +688,7 @@ pub async fn schema_dump(pool: &Pool, config: &Config) -> Result<SchemaDump, Tre
             one_line_literal(&definition.floor_version),
         ));
     }
-    Ok(SchemaDump {
-        pg_dump_args,
-        appendix,
-    })
+    appendix
 }
 
 /// Both spellings `pg_dump` may write `name` in: as is, and double-quoted

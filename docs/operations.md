@@ -498,6 +498,16 @@ it:
   on every interval, until `partition_data_*` moves them, with or without
   Trellis. Other partition managers and pg_partman versions are not tested.
 
+## Uninstalling
+
+Stop every Trellis process, then run `uninstall` with the release that owns
+the instance (`trellis uninstall`, `Trellis::uninstall`). It lists what it
+drops and asks to confirm (`--yes` without a terminal), then drops Trellis's
+schema (the catalog, the ring, the capture functions), the capture triggers on
+the source tables, the ledgers and every target. The source tables and their
+rows stay. It uses [`rollback`](upgrading.md#below-the-catalog-floor)'s wipe,
+so it doesn't fail an application transaction.
+
 ## Runbooks
 
 * **Upgrading or rolling back Trellis:** follow

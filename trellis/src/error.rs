@@ -60,6 +60,10 @@ pub enum Error {
     /// functions after the filter (`trellis::dump::filter_pg_dump`), so it
     /// would fail to load: a form of the output the filter doesn't know.
     SchemaDump(String),
+    /// `rollback --to` named a release it can't roll back to: not a
+    /// release version, not older than this binary, or older than 0.2.0,
+    /// the first release that restores a queue. Nothing changed.
+    RollbackTarget(String),
 }
 
 impl Error {
@@ -86,6 +90,7 @@ impl Error {
             Error::MigrationHistory(_) => ErrorCode::Internal,
             Error::RestoreDefinition { code, .. } => *code,
             Error::SchemaDump(_) => ErrorCode::Internal,
+            Error::RollbackTarget(_) => ErrorCode::Validation,
         }
     }
 
@@ -104,6 +109,7 @@ impl Error {
             Error::MigrationHistory(..) => ErrorId(230),
             Error::RestoreDefinition { .. } => ErrorId(231),
             Error::SchemaDump(..) => ErrorId(232),
+            Error::RollbackTarget(..) => ErrorId(257),
         }
     }
 }
@@ -153,6 +159,7 @@ impl crate::error_code::Message for Error {
                 "can't restore transform {target} from the schema dump: {message}"
             ),
             Error::SchemaDump(msg) => write!(f, "can't write the schema dump: {msg}"),
+            Error::RollbackTarget(msg) => write!(f, "refusing to roll back: {msg}"),
         }
     }
 }
@@ -184,7 +191,8 @@ impl std::error::Error for Error {
             Error::BelowCatalogFloor { .. }
             | Error::MigrationHistory(_)
             | Error::RestoreDefinition { .. }
-            | Error::SchemaDump(_) => None,
+            | Error::SchemaDump(_)
+            | Error::RollbackTarget(_) => None,
         }
     }
 }

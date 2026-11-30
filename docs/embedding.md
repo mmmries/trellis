@@ -865,8 +865,8 @@ where the dump was taken loads unpaused: the pause is runtime state.
 * The text has to resolve to the source, target and `JOIN` table the dump
   recorded. A different `target_schema` setting would resolve a bare name
   elsewhere, so `migrate` refuses with `can't restore transform <target> from
-  the schema dump: …`, and so it does when the target can't be adopted (a
-  user's unique index on it, for one; the message names it). Each definition
+  the schema dump: …`, and so it does when the target can't be adopted (it
+  has rows, or a column define wouldn't create; the message names it). Each definition
   is restored in its own transaction: the ones before a refusal stay
   restored, and the rest stay queued for the next `migrate`.
 * A queued definition whose target already has a definition is not restored

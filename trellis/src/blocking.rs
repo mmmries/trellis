@@ -70,6 +70,11 @@ enum Job {
     DumpDefinitionsSql(oneshot::Sender<Result<String, TrellisError>>),
     SchemaDump(oneshot::Sender<Result<crate::dump::SchemaDump, TrellisError>>),
     RequestBackfill(String, oneshot::Sender<Result<(), TrellisError>>),
+    Leave(
+        crate::leave::Leave,
+        bool,
+        oneshot::Sender<Result<crate::LeavePlan, TrellisError>>,
+    ),
     PoisonedSince(
         SystemTime,
         oneshot::Sender<Result<Vec<PoisonEntry>, TrellisError>>,
@@ -337,6 +342,37 @@ impl BlockingTrellis {
     pub fn filter_schema_dump(&self, pg_dump_output: &str) -> Result<String, TrellisError> {
         crate::dump::filter_pg_dump(pg_dump_output, self.config.schema())
             .map_err(TrellisError::Engine)
+    }
+
+    /// What [`BlockingTrellis::rollback`] would do. See
+    /// [`Trellis::rollback_plan`].
+    pub fn rollback_plan(&self, to: Option<&str>) -> Result<crate::LeavePlan, TrellisError> {
+        let leave = crate::leave::Leave::Rollback {
+            to: to.map(str::to_string),
+        };
+        self.start(|reply| Job::Leave(leave, false, reply)).wait()
+    }
+
+    /// Leaves this release for an earlier one. See [`Trellis::rollback`].
+    pub fn rollback(&self, to: Option<&str>) -> Result<crate::LeavePlan, TrellisError> {
+        let leave = crate::leave::Leave::Rollback {
+            to: to.map(str::to_string),
+        };
+        self.start(|reply| Job::Leave(leave, true, reply)).wait()
+    }
+
+    /// What [`BlockingTrellis::uninstall`] would do. See
+    /// [`Trellis::uninstall_plan`].
+    pub fn uninstall_plan(&self) -> Result<crate::LeavePlan, TrellisError> {
+        self.start(|reply| Job::Leave(crate::leave::Leave::Uninstall, false, reply))
+            .wait()
+    }
+
+    /// Removes everything Trellis has in the database. See
+    /// [`Trellis::uninstall`].
+    pub fn uninstall(&self) -> Result<crate::LeavePlan, TrellisError> {
+        self.start(|reply| Job::Leave(crate::leave::Leave::Uninstall, true, reply))
+            .wait()
     }
 
     /// Rebuilds every definition applying from `source_table`. See
@@ -781,6 +817,11 @@ async fn run(
             Job::SchemaDump(reply) => calls.spawn(trellis, submitted, reply, move |t, at| {
                 Box::pin(async move { t.submitted(at, t.schema_dump()).await })
             }),
+            Job::Leave(leave, run, reply) => {
+                calls.spawn(trellis, submitted, reply, move |t, at| {
+                    Box::pin(async move { t.submitted(at, t.leave(leave, run)).await })
+                })
+            }
             Job::RequestBackfill(table, reply) => {
                 calls.spawn(trellis, submitted, reply, move |t, at| {
                     Box::pin(async move { t.submitted(at, t.request_backfill(&table)).await })

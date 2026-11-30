@@ -363,6 +363,7 @@ pub mod fixtures {
             by_rollback: false,
             processes: Vec::new(),
             claims_at: None,
+            rollback_hold: None,
         }
     }
 

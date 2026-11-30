@@ -409,6 +409,7 @@ mod tests {
             by_rollback: false,
             processes: Vec::new(),
             claims_at: None,
+            rollback_hold: None,
         };
         let refused = crate::TrellisError::NotOwner(seen);
         assert_eq!(refused.error_id().to_string(), "T0220");

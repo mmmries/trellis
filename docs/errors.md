@@ -1395,6 +1395,13 @@ says which remedy applies:
   or run `migrate` with this version to claim at once.
 - The owner is live, or an explicit rollback set it: run `migrate` with this
   version to claim it, or make the call under the owner's version.
+- A `rollback` left a version hold that stops this version's background
+  processes ([below the catalog floor](upgrading.md#below-the-catalog-floor)):
+  run `migrate` with the release being rolled back to, or run `migrate` with
+  this version to take the instance back and clear the hold.
+
+`rollback` and `uninstall` refuse with it too: run them with the version
+that owns the instance.
 
 ### T0222 Config
 
@@ -1447,6 +1454,14 @@ that, then run `migrate` again; the definitions after it stay queued.
 A schema dump still names this instance's capture functions after the
 filter, so it wouldn't load. Report it as a bug, with the dump's Postgres
 version.
+
+### T0257 RollbackTarget
+
+`rollback --to` named a release it can't roll back to: not a release version,
+not older than this binary, or older than 0.2.0, the first release that
+restores the queue `rollback` leaves. Nothing changed. Name the release you
+are rolling back to, or leave `--to` out
+([below the catalog floor](upgrading.md#below-the-catalog-floor)).
 
 ### T0255 CaptureRefreshRefused
 
