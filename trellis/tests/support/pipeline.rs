@@ -60,14 +60,25 @@ pub async fn connect(dsn: &str) -> Client {
 /// (`40P01`). The block is one atomic, idempotent statement, so a deadlock
 /// victim just runs it again.
 pub async fn install_triggers(raw: &Client, do_block: &str) {
-    for attempt in 0..10 {
+    for attempt in 0..20u64 {
         match raw.batch_execute(do_block).await {
             Ok(()) => return,
             Err(e)
                 if e.code() == Some(&tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED)
-                    && attempt < 9 =>
+                    && attempt < 19 =>
             {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                // Growing backoff plus clock jitter, so a victim does not
+                // re-enter the same lock order in step with the worker.
+                let jitter = u64::from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.subsec_nanos())
+                        % 50,
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    50 * (attempt + 1).min(10) + jitter,
+                ))
+                .await;
             }
             Err(e) => panic!("install triggers: {e}"),
         }
