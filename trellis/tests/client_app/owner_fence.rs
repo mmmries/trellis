@@ -69,7 +69,7 @@ async fn log_writes(raw: &Client) {
     )
     .await
     .expect("the write log");
-    raw.batch_execute(&format!(
+    let block = format!(
         "do $$ declare t regclass; begin \
            for t in select c.oid from pg_catalog.pg_class c \
                     join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
@@ -84,9 +84,8 @@ async fn log_writes(raw: &Client) {
                              execute function public.log_write()', t); \
            end loop; \
          end $$"
-    ))
-    .await
-    .expect("log every write");
+    );
+    crate::support::pipeline::install_triggers(raw, &block).await;
 }
 
 async fn logged(raw: &Client, tbl: &str) -> i64 {
