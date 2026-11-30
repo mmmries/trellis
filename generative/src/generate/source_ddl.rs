@@ -771,7 +771,8 @@ fn retype(
     let using = (rest / 4) % 2 == 1 && !unique;
     // `integer` holds no `NaN`: the re-type, or a later write, would fail.
     // And no plain definition over the table may leave the column unread: a
-    // narrowing to `integer` beside one poisons its drain (#2313).
+    // narrowing to `integer` beside one poisons its drain (#2313). Drop
+    // `all_read` once #2313 is fixed and its pin no longer `#[ignore]`d.
     let all_read = program
         .defs
         .iter()
