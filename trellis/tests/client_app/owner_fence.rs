@@ -450,3 +450,103 @@ async fn a_claim_waits_for_a_build_parked_mid_chunk() {
         "the rebuild finished exact"
     );
 }
+
+/// Whether some backend waits to take the handover lock exclusive: a
+/// `migrate` queued behind the writes in flight.
+async fn a_claim_waits(raw: &Client) -> bool {
+    raw.query_one(
+        "select exists (select 1 from pg_catalog.pg_locks \
+         where locktype = 'advisory' and not granted and mode = 'ExclusiveLock' \
+           and objsubid = 1 and ((classid::int8 << 32) | objid::int8) = $1)",
+        &[&key()],
+    )
+    .await
+    .expect("locks")
+    .get(0)
+}
+
+/// #2324: a `migrate` of the new version catches a drain mid-apply, whose
+/// backend dies. The drain's own release would be fenced out after the
+/// claim, so the claim frees its claims and drainer rows itself, and the new
+/// owner's worker drains those buckets at once: its reclaim TTL (an hour)
+/// could not free them.
+#[tokio::test]
+async fn a_claim_frees_the_claims_of_a_drain_it_fences_out() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = connect(db.dsn()).await;
+    let old = old_owner(&db, &raw).await;
+    let holder = connect(db.dsn()).await;
+    holder
+        .batch_execute("begin; lock table public.m_agg in exclusive mode")
+        .await
+        .expect("hold the target");
+    insert(&raw, "m", 1000, 100).await;
+    let parked = parked_on(&raw, "public.m_agg").await;
+    let held: i64 = raw
+        .query_one(&format!("select count(*) from {SCHEMA}.seg_claims"), &[])
+        .await
+        .expect("claims")
+        .get(0);
+    assert!(held > 0, "the parked drain holds claims");
+
+    let config = Config::from_dsn(db.dsn().to_string())
+        .expect("config")
+        .with_binary_version(NEW);
+    let new = Trellis::connect(config.clone(), TrellisOptions::default())
+        .await
+        .expect("the new version connects");
+    let claim = tokio::spawn(async move {
+        new.migrate().await.expect("migrate claims");
+        new
+    });
+    wait_until("the claim waits for the parked drain", BUDGET, async || {
+        a_claim_waits(&raw).await
+    })
+    .await;
+    raw.execute("select pg_terminate_backend($1)", &[&parked])
+        .await
+        .expect("kill the parked drain");
+    let new = claim.await.expect("join the claim");
+
+    let left: Vec<(String, i64)> = raw
+        .query(
+            &format!(
+                "select 'seg_claims', count(*) from {SCHEMA}.seg_claims \
+                 union all select 'drainers', count(*) from {SCHEMA}.drainers"
+            ),
+            &[],
+        )
+        .await
+        .expect("leases")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        left,
+        [("seg_claims".to_string(), 0), ("drainers".to_string(), 0)],
+        "the claim freed what the old version held"
+    );
+    holder
+        .batch_execute("commit")
+        .await
+        .expect("release the target");
+
+    let options = trellis::ClientOptions {
+        staging_worker: true,
+        application_threads: 2,
+        reclaim_ttl: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let client = tokio::task::spawn_blocking({
+        let config = config.clone();
+        move || trellis::Client::start_with_config(config, options).expect("the owner's worker")
+    })
+    .await
+    .expect("join");
+    converge(&new).await;
+    assert_eq!(exact(&raw, "m", "m_agg").await, 0, "exact under the owner");
+    new.shutdown().await.expect("shutdown the handle");
+    client.shutdown().await.expect("shutdown the worker");
+    old.shutdown().await.expect("the old version shuts down");
+}

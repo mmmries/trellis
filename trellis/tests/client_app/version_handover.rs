@@ -1299,3 +1299,117 @@ async fn a_version_with_no_new_migration_runs_the_takeover_work() {
     assert!(t_paused(&raw).await);
     assert_eq!(attached(&raw).await.as_deref(), Some(OTHER));
 }
+
+/// Rule 8 at the claim (#2324): the claim frees every lease a process of
+/// another version holds, a killed one's (no registry row) included, so the
+/// owner's processes take the work at once rather than after the reclaim
+/// TTL. A lease of a registered process of the claiming version stays.
+#[tokio::test]
+async fn a_claim_frees_what_other_versions_hold() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = raw(&db).await;
+    raw.batch_execute(
+        "create table public.m (id bigint primary key, g bigint not null); \
+         create index on public.m (g)",
+    )
+    .await
+    .expect("source");
+    migrate_as(&db, OLD).await;
+    let old = definer(&db, OLD).await;
+    old.apply("TRANSFORM m_agg FROM m GROUP BY g SELECT g AS g, COUNT(*) AS n")
+        .await
+        .expect("define");
+    old.shutdown().await.expect("shutdown");
+
+    raw.batch_execute(&format!(
+        "insert into worker_registry (worker_id, version, standby) \
+           values ('old-1', '{OLD}', false), ('new-1', '{NEW}', false), \
+                  ('new-2', '{NEW}', true); \
+         insert into segments (seg_seq, ring_slot, state, bucket_count) \
+           values (9001, 0, 'draining', 8); \
+         insert into seg_claims (seg_seq, bucket, claimed_by) values \
+           (9001, 0, 'old-1-app-0'), (9001, 1, 'new-1-app-0'), (9001, 2, 'killed-1-app-0'), \
+           (9001, 3, 'new-10-app-0'), (9001, 4, 'new-2-app-0'); \
+         insert into drainers (drainer_id) \
+           values ('old-1-app-0'), ('new-1-app-0'), ('killed-1-app-0'); \
+         insert into self_check_jobs \
+           (definition_id, mode, await_timeout_ms, state, claimed_by, claimed_at, \
+            after_key, rows_compared) \
+           select id, 'standard', 0, 'running', 'old-1-self-check', now(), 'k', 5 \
+           from transform_definitions"
+    ))
+    .await
+    .expect("leases of both versions and of a killed process");
+    // Build chunks: one an old process holds, one a killed process held
+    // across its definition's resume, one the new version's process holds.
+    raw.batch_execute(
+        "insert into backfill_chunks (definition_id, kind, claimed_by, claimed_at, fuse_rearmed_at) \
+         select id, 'plan', h, now(), case when h like 'killed%' then timestamptz '2000-01-01' \
+                                           else fuse_rearmed_at end \
+         from transform_definitions, \
+              unnest(array['old-1-app-1', 'killed-1-app-1', 'new-1-app-1']) h",
+    )
+    .await
+    .expect("chunk claims");
+
+    migrate_as(&db, NEW).await;
+
+    let claims: Vec<(i16, String)> = raw
+        .query(
+            "select bucket, claimed_by from seg_claims order by bucket",
+            &[],
+        )
+        .await
+        .expect("claims")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    // `new-10` is no registered process, though `new-1` is a prefix of it;
+    // a process of the claiming version standing by keeps its lease.
+    assert_eq!(
+        claims,
+        [
+            (1, "new-1-app-0".to_string()),
+            (4, "new-2-app-0".to_string())
+        ]
+    );
+    let drainers: Vec<String> = raw
+        .query("select drainer_id from drainers order by 1", &[])
+        .await
+        .expect("drainers")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(drainers, ["new-1-app-0"]);
+    let chunks: Vec<Option<String>> = raw
+        .query(
+            "select claimed_by from backfill_chunks order by claimed_by nulls first",
+            &[],
+        )
+        .await
+        .expect("chunks")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        chunks,
+        [None, Some("new-1-app-1".to_string())],
+        "the old process's chunk is free and the resumed one's is gone"
+    );
+    let job = raw
+        .query_one(
+            "select state, claimed_by, after_key, rows_compared from self_check_jobs",
+            &[],
+        )
+        .await
+        .expect("the job");
+    assert_eq!(job.get::<_, &str>(0), "queued");
+    assert_eq!(job.get::<_, Option<&str>>(1), None);
+    assert_eq!(
+        job.get::<_, Option<&str>>(2),
+        Some("k"),
+        "its progress stays"
+    );
+    assert_eq!(job.get::<_, i64>(3), 5);
+}
