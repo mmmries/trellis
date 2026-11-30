@@ -2,6 +2,10 @@
 //!
 //! Run one module with `cargo test -p trellis --test client_app <module>::`.
 
+// Test code begins its own transactions: the write fence (`trellis::fence`)
+// is for the engine's, and `clippy.toml` disallows the rest there.
+#![allow(clippy::disallowed_methods)]
+
 #[path = "../support/mod.rs"]
 #[allow(dead_code, unused_imports)]
 mod support;
@@ -25,6 +29,7 @@ mod instance_metrics;
 mod live_means_steady_state;
 mod liveness;
 mod logical_restore;
+mod owner_fence;
 mod paused_transform_message;
 mod schema_dump_restore;
 mod tcp_keepalives;
@@ -34,3 +39,4 @@ mod upstream_build_releases;
 mod version_handover;
 mod wake_channel;
 mod worker_registry;
+mod write_fence;

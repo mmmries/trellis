@@ -561,18 +561,17 @@ async fn run_chunk(
     {
         let mut client = pool.get().await?;
         let raw: &mut tokio_postgres::Client = &mut client;
-        let txn = raw
-            .build_transaction()
+        let txn = crate::fence::build(raw)
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
         #[cfg(any(test, feature = "test-util"))]
-        let lock_timeout = super::super::interleave::fan_out_chunk_lock_timeout(&txn)
+        let lock_timeout = super::super::interleave::fan_out_chunk_lock_timeout(&*txn)
             .await?
             .unwrap_or(super::super::build::CHUNK_LOCK_TIMEOUT);
         #[cfg(not(any(test, feature = "test-util")))]
         let lock_timeout = super::super::build::CHUNK_LOCK_TIMEOUT;
-        crate::locks::set_local_lock_timeout(&txn, lock_timeout).await?;
+        crate::locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
         match chunk_in(&txn, loaded, at, key, &held).await {
             Ok(Chunk::Ran) => txn.commit().await?,
             Ok(other) => {

@@ -356,14 +356,14 @@ impl HeartbeatDaemon {
         let connections_opened = Arc::new(AtomicU64::new(0));
         let connected = Arc::new(AtomicBool::new(false));
 
-        let task = tokio::spawn(run_daemon(
+        let task = tokio::spawn(crate::fence::inherit(run_daemon(
             dsn.into(),
             schema.into(),
             registry.clone(),
             config,
             connections_opened.clone(),
             connected.clone(),
-        ));
+        )));
 
         Self {
             registry,
@@ -508,11 +508,15 @@ async fn run_daemon(
             // execute error we drop the connection and flip `connected`
             // false; the next tick reopens against the still-non-empty
             // registry (bumping `connections_opened`) and resumes refreshing.
-            let refreshed = c
-                .execute(DAEMON_REFRESH_SQL, &[&seg_seqs, &claimed_bys])
-                .await;
+            // Each refresh is a fenced write of the owner's (`crate::fence`):
+            // a process that no longer owns the instance refreshes nothing,
+            // and its claims age out to the owner's reclaim.
+            let refreshed =
+                crate::fence::execute(c, DAEMON_REFRESH_SQL, &[&seg_seqs, &claimed_bys]).await;
             let seen = match refreshed {
-                Ok(_) => c.execute(DAEMON_DRAINER_REFRESH_SQL, &[&claimed_bys]).await,
+                Ok(_) => {
+                    crate::fence::execute(c, DAEMON_DRAINER_REFRESH_SQL, &[&claimed_bys]).await
+                }
                 Err(err) => Err(err),
             };
             if seen.is_err() {

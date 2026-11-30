@@ -234,7 +234,7 @@ mod tests {
             .await
             .expect("a definition with a build");
         let mut client = client;
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let hidden = LedgerRef::hidden("trellis", 1, HiddenTable::FromEntries, "public.joined");
         assert!(page_may_predate_build(&txn, &hidden, 5).await.unwrap());
         assert!(!page_may_predate_build(&txn, &hidden, 6).await.unwrap());

@@ -150,13 +150,13 @@ async fn seal_gate_blocked(
 /// first — all three are for the caller to retry/back off on, not to
 /// surface as failures.
 pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
 
-    let (active_seq, ring_slot) = active_pointer(&txn).await?;
+    let (active_seq, ring_slot) = active_pointer(&*txn).await?;
     let next_ring_slot = (ring_slot + 1) % RING_SIZE;
     let next_seg_seq = active_seq + 1;
 
-    if !append::ring_slot_is_free(&txn, next_ring_slot).await? {
+    if !append::ring_slot_is_free(&*txn, next_ring_slot).await? {
         return Err(StagingError::RingFull {
             ring_slot: next_ring_slot,
         });
@@ -282,8 +282,11 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 /// Takes `&Client`, never a `Transaction`, so the xmax fix can't
 /// accidentally run inside an open transaction — there, the `SELECT`
 /// wouldn't commit and `latestCompletedXid` wouldn't move, silently
-/// reintroducing the trap. The mirror set must also commit before the bump,
-/// which only autocommit guarantees.
+/// reintroducing the trap. The mirror set must also commit before the bump.
+/// The mirror set and the publishing statement are writes, so a background
+/// process sends each as a fenced transaction of its own
+/// (`crate::fence::execute`), committed before the next statement; the bump
+/// and the snapshot capture stay autocommit.
 ///
 /// The write is scoped `state = 'sealed' and fence_snapshot is null`, so a
 /// raced call (a concurrent recoverer, or a normal completion that beat it)
@@ -325,17 +328,17 @@ pub async fn seal_phase2(
     seg_seq: i64,
     wake_channel: &str,
 ) -> Result<(), StagingError> {
-    client
-        .execute(
-            "with successor as materialized ( \
-                 select ring_slot from segment_pointer \
-                 where active_seq = $1::bigint + 1 \
-                 for update \
-             ) \
-             select setval('ring_slot_mirror', ring_slot, true) from successor",
-            &[&seg_seq],
-        )
-        .await?;
+    crate::fence::execute(
+        client,
+        "with successor as materialized ( \
+             select ring_slot from segment_pointer \
+             where active_seq = $1::bigint + 1 \
+             for update \
+         ) \
+         select setval('ring_slot_mirror', ring_slot, true) from successor",
+        &[&seg_seq],
+    )
+    .await?;
     client.query_one("select pg_current_xact_id()", &[]).await?;
     let fence: String = client
         .query_one("select pg_current_snapshot()::text", &[])
@@ -413,7 +416,7 @@ pub async fn seal_phase2(
         params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
     param_refs.push(&seg_seq);
     param_refs.push(&wake_channel);
-    client.execute(&sql, &param_refs).await?;
+    crate::fence::execute(client, &sql, &param_refs).await?;
     Ok(())
 }
 

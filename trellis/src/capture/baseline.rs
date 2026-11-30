@@ -574,7 +574,7 @@ pub(crate) async fn follow_renamed_types(client: &mut Client) -> Result<(), Capt
             .replace("{column}", column)
             .replace("{oid}", oid)
     };
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     // Every owner locked at once, in id order, before any is written: two
     // renamed types' owners taken type by type would interleave the order.
     // One dropped meanwhile is left out.
@@ -828,7 +828,7 @@ pub(crate) async fn check(
         return Ok(false);
     }
 
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let mut pauses: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
     let mut causes: BTreeSet<CaptureRebuildCause> = BTreeSet::new();
     // The readers whose read column changed type and that stay valid, whose
@@ -843,7 +843,7 @@ pub(crate) async fn check(
         // catalog is the pass's snapshot, so a reader registered since
         // (with an id lower than one the catalog holds, when two defines
         // commit out of id order) is a candidate it doesn't name.
-        candidates = crate::staging::build::rebuild_candidates(&txn, &[table.to_string()]).await?;
+        candidates = crate::staging::build::rebuild_candidates(&*txn, &[table.to_string()]).await?;
         let mut held: Vec<i64> = readers_of(catalog, table, &BTreeSet::new(), true);
         held.extend(&candidates);
         held.sort_unstable();
@@ -860,7 +860,7 @@ pub(crate) async fn check(
         let key = if found.changes.values().any(Change::retyped) {
             match crate::capture::columns::declared_key(catalog, table) {
                 Some(declared) => declared,
-                None => crate::capture::columns::live_columns(&txn, table).await?.1,
+                None => crate::capture::columns::live_columns(&*txn, table).await?.1,
             }
         } else {
             Vec::new()
@@ -922,7 +922,7 @@ pub(crate) async fn check(
     }
     for (&id, def) in &restamp {
         if !pauses.contains_key(&id) {
-            crate::defs::floor::stamp(&txn, floors, id, def).await?;
+            crate::defs::floor::stamp(&*txn, floors, id, def).await?;
         }
     }
     let mut rebuilt_targets: Vec<String> = Vec::new();
@@ -942,11 +942,11 @@ pub(crate) async fn check(
             .into_iter()
             .map(|row| row.get(0))
             .collect();
-        let rebuilt = crate::intake::catch_up::rebuild(&txn, candidates).await?;
-        rebuilt.stamp(&txn).await?;
+        let rebuilt = crate::intake::catch_up::rebuild(&*txn, candidates).await?;
+        rebuilt.stamp(&*txn).await?;
     }
-    write(&txn, table, &found.rewrite).await?;
-    delete(&txn, table, &found.gone).await?;
+    write(&*txn, table, &found.rewrite).await?;
+    delete(&*txn, table, &found.gone).await?;
     txn.commit().await?;
 
     for cause in &causes {
@@ -1560,7 +1560,7 @@ mod tests {
             .expect("a same-type rewrite");
 
         let mut taker = connect().await;
-        let other = taker.transaction().await.expect("txn");
+        let other = crate::fence::begin(&mut taker).await.expect("txn");
         other
             .execute(
                 "select 1 from transform_definitions where id = $1 for update",

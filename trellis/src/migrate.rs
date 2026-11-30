@@ -354,10 +354,19 @@ async fn attach_with_lock(
     // One attach at a time per database: the instance-conflict check reads
     // the markers other attaches write. The attach runs on the lock's own
     // session, so the lock can't end before it. See `identity::AttachLock`.
-    let mut lock = identity::AttachLock::acquire(pool).await?;
-    let attached = attach(lock.client(), pool, config, migrations, when).await;
-    lock.release().await;
-    attached
+    //
+    // A claim (`crate::fence::claiming`): its transactions are unfenced. It
+    // holds the handover lock exclusive while it changes anything, and
+    // records this binary as the owner first, so no other version's fenced
+    // write commits meanwhile, and a fence on another of its connections (a
+    // restore's) would wait on the claim itself.
+    crate::fence::claiming(async {
+        let mut lock = identity::AttachLock::acquire(pool).await?;
+        let attached = attach(lock.client(), pool, config, migrations, when).await;
+        lock.release().await;
+        attached
+    })
+    .await
 }
 
 async fn attach(
@@ -459,9 +468,9 @@ async fn attach_under_handover(
     // on its own, so the rest of the instance runs beside it. The marker is
     // seeded every time, not just on a "fresh attach": see
     // `identity::seed_marker`.
-    let txn = pg_client.transaction().await?;
+    let txn = crate::fence::begin(pg_client).await?;
     let unrunnable = crate::defs::grammar::check_stored_versions(&txn, &config.floors()).await?;
-    identity::seed_marker(&txn, config).await?;
+    identity::seed_marker(&*txn, config, when == Attach::Always).await?;
     txn.commit().await?;
     crate::defs::grammar::log_unrunnable_pauses(&unrunnable);
 

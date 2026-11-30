@@ -367,9 +367,18 @@ pub(crate) async fn in_state_changing_call<F: std::future::Future>(
         refused: std::sync::Mutex::new(None),
         fenced: std::sync::atomic::AtomicUsize::new(0),
     });
-    let output = CALL_SCOPE.scope(scope.clone(), call).await;
+    let output = CALL_SCOPE
+        .scope(scope.clone(), crate::fence::nesting::scope(call))
+        .await;
     let refused = scope.refused.lock().expect("call scope lock").take();
     (output, refused)
+}
+
+/// Whether the running task is a state-changing call
+/// ([`in_state_changing_call`]): its write transactions take
+/// [`fence_call_txn`] (`crate::fence`).
+pub(crate) fn in_call() -> bool {
+    CALL_SCOPE.try_with(|_| ()).is_ok()
 }
 
 /// The fence of one write transaction of a state-changing call (ADR-0023,
@@ -776,7 +785,7 @@ mod tests {
                 .batch_execute(&format!("set {name} = '2h'"))
                 .await
                 .expect("set");
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             txn.batch_execute(&cap_timeout_sql(name, cap, true))
                 .await
                 .expect("cap");

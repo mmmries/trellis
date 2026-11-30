@@ -380,7 +380,7 @@ mod tests {
         let mut found: Vec<String> = Vec::new();
         let mut scanned = 0;
         for _ in 0..100 {
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             let batch = orphan_batch(&txn, &walk, &cursor, 3)
                 .await
                 .expect("a batch");
@@ -475,7 +475,7 @@ mod tests {
                 let mut scanned = 0;
                 for _ in 0..200 {
                     let mut fresh = connect(db.dsn()).await;
-                    let txn = fresh.transaction().await.expect("begin");
+                    let txn = crate::fence::begin(&mut fresh).await.expect("begin");
                     let batch = orphan_batch(&txn, &walk, &OrphanCursor::Keyed(stored), scan)
                         .await
                         .expect("a batch");

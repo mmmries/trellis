@@ -35,6 +35,10 @@
 //! anywhere in the process, and fails on any that reads as a privilege
 //! refusal.
 
+// Test code begins its own transactions: the write fence (`trellis::fence`)
+// is for the engine's, and `clippy.toml` disallows the rest there.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::{Duration, Instant};
 
 use testkit::TestCluster;

@@ -534,11 +534,11 @@ pub async fn claim_chunks_of(
 /// instead of freed — see [`free_or_discard_claims`].
 /// Returns how many stale claims it dealt with either way.
 pub async fn reclaim_stale_chunks(
-    client: &mut impl GenericClient,
+    client: &mut tokio_postgres::Client,
     ttl: Duration,
 ) -> Result<u64, ChunkQueueError> {
     let ttl_secs = ttl.as_secs_f64();
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     // `skip locked` on both tables: the sweep never waits, neither behind a
     // live claimant's in-flight write nor behind a pause, resume or
     // completion holding the definition row. A chunk skipped here is swept
@@ -577,11 +577,11 @@ pub async fn reclaim_stale_chunks(
 /// claims (zero or one) it released or discarded.
 #[cfg(any(test, feature = "internals"))]
 pub async fn release_chunk(
-    client: &mut impl GenericClient,
+    client: &mut tokio_postgres::Client,
     id: i64,
     claimed_by: &str,
 ) -> Result<u64, ChunkQueueError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     // The definition row first, then the chunk: the order resume takes them
     // in (it locks a held chunk to wait out its write), so the
     // two can't deadlock.
@@ -1130,14 +1130,14 @@ async fn discard_resumed_chunks(
 /// refresh costs one heartbeat interval of staleness, not correctness — see
 /// [`ChunkHeartbeat`].
 async fn touch_chunk_claim(pool: &Pool, id: i64, claimed_by: &str) {
-    if let Ok(client) = pool.get().await {
-        let _ = client
-            .execute(
-                "update backfill_chunks set claimed_at = now() \
-                 where id = $1 and claimed_by = $2 and not done",
-                &[&id, &claimed_by],
-            )
-            .await;
+    if let Ok(mut client) = pool.get().await {
+        let _ = crate::fence::write(
+            &mut client,
+            "update backfill_chunks set claimed_at = now() \
+             where id = $1 and claimed_by = $2 and not done",
+            &[&id, &claimed_by],
+        )
+        .await;
     }
 }
 
@@ -1163,14 +1163,16 @@ pub(crate) struct ChunkHeartbeat {
 
 impl ChunkHeartbeat {
     pub(crate) fn spawn(pool: Pool, id: i64, claimed_by: String, interval: Duration) -> Self {
-        let task = tokio::spawn(crate::instance_log::in_current_instance(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            loop {
-                ticker.tick().await;
-                touch_chunk_claim(&pool, id, &claimed_by).await;
-            }
-        }));
+        let task = tokio::spawn(crate::fence::inherit(
+            crate::instance_log::in_current_instance(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    touch_chunk_claim(&pool, id, &claimed_by).await;
+                }
+            }),
+        ));
         ChunkHeartbeat { task }
     }
 }
@@ -1312,15 +1314,15 @@ mod tests {
             .await
             .expect("take the gate lock");
         let mut holder = connect().await;
-        let txn = holder.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut holder).await.expect("begin");
         let fence = ClaimFence::new(id, "holder", Duration::from_millis(300));
-        assert!(fence.hold(&txn).await.expect("hold"), "the claim holds");
+        assert!(fence.hold(&*txn).await.expect("hold"), "the claim holds");
 
         let mut sweeper = pool.get().await.expect("pool");
         let busy = txn.execute("select pg_advisory_lock($1)", &[&BUSY_LOCK]);
         let sweep_then_idle = async {
             assert_eq!(
-                reclaim_stale_chunks(&mut **sweeper, Duration::from_secs(30))
+                reclaim_stale_chunks(&mut sweeper, Duration::from_secs(30))
                     .await
                     .expect("reclaim"),
                 0,
@@ -1345,7 +1347,7 @@ mod tests {
         busy.expect("the fenced session got the gate lock");
 
         assert_eq!(
-            reclaim_stale_chunks(&mut **sweeper, Duration::from_secs(30))
+            reclaim_stale_chunks(&mut sweeper, Duration::from_secs(30))
                 .await
                 .expect("reclaim"),
             1,
@@ -1378,9 +1380,9 @@ mod tests {
         let db = cluster.create_isolated_database().await;
         let (pool, raw, id) = aged_plan_job_claimed_by_holder(db.dsn()).await;
         let mut holder = connect(db.dsn()).await;
-        let txn = holder.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut holder).await.expect("begin");
         let fence = ClaimFence::new(id, "holder", Duration::from_secs(30));
-        assert!(fence.hold(&txn).await.expect("hold"), "the claim holds");
+        assert!(fence.hold(&*txn).await.expect("hold"), "the claim holds");
         let age = || async {
             raw.query_one(
                 "select extract(epoch from now() - claimed_at)::float8 \
@@ -1405,6 +1407,6 @@ mod tests {
             "the refresh moved claimed_at while the transaction held the row"
         );
         // And the transaction is still open, holding the claim.
-        assert!(fence.hold(&txn).await.expect("hold again"));
+        assert!(fence.hold(&*txn).await.expect("hold again"));
     }
 }

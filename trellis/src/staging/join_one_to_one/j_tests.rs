@@ -357,7 +357,7 @@ async fn numeric_keys_equal_by_value_at_one_position_serialize_on_one_j_row() {
         .execute(&held.insert, &params(&held))
         .await
         .expect("insert 1.0");
-    let txn = client.transaction().await.unwrap();
+    let txn = crate::fence::begin(&mut client).await.unwrap();
     txn.query(&held.lock, &params(&held))
         .await
         .expect("lock 1.0");
@@ -366,7 +366,7 @@ async fn numeric_keys_equal_by_value_at_one_position_serialize_on_one_j_row() {
     for (key, blocked) in [("1.00", true), ("2", false)] {
         let wanted = keys(&[&[key]]);
         let wants = star_statements(&positions, &none, &wanted);
-        let theirs = other.transaction().await.unwrap();
+        let theirs = crate::fence::begin(&mut other).await.unwrap();
         theirs
             .batch_execute("set local lock_timeout = '200ms'")
             .await

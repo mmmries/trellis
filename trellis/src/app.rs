@@ -677,7 +677,8 @@ impl Trellis {
     /// it and the call's writes. So `body` runs as a state-changing call
     /// ([`crate::locks::in_state_changing_call`]): each of its write
     /// transactions checks again under the handover lock, taken shared as its
-    /// first statement ([`crate::locks::fence_call_txn`]), and a refusal there
+    /// first statement ([`crate::locks::fence_call_txn`], which `crate::fence`
+    /// runs for every write transaction begun in a call), and a refusal there
     /// is the call's error.
     async fn state_changing<T>(
         &self,
@@ -985,8 +986,7 @@ impl Trellis {
         async {
             // One repeatable-read transaction, so the reported statuses are
             // derived from the same catalog state the rows come from.
-            let txn = client
-                .build_transaction()
+            let txn = crate::fence::build(client)
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true)
                 .start()
@@ -1196,8 +1196,7 @@ impl Trellis {
             // `target_table` is either spelling of the transform's name, the
             // qualified one `apply` returns or the bare one its text declared
             // (`defs::catalog::target_match_sql`).
-            let txn = client
-                .build_transaction()
+            let txn = crate::fence::build(client)
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true)
                 .start()
@@ -1534,7 +1533,6 @@ impl Trellis {
 
             // A failure to park is a plain `Db` error.
             let txn = client.transaction().await?;
-            crate::locks::fence_call_txn(&*txn).await?;
             let rebuilt = crate::intake::catch_up::park_table_catch_ups(
                 &*txn,
                 self.pool.floors(),

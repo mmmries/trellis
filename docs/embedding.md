@@ -122,7 +122,10 @@ deploy step that runs `migrate` still helps, and what rolling the application
 back does to its definitions. While the new version stands by, the refusal of
 state-changing calls covers a web process's handle as much as the worker's;
 `status()`, the listings and the health checks keep working. A killed
-process's registry row stays live for up to the 30-second reclaim TTL. An old
+process's registry row stays live for up to the 30-second reclaim TTL.
+Once the new version owns the instance, every write of the old one refuses
+([write fence](glossary.md#fences)), so the claims an old process releases as
+it shuts down after that are reclaimed by the same TTL. An old
 web process's call that the takeover, or a `migrate` raising the catalog floor,
 overtakes part way refuses at its next write with the steps before it
 committed; making it again under the new release finishes it.

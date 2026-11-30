@@ -13,6 +13,10 @@
 //!
 //! Nothing polls for convergence: every pass is stepped by hand.
 
+// Test code begins its own transactions: the write fence (`trellis::fence`)
+// is for the engine's, and `clippy.toml` disallows the rest there.
+#![allow(clippy::disallowed_methods)]
+
 use std::time::Duration;
 
 use testkit::TestCluster;

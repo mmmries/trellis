@@ -380,7 +380,7 @@ pub(crate) async fn check_stored_versions_dry_run(
     client: &mut tokio_postgres::Client,
     floors: &Floors,
 ) -> Result<usize, crate::Error> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let (oldest, current) = (OLDEST_SUPPORTED_GRAMMAR_VERSION, CURRENT_GRAMMAR_VERSION);
     let (paused, _) = pause_unloadable_in(&txn, floors, oldest, current).await?;
     txn.rollback().await?;

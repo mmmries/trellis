@@ -272,7 +272,7 @@ impl Keyset {
         if !steer {
             return Ok(client.query(sql, &[&limit]).await?);
         }
-        let txn = client.transaction().await?;
+        let txn = crate::fence::begin(client).await?;
         txn.batch_execute("set local enable_hashagg to off").await?;
         let rows = txn.query(sql, &[&limit]).await?;
         txn.commit().await?;

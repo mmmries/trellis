@@ -630,15 +630,23 @@ impl Client {
                         return;
                     }
                 };
-                runtime.block_on(crate::pool::count_background_connections(run(
-                    dsn,
-                    config,
-                    options,
-                    process_cannot_migrate,
-                    process_refused_steps,
-                    shutdown_rx,
-                    ready_tx,
-                )));
+                let schema = config.schema().to_string();
+                let version = config.binary_version().to_string();
+                // Boxed: the client's whole future, on the heap rather than
+                // this thread's stack.
+                runtime.block_on(crate::fence::in_background(
+                    &schema,
+                    &version,
+                    Box::pin(crate::pool::count_background_connections(run(
+                        dsn,
+                        config,
+                        options,
+                        process_cannot_migrate,
+                        process_refused_steps,
+                        shutdown_rx,
+                        ready_tx,
+                    ))),
+                ));
             })
             .map_err(ClientError::Spawn)?;
 
@@ -871,7 +879,7 @@ async fn run(
     // does it run." The handover task below keeps the row fresh from here on.
     let mut handover_log = HandoverLog::default();
     let active = if background {
-        let first = handover_pass(&process, options.application_threads > 0).await;
+        let first = handover_pass(&process, options.application_threads > 0, false).await;
         // A staging worker's start fails when the database can't be reached,
         // as it did before this pass existed (`setup_staging` below would hit
         // the same fault); a drain-only process starts regardless and retries
@@ -926,7 +934,7 @@ async fn run(
             held_key_retry: options.held_key_retry,
             drain_batch_cap: options.drain_batch_cap,
         };
-        maintenance_task = Some(tokio::spawn(crate::pool::count_background_connections(
+        maintenance_task = Some(tokio::spawn(crate::fence::background_task(
             maintenance_loop(maintenance_config, shutdown_rx.clone()),
         )));
     }
@@ -941,9 +949,12 @@ async fn run(
         .collect();
     if !drainer_ids.is_empty()
         && active
-        && let Ok(conn) = pool.get().await
+        && let Ok(mut conn) = pool.get().await
     {
-        let _ = staging::register_drainers(&**conn, &drainer_ids).await;
+        let _ = crate::fence::in_transaction(&mut conn, async |txn| {
+            staging::register_drainers(txn, &drainer_ids).await
+        })
+        .await;
     }
 
     // One keep-alive connection for every drain thread's claims (lazy
@@ -989,7 +1000,7 @@ async fn run(
             drain_batch_cap: options.drain_batch_cap,
             build_chunk_rows: options.build_chunk_rows.max(1),
         };
-        app_worker_tasks.push(tokio::spawn(crate::pool::count_background_connections(
+        app_worker_tasks.push(tokio::spawn(crate::fence::background_task(
             app_worker_loop(worker_config, shutdown_rx.clone()),
         )));
     }
@@ -1001,18 +1012,16 @@ async fn run(
         let pool = pool.clone();
         let reclaim_ttl = options.reclaim_ttl;
         let active = active_rx.clone();
-        tokio::spawn(crate::pool::count_background_connections(
-            worker_upkeep_loop(
-                upkeep_interval(reclaim_ttl),
-                live_workers.clone(),
-                shutdown_rx.clone(),
-                async move || {
-                    if *active.borrow() {
-                        worker_upkeep_pass(&pool, reclaim_ttl).await;
-                    }
-                },
-            ),
-        ))
+        tokio::spawn(crate::fence::background_task(worker_upkeep_loop(
+            upkeep_interval(reclaim_ttl),
+            live_workers.clone(),
+            shutdown_rx.clone(),
+            async move || {
+                if *active.borrow() {
+                    worker_upkeep_pass(&pool, reclaim_ttl).await;
+                }
+            },
+        )))
     });
 
     // The registry heartbeat and the handover re-check (ADR-0023), one pass
@@ -1020,7 +1029,7 @@ async fn run(
     let handover_task = background.then(|| {
         let process = process.clone();
         let workers = live_workers.clone();
-        tokio::spawn(crate::pool::count_background_connections(handover_loop(
+        tokio::spawn(crate::fence::background_task(handover_loop(
             process,
             handover_interval(options.reclaim_ttl),
             workers,
@@ -1033,7 +1042,7 @@ async fn run(
     // `self_check` jobs run beside the drain workers, never in their
     // loop (see `self_check_loop`), wherever drain workers run.
     if let Some(self_check_wake) = self_check_wake {
-        app_worker_tasks.push(tokio::spawn(crate::pool::count_background_connections(
+        app_worker_tasks.push(tokio::spawn(crate::fence::background_task(
             self_check_loop(
                 pool.clone(),
                 self_check_wake,
@@ -1052,18 +1061,16 @@ async fn run(
         let pool = pool.clone();
         let workers = live_workers.clone();
         let active = active_rx.clone();
-        tokio::spawn(crate::pool::count_background_connections(
-            worker_upkeep_loop(
-                drainer_registration_interval(options.drainer_window),
-                live_workers.clone(),
-                shutdown_rx.clone(),
-                async move || {
-                    if *active.borrow() {
-                        drainer_registration_pass(&pool, &workers).await;
-                    }
-                },
-            ),
-        ))
+        tokio::spawn(crate::fence::background_task(worker_upkeep_loop(
+            drainer_registration_interval(options.drainer_window),
+            live_workers.clone(),
+            shutdown_rx.clone(),
+            async move || {
+                if *active.borrow() {
+                    drainer_registration_pass(&pool, &workers).await;
+                }
+            },
+        )))
     });
 
     // Keeps this instance's gauges set for as long as the client runs, so the
@@ -1814,7 +1821,10 @@ impl Leader {
                 step!(
                     "reclaim_stale",
                     failed,
-                    staging::reclaim_stale(c, reclaim_ttl).await
+                    crate::fence::in_transaction(c, async |txn| {
+                        staging::reclaim_stale(txn, reclaim_ttl).await
+                    })
+                    .await
                 );
             }
             if !failed {
@@ -1859,7 +1869,10 @@ impl Leader {
                 step!(
                     "reclaim_stale_drainers",
                     failed,
-                    staging::reclaim_stale_drainers(c, reclaim_ttl.max(drainer_window)).await
+                    crate::fence::in_transaction(c, async |txn| {
+                        staging::reclaim_stale_drainers(txn, reclaim_ttl.max(drainer_window)).await
+                    })
+                    .await
                 );
             }
             if !failed {
@@ -1901,14 +1914,13 @@ impl Leader {
                 // `unknown` cause.
                 let floors = self.config.pool.floors().clone();
                 let reading = async {
-                    let txn = c
-                        .build_transaction()
+                    let txn = crate::fence::build(c)
                         .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                         .read_only(true)
                         .start()
                         .await?;
                     let reading =
-                        staging::status_gauges::read(&txn, &floors, staging::DEFAULT_RECLAIM_TTL)
+                        staging::status_gauges::read(&*txn, &floors, staging::DEFAULT_RECLAIM_TTL)
                             .await?;
                     txn.commit().await?;
                     Ok::<_, crate::defs::catalog::CatalogError>(reading)
@@ -2834,9 +2846,11 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
             // The release reports the buckets it freed, so the log line
             // can name them.
             let released = match pool.get().await {
-                Ok(client) => staging::release_segments(&**client, &seg_seqs, &claimed_by)
-                    .await
-                    .map_err(|err| err.to_string()),
+                Ok(mut client) => crate::fence::in_transaction(&mut client, async |txn| {
+                    staging::release_segments(txn, &seg_seqs, &claimed_by).await
+                })
+                .await
+                .map_err(|err| err.to_string()),
                 Err(err) => Err(err.to_string()),
             };
             drain_failures.failed(
@@ -3264,7 +3278,7 @@ async fn worker_upkeep_loop(
 /// another version. Failures are not fatal: the next pass retries.
 async fn worker_upkeep_pass(pool: &Pool, reclaim_ttl: Duration) {
     if let Ok(mut client) = pool.get().await {
-        let _ = chunk_queue::reclaim_stale_chunks(&mut **client, reclaim_ttl).await;
+        let _ = chunk_queue::reclaim_stale_chunks(&mut client, reclaim_ttl).await;
     }
 }
 
@@ -3413,15 +3427,17 @@ impl BackgroundProcess {
 }
 
 /// Takes the transaction-scoped handover lock of the instance whose schema is
-/// `schema` (ADR-0023): the lock a background process's pass, and a call that
-/// pauses what this release can't run, hold while they check for another live
-/// version. The one place besides `migrate` that takes it.
+/// `schema` (ADR-0023), shared: the lock a background process's pass, and a
+/// call that pauses what this release can't run, hold while they check for
+/// another live version. Shared, as every fenced write takes it: only a claim
+/// (`migrate`) takes it exclusive, and an exclusive request per pass would
+/// queue every new fenced write behind one slow write (rule 7 of #2300).
 pub(crate) async fn lock_handover_xact(
     txn: &impl tokio_postgres::GenericClient,
     schema: &str,
 ) -> Result<(), tokio_postgres::Error> {
     txn.execute(
-        "select pg_advisory_xact_lock($1)",
+        "select pg_advisory_xact_lock_shared($1)",
         &[&handover::handover_lock_key(schema)],
     )
     .await
@@ -3453,8 +3469,9 @@ struct PassOutcome {
 async fn handover_pass(
     process: &BackgroundProcess,
     drain: bool,
+    working: bool,
 ) -> Result<PassOutcome, StagingError> {
-    let verdict = decide_pass(process, drain).await?;
+    let verdict = decide_pass(process, drain, working).await?;
     let backoff = process
         .migrate_backoff
         .lock()
@@ -3497,7 +3514,7 @@ async fn handover_pass(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             Ok(PassOutcome {
-                verdict: decide_pass(process, drain).await?,
+                verdict: decide_pass(process, drain, working).await?,
                 migrated,
             })
         }
@@ -3568,29 +3585,104 @@ fn cannot_migrate_reason(err: &crate::error::Error) -> String {
 /// nothing (the registry may not have the columns yet). Below the catalog
 /// floor (ADR-0024) it stands by before it reads anything else, and writes
 /// nothing: it can't read the catalog, the registry included.
-async fn decide_pass(process: &BackgroundProcess, drain: bool) -> Result<Verdict, StagingError> {
+///
+/// It takes the handover lock shared, as every fenced write does: an
+/// exclusive request every standby poll would queue every new fenced write
+/// behind one slow write (rule 7 of #2300). A process that isn't `working`
+/// yet and would take over, with no process of its version working yet,
+/// decides again under the lock taken exclusive, so it starts only once
+/// every write in flight has committed, a call's of another version
+/// included. Transitional: calls check `handover::decide`, not the owner,
+/// until #2301, which removes the escalation.
+async fn decide_pass(
+    process: &BackgroundProcess,
+    drain: bool,
+    working: bool,
+) -> Result<Verdict, StagingError> {
+    let first = if working {
+        PassLock::Shared
+    } else {
+        PassLock::SharedOrEscalate
+    };
+    if let Some(verdict) = decide_pass_under(process, drain, first).await? {
+        return Ok(verdict);
+    }
+    Ok(decide_pass_under(process, drain, PassLock::Exclusive)
+        .await?
+        .expect("an exclusive pass decides"))
+}
+
+/// How [`decide_pass_under`] takes the handover lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassLock {
+    /// Shared, deciding whatever it finds: a working process's pass.
+    Shared,
+    /// Shared, but `None` (having changed nothing) where it would take over
+    /// with no process of its version working.
+    SharedOrEscalate,
+    /// Exclusive.
+    Exclusive,
+}
+
+/// How often an exclusive [`decide_pass_under`] tries the handover lock
+/// again while a write holds it shared.
+const EXCLUSIVE_PASS_RETRY: Duration = Duration::from_millis(50);
+
+/// [`decide_pass`] under the handover lock, taken as `lock` says.
+async fn decide_pass_under(
+    process: &BackgroundProcess,
+    drain: bool,
+    lock: PassLock,
+) -> Result<Option<Verdict>, StagingError> {
+    let exclusive = lock == PassLock::Exclusive;
+    let escalate = lock == PassLock::SharedOrEscalate;
     let mut client = process.pool.get().await.map_err(checkout_error)?;
     let pg: &mut tokio_postgres::Client = &mut client;
-    let txn = pg.transaction().await?;
-    lock_handover_xact(&txn, &process.schema).await?;
+    let txn = crate::fence::begin_exempt(pg, crate::fence::Exempt::HandoverPass).await?;
+    if exclusive {
+        // Tried, never queued: a queued exclusive request would hold every
+        // new fence (a shared request) behind the slowest write in flight,
+        // a heartbeat's included (rule 7 of #2300).
+        let key = handover::handover_lock_key(&process.schema);
+        while !txn
+            .query_one("select pg_catalog.pg_try_advisory_xact_lock($1)", &[&key])
+            .await?
+            .get::<_, bool>(0)
+        {
+            tokio::time::sleep(EXCLUSIVE_PASS_RETRY).await;
+        }
+    } else {
+        lock_handover_xact(&*txn, &process.schema).await?;
+    }
     if let Some(refused) =
-        crate::migrate::below_catalog_floor(&txn, &process.schema, &process.version).await?
+        crate::migrate::below_catalog_floor(&*txn, &process.schema, &process.version).await?
     {
         txn.commit().await?;
-        return Ok(Verdict::StandBy(handover::StandBy::BelowCatalogFloor(
-            refused.seen,
+        return Ok(Some(Verdict::StandBy(
+            handover::StandBy::BelowCatalogFloor(refused.seen),
         )));
     }
-    let observed = handover::observe(&txn, &process.schema, true).await?;
+    let observed = handover::observe(&*txn, &process.schema, true).await?;
     let mut verdict = handover::decide(&process.version, &observed, handover::Asker::Background);
     // ADR-0023 rule 3: the takeover work runs once per binary version, so a
     // process that would take over with nothing pending runs it first when
     // another version (or none) last ran it, or a restore is queued.
     if verdict == Verdict::TakeOver
         && !observed.migrations_pending
-        && crate::migrate::takeover_work_due(&txn, &process.schema, &process.version).await?
+        && crate::migrate::takeover_work_due(&*txn, &process.schema, &process.version).await?
     {
         verdict = Verdict::StandBy(handover::StandBy::MigrationsPending);
+    }
+    // Where a process of this version (this one's own row included) is
+    // registered working, the takeover changes no version's turn: no
+    // escalation, so no exclusive request queues behind this version's
+    // writes in flight (and their fences behind it).
+    let version_working = observed
+        .live
+        .iter()
+        .any(|row| !row.standby && row.version.as_deref() == Some(process.version.as_str()));
+    if escalate && verdict == Verdict::TakeOver && !version_working {
+        return Ok(None);
     }
     // ADR-0024 rule 3: before it stages, drains or builds anything, a process
     // that takes over pauses each definition this release can't run, which
@@ -3609,7 +3701,7 @@ async fn decide_pass(process: &BackgroundProcess, drain: bool) -> Result<Verdict
     if observed.registry_exists && !observed.migrations_pending {
         let pid = process.staging_pid.load(Ordering::SeqCst);
         staging::register_worker(
-            &txn,
+            &*txn,
             &staging::Registration {
                 worker_id: &process.worker_id,
                 version: &process.version,
@@ -3623,7 +3715,7 @@ async fn decide_pass(process: &BackgroundProcess, drain: bool) -> Result<Verdict
     }
     txn.commit().await?;
     crate::defs::grammar::log_unrunnable_pauses(&paused);
-    Ok(verdict)
+    Ok(Some(verdict))
 }
 
 /// A pool checkout's failure as the staging session's own connect reports it:
@@ -3662,7 +3754,7 @@ pub async fn handover_pass_as(
         refused_steps: Default::default(),
         migrate_backoff: MigrateBackoff::default(),
     };
-    handover_pass(&process, true)
+    handover_pass(&process, true, false)
         .await
         .map(|outcome| {
             let log = HandoverLog {
@@ -3826,7 +3918,7 @@ async fn handover_loop(
         // off rolls back with its transaction.
         let pass = tokio::select! {
             _ = shutdown_rx.changed() => return,
-            pass = handover_pass(&process, live_workers.any()) => pass,
+            pass = handover_pass(&process, live_workers.any(), was_active) => pass,
         };
         let now_active = log.record(pass, was_active);
         if now_active != was_active {
@@ -3877,8 +3969,11 @@ async fn drainer_registration_pass(pool: &Pool, workers: &LiveWorkers) {
     if ids.is_empty() {
         return;
     }
-    if let Ok(client) = pool.get().await {
-        let _ = staging::register_drainers(&**client, &ids).await;
+    if let Ok(mut client) = pool.get().await {
+        let _ = crate::fence::in_transaction(&mut client, async |txn| {
+            staging::register_drainers(txn, &ids).await
+        })
+        .await;
     }
 }
 
@@ -6224,14 +6319,17 @@ mod worker_upkeep_tests {
 
         for n in 1..=3 {
             stale_registry_row(&raw, &process.worker_id).await;
-            let verdict = handover_pass(&process, true).await.expect("pass").verdict;
+            let verdict = handover_pass(&process, true, n > 1)
+                .await
+                .expect("pass")
+                .verdict;
             assert_eq!(verdict, Verdict::TakeOver);
             assert!(
                 staging::has_live_workers(&**raw, ttl).await.expect("read"),
                 "pass {n} did not refresh the row"
             );
         }
-        handover_pass(&process, false).await.expect("pass");
+        handover_pass(&process, false, true).await.expect("pass");
         assert!(!staging::has_live_workers(&**raw, ttl).await.expect("read"));
         let row = raw
             .query_one(

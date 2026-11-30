@@ -182,8 +182,31 @@ pub fn classify(err: &ApplyError) -> FailureClass {
             FailureClass::Halting
         }
         _ if is_transient(err) => FailureClass::Transient,
+        // The write fence refused the page: this process doesn't own the
+        // instance (ADR-0023). Nothing about a key; every page reproduces
+        // it, and no write of this process commits, a charge included.
+        _ if is_fence_refusal(err) => FailureClass::Transient,
         _ => FailureClass::Isolate,
     }
+}
+
+/// Whether `err`'s chain holds the write fence's refusal
+/// ([`crate::locks::CALL_FENCE_REFUSED_SQLSTATE`]), or the `25P02` a
+/// statement sent behind a refused pipelined fence fails with
+/// (`crate::fence`): Trellis propagates every other failed statement, so
+/// only the fence leaves a transaction failed for the next one.
+fn is_fence_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut link: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(err) = link {
+        if let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() {
+            return pg.code().is_some_and(|code| {
+                code.code() == crate::locks::CALL_FENCE_REFUSED_SQLSTATE
+                    || *code == tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION
+            });
+        }
+        link = err.source();
+    }
+    false
 }
 
 /// Whether `err` is a 1-1 `JOIN` page's [`ApplyError::JoinKeyMoved`]: a
@@ -1691,18 +1714,22 @@ async fn isolate_and_evict_probing(
 
     let mut charged: Vec<(PoisonedProbe, i32)> = Vec::with_capacity(poisoned.len());
     {
-        let client = pool.get().await?;
-        for probe in poisoned {
-            let deaths = record_key_death(
-                &**client,
-                probe.culprit.transform_id,
-                &probe.canonical_src_table,
-                &probe.key,
-                &probe.culprit.last_error,
-            )
-            .await?;
-            charged.push((probe, deaths));
-        }
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            for probe in poisoned {
+                let deaths = record_key_death(
+                    txn,
+                    probe.culprit.transform_id,
+                    &probe.canonical_src_table,
+                    &probe.key,
+                    &probe.culprit.last_error,
+                )
+                .await?;
+                charged.push((probe, deaths));
+            }
+            Ok::<_, ApplyError>(())
+        })
+        .await?;
     }
     let (evict_now, charged) = partition_by_threshold(charged, threshold);
 
@@ -2835,8 +2862,8 @@ pub(crate) async fn charge_column_failure(
     // connections of its own (and nests one more under its cascade), and a
     // drain thread must never hold more than two pooled connections at once
     // (`crate::pool::MAX_BACKGROUND_HELD`).
-    let trip = {
-        let client = pool.get().await?;
+    let mut client = pool.get().await?;
+    let trip = crate::fence::in_transaction(&mut client, async |client| {
         let inserted = client
             .execute(
                 "insert into column_failures (transform_table, column_name, src_table, key, error) \
@@ -2860,7 +2887,7 @@ pub(crate) async fn charge_column_failure(
                 )
                 .await?
                 .map(|row| row.get(0));
-            deaths.is_some_and(|deaths| deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD)
+            Ok(deaths.is_some_and(|deaths| deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD))
         } else {
             let row = client
                 .query_one(
@@ -2875,9 +2902,11 @@ pub(crate) async fn charge_column_failure(
                 )
                 .await?;
             let deaths: i32 = row.get(0);
-            deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD
+            Ok::<_, ApplyError>(deaths >= DEFAULT_COLUMN_DEATH_THRESHOLD)
         }
-    };
+    })
+    .await?;
+    drop(client);
     if trip {
         trip_column_fuse(pool, transform, column, error).await?;
     }
@@ -3119,7 +3148,6 @@ async fn cascade_pause(
 
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    crate::locks::fence_call_txn(&*txn).await?;
     txn.execute(
         "update column_status set cascade_pending = false \
          where transform_table = $1 and column_name = $2 and cascade_pending \
@@ -3188,7 +3216,6 @@ async fn pause_dependent(
     if let Some(timeout) = lock_timeout {
         crate::locks::set_local_lock_timeout(&*txn, timeout).await?;
     }
-    crate::locks::fence_call_txn(&*txn).await?;
     bump_pause_fence(&*txn, &fence).await?;
     // Test-only pause point. See `super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
@@ -3428,7 +3455,6 @@ pub async fn pause_column(pool: &Pool, transform: &str, column: &str) -> Result<
         let fence = pause_fence(pool, transform).await?;
         let mut client = pool.get().await?;
         let txn = client.transaction().await?;
-        crate::locks::fence_call_txn(&*txn).await?;
         bump_pause_fence(&*txn, &fence).await?;
         crate::locks::lock_column_pauses(
             &*txn,
@@ -3587,12 +3613,10 @@ pub async fn resume_column(
         }
 
         {
-            // One transaction, fenced as every write of a state-changing call
-            // is (`crate::locks::fence_call_txn`), committed before the
-            // locked one below takes its own fence.
+            // One transaction, committed before the locked one below takes
+            // its own fence (`crate::fence`).
             let mut client = client;
             let txn = client.transaction().await?;
-            crate::locks::fence_call_txn(&*txn).await?;
             txn.execute(
                 "delete from column_deaths where transform_table = $1 and column_name = $2",
                 &[&transform, &column],
@@ -3612,11 +3636,9 @@ pub async fn resume_column(
         // to release it. Without the lock, this could read the sibling
         // paused, that resume read `local_fuse` still set and keep this
         // column paused, and this then clear it: a pause with no reason
-        // left, which no resume of the sibling would release. It changes
-        // no paused state, so it takes no fence.
+        // left, which no resume of the sibling would release.
         let mut locked = pool.get().await?;
         let txn = locked.transaction().await?;
-        crate::locks::fence_call_txn(&*txn).await?;
         crate::locks::lock_column_pauses(
             &*txn,
             pool.schema(),
@@ -3842,8 +3864,6 @@ pub(crate) async fn resume_pairs(
         let fence = pause_fence(pool, &t).await?;
         let mut client = pool.get().await?;
         let txn = client.transaction().await?;
-        // A state-changing call's fence first (`crate::locks::fence_call_txn`).
-        crate::locks::fence_call_txn(&*txn).await?;
         // The unpause and the field build's registration commit together:
         // the column applies from this commit, and the build's
         // chunks rewrite it under the keys' entry lock, so nothing needs a
@@ -4058,7 +4078,6 @@ async fn hold_orphaned_pause(
 ) -> Result<(), ApplyError> {
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    crate::locks::fence_call_txn(&*txn).await?;
     crate::locks::lock_column_pauses(
         &*txn,
         pool.schema(),
@@ -4211,7 +4230,6 @@ async fn reads_paused_sibling(
 pub async fn resume_transform(pool: &Pool, target: &str) -> Result<(), ApplyError> {
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    crate::locks::fence_call_txn(&*txn).await?;
 
     // `target` is the transform's name in either spelling
     // ([`catalog::target_match_sql`]); everything below is keyed by the bare
@@ -5292,7 +5310,7 @@ async fn resume_caused_definition(
     id: i64,
     upstream: i64,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let row = txn
         .query_opt(
             "select source_table, split_part(target_table, '.', 2) \
@@ -5379,7 +5397,7 @@ async fn resume_caused_definition(
             // record that ends the wait.
             let columns: Vec<String> = Vec::new();
             let error = refused_resume_text(&reason);
-            set_capture_failure(&txn, id, &source_table, &columns, &error).await?;
+            set_capture_failure(&*txn, id, &source_table, &columns, &error).await?;
             txn.commit().await?;
             crate::instance_log::warn!(
                 transform_id = id,
@@ -5475,7 +5493,7 @@ async fn finish_requested_resume(
 ) -> Result<(), ApplyError> {
     // What to re-type, read with the re-validation in one snapshot.
     let (source_table, target, statements, retrying) = {
-        let mut txn = client.transaction().await?;
+        let mut txn = crate::fence::begin(client).await?;
         let row = txn
             .query_opt(
                 "select source_table, split_part(target_table, '.', 2), status \
@@ -5498,7 +5516,7 @@ async fn finish_requested_resume(
         };
         let source_table: String = row.get(0);
         let target: String = row.get(1);
-        let Some(definition) = catalog::definition_by_id_in(&txn, floors, id).await? else {
+        let Some(definition) = catalog::definition_by_id_in(&*txn, floors, id).await? else {
             return Ok(());
         };
         // Nothing is re-validated or re-typed until every upstream is
@@ -5551,7 +5569,7 @@ async fn finish_requested_resume(
                 return Ok(());
             }
         }
-        let states = crate::defs::copies::resume_states(&txn, schema, &definition).await?;
+        let states = crate::defs::copies::resume_states(&*txn, schema, &definition).await?;
         let retrying = retyping_failure(&source_table, states.iter().filter(|s| s.drifted()));
         // Each table's statements, with the columns of the definition's
         // target they re-type: what a definition chained off the target
@@ -5587,8 +5605,8 @@ async fn finish_requested_resume(
 
     let mut retyped: Vec<String> = Vec::new();
     for (sql, labels, columns) in statements {
-        let txn = client.transaction().await?;
-        crate::locks::set_local_lock_timeout(&txn, RETYPE_LOCK_TIMEOUT).await?;
+        let txn = crate::fence::begin(client).await?;
+        crate::locks::set_local_lock_timeout(&*txn, RETYPE_LOCK_TIMEOUT).await?;
         let retyped_now = async {
             lock_column_readers(&txn, floors, &columns).await?;
             txn.batch_execute(&sql).await?;
@@ -5646,7 +5664,7 @@ async fn finish_requested_resume(
         }
     }
 
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     let Some((locked, status)) = lock_frozen(&txn, "d.id", &id, &source_table).await? else {
         return Ok(());
     };
@@ -5933,7 +5951,7 @@ async fn record_transient_retry(
     source_table: &str,
     retry: &TransientRetry<'_>,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     if lock_frozen(&txn, "d.id", &id, source_table)
         .await?
         .is_none()
@@ -5967,7 +5985,7 @@ async fn record_transient_retry(
         )
         .await?;
         let ended = retype_cancelled_error(retry);
-        set_capture_failure(&txn, id, source_table, &[], &ended).await?;
+        set_capture_failure(&*txn, id, source_table, &[], &ended).await?;
         txn.commit().await?;
         crate::instance_log::warn!(transform_id = id, "a requested resume ended: {ended}");
         return Ok(());
@@ -5982,7 +6000,7 @@ async fn record_transient_retry(
          tries again on its next pass",
         retry.error
     );
-    set_capture_failure(&txn, id, source_table, columns, &text).await?;
+    set_capture_failure(&*txn, id, source_table, columns, &text).await?;
     txn.commit().await?;
     Ok(())
 }
@@ -6034,7 +6052,7 @@ async fn rewrite_waiting(
     upstream: &Upstream,
     error: &str,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     if lock_frozen(&txn, "d.id", &id, source_table)
         .await?
         .is_none()
@@ -6050,7 +6068,7 @@ async fn rewrite_waiting(
         .get(0);
     if requested {
         let columns: Vec<String> = Vec::new();
-        set_capture_failure(&txn, id, &upstream.table, &columns, error).await?;
+        set_capture_failure(&*txn, id, &upstream.table, &columns, error).await?;
         txn.commit().await?;
     }
     Ok(())
@@ -6069,7 +6087,7 @@ async fn end_request(
     source_table: &str,
     error: &str,
 ) -> Result<(), ApplyError> {
-    let txn = client.transaction().await?;
+    let txn = crate::fence::begin(client).await?;
     if lock_frozen(&txn, "d.id", &id, source_table)
         .await?
         .is_none()
@@ -6087,7 +6105,7 @@ async fn end_request(
         return Ok(());
     }
     let columns: Vec<String> = Vec::new();
-    set_capture_failure(&txn, id, source_table, &columns, error).await?;
+    set_capture_failure(&*txn, id, source_table, &columns, error).await?;
     txn.commit().await?;
     crate::instance_log::warn!(transform_id = id, "a requested resume ended: {error}");
     Ok(())
@@ -6236,9 +6254,6 @@ async fn release_key_as(
     let names = canonical_and_raw(pool, src_table).await?;
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
-    // A state-changing call's fence (`crate::locks::fence_call_txn`), before
-    // the fence bump; a held-key retry runs outside any call and skips it.
-    crate::locks::fence_call_txn(&*txn).await?;
     // The first lock after that: see the doc comment's "Concurrency". `names[0]`
     // is the canonical name, the one a page's fence read set keys the
     // table's changes on. A name that resolves to no table bumps a fence no
@@ -6434,14 +6449,16 @@ async fn release_key_as(
 /// only when the rows can't be read or deleted.
 pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> {
     let requests = {
-        let client = pool.get().await?;
-        client
-            .execute_typed(
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            txn.execute_typed(
                 "delete from retype_releases r where not exists \
                  (select 1 from transform_definitions d where d.id = r.transform_id)",
                 &[],
             )
-            .await?;
+            .await
+        })
+        .await?;
         client
             .query_typed(
                 "select r.transform_id, r.sqlstate, r.requested_at, \
@@ -6498,9 +6515,9 @@ pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> 
             );
         }
         if done {
-            pool.get()
-                .await?
-                .execute(
+            let mut client = pool.get().await?;
+            crate::fence::in_transaction(&mut client, async |txn| {
+                txn.execute(
                     "delete from retype_releases \
                      where transform_id = $1 and sqlstate = $2 and requested_at = $3 \
                        and requested_at < now() - $4::float8 * interval '1 second'",
@@ -6511,7 +6528,9 @@ pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> 
                         &RETYPE_RELEASE_WINDOW.as_secs_f64(),
                     ],
                 )
-                .await?;
+                .await
+            })
+            .await?;
         }
     }
     Ok(())
@@ -6587,14 +6606,16 @@ pub(crate) async fn request_upstream_releases(
 /// read, stamped or deleted.
 pub(crate) async fn release_upstream_rebuilt_keys(pool: &Pool) -> Result<(), ApplyError> {
     let requests = {
-        let client = pool.get().await?;
-        client
-            .execute_typed(
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            txn.execute_typed(
                 "delete from upstream_releases r where not exists \
                  (select 1 from transform_definitions d where d.id = r.transform_id)",
                 &[],
             )
-            .await?;
+            .await
+        })
+        .await?;
         client
             .query_typed(
                 "select r.transform_id, r.requested_at, r.first_read_at, \
@@ -6666,26 +6687,28 @@ pub(crate) async fn release_upstream_rebuilt_keys(pool: &Pool) -> Result<(), App
                 "retried the held keys of a definition whose upstream's build completed"
             );
         }
-        let client = pool.get().await?;
-        if let (None, Some(read_at)) = (first_read_at, read_at) {
-            client
-                .execute(
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            if let (None, Some(read_at)) = (first_read_at, read_at) {
+                txn.execute(
                     "update upstream_releases set first_read_at = $3 \
                      where transform_id = $1 and requested_at = $2 and first_read_at is null",
                     &[&id, &requested_at, &read_at],
                 )
                 .await?;
-        }
-        if done {
-            client
-                .execute(
+            }
+            if done {
+                txn.execute(
                     "delete from upstream_releases \
                      where transform_id = $1 and requested_at = $2 \
                        and requested_at < now() - $3::float8 * interval '1 second'",
                     &[&id, &requested_at, &UPSTREAM_RELEASE_WINDOW.as_secs_f64()],
                 )
                 .await?;
-        }
+            }
+            Ok::<_, tokio_postgres::Error>(())
+        })
+        .await?;
     }
     Ok(())
 }
@@ -8621,7 +8644,9 @@ mod unit_tests {
             .await
             .expect("read the pause's backend pid")
             .get(0);
-        let pause = operator.transaction().await.expect("begin pause");
+        let pause = crate::fence::begin(&mut operator)
+            .await
+            .expect("begin pause");
         pause
             .execute(
                 "update transform_definitions set status = 'paused' \

@@ -172,7 +172,7 @@ async fn a_claim_released_or_reclaimed_announces_itself() {
 
     // The worker gives it back.
     let mut raw = f.db.pool.get().await.expect("pool");
-    let released = chunk_queue::release_chunk(&mut **raw, claimed[0].id, "w1")
+    let released = chunk_queue::release_chunk(&mut raw, claimed[0].id, "w1")
         .await
         .expect("release");
     assert_eq!(released, 1);
@@ -186,7 +186,7 @@ async fn a_claim_released_or_reclaimed_announces_itself() {
             .expect("claim");
     }
     f.listener.heard().await;
-    let swept = chunk_queue::reclaim_stale_chunks(&mut **raw, Duration::ZERO)
+    let swept = chunk_queue::reclaim_stale_chunks(&mut raw, Duration::ZERO)
         .await
         .expect("sweep");
     assert_eq!(swept, 1);

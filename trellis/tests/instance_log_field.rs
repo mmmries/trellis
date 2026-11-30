@@ -15,6 +15,10 @@
 //! runtime for the async handle, and on the blocking handle's runtime for the
 //! other). Nothing here waits for convergence.
 
+// Test code begins its own transactions: the write fence (`trellis::fence`)
+// is for the engine's, and `clippy.toml` disallows the rest there.
+#![allow(clippy::disallowed_methods)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 

@@ -484,16 +484,13 @@ pub(crate) fn gone_error(table: &str) -> String {
     )
 }
 
-/// A transaction for one of [`check`]'s writes, fenced as every write
-/// transaction of a state-changing call is (`crate::locks::fence_call_txn`;
-/// `Trellis::detect_capture_disruptions` runs [`check`]). The capture pass
-/// runs it outside any call, where the fence is a no-op.
+/// A transaction for one of [`check`]'s writes, fenced as the running task
+/// says (`crate::fence`): `Trellis::detect_capture_disruptions` and the
+/// capture pass both run [`check`].
 async fn fenced_transaction(
     client: &mut Client,
-) -> Result<tokio_postgres::Transaction<'_>, CaptureError> {
-    let txn = client.transaction().await?;
-    crate::locks::fence_call_txn(&txn).await?;
-    Ok(txn)
+) -> Result<crate::fence::Transaction<'_>, CaptureError> {
+    Ok(crate::fence::begin(client).await?)
 }
 
 /// Pauses each definition that reads `table` and isn't paused for a capture
@@ -752,7 +749,7 @@ pub(crate) async fn check(
     // Rows recorded for nothing at the name now: nothing recorded applies.
     if !recorded.is_empty() && !matches!(kind.as_deref(), Some("r" | "p")) {
         let txn = fenced_transaction(client).await?;
-        forget(&txn, table).await?;
+        forget(&*txn, table).await?;
         txn.commit().await?;
         return Ok(false);
     }
@@ -763,7 +760,7 @@ pub(crate) async fn check(
     if recorded.keys().any(|node| (*node == 0) == partitioned) {
         if restored(&*client, table).await? {
             let txn = fenced_transaction(client).await?;
-            forget(&txn, table).await?;
+            forget(&*txn, table).await?;
             txn.commit().await?;
             return Ok(false);
         }
@@ -778,7 +775,7 @@ pub(crate) async fn check(
     }
     if !recorded.is_empty() && restored(&*client, table).await? {
         let txn = fenced_transaction(client).await?;
-        forget(&txn, table).await?;
+        forget(&*txn, table).await?;
         txn.commit().await?;
         recorded.clear();
     }
@@ -788,7 +785,7 @@ pub(crate) async fn check(
             super::install::Installed::Complete { .. }
         ) {
             let txn = fenced_transaction(client).await?;
-            record(&txn, schema, table, Mode::Overwrite, Covers::Whole).await?;
+            record(&*txn, schema, table, Mode::Overwrite, Covers::Whole).await?;
             txn.commit().await?;
         }
         return Ok(false);
@@ -803,11 +800,11 @@ pub(crate) async fn check(
         if !report.departed.is_empty() || records {
             let txn = fenced_transaction(client).await?;
             if !report.departed.is_empty() {
-                forget_nodes(&txn, table, &report.departed).await?;
+                forget_nodes(&*txn, table, &report.departed).await?;
             }
             if records {
                 for (_, name) in &report.unrecorded {
-                    record(&txn, schema, table, Mode::Overwrite, Covers::Node(name)).await?;
+                    record(&*txn, schema, table, Mode::Overwrite, Covers::Node(name)).await?;
                 }
             }
             txn.commit().await?;

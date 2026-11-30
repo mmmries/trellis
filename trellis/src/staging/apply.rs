@@ -1834,7 +1834,7 @@ mod tests {
                 "{table}: only a single-column key is bounded:\n{}",
                 query.sql
             );
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             let plan: String = crate::staging::ledger::query_by_entry_key(
                 &txn,
                 &format!("explain (analyze, timing off) {}", query.sql),
@@ -1890,7 +1890,7 @@ mod tests {
             // The plan above is explained through `query_by_entry_key`; a 1-1
             // ledger page's Re-derive read must run the statement that way
             // too. Without the settings, a stale source is scanned.
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             // It reads the newest segment from Trellis's own schema too.
             txn.batch_execute(&format!(
                 "set local search_path to {}, public",
@@ -2015,7 +2015,7 @@ mod tests {
             let params: Vec<&(dyn ToSql + Sync)> = arrays.iter().map(|a| a as _).collect();
             let plain = vec![false; pk.len()];
             let sql = lock_statement(table, &pk, &plain, &key_sql);
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             let plan: String = crate::staging::ledger::query_by_entry_key(
                 &txn,
                 &format!("explain (analyze, timing off) {sql}"),
@@ -2130,7 +2130,7 @@ mod tests {
         let mut bound: Vec<&str> = keys.iter().map(String::as_str).collect();
         bound.reverse();
         let sql = lock_statement(table, &pk, &[false], &key_sql);
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let plan: String = crate::staging::ledger::query_by_entry_key(
             &txn,
             &format!("explain (analyze, timing off) {sql}"),
@@ -2224,7 +2224,7 @@ mod tests {
         assert_eq!(keys.len(), 5000);
         let bound: Vec<&str> = keys.iter().map(String::as_str).collect();
         let sql = delete_statement(table, &pk, &[false], &key_sql);
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let plan: String =
             crate::staging::ledger::query_by_entry_key(&txn, &format!("explain {sql}"), &[&bound])
                 .await
@@ -2397,7 +2397,7 @@ mod tests {
             }
 
             let (mut blocker, _) = connect().await;
-            let blocking = blocker.transaction().await.expect("begin");
+            let blocking = crate::fence::begin(&mut blocker).await.expect("begin");
             blocking
                 .execute(
                     "select 1 from source_table_versions where source_table = $1 for update",
@@ -2410,8 +2410,8 @@ mod tests {
             let defining = tokio::spawn({
                 let tables = tables.clone();
                 async move {
-                    let txn = definer.transaction().await.expect("begin");
-                    super::super::build::bump_version_fences(&txn, &tables).await?;
+                    let txn = crate::fence::begin(&mut definer).await.expect("begin");
+                    super::super::build::bump_version_fences(&*txn, &tables).await?;
                     txn.commit().await
                 }
             });
@@ -2422,7 +2422,7 @@ mod tests {
                 let versions: BTreeMap<String, Option<i64>> =
                     tables.iter().map(|t| (t.clone(), Some(round))).collect();
                 async move {
-                    let txn = pager.transaction().await.expect("begin");
+                    let txn = crate::fence::begin(&mut pager).await.expect("begin");
                     hold_version_fences(&txn, &versions).await
                 }
             });
@@ -2449,7 +2449,7 @@ mod tests {
         let held: BTreeMap<String, Option<i64>> =
             tables.iter().map(|t| (t.clone(), Some(4))).collect();
         let (mut blocker, _) = connect().await;
-        let blocking = blocker.transaction().await.expect("begin");
+        let blocking = crate::fence::begin(&mut blocker).await.expect("begin");
         blocking
             .execute(
                 "select 1 from source_table_versions where source_table = $1 for share",
@@ -2461,8 +2461,8 @@ mod tests {
         let defining = tokio::spawn({
             let tables = tables.clone();
             async move {
-                let txn = definer.transaction().await.expect("begin");
-                super::super::build::bump_version_fences(&txn, &tables).await?;
+                let txn = crate::fence::begin(&mut definer).await.expect("begin");
+                super::super::build::bump_version_fences(&*txn, &tables).await?;
                 txn.commit().await
             }
         });
@@ -2473,7 +2473,7 @@ mod tests {
         let paging = tokio::spawn({
             let took_fences = Arc::clone(&took_fences);
             async move {
-                let txn = pager.transaction().await.expect("begin");
+                let txn = crate::fence::begin(&mut pager).await.expect("begin");
                 let held = hold_version_fences(&txn, &held).await;
                 took_fences.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = released.await;
@@ -5515,10 +5515,14 @@ async fn drain_segments(
     // Paged: the first segment drains alone. Only a tripped guard gets here
     // holding more than one; the others go back for a later call.
     if held.len() > 1 {
-        let client = pool.get().await?;
-        for share in &held[1..] {
-            super::liveness::release(&**client, share.seg_seq, claimed_by).await?;
-        }
+        let mut client = pool.get().await?;
+        crate::fence::in_transaction(&mut client, async |txn| {
+            for share in &held[1..] {
+                super::liveness::release(txn, share.seg_seq, claimed_by).await?;
+            }
+            Ok::<_, ApplyError>(())
+        })
+        .await?;
     }
     let share = &held[0];
     let cursors = if share.has_cursor {

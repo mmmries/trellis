@@ -767,8 +767,7 @@ async fn attempt(
     outcome: &mut Sweep,
 ) -> Result<Attempt, CaptureError> {
     let schema_ident = quote_ident(schema);
-    let txn = client
-        .build_transaction()
+    let txn = crate::fence::build(client)
         .isolation_level(IsolationLevel::ReadCommitted)
         .start()
         .await?;
@@ -777,7 +776,7 @@ async fn attempt(
         .await?;
     let started = crate::clock::now();
     // The lifecycle catalog first, then the bounds: see the module doc.
-    let Some(first) = partitions::read_fingerprints(&txn, table).await? else {
+    let Some(first) = partitions::read_fingerprints(&*txn, table).await? else {
         return Ok(Attempt::Done);
     };
     let nodes = match read_tree(&txn, table).await? {
@@ -856,7 +855,7 @@ async fn attempt(
     // search. See `staging::interleave`.
     #[cfg(any(test, feature = "test-util"))]
     crate::staging::interleave::pause_at(
-        &txn,
+        &*txn,
         crate::staging::interleave::PausePoint::AfterSweepCatalogRead,
         table,
     )
@@ -923,7 +922,7 @@ async fn attempt(
     }
     // Again, in a statement of its own: a leaf created since the first read
     // changes it, and the hits may be its rows.
-    let again = partitions::read_fingerprints(&txn, table).await?;
+    let again = partitions::read_fingerprints(&*txn, table).await?;
     if again.as_ref().map(|f| &f.lifecycle) != Some(&first.lifecycle) {
         txn.rollback().await?;
         outcome.queued = false;
@@ -1343,7 +1342,7 @@ mod tests {
             .batch_execute(&format!("drop table if exists public.items cascade; {ddl}"))
             .await
             .unwrap_or_else(|e| panic!("{ddl}: {e}"));
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(client).await.expect("begin");
         txn.batch_execute(&partitions::pinned_settings())
             .await
             .expect("pinned");

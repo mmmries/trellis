@@ -793,7 +793,7 @@ mod tests {
             .await
             .expect("create and seed t");
 
-        let txn_a = a.transaction().await.expect("begin A");
+        let txn_a = crate::fence::begin(&mut a).await.expect("begin A");
         let mut m_a = TargetMutations::assuming_read();
         txn_a
             .execute("update t set v = 1 where id = 1", &[])
@@ -807,12 +807,12 @@ mod tests {
             .write_token
             .expect("A staged a row, so it read a token");
 
-        let txn_b = b.transaction().await.expect("begin B");
+        let txn_b = crate::fence::begin(&mut b).await.expect("begin B");
         let mut m_b = TargetMutations::assuming_read();
         m_b.image_sql(&txn_b, "public.t", "t")
             .await
             .expect("B resolves its image expression before locking");
-        let before_b_locks = wal_insert_lsn(&txn_b).await;
+        let before_b_locks = wal_insert_lsn(&*txn_b).await;
         let (after_a_commits, written_b) = {
             let write_b = txn_b.execute("update t set v = 2 where id = 1", &[]);
             tokio::pin!(write_b);
@@ -864,13 +864,13 @@ mod tests {
             .await
             .expect("create t");
 
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let mut m = TargetMutations::assuming_read();
         txn.execute("insert into t values (1, 0)", &[])
             .await
             .expect("first write");
         m.record("public.t", "1".into(), None, 0, None, None);
-        let after_first_write = wal_insert_lsn(&txn).await;
+        let after_first_write = wal_insert_lsn(&*txn).await;
         txn.execute(
             "insert into t select g, 0 from generate_series(2, 100) g",
             &[],
@@ -880,7 +880,7 @@ mod tests {
         for id in 2..=100 {
             m.record("public.t", id.to_string(), None, 0, None, None);
         }
-        let after_last_write = wal_insert_lsn(&txn).await;
+        let after_last_write = wal_insert_lsn(&*txn).await;
         let propagation = m.into_staged(&txn).await.expect("stage");
         let token = propagation.write_token.expect("rows staged, so a token");
 
@@ -913,11 +913,11 @@ mod tests {
             )
             .await
             .expect("create t");
-        let txn = client.transaction().await.expect("begin");
-        let key_columns = ddl::identity_key_columns(&txn, "public.t")
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
+        let key_columns = ddl::identity_key_columns(&*txn, "public.t")
             .await
             .expect("pk");
-        let columns = live_row_columns(&txn, "public.t").await.expect("columns");
+        let columns = live_row_columns(&*txn, "public.t").await.expect("columns");
         let key_sql = ddl::pk_key_sql_expr(&key_columns, Some("t"));
         let image = row_as_text_jsonb_sql("t", &columns);
         let before: Vec<(String, String)> = txn
@@ -983,15 +983,15 @@ mod tests {
             )
             .await
             .expect("create t");
-        let txn = client.transaction().await.expect("begin");
-        let key_columns = ddl::identity_key_columns(&txn, "public.t")
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
+        let key_columns = ddl::identity_key_columns(&*txn, "public.t")
             .await
             .expect("identity");
         assert!(
             key_columns.iter().all(|c| c.nullable),
             "an aggregate-style identity"
         );
-        let columns = live_row_columns(&txn, "public.t").await.expect("columns");
+        let columns = live_row_columns(&*txn, "public.t").await.expect("columns");
         let key_sql = ddl::pk_key_sql_expr(&key_columns, Some("t"));
         let image = row_as_text_jsonb_sql("t", &columns);
         let before: Vec<(String, String)> = txn
@@ -1070,7 +1070,7 @@ mod tests {
             )
             .await
             .expect("seed large aggregate-style targets");
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         // Each table's 500-key batch: its NULL-bearing keys plus plain keys
         // spread across the table.
         let cases = [
@@ -1081,10 +1081,10 @@ mod tests {
             ),
         ];
         for (table, batch) in cases {
-            let key_columns = ddl::identity_key_columns(&txn, table)
+            let key_columns = ddl::identity_key_columns(&*txn, table)
                 .await
                 .expect("identity");
-            let columns = live_row_columns(&txn, table).await.expect("columns");
+            let columns = live_row_columns(&*txn, table).await.expect("columns");
             let key_sql = ddl::pk_key_sql_expr(&key_columns, Some("t"));
             let keys: Vec<String> = txn
                 .query(
@@ -1194,7 +1194,7 @@ mod tests {
             )
             .await
             .expect("seed the targets");
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let cases = [
             ("public.single", "t.total % 79 = 0", 1, true),
             (
@@ -1206,10 +1206,10 @@ mod tests {
             ("public.pair", "t.total % 79 = 0", 1, false),
         ];
         for (table, batch, patterns, bounded) in cases {
-            let key_columns = ddl::identity_key_columns(&txn, table)
+            let key_columns = ddl::identity_key_columns(&*txn, table)
                 .await
                 .expect("identity");
-            let columns = live_row_columns(&txn, table).await.expect("columns");
+            let columns = live_row_columns(&*txn, table).await.expect("columns");
             let key_sql = ddl::pk_key_sql_expr(&key_columns, Some("t"));
             let keys: BTreeMap<String, KeyMutation> = txn
                 .query(

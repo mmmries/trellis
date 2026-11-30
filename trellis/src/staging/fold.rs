@@ -1150,10 +1150,10 @@ mod plan_tests {
                 .await
                 .expect("seal phase 2");
 
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             txn.batch_execute(FOLD_WORK_MEM).await.expect("work_mem");
             let (window_sql, fence_params) =
-                fenced_window(&txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
+                fenced_window(&*txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
                     .await
                     .expect("fenced window");
             let sql = fold_sql(&window_sql, fence_params.len(), "", "", "");
@@ -1251,7 +1251,7 @@ mod plan_tests {
             .await
             .expect("seal phase 2");
 
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         let records = materialize_share(&txn, outcome.sealed_seg_seq, &BucketFilter::all(), None)
             .await
             .expect("materialize");
@@ -1310,7 +1310,7 @@ mod plan_tests {
 
         let mid = &seen[seen.len() / 2];
         let limit = CAP as i64 + 1;
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute("set local enable_seqscan = off; set local enable_bitmapscan = off")
             .await
             .expect("force the planner off scans that can't yield order");
@@ -1413,7 +1413,7 @@ mod plan_tests {
         let mut after: Option<PageKey> = None;
         let mut seen: Vec<String> = Vec::new();
         loop {
-            let txn = client.transaction().await.expect("begin");
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
             materialize_share(
                 &txn,
                 outcome.sealed_seg_seq,
@@ -1505,9 +1505,9 @@ mod plan_tests {
             .await
             .expect("seal phase 2");
 
-        let txn = client.transaction().await.expect("begin");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(FOLD_WORK_MEM).await.expect("work_mem");
-        let (window_sql, fence_params) = fenced_window(&txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
+        let (window_sql, fence_params) = fenced_window(&*txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
             .await
             .expect("fenced window");
         let sql = fold_sql(&window_sql, fence_params.len(), "", "", "");

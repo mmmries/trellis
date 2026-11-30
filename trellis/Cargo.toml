@@ -61,13 +61,16 @@ tracing-subscriber = { version = "0.3", optional = true, default-features = fals
 # (`client::new_worker_id`). Already in the tree, through `tokio-postgres`'s
 # SCRAM auth, so this adds no crate.
 getrandom = "0.4"
+# The write fence reads its pipelined answer as a stream (`fence::send`).
+# Already in the tree, through `tokio-postgres`, so this adds no crate.
+futures-core = "0.3"
 # A `self_check` job keeps the divergences it has found as JSON in its
 # catalog row (`staging::self_check_job`). Both are in the tree already, through
 # `tracing` and `metrics`' dependencies.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 refinery = { version = "0.9.2", default-features = false, features = ["tokio-postgres"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 tokio-postgres = "0.7.13"
 # TLS for the connections to Postgres (`src/tls.rs`). rustls with the `ring`
 # provider: both are pure Rust apart from ring's small C core, which the

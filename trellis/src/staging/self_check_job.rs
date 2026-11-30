@@ -318,7 +318,6 @@ pub async fn start(
     let mut client = pool.get().await?;
     let id = loop {
         let txn = client.transaction().await?;
-        crate::locks::fence_call_txn(&*txn).await?;
         // The previous check's result goes; this one replaces it.
         txn.execute(
             "delete from self_check_jobs \
@@ -646,10 +645,10 @@ async fn claim(
     options: &WorkerOptions,
 ) -> Result<Option<(i64, Result<Claim, SelfCheckError>)>, SelfCheckError> {
     let modes: Vec<&str> = MODES.into_iter().map(mode_word).collect();
-    let client = pool.get().await?;
+    let mut client = pool.get().await?;
     let ttl_secs = options.reclaim_ttl.as_secs_f64();
-    let row = client
-        .query_typed_opt(
+    let row = crate::fence::in_transaction(&mut client, async |txn| {
+        txn.query_typed_opt(
             "with claimed as ( \
                  update self_check_jobs set state = 'running', claimed_by = $1, claimed_at = now() \
                  where id = ( \
@@ -672,7 +671,9 @@ async fn claim(
                 (&modes, Type::TEXT_ARRAY),
             ],
         )
-        .await?;
+        .await
+    })
+    .await?;
     Ok(row.map(|row| {
         let id: i64 = row.get(0);
         let target: String = row.get(1);
@@ -709,22 +710,22 @@ async fn save(
     id: i64,
     progress: &Progress,
 ) -> Result<(), SelfCheckError> {
-    let client = pool.get().await?;
-    client
-        .execute(
-            "update self_check_jobs \
+    let mut client = pool.get().await?;
+    crate::fence::write(
+        &mut client,
+        "update self_check_jobs \
              set after_key = $3, rows_compared = $4, divergences = $5::text::jsonb, \
                  claimed_at = now() \
              where id = $1 and claimed_by = $2 and state = 'running'",
-            &[
-                &id,
-                &claimed_by,
-                &progress.after,
-                &progress.rows_compared,
-                &divergences_json(progress),
-            ],
-        )
-        .await?;
+        &[
+            &id,
+            &claimed_by,
+            &progress.after,
+            &progress.rows_compared,
+            &divergences_json(progress),
+        ],
+    )
+    .await?;
     Ok(())
 }
 
@@ -748,27 +749,27 @@ async fn finish_job(
         }
         _ => "[]".to_string(),
     };
-    let client = pool.get().await?;
-    client
-        .execute(
-            "update self_check_jobs \
+    let mut client = pool.get().await?;
+    crate::fence::write(
+        &mut client,
+        "update self_check_jobs \
              set state = 'done', outcome = $3, not_live_status = $4, checked_through = $5, \
                  truncated = $6, rows_compared = $7, divergences = $8::text::jsonb, \
                  after_key = $9, finished_at = now() \
              where id = $1 and claimed_by = $2 and state = 'running'",
-            &[
-                &id,
-                &claimed_by,
-                &outcome,
-                &not_live,
-                &finish.checked_through,
-                &finish.truncated,
-                &progress.rows_compared,
-                &divergences,
-                &progress.after,
-            ],
-        )
-        .await?;
+        &[
+            &id,
+            &claimed_by,
+            &outcome,
+            &not_live,
+            &finish.checked_through,
+            &finish.truncated,
+            &progress.rows_compared,
+            &divergences,
+            &progress.after,
+        ],
+    )
+    .await?;
     Ok(())
 }
 
@@ -780,31 +781,31 @@ async fn fail(
     id: i64,
     error: &SelfCheckError,
 ) -> Result<(), SelfCheckError> {
-    let client = pool.get().await?;
-    client
-        .execute(
-            "update self_check_jobs \
+    let mut client = pool.get().await?;
+    crate::fence::write(
+        &mut client,
+        "update self_check_jobs \
              set state = 'failed', error = $3, finished_at = now() \
              where id = $1 and claimed_by = $2 and state = 'running'",
-            &[&id, &claimed_by, &error.to_string()],
-        )
-        .await?;
+        &[&id, &claimed_by, &error.to_string()],
+    )
+    .await?;
     Ok(())
 }
 
 /// Ends the jobs `claimed_by` is running as `cancelled`: it is shutting down.
 /// Returns how many.
 pub async fn cancel_claimed(pool: &Pool, claimed_by: &str) -> Result<u64, SelfCheckError> {
-    let client = pool.get().await?;
-    Ok(client
-        .execute(
-            "update self_check_jobs \
+    let mut client = pool.get().await?;
+    Ok(crate::fence::write(
+        &mut client,
+        "update self_check_jobs \
              set state = 'cancelled', finished_at = now(), \
                  error = 'cancelled: the worker running it shut down' \
              where claimed_by = $1 and state = 'running'",
-            &[&claimed_by],
-        )
-        .await?)
+        &[&claimed_by],
+    )
+    .await?)
 }
 
 /// [`crate::Trellis::self_check`] run to its end by hand, for tests: starts

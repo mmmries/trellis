@@ -40,11 +40,13 @@ pub(crate) const LIVE_TTL: Duration = crate::staging::DEFAULT_RECLAIM_TTL;
 /// [`handover_lock_key`]).
 const HANDOVER_LOCK_NAMESPACE: u64 = 0x7472_6c73_6876_6572;
 
-/// The advisory lock every background process's pass takes for its
-/// transaction, and `migrate` takes while it checks and runs migrations: so
-/// two processes starting at once see each other's rows (the second stands by
-/// rather than both taking over), and no process registers while a migration
-/// it would have to wait for runs. Per instance, like the staging lock.
+/// The handover lock. `migrate` takes it exclusive while it checks, runs
+/// migrations and records the owner: the claim. Every fenced write
+/// transaction (`crate::fence`) and every background process's pass take it
+/// shared, so a claim waits for the writes in flight and no process
+/// registers while a migration it would have to wait for runs; a pass about
+/// to take over takes it exclusive. Per instance, like the staging lock. The
+/// key is part of the cross-version protocol and never changes.
 pub fn handover_lock_key(schema: &str) -> i64 {
     (crate::staging::session::fnv1a_64(schema) ^ HANDOVER_LOCK_NAMESPACE) as i64
 }

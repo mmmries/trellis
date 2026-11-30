@@ -32,6 +32,7 @@ one its stage owns: the seal fence in stage 03, the install fence in stage 01.
 | **build fence** | The id of a transaction begun after a build starts (`backfill_chunks.fence_xid`), which a build over a seam-fed source waits out before it reads. | [builds](staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence), `staging::build` |
 | **claim fence** | The lock on a chunk's claim row that a build write holds, so a chunk a resume superseded can't write. | [builds](staging-and-claiming/builds.md#a-1-1-build-re-derive-over-chunks), `defs::chunk_queue` |
 | **install fence** | The `SHARE ROW EXCLUSIVE` lock under which a capture install or widen changes a table's triggers, so every commit either precedes the change or ran the trigger; an uninstall's `ACCESS EXCLUSIVE` lock is its mirror. | [01](staging-and-claiming/01-capture-by-triggers.md#the-install-is-the-fence), `capture::install` |
+| **write fence** | The first statement of a background process's write transaction: one call of `trellis_fence`, which takes the handover lock shared and refuses the transaction unless this binary's version owns the instance. A claim holds the lock exclusive. | [ADR-0023](decisions/0023-version-handover.md#the-rules), `fence` |
 | **call fence** | The first lock of a state-changing call's write transaction, which refuses it if another version is live or the catalog floor is above this release. | [ADR-0023](decisions/0023-version-handover.md#the-rules), `locks::fence_call_txn` |
 | **seal gate** | The seal's guard that no writer of the previous batch is still in flight; it is backpressure, not a fence. | [03](staging-and-claiming/03-sealing-and-the-fence.md#the-two-guards--both-are-backpressure-never-overwrite), `staging::seal` |
 | **capture gate** | A table's WAL position, recorded by an install or widen, at or below which changes may lack a column; it holds a build until none is pending. | [01](staging-and-claiming/01-capture-by-triggers.md#which-definitions-may-start-a-build), `capture::gate` |
@@ -123,7 +124,7 @@ one its stage owns: the seal fence in stage 03, the install fence in stage 01.
 | table fence, source fence, pause fence | [version fence](#fences): a pause bumps it |
 | seam fence, per-build fence, a build's fence | [build fence](#fences) |
 | join fence, drop fence, the fence (stage 01) | [install fence](#fences): ADR-0002's names for the install's lock and the uninstall's |
-| handover fence | [call fence](#fences) |
+| handover fence | [write fence](#fences), [call fence](#fences) |
 | marker fence | Rejected ([ADR-0002](decisions/0002-async-data-flow.md#rejected-alternatives)) |
 | re-read | [rebuild](#builds) |
 | backfill | [build](#builds); the status words and `request_backfill` keep it |

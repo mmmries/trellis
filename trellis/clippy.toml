@@ -1,0 +1,12 @@
+# Every transaction Trellis opens is begun by `crate::fence`, which fences
+# each write transaction on the instance's owner (ADR-0023). These are the
+# ways to begin one around it; `fence::tests::only_the_fence_module_begins_transactions`
+# checks that this list stays and that only `fence.rs` allows it.
+disallowed-methods = [
+    { path = "tokio_postgres::Client::transaction", reason = "begin it through crate::fence (the write fence, ADR-0023)" },
+    { path = "tokio_postgres::Client::build_transaction", reason = "begin it through crate::fence (the write fence, ADR-0023)" },
+    { path = "tokio_postgres::GenericClient::transaction", reason = "begin it through crate::fence (the write fence, ADR-0023)" },
+    { path = "deadpool_postgres::ClientWrapper::transaction", reason = "begin it through crate::fence (the write fence, ADR-0023)" },
+    { path = "deadpool_postgres::ClientWrapper::build_transaction", reason = "begin it through crate::fence (the write fence, ADR-0023)" },
+    { path = "deadpool_postgres::GenericClient::transaction", reason = "begin it through crate::fence (the write fence, ADR-0023)" },
+]
