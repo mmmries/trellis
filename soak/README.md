@@ -113,13 +113,14 @@ soak/canary.py status                                       # status.json and th
 - **Quiet points.** After every round, churn and upgrade (each a line in `history.tsv`). A quiet
   point holds only on correctness or a fault that doesn't recover:
   - every definition `live` and the oracle at no differences within 15 minutes;
-  - a first write after idle reaches its target (however late);
+  - a committed first write after idle reaches its target within 5 minutes;
   - no worker lost, and worker RSS under 1 GB;
-  - no WARN or ERROR in a quiet idle segment (an idle system has nothing to report);
+  - no ERROR, and no WARN, in a quiet idle segment (an idle system has nothing to report); a
+    WARN that says it retries counts only if it is still logged 10 minutes after its first;
   - `backend_xmin` held over 10 minutes, or over 1 minute in 3 rounds running (a stuck horizon,
     not a slow drain);
-  - peak RSS or the trellis schema still growing after a day on one release (the last third of 12+
-    quiet points over 1.5x and 256 MB above the first third).
+  - peak RSS or the trellis schema still growing after a day on one release (each third of the
+    day's quiet points above the one before, the last over 1.5x and 256 MB above the first).
 - **Performance** is recorded, never a hold: each round's latency p50 and p95, after-idle
   ratios, per-segment `backend_xmin` hold and WAL rate go to `perf.jsonl` and `metrics.json`. The
   trend is write-to-target latency p50 over windows of at least an hour (`perf-windows.jsonl`),
@@ -127,7 +128,8 @@ soak/canary.py status                                       # status.json and th
   median of the 24 before them are flagged there for the manager.
 - **Churn.** Once a day it pauses a definition under a minute of load and resumes it, drops and
   redefines another, and runs the next migration in `MIGRATIONS`.
-- **Weekly summary.** `summaries/<date>.md`: quiet points, rows, ring laps, sizes, RSS and latency p50 by day.
+- **Weekly summary.** `summaries/<date>.md`: quiet points, rows, ring laps, sizes, RSS and
+  latency p50 by day.
 - **Upgrade.** `upgrade` queues the documented [handover](../docs/upgrading.md) for the next
   quiet point: the new release starts beside the old, the old stops, the new takes over.
 - **Failure.** A failed check or a harness error stops the load and the workers, leaves

@@ -16,6 +16,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -97,9 +98,13 @@ class Cleared(Exception):
 XMIN_MAX_SECS = 600  # one settled backend_xmin hold this long
 XMIN_PERSIST_SECS = 60  # a settled hold over this in XMIN_PERSIST_ROUNDS rounds running
 XMIN_PERSIST_ROUNDS = 3
+# A WARN that says it retries (a background step's transient failure: a lock, statement or pool
+# timeout on a loaded box) is a metric, unless the segment still logs it this long after its first.
+RETRY_WARN = re.compile(r"\bretrying\b|\bretries it\b|trying again|polling until|\bretry_in=")
+RETRY_WARN_SPAN_S = 600
 GROWTH_WINDOW_S = 24 * 3600  # sustained growth is judged over this trailing window...
 GROWTH_MIN_POINTS = 12  # ...of at least this many quiet points...
-GROWTH_MIN_SPAN_S = 12 * 3600  # ...spanning at least this long
+GROWTH_MIN_SPAN_S = 20 * 3600  # ...spanning about a day (a restart or two may leave gaps)
 GROWTH_FACTOR = 1.5  # the last third's minimum over the first third's maximum
 GROWTH_MIN_MB = 256  # and by at least this much
 # Performance trend: write-to-target latency p50 over windows of at least an hour; several
@@ -179,16 +184,27 @@ def status_doc(state, phase, checked_at, summary, report, version, weekly=None, 
 
 
 def append_jsonl(path, obj):
-    with open(path, "a") as f:
-        f.write(json.dumps(obj) + "\n")
+    with open(path, "ab+") as f:
+        f.seek(0, os.SEEK_END)
+        torn = f.tell() > 0 and (f.seek(-1, os.SEEK_END) or f.read(1) != b"\n")
+        f.write((("\n" if torn else "") + json.dumps(obj) + "\n").encode())
 
 
 def read_jsonl(path):
+    """The file's records; a torn line (a write cut short by a kill) is skipped, not fatal."""
+    out = []
     try:
         with open(path) as f:
-            return [json.loads(line) for line in f if line.strip()]
-    except (OSError, ValueError):
-        return []
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+    except OSError:
+        pass
+    return out
 
 
 def read_history(path):
@@ -277,7 +293,9 @@ def round_breaches(m, xmin_streak):
     hold are metrics only."""
     out = []
     for a in m["after_idle"]:
-        if a["latency"] is None:
+        # Only a committed write that never showed up; a probe that couldn't connect or write is
+        # the box or Postgres, and the oracle at the quiet point still checks the target.
+        if a["latency"] is None and (a["error"] or "").startswith("TimeoutError"):
             out.append(f"first write after idle (segment {a['segment']}) never reached its target: {a['error']}")
     holds = [s["xmin_hold_s_settled_max"] for s in m["segments"] if s.get("xmin_hold_s_settled_max") is not None]
     worst = max(holds, default=0)
@@ -289,8 +307,13 @@ def round_breaches(m, xmin_streak):
     if any(s["profile"] == "idle" for s in m["segments"]):
         for s in m["segments"]:
             if s["profile"] == "idle" and not s["steps"]:
+                spans = s.get("warn_span_s", {})
                 for lvl in ("WARN", "ERROR"):
-                    lines = s[lvl.lower()]
+                    lines = {
+                        tpl: n
+                        for tpl, n in s[lvl.lower()].items()
+                        if lvl == "ERROR" or not RETRY_WARN.search(tpl) or spans.get(tpl, 0) >= RETRY_WARN_SPAN_S
+                    }
                     if lines:
                         n = sum(lines.values())
                         out.append(
@@ -300,8 +323,9 @@ def round_breaches(m, xmin_streak):
 
 
 def growth_breaches(rows, now):
-    """Peak RSS or trellis-schema size still growing after a trailing day on one release: the
-    last third's minimum is over GROWTH_FACTOR x the first third's maximum, and by GROWTH_MIN_MB."""
+    """Peak RSS or trellis-schema size still growing after a trailing day on one release: each
+    third of the day's quiet points above the one before, and the last third's minimum over
+    GROWTH_FACTOR x the first third's maximum, and by GROWTH_MIN_MB."""
     if not rows:
         return []
     version = rows[-1].get("version")
@@ -312,8 +336,10 @@ def growth_breaches(rows, now):
         if len(pts) < GROWTH_MIN_POINTS or pts[-1][0] - pts[0][0] < GROWTH_MIN_SPAN_S:
             continue
         third = len(pts) // 3
-        first, last = [v for _, v in pts[:third]], [v for _, v in pts[-third:]]
-        if min(last) > max(first) * GROWTH_FACTOR and min(last) - max(first) >= GROWTH_MIN_MB:
+        first, mid, last = ([v for _, v in part] for part in (pts[:third], pts[third:-third], pts[-third:]))
+        # Each third above the one before: still growing, not one step up and then flat.
+        rising = min(mid) > max(first) and min(last) > max(mid)
+        if rising and min(last) > max(first) * GROWTH_FACTOR and min(last) - max(first) >= GROWTH_MIN_MB:
             out.append(
                 f"{label} grew for a day without returning: {max(first):.0f} MB to over {min(last):.0f} MB"
                 f" across {len(pts)} quiet points"
@@ -391,6 +417,8 @@ class Canary:
         self.perf_path = os.path.join(home, "perf.jsonl")  # per-round metrics, never gated
         self.windows_path = os.path.join(home, "perf-windows.jsonl")  # hourly p50 windows
         self.state = read_json(self.state_path, {})
+        if not isinstance(self.state, dict):
+            self.state = {}
         self.status = read_json(self.status_path, None) or status_doc("ok", "stopped", None, "", None, None)
         self.started_at = time.time()
         self.converge_secs = CONVERGE_SECS
@@ -470,7 +498,7 @@ class Canary:
     def record_perf(self, record):
         """Append a round's metrics, then the hourly windows they complete."""
         append_jsonl(self.perf_path, record)
-        pending = [r for r in read_jsonl(self.perf_path) if r["at"] > self.state.get("perf_window_from", 0)]
+        pending = [r for r in read_jsonl(self.perf_path) if r.get("at", 0) > self.state.get("perf_window_from", 0)]
         windows, used = complete_windows(pending)
         for w in windows:
             append_jsonl(self.windows_path, w)
@@ -684,7 +712,10 @@ def run_round(c, h, n, schedule):
             return [], []
         breaches, c.state["xmin_streak"] = round_breaches(m, c.state.get("xmin_streak", 0))
         c.save_state()
-        c.record_perf(perf_record(m, h.probes, time.time(), n, c.version(h.bin), sum(s[1] for s in segments)))
+        try:  # a metric: failing to record it never holds
+            c.record_perf(perf_record(m, h.probes, time.time(), n, c.version(h.bin), sum(s[1] for s in segments)))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            h.event(f"perf not recorded: {type(exc).__name__}: {exc}")
         return [f"gate: {b}" for b in breaches], lines
 
     detail = f"{n} {schedule}" + (" (yielded to a bench)" if yielded else "")
@@ -711,6 +742,7 @@ def perf_record(m, probes, at, n, version, secs):
         "after_idle_ratio_max": max((a["ratio"] for a in m["after_idle"] if a["ratio"] is not None), default=None),
         "xmin_hold_s_max": top("xmin_hold_s_settled_max"),
         "wal_bytes_per_hour_max": top("wal_bytes_per_hour_settled"),
+        "idle_warns": sum(sum(s["warn"].values()) for s in segs if s["profile"] == "idle"),
     }
 
 

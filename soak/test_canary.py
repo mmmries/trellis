@@ -205,7 +205,7 @@ class Weekly(unittest.TestCase):
             self.assertEqual(canary.read_history(os.path.join(d, "missing")), [])
 
 
-def metrics(after_idle=(0.1,), holds=(0.0,), steady=0.02, warn=None):
+def metrics(after_idle=(0.1,), holds=(0.0,), steady=0.02, warn=None, error=None, spans=None, probe_error=None):
     """A round's metrics dict: an idle segment per `holds` value, and the first writes after idle."""
     segs = [
         {
@@ -214,7 +214,8 @@ def metrics(after_idle=(0.1,), holds=(0.0,), steady=0.02, warn=None):
             "steps": [],
             "xmin_hold_s_settled_max": h,
             "warn": warn or {},
-            "error": {},
+            "warn_span_s": spans or {},
+            "error": error or {},
         }
         for i, h in enumerate(holds)
     ]
@@ -223,7 +224,12 @@ def metrics(after_idle=(0.1,), holds=(0.0,), steady=0.02, warn=None):
         "steady_latency_p50": steady,
         "steady_latency_p95": steady * 2,
         "after_idle": [
-            {"segment": i + 1, "latency": lat, "ratio": lat / steady if lat else None, "error": "timeout"}
+            {
+                "segment": i + 1,
+                "latency": lat,
+                "ratio": lat / steady if lat else None,
+                "error": probe_error or "TimeoutError: not in acct_view after 300s",
+            }
             for i, lat in enumerate(after_idle)
         ],
     }
@@ -259,9 +265,31 @@ class Gates(unittest.TestCase):
     def test_a_clean_round_resets_the_streak(self):
         self.assertEqual(canary.round_breaches(metrics(holds=(1.0,)), 2), ([], 0))
 
+    def test_a_probe_that_couldnt_write_doesnt_hold(self):
+        m = metrics(after_idle=(None,), probe_error="OperationalError: timeout expired")
+        self.assertEqual(canary.round_breaches(m, 0), ([], 0))
+
     def test_warn_in_a_quiet_idle_holds(self):
-        out, _ = canary.round_breaches(metrics(warn={"retrying": 2}), 0)
+        out, _ = canary.round_breaches(metrics(warn={"deadpool.postgres: Connection error: connection closed": 2}), 0)
         self.assertIn("WARN in a quiet idle", out[0])
+
+    def test_a_retrying_warn_that_stops_doesnt_hold(self):
+        retry = {
+            "trellis::client: maintenance step failed; retrying step=… error=T0224: failed to acquire a connection": 3,
+            "trellis::client: LISTEN closed trellis_instance=… retry_in=…": 2,
+        }
+        spans = dict.fromkeys(retry, canary.RETRY_WARN_SPAN_S - 1)
+        self.assertEqual(canary.round_breaches(metrics(warn=retry, spans=spans), 0), ([], 0))
+
+    def test_a_retrying_warn_that_keeps_on_holds(self):
+        tpl = "trellis::client: maintenance step failed; retrying step=… error=T0224: boom"
+        out, _ = canary.round_breaches(metrics(warn={tpl: 11}, spans={tpl: canary.RETRY_WARN_SPAN_S}), 0)
+        self.assertIn("WARN in a quiet idle", out[0])
+
+    def test_retries_exhausted_and_errors_hold(self):
+        tpl = "trellis: transient failure retries exhausted; surfacing the failure"
+        self.assertTrue(canary.round_breaches(metrics(warn={tpl: 1}), 0)[0])
+        self.assertTrue(canary.round_breaches(metrics(error={"trellis: x; retrying": 1}), 0)[0])
 
 
 class Growth(unittest.TestCase):
@@ -281,6 +309,10 @@ class Growth(unittest.TestCase):
         out = canary.growth_breaches(rows, now)
         self.assertEqual(len(out), 1)
         self.assertIn("trellis schema size", out[0])
+
+    def test_one_step_up_then_flat_doesnt_hold(self):
+        now, rows = self.rows([100] * 10 + [900] * 14)
+        self.assertEqual(canary.growth_breaches(rows, now), [])
 
     def test_growth_across_a_release_change_is_ignored(self):
         now, rows = self.rows([300 + 60 * i for i in range(24)])
@@ -311,6 +343,18 @@ class Perf(unittest.TestCase):
             self.assertEqual(len(canary.read_jsonl(c.perf_path)), 3)
             self.assertEqual([w["p50"] for w in canary.read_jsonl(c.windows_path)], [0.3])
             self.assertEqual(canary.Canary(d).state["perf_window_from"], 7200.0)
+
+    def test_a_torn_line_or_a_bad_state_file_isnt_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = canary.Canary(d)
+            c.record_perf(rec(1, [0.1], secs=1800))
+            with open(c.perf_path, "a") as f:
+                f.write('{"at": 72')  # killed mid-write
+            c.record_perf(rec(2, [0.3], secs=1800))
+            self.assertEqual([w["p50"] for w in canary.read_jsonl(c.windows_path)], [0.3])
+            with open(c.state_path, "w") as f:
+                f.write("[]")
+            self.assertEqual(canary.Canary(d).state, {})
 
     def windows(self, p50s):
         return [{"end": i * 3600.0, "p50": p} for i, p in enumerate(p50s)]

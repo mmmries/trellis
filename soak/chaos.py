@@ -654,13 +654,18 @@ def summarize(start, segments, loadgen_segments, samples, probes, log_lines, ste
             if len(settled) >= 2 and settled[-1][0] - settled[0][0] >= 30:
                 span = settled[-1][0] - settled[0][0]
                 seg["wal_bytes_per_hour_settled"] = round((settled[-1][1] - settled[0][1]) / span * 3600)
-        logs = [(lvl, tpl) for at, lvl, tpl in log_lines if s <= at < e]
+        logs = [(at, lvl, tpl) for at, lvl, tpl in log_lines if s <= at < e]
         for lvl in ("WARN", "ERROR"):
             counts = {}
-            for level, tpl in logs:
+            for _, level, tpl in logs:
                 if level == lvl:
                     counts[tpl] = counts.get(tpl, 0) + 1
             seg[lvl.lower()] = dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+        spans = {}  # each WARN template's first and last line in the segment
+        for at, level, tpl in logs:
+            if level == "WARN":
+                spans.setdefault(tpl, [at, at])[1] = at
+        seg["warn_span_s"] = {tpl: round(last - first) for tpl, (first, last) in spans.items()}
         if profile == "idle":
             seg["warn_per_hour"] = round(sum(seg["warn"].values()) / secs * 3600, 1)
         lat = [p["latency"] for p in probes if p["segment"] == i and p["latency"] is not None and p["tag"] == profile]
