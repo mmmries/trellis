@@ -1343,7 +1343,8 @@ async fn a_read_column_dropped_and_added_again_is_reread() {
 /// #2284: dropping and re-adding the `GROUP BY` column drops the source
 /// index `self_check` pages by, so the swap's strict check refuses (T0134);
 /// the judge creates the index the refusal names, as an operator does, and
-/// checks again.
+/// checks again. A pass between the drop and the add pauses the reader, and
+/// its `RESUME` refuses for the same missing index (#2312).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_group_by_column_dropped_and_added_again_before_a_swap_is_self_checked() {
     let program = one_row_grouped_program();
@@ -1383,7 +1384,7 @@ async fn a_group_by_column_dropped_and_added_again_before_a_swap_is_self_checked
         matches!(
             verdicts[..],
             [Verdict::Exact | Verdict::ListedGap(Gap::ColumnNameSwap)]
-        ),
+        ) || matches!(&verdicts[..], [Verdict::ResumeRefused { code, .. }] if code == "T0134"),
         "{verdicts:?}"
     );
 }
