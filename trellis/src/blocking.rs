@@ -240,7 +240,8 @@ impl BlockingTrellis {
         self.call_pool.wait_timeout
     }
 
-    /// How long a version's claim survives its owner going silent
+    /// How long the owner version may be silent before this handle's
+    /// background processes, standing by, claim the instance
     /// ([`TrellisOptions::claim_grace_period`]), as connected.
     pub fn claim_grace_period(&self) -> Duration {
         self.claim_grace_period

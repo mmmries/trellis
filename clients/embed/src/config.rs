@@ -25,8 +25,9 @@ pub struct PlainConfig {
     /// How long a call waits for a free call-pool connection before failing,
     /// in milliseconds, saturating at `u64::MAX`.
     pub call_pool_wait_timeout_ms: u64,
-    /// How long a version's claim survives its owner going silent, in
-    /// milliseconds, saturating at `u64::MAX`.
+    /// How long the owner version may be silent before a standing-by
+    /// process claims the instance, in milliseconds, saturating at
+    /// `u64::MAX`.
     pub claim_grace_period_ms: u64,
 }
 
@@ -94,10 +95,9 @@ mod tests {
     #[test]
     fn a_wait_past_u64_milliseconds_saturates() {
         let config = Config::with_schema("host=/tmp dbname=app", "trellis").unwrap();
-        assert_eq!(
-            PlainConfig::new(&config, 1, Duration::MAX, Duration::MAX).call_pool_wait_timeout_ms,
-            u64::MAX
-        );
+        let plain = PlainConfig::new(&config, 1, Duration::MAX, Duration::MAX);
+        assert_eq!(plain.call_pool_wait_timeout_ms, u64::MAX);
+        assert_eq!(plain.claim_grace_period_ms, u64::MAX);
     }
 
     #[test]

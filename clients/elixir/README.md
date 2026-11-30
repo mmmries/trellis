@@ -146,8 +146,8 @@ Connect directly or through a session-mode pooler, never a transaction-mode one 
 
 `connect/1` also takes `:claim_grace_period_ms` (default `600_000`): how long
 the owner version may be silent before a standing-by process of another
-version claims the instance, see
-[`TrellisOptions::claim_grace_period`](../../trellis/src/app.rs).
+version claims the instance
+([sizing it](../../docs/embedding.md#configuration-from-the-environment)).
 
 `connect/1`'s defaults (`staging: false, drain_threads: 0`) run nothing in
 the background. For each instance (catalog schema), some connection in the

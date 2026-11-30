@@ -197,11 +197,10 @@ defmodule Trellis do
     `:drain_threads`, not by this. Default `20`.
   - `:call_pool_wait_timeout_ms`: how long a call waits for a free call-pool
     connection before failing with a `:connectivity` error. Default `30_000`.
-  - `:claim_grace_period_ms`: how long a version's claim on the instance
-    survives its owner going silent before a standby version takes over.
-    Default `600_000` (10 minutes). Keep it longer than a deploy's gap
-    between `migrate` and its first staging process. See
-    `TrellisOptions::claim_grace_period` in the Rust API docs for the rule.
+  - `:claim_grace_period_ms`: how long the owner version may be silent
+    before a standing-by background process of another version claims the
+    instance (ADR-0023, rule 6; sized in `docs/embedding.md`). Default
+    `600_000` (10 minutes).
 
   The defaults (`staging: false, drain_threads: 0`) run nothing in the
   background, which is right for a web process or a migration run. Some
