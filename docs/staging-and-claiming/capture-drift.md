@@ -242,7 +242,11 @@ narrow records it in the transaction that installs the functions, for the
 columns and leaves it newly covers. Each capture pass compares the live
 catalog with it before it regenerates the table's functions, and writes what
 it read back in the transaction of its response, so a change seen once is
-acted on once (`capture::baseline`). It costs two catalog reads per table.
+acted on once (`capture::baseline`). A read column that is gone (a key
+column is read by every reader), or any column of a table gone from its name,
+keeps its baseline until its readers pause, so one dropped and added again by two
+statements a pass falls between still reads as a new `attnum`. It costs two
+catalog reads per table.
 
 - **A changed `attnum`, or a type change that isn't a pure widening, is a
   changed column. A pure widening is a widened column.** Both compare the

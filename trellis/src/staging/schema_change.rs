@@ -387,8 +387,17 @@ pub(crate) async fn pause_readers_of_missing(
     table: &str,
 ) -> Result<bool, CaptureError> {
     let (attnums, key) = crate::capture::columns::live_columns(&*client, table).await?;
-    if attnums.is_empty() {
-        // No such table (or no columns): `capture_spec` reports it.
+    // No such table: the gone-table check pauses its readers. A table left
+    // with no columns at all misses every column its readers read.
+    if attnums.is_empty()
+        && client
+            .query_typed_one(
+                "select pg_catalog.to_regclass($1) is null",
+                &[(&crate::defs::ddl::regclass_arg(table), Type::TEXT)],
+            )
+            .await?
+            .get::<_, bool>(0)
+    {
         return Ok(false);
     }
     let present = |c: &String| attnums.contains_key(c);
