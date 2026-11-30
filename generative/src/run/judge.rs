@@ -653,16 +653,26 @@ pub async fn judge(
     }
     if !resumed.is_empty() || !repaired.is_empty() || !to_follow.is_empty() {
         let again = look(backend, passes, pool, program, defs).await?;
-        let refused = resumed
+        // Only a refused `RESUME` of a definition the reader reads, directly
+        // or down its chain, leaves it honestly `catching_up`.
+        let refused: Vec<Option<String>> = to_follow
             .iter()
-            .find_map(|(_, _, result)| result.as_ref().err().and_then(|error| error_code(error)));
+            .map(|&i| {
+                resumed.iter().find_map(|(j, _, result)| {
+                    let error = result.as_ref().err()?;
+                    upstream_of(defs, &defs[i], &defs[*j].target)
+                        .then(|| error_code(error))
+                        .flatten()
+                })
+            })
+            .collect();
         for (i, reason, result) in resumed {
             let (state, diverged, report) = &again[i];
             let verdict = after_resume(&reason, result, state, *diverged)
                 .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?;
             judged[i] = Some(verdict);
         }
-        for i in to_follow {
+        for (i, refused) in to_follow.into_iter().zip(refused) {
             let (state, diverged, report) = &again[i];
             let verdict = after_catch_up(refused.as_deref(), state, *diverged)
                 .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?;
@@ -683,6 +693,17 @@ pub async fn judge(
             verdict: verdict.expect("every definition is judged"),
         })
         .collect())
+}
+
+/// Whether `def` reads `target`, directly or through the target of a
+/// definition among `defs` that does (a chained reader's upstream).
+fn upstream_of(defs: &[TransformDef], def: &TransformDef, target: &str) -> bool {
+    crate::model::reads(def, target)
+        || defs.iter().any(|upstream| {
+            upstream.target != def.target
+                && crate::model::reads(def, &upstream.target)
+                && upstream_of(defs, upstream, target)
+        })
 }
 
 /// The table `def` ultimately reads: its source, or, where that is the
@@ -846,6 +867,23 @@ mod tests {
             Ok(Verdict::ResumeRefused { code, .. }) if code == "T0054"
         ));
         assert!(after_catch_up(None, &state("paused", Some("x")), Some(false)).is_err());
+    }
+
+    /// A reader's `catching_up` is excused only by a refused `RESUME` of
+    /// what it reads, down its chain, never by an unrelated definition's.
+    #[test]
+    fn a_readers_upstreams_are_what_it_reads_down_its_chain() {
+        let def = |text: &str| trellis::dev::defs::parse(text).expect("parses");
+        let defs = vec![
+            def("TRANSFORM ua FROM s SELECT id AS id, g AS g"),
+            def("TRANSFORM ub FROM ua SELECT id AS id, g AS g"),
+            def("TRANSFORM j FROM ub GROUP BY g SELECT g AS g, COUNT(*) AS n"),
+            def("TRANSFORM k FROM other SELECT id AS id, g AS g"),
+        ];
+        assert!(upstream_of(&defs, &defs[2], "ub"));
+        assert!(upstream_of(&defs, &defs[2], "ua"));
+        assert!(!upstream_of(&defs, &defs[2], "k"));
+        assert!(!upstream_of(&defs, &defs[0], "ub"));
     }
 
     #[test]
