@@ -62,7 +62,11 @@ class TaskHooksApp
 
   def run(env, *cmd)
     out, status = Open3.capture2e(
-      { "BUNDLE_GEMFILE" => File.join(dir, "Gemfile"), "RUBYOPT" => nil, "RUBYLIB" => nil }.merge(env),
+      # The app has its own, new lockfile, so CI's BUNDLE_FROZEN (set for the
+      # suite's own Gemfile) is off here. A relative BUNDLE_PATH (CI's
+      # vendor/bundle) is the suite's, not the app's, so it is made absolute.
+      { "BUNDLE_GEMFILE" => File.join(dir, "Gemfile"), "BUNDLE_FROZEN" => "false", "BUNDLE_DEPLOYMENT" => "false",
+        "BUNDLE_PATH" => ENV["BUNDLE_PATH"] && File.expand_path(ENV["BUNDLE_PATH"]), "RUBYOPT" => nil, "RUBYLIB" => nil }.merge(env),
       *cmd, chdir: dir
     )
     [out, status]
@@ -77,7 +81,9 @@ class TaskHooksApp
   def gemfile
     <<~RUBY
       source "https://rubygems.org"
-      gem "rails", "~> #{@rails}.0"
+      gem "activerecord", "~> #{@rails}.0"
+      gem "railties", "~> #{@rails}.0"
+      gem "rake"
       gem "pg", "~> 1.1"
       gem "bigdecimal"
       gem "mutex_m"
