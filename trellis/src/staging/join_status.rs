@@ -340,13 +340,18 @@ async fn passing_rows(
         crate::defs::oracle::render_qualified_expr_sql(&predicate, "s"),
     );
     client
-        .batch_execute(
-            "savepoint trellis_join_status; \
-             select pg_catalog.set_config('lock_timeout', '10ms', true)",
-        )
+        .batch_execute("savepoint trellis_join_status")
         .await
         .ok()?;
-    let plan = client.query(sql.as_str(), &[]).await;
+    let plan = async {
+        client
+            .batch_execute("select pg_catalog.set_config('lock_timeout', '10ms', true)")
+            .await?;
+        client.query(sql.as_str(), &[]).await
+    }
+    .await;
+    // Always leave the savepoint, whatever failed: a failed statement aborts
+    // the enclosing transaction until it is rolled back.
     client
         .batch_execute(
             "rollback to savepoint trellis_join_status; \

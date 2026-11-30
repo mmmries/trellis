@@ -798,7 +798,7 @@ async fn refresh(
     let unrunnable = match catalog::refuse_unrunnable(&*txn, floors, &reader.target, "resume").await
     {
         Ok(()) => false,
-        Err(err @ (CatalogError::Db(_) | CatalogError::Pool(_))) => return Err(err.into()),
+        Err(err) if err.is_database_failure() => return Err(err.into()),
         Err(_) => true,
     };
     let (reasons, outcome) = if requested || unrunnable {
@@ -811,8 +811,9 @@ async fn refresh(
             // A key the outcome re-records is locked by a concurrent resume
             // or define ([`rekeying`]): nothing is written, so the next
             // pass evaluates the definition again.
-            Err(CatalogError::Db(err))
-                if err.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) =>
+            Err(err)
+                if err.db_error().and_then(|e| e.code())
+                    == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) =>
             {
                 txn.rollback().await?;
                 return Ok(());
@@ -1035,7 +1036,7 @@ async fn resume_outcome(
     let revalidated = match catalog::revalidate_keyed(txn, schema, floors, &definition, false).await
     {
         Ok(revalidated) => Some(revalidated),
-        Err(err @ (CatalogError::Db(_) | CatalogError::Pool(_))) => return Err(err),
+        Err(err) if err.is_database_failure() => return Err(err),
         Err(reason) => {
             outcome.refuse(refusal(&reason));
             None
@@ -1044,7 +1045,7 @@ async fn resume_outcome(
     if let Some(revalidated) = &revalidated {
         match catalog::check_owned_tables(txn, schema, &definition, revalidated).await {
             Ok(()) => {}
-            Err(err @ (CatalogError::Db(_) | CatalogError::Pool(_))) => return Err(err),
+            Err(err) if err.is_database_failure() => return Err(err),
             Err(reason) => outcome.refuse(refusal(&reason)),
         }
     }
@@ -1119,7 +1120,7 @@ async fn rekeying(
 ) -> Result<(), CatalogError> {
     let repair = match recorded_keys::target_repair(txn, definition).await {
         Ok(repair) => repair,
-        Err(err @ (CatalogError::Db(_) | CatalogError::Pool(_))) => return Err(err),
+        Err(err) if err.is_database_failure() => return Err(err),
         Err(reason) => {
             outcome.refuse(refusal(&reason));
             return Ok(());
@@ -1127,7 +1128,7 @@ async fn rekeying(
     };
     let rerecords = match recorded_keys::rekey(txn, definition, repair.as_ref()).await {
         Ok(rerecords) => rerecords,
-        Err(err @ (CatalogError::Db(_) | CatalogError::Pool(_))) => return Err(err),
+        Err(err) if err.is_database_failure() => return Err(err),
         Err(reason) => {
             outcome.refuse(refusal(&reason));
             return Ok(());

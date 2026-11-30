@@ -363,8 +363,7 @@ async fn join_copies(
             .await
         {
             Ok(sides) => sides,
-            Err(super::catalog::CatalogError::Db(err)) => return Err(err),
-            Err(_) => return Ok(copies),
+            Err(err) => return err.into_db_error().map_or(Ok(copies), Err),
         };
     let group_by: Vec<String> = super::join::group_by_sides(def)
         .into_iter()
@@ -437,8 +436,7 @@ async fn join_one_to_one_copies(
     // Every joined table, by position.
     let joined: Vec<String> = match super::catalog::joined_tables_of(client, id).await {
         Ok(joined) => joined,
-        Err(super::catalog::CatalogError::Db(err)) => return Err(err),
-        Err(_) => return Ok(Vec::new()),
+        Err(err) => return err.into_db_error().map_or(Ok(Vec::new()), Err),
     };
     let side_table = |side: Side| match side {
         Side::From => source.to_string(),
@@ -504,8 +502,7 @@ async fn join_one_to_one_copies(
     let sides =
         match super::catalog::JoinSides::read(client, source.to_string(), joined.clone()).await {
             Ok(sides) => sides,
-            Err(super::catalog::CatalogError::Db(err)) => return Err(err),
-            Err(_) => return Ok(copies),
+            Err(err) => return err.into_db_error().map_or(Ok(copies), Err),
         };
     for field in &def.fields {
         let reads: Vec<(Side, String)> = super::join::expr_columns(def, &field.expr);

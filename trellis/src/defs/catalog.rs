@@ -547,6 +547,68 @@ pub enum CatalogError {
 }
 
 impl CatalogError {
+    /// Whether this is a database failure (a query, the connection, the pool)
+    /// rather than a verdict on the definition, however deep it is wrapped
+    /// (`Ddl(DdlError::Db)`, `Backfill(IntakeError::Db)`, ...). A caller that
+    /// revalidates inside a transaction must propagate such an error: the
+    /// transaction is aborted, and reading it as a refusal would go on using it.
+    pub(crate) fn is_database_failure(&self) -> bool {
+        use crate::intake::IntakeError;
+        fn intake(err: &IntakeError) -> bool {
+            match err {
+                IntakeError::Db(_) => true,
+                IntakeError::Staging(err) => matches!(err, crate::staging::StagingError::Db(_)),
+                IntakeError::Catalog(err) => err.is_database_failure(),
+                _ => false,
+            }
+        }
+        fn ddl(err: &DdlError) -> bool {
+            matches!(err, DdlError::Db(_) | DdlError::Pool(_))
+        }
+        match self {
+            CatalogError::Db(_) | CatalogError::Pool(_) => true,
+            CatalogError::Ddl(err) => ddl(err),
+            CatalogError::Backfill(err) => intake(err),
+            CatalogError::DirectBackfill(err) => match err {
+                BackfillError::Db(_) | BackfillError::Pool(_) => true,
+                BackfillError::Ddl(err) => ddl(err),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The underlying `tokio_postgres` error of a database failure, if it has
+    /// one (a pool failure has none).
+    pub(crate) fn db_error(&self) -> Option<&tokio_postgres::Error> {
+        use crate::intake::IntakeError;
+        match self {
+            CatalogError::Db(err)
+            | CatalogError::Ddl(DdlError::Db(err))
+            | CatalogError::Backfill(IntakeError::Db(err))
+            | CatalogError::Backfill(IntakeError::Staging(crate::staging::StagingError::Db(err)))
+            | CatalogError::DirectBackfill(BackfillError::Db(err))
+            | CatalogError::DirectBackfill(BackfillError::Ddl(DdlError::Db(err))) => Some(err),
+            CatalogError::Backfill(IntakeError::Catalog(inner)) => inner.db_error(),
+            _ => None,
+        }
+    }
+
+    /// [`CatalogError::db_error`] by value, or the error back when it holds none (a refusal, or a pool failure).
+    pub(crate) fn into_db_error(self) -> Result<tokio_postgres::Error, CatalogError> {
+        use crate::intake::IntakeError;
+        match self {
+            CatalogError::Db(err)
+            | CatalogError::Ddl(DdlError::Db(err))
+            | CatalogError::Backfill(IntakeError::Db(err))
+            | CatalogError::Backfill(IntakeError::Staging(crate::staging::StagingError::Db(err)))
+            | CatalogError::DirectBackfill(BackfillError::Db(err))
+            | CatalogError::DirectBackfill(BackfillError::Ddl(DdlError::Db(err))) => Ok(err),
+            CatalogError::Backfill(IntakeError::Catalog(inner)) => inner.into_db_error(),
+            other => Err(other),
+        }
+    }
+
     /// This error's stable, coarse [`ErrorCode`] category (`docs/decisions/0008-public-api-design.md`,
     /// decision 3). Delegates to the wrapped error's own `code()` wherever
     /// one nests here ([`CatalogError::Parse`], [`CatalogError::Validate`],
@@ -7314,7 +7376,11 @@ pub(crate) async fn refused_readers(
         };
         match checked {
             Ok(()) => {}
-            Err(CatalogError::Db(err)) => return Err(err),
+            Err(err) if err.is_database_failure() => match err.into_db_error() {
+                Ok(err) => return Err(err),
+                // A pool failure can't happen on an open transaction.
+                Err(reason) => refused.push(RefusedReader { id, reason }),
+            },
             Err(reason) => refused.push(RefusedReader { id, reason }),
         }
     }
@@ -7335,7 +7401,11 @@ pub(crate) async fn column_readers(
     for column in columns {
         match column_dependents_any_keyspace(client, floors, upstream, column).await {
             Ok(deps) => targets.extend(deps.into_iter().map(|(target, _)| target)),
-            Err(CatalogError::Db(err)) => return Err(err),
+            Err(err) if err.is_database_failure() => {
+                if let Ok(err) = err.into_db_error() {
+                    return Err(err);
+                }
+            }
             Err(_) => {}
         }
     }
@@ -7551,6 +7621,114 @@ mod live_fixture_tests {
             "TRANSFORM t FROM orders JOIN items ON orders.id = items.order_id \
              GROUP BY orders.region SELECT COUNT(*) AS n",
         );
+    }
+}
+
+/// A database failure while a reader is revalidated is not that reader's
+/// refusal, however deeply the error is wrapped (#2315).
+#[cfg(test)]
+mod refused_readers_tests {
+    use super::*;
+
+    /// A database failure (a `55P03` lock timeout in the re-type transaction
+    /// is retryable) aborts the transaction, so it must surface as the error
+    /// and not end as a refused reader, which a resume would pause for good.
+    /// Here it comes wrapped, from the key read of the reader's source.
+    #[tokio::test]
+    async fn a_wrapped_database_failure_revalidating_a_reader_is_an_error_not_a_refusal() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut client = db.pool.get().await.expect("acquire connection");
+        client
+            .batch_execute(
+                "create table public.s_2315 (id bigint primary key, a bigint); \
+                 create table public.t_2315 (id bigint primary key, a bigint); \
+                 insert into source_table_versions (source_table, version) \
+                 values ('public.s_2315', 1), ('public.t_2315', 1); \
+                 insert into transform_definitions \
+                 (target_table, source_table, source_version, definition_text, status) \
+                 values \
+                 ('public.t_2315', 'public.s_2315', 1, 'TRANSFORM t_2315 FROM s_2315 SELECT a AS a', 'live'), \
+                 ('public.reader_2315', 'public.t_2315', 1, \
+                  'TRANSFORM reader_2315 FROM t_2315 SELECT a AS a_copy', 'live')",
+            )
+            .await
+            .expect("seed definitions");
+        let floors = Floors::of_this_binary();
+
+        // Without the hook the reader revalidates cleanly.
+        let txn = client.transaction().await.expect("begin");
+        let refused = refused_readers(&txn, &floors, "other", "t_2315", &["a".to_string()])
+            .await
+            .expect("no database failure without the hook");
+        assert!(refused.is_empty(), "{refused:?}");
+        txn.rollback().await.expect("rollback");
+
+        // The hook is process-global: a table name no other test reads.
+        // The key read of the reader's source (`t_2315`, another definition's
+        // target) fails after its first statement: the error comes back
+        // wrapped, as `Ddl(DdlError::Db)`.
+        crate::defs::ddl::test_hooks::once_failing_between_key_reads(
+            "public.t_2315",
+            "do $$ begin raise exception 'lock timeout' using errcode = '55P03'; end $$",
+        );
+        let txn = client.transaction().await.expect("begin");
+        let err = refused_readers(&txn, &floors, "other", "t_2315", &["a".to_string()])
+            .await
+            .expect_err("a database failure is not a refusal");
+        // The hook's failure aborted the transaction; the read's next
+        // statement reports that.
+        assert_eq!(err.code().map(|c| c.code()), Some("25P02"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_database_failure_is_a_database_failure() {
+        use crate::intake::IntakeError;
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let client = db.pool.get().await.expect("acquire connection");
+        let pg = || async { client.batch_execute("select 1/0").await.unwrap_err() };
+        // Refusals, bare and wrapped, are not database failures.
+        let refusals = [
+            CatalogError::SourceTableNotFound("t".into()),
+            CatalogError::Ddl(DdlError::NoPrimaryKey {
+                source_table: "t".into(),
+            }),
+            CatalogError::Backfill(IntakeError::NoIdentityKey { table: "t".into() }),
+            CatalogError::Backfill(IntakeError::Catalog(Box::new(
+                CatalogError::SourceTableNotFound("t".into()),
+            ))),
+            CatalogError::DirectBackfill(BackfillError::Unsupported("x".into())),
+        ];
+        for err in refusals {
+            assert!(!err.is_database_failure(), "{err:?}");
+            assert!(err.db_error().is_none(), "{err:?}");
+            err.into_db_error()
+                .expect_err("a refusal holds no Postgres error");
+        }
+        let wrapped = [
+            CatalogError::Db(pg().await),
+            CatalogError::Ddl(DdlError::Db(pg().await)),
+            CatalogError::Backfill(IntakeError::Db(pg().await)),
+            CatalogError::Backfill(IntakeError::Catalog(Box::new(CatalogError::Ddl(
+                DdlError::Db(pg().await),
+            )))),
+            CatalogError::Backfill(IntakeError::Staging(crate::staging::StagingError::Db(
+                pg().await,
+            ))),
+            CatalogError::DirectBackfill(BackfillError::Db(pg().await)),
+            CatalogError::DirectBackfill(BackfillError::Ddl(DdlError::Db(pg().await))),
+        ];
+        for err in wrapped {
+            assert!(err.is_database_failure(), "{err:?}");
+            assert_eq!(
+                err.db_error().and_then(|e| e.code()).map(|c| c.code()),
+                Some("22012"),
+                "{err:?}"
+            );
+            let pg = err.into_db_error().expect("the Postgres error");
+            assert_eq!(pg.code().map(|c| c.code()), Some("22012"));
+        }
     }
 }
 

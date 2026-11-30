@@ -899,7 +899,21 @@ pub mod test_hooks {
             .insert(table.to_string(), sql.to_string());
     }
 
+    /// Like [`once_between_key_reads`], for a statement that fails: the
+    /// transaction is left aborted, and the key read's next statement fails.
+    #[cfg(test)]
+    pub(crate) fn once_failing_between_key_reads(table: &str, sql: &str) {
+        hooks()
+            .lock()
+            .unwrap()
+            .insert(format!("failing:{table}"), sql.to_string());
+    }
+
     pub(super) async fn between_key_reads(client: &impl GenericClient, table: &str) {
+        let failing = hooks().lock().unwrap().remove(&format!("failing:{table}"));
+        if let Some(sql) = failing {
+            let _ = client.batch_execute(&sql).await;
+        }
         let sql = hooks().lock().unwrap().remove(table);
         if let Some(sql) = sql {
             client

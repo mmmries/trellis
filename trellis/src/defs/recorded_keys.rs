@@ -1405,7 +1405,13 @@ async fn declare_released_keys(
             super::source_key::backing(txn, table, &chosen).await?
         };
         let admitted = match &backs {
-            Some(columns) => ddl::admit_key_types(txn, table, columns).await.is_ok(),
+            Some(columns) => match ddl::admit_key_types(txn, table, columns).await {
+                Ok(_) => true,
+                Err(err @ (ddl::DdlError::Db(_) | ddl::DdlError::Pool(_))) => {
+                    return Err(CatalogError::Ddl(err));
+                }
+                Err(_) => false,
+            },
             None => false,
         };
         if !admitted {
