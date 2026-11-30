@@ -107,10 +107,8 @@ the instance back; the next `migrate` of a newer release ends it. A rollback
 with no `migrate` step stands the older release's processes by until the
 newer release has had no live process for the grace period
 (`claim_grace_period`, 10 minutes by default; `trellis run --claim-grace-period
-<seconds>`); then the first of them claims. `trellis run` runs no `migrate`, so
-its start is never an explicit claim: an older one stands by like that, and
-with no explicit `migrate` of the older release a rollback waits out the grace
-period with nothing draining.
+<seconds>`); then the first of them claims. `trellis run` runs no `migrate`,
+so its start is never an explicit claim.
 
 An application defines its transforms in its own migrations, and rolling its
 code back doesn't roll those back: the definitions the newer release made, and
