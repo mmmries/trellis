@@ -2429,6 +2429,61 @@ impl GroupTargetPlan {
         )
     }
 
+    /// The columns [`Self::populate`] keeps, sorted: the plan's reads and
+    /// the source key.
+    fn image_columns(&self) -> Vec<&str> {
+        let columns: std::collections::BTreeSet<&str> = self
+            .shape
+            .reads
+            .iter()
+            .chain(self.source_pk.iter().map(|c| &c.name))
+            .map(String::as_str)
+            .collect();
+        columns.into_iter().collect()
+    }
+
+    /// `jsonb_to_record(image) as s(<column> <type>, ...)`: the hot path's
+    /// read of an image as the source row `s`. Reads only the plan's own
+    /// columns ([`Self::image_columns`], at `types`, the source's current
+    /// ones), so a retyped column no reader reads never parses, with no
+    /// projection object and no whole-row populate. A key the image lacks
+    /// reads as `NULL` (#2313).
+    fn image_record(image: &str, types: &[(String, String)]) -> String {
+        let list: Vec<String> = types
+            .iter()
+            .map(|(name, ty)| format!("{} {ty}", quote_ident(name)))
+            .collect();
+        format!("jsonb_to_record({image}) as s({})", list.join(", "))
+    }
+
+    /// The current type of each of [`Self::image_columns`], sorted by name.
+    async fn image_types(
+        &self,
+        txn: &Transaction<'_>,
+    ) -> Result<Vec<(String, String)>, ApplyError> {
+        let names: Vec<&str> = self.image_columns();
+        let rows = txn
+            .query(
+                "select a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod) \
+                 from pg_catalog.pg_attribute a \
+                 where a.attrelid = $1::text::regclass and a.attnum > 0 \
+                   and not a.attisdropped and a.attname = any($2::text[]) \
+                 order by a.attname::text",
+                &[&self.source_row, &names],
+            )
+            .await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// Types for a plan with no database: `integer` for each column.
+    #[cfg(test)]
+    pub(super) fn test_image_types(&self) -> Vec<(String, String)> {
+        self.image_columns()
+            .into_iter()
+            .map(|c| (c.to_string(), "integer".to_string()))
+            .collect()
+    }
+
     /// The hidden table, quoted and qualified.
     pub(super) fn hidden(&self) -> &str {
         &self.hidden_ident
@@ -2687,7 +2742,7 @@ impl GroupTargetPlan {
     /// Its last column is, per `numeric` sum ([`Self::staged_flags`]),
     /// whether every staged map of exceptions is `NULL`
     /// ([`StagedParts::free`]).
-    fn stage_sql(&self) -> String {
+    fn stage_sql(&self, types: &[(String, String)]) -> String {
         let cols = quoted(&self.shape.group_cols).join(", ");
         let mut values = self.group_values();
         values.push("sd.__txid".to_string());
@@ -2787,7 +2842,7 @@ impl GroupTargetPlan {
              {hinted} \
              ev as ( \
                  select {values} \
-                 from sides sd cross join lateral {image} as s \
+                 from sides sd cross join lateral {image} \
                  where jsonb_typeof(sd.__i) = 'object'{filter}{contributes} \
              ), \
              staged as ( \
@@ -2800,7 +2855,7 @@ impl GroupTargetPlan {
              select __bad, {flags} from bad",
             sides = Self::sides_sql(),
             values = values.join(", "),
-            image = self.populate("sd.__i"),
+            image = Self::image_record("sd.__i", types),
             staged = self.staged,
             sums = sums.join(", "),
             hinted = hinted,
@@ -4862,7 +4917,10 @@ pub(super) async fn stage_sides(
     plan: &GroupTargetPlan,
 ) -> Result<(), ApplyError> {
     txn.batch_execute(&plan.working_ddl()).await?;
-    let row = txn.query_one(&plan.stage_sql(), &[&plan.sides]).await?;
+    let types = plan.image_types(txn).await?;
+    let row = txn
+        .query_one(&plan.stage_sql(&types), &[&plan.sides])
+        .await?;
     let bad: i64 = row.get(0);
     let flags: Vec<bool> = row.get::<_, Option<Vec<bool>>>(1).unwrap_or_default();
     plan.staged_parts
