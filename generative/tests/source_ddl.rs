@@ -3173,3 +3173,42 @@ async fn a_text_grouped_aggregate_pauses_where_a_comparing_1_1_is_the_listed_gap
         );
     }
 }
+
+/// A collation change on a partitioned source with a leaf truncated inside
+/// its window and no pass there: the drain before the close settles with
+/// passes, since a plain quiesce waits for a pass to take up the leaf's
+/// truncate. The aggregate doesn't read the `text` column and stays exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collation_change_around_a_leaf_truncate_settles_before_its_close() {
+    use generative::generate::partition::{
+        MaintenanceKind, PartitionDraw, add_partition_maintenance,
+    };
+    let program = add_partition_maintenance(
+        partitioned_aggregate_program(),
+        0,
+        &[PartitionDraw::Maintenance {
+            at: 3,
+            pick: 0,
+            kind: MaintenanceKind::TruncateLeaf,
+        }],
+    );
+    assert!(
+        matches!(program.ops[3], generative::model::Op::Leaf { .. }),
+        "{:?}",
+        program.ops[3]
+    );
+    let event = event(
+        &program,
+        2,
+        SourceDdl::Collate {
+            column: text_column(&program),
+            collation: Collation::CaseInsensitive,
+        },
+        program.ops.len() - 3,
+        false,
+    );
+    assert!(event.partitioned(&program));
+    for verdict in run_one(&program, event).await {
+        assert_eq!(verdict, Verdict::Exact);
+    }
+}

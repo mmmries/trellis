@@ -216,9 +216,9 @@ pub async fn run_convergence_with_source_ddl_allowing(
             // drain happens to win the race with the close.
             let away = event.action.moves_table() && !event.pass_inside;
             if event.action.drains_before_close() || away {
-                // A partitioned source's maintenance waits for a pass to
-                // record it, which a plain quiesce never runs (the settle
-                // before a table moves away has recorded it).
+                // A leaf truncated in a partitioned source's window waits
+                // for a pass to take it up, which a plain quiesce never runs
+                // (the settle before a table moves away has recorded it).
                 if event.pass_inside || (event.partitioned(program) && !away) {
                     passes.settle(backend).await
                 } else {
