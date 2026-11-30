@@ -63,9 +63,12 @@ class TaskHooksApp
   def run(env, *cmd)
     out, status = Open3.capture2e(
       # The app has its own, new lockfile, so CI's BUNDLE_FROZEN (set for the
-      # suite's own Gemfile) is off here. A relative BUNDLE_PATH (CI's
-      # vendor/bundle) is the suite's, not the app's, so it is made absolute.
-      { "BUNDLE_GEMFILE" => File.join(dir, "Gemfile"), "BUNDLE_FROZEN" => "false", "BUNDLE_DEPLOYMENT" => "false",
+      # suite's own Gemfile) is off here, and so is the suite's BUNDLE_LOCKFILE,
+      # which `bundle exec` sets and would send this install into its lock. A
+      # relative BUNDLE_PATH (CI's vendor/bundle) is the suite's, not the app's,
+      # so it is made absolute.
+      { "BUNDLE_GEMFILE" => File.join(dir, "Gemfile"), "BUNDLE_LOCKFILE" => File.join(dir, "Gemfile.lock"),
+        "BUNDLE_FROZEN" => "false", "BUNDLE_DEPLOYMENT" => "false",
         "BUNDLE_PATH" => ENV["BUNDLE_PATH"] && File.expand_path(ENV["BUNDLE_PATH"]), "RUBYOPT" => nil, "RUBYLIB" => nil }.merge(env),
       *cmd, chdir: dir
     )
