@@ -75,8 +75,8 @@ both shapes.
 `migrate` runs Trellis's migrations, then restores each queued row in order
 and drops the queue. Each row is restored in its own transaction, which
 deletes the row, so a refusal leaves the rest queued for the next `migrate`.
-It runs under `migrate`'s locks, so [ADR-0023](0023-version-handover.md)'s
-refusal beside a live process of another version applies to it.
+It runs under `migrate`'s locks, so it runs only as part of a claim
+([ADR-0023](0023-version-handover.md)).
 
 - A row the loading release can run is defined at its recorded grammar
   version, into the existing empty target (the one the dump created, or the one
