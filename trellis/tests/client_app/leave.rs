@@ -25,6 +25,11 @@
 //!   (`the_wipe_fails_no_application_transaction`)
 //! - `rollback` beside a live background process of this release, which
 //!   creates nothing again (`rollback_beside_a_live_worker_of_this_release`)
+//! - a paused definition, a quarantined key, a whole-transform quarantine and
+//!   a build in flight at the rollback: dropped, and every target rebuilt
+//!   exactly (`state_at_the_rollback_is_dropped_and_every_target_rebuilt`)
+//! - a rollback interrupted after the hold and some trigger drops finishes
+//!   when run again (`a_rollback_run_again_after_an_interruption_completes`)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -767,5 +772,180 @@ async fn rollback_beside_a_live_worker_of_this_release() {
         ["restore_queue", "restore_queue_pkey"]
     );
     assert_eq!(functions_and_triggers(&raw, "trellis").await, (0, 0));
+    t.shutdown().await.expect("shutdown");
+}
+
+/// Runtime state present at the rollback: a paused definition, a
+/// quarantined key, a whole-transform quarantine and a build in flight. The
+/// wipe drops all of it, and the same binary's `migrate` restores every
+/// definition and rebuilds each target exactly.
+#[tokio::test]
+async fn state_at_the_rollback_is_dropped_and_every_target_rebuilt() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    raw.batch_execute(SOURCES).await.expect("sources");
+    raw.batch_execute(&rows(1)).await.expect("rows");
+    raw.batch_execute(
+        "create table public.q (id bigint primary key, n numeric, d numeric); \
+         insert into public.q values (1, 6, 2), (2, 6, 3)",
+    )
+    .await
+    .expect("a source for the quarantine");
+    let t = handle(config(&db)).await;
+    t.migrate().await.expect("migrate");
+    for statement in [
+        "TRANSFORM paused FROM orders GROUP BY g WITHOUT SOURCE INDEX \
+         SELECT g AS g, SUM(a) AS total",
+        "TRANSFORM poisoned FROM q SELECT n / d AS v",
+        "TRANSFORM fused FROM orders SELECT a AS a",
+    ] {
+        t.apply(statement).await.expect(statement);
+    }
+    pipeline::bring_live_all(&mut raw, t.pool()).await;
+
+    // A key that fails its drain until the drain quarantines it.
+    raw.batch_execute("insert into public.q values (3, 1, 0)")
+        .await
+        .expect("a poisoned row");
+    pipeline::capture_pass(&mut raw, t.pool()).await;
+    let seg_seq = pipeline::seal(&mut raw).await;
+    for _ in 0..12 {
+        let pool = t.pool().counting_as_background();
+        let drained = tokio::spawn(trellis::pool::count_background_connections_in(async move {
+            trellis::staging::apply::drain_once(&pool, seg_seq, "leave-test", 1, pipeline::WAKE)
+                .await
+                .map(|_| ())
+        }))
+        .await
+        .expect("drain task");
+        if drained.is_ok() {
+            break;
+        }
+    }
+    assert!(
+        count(&raw, "select count(*) from trellis.poison").await > 0,
+        "a key is quarantined"
+    );
+    t.apply("PAUSE TRANSFORM paused").await.expect("pause");
+    raw.batch_execute(
+        "update trellis.transform_definitions set status = 'quarantined' \
+          where target_table = 'public.fused'",
+    )
+    .await
+    .expect("a whole-transform quarantine");
+    // A build in flight: dispatched, not run.
+    t.apply(
+        "TRANSFORM building FROM orders GROUP BY a WITHOUT SOURCE INDEX \
+             SELECT a AS a, COUNT(*) AS n",
+    )
+    .await
+    .expect("define");
+    trellis::intake::harness::start_registered_builds(t.pool())
+        .await
+        .expect("dispatch the build");
+    let statuses = pipeline::statuses(&raw).await;
+    assert_eq!(
+        statuses.get("paused"),
+        Some(&trellis::defs::TransformStatus::Paused)
+    );
+    assert_eq!(
+        statuses.get("fused"),
+        Some(&trellis::defs::TransformStatus::Quarantined)
+    );
+    assert_eq!(
+        statuses.get("building"),
+        Some(&trellis::defs::TransformStatus::Backfilling),
+        "{statuses:?}"
+    );
+
+    t.rollback(None).await.expect("rollback");
+    assert_eq!(
+        relations(&raw, "trellis").await,
+        ["restore_queue", "restore_queue_pkey"]
+    );
+    assert_eq!(
+        count(&raw, "select count(*) from trellis.restore_queue").await,
+        4
+    );
+    assert_eq!(functions_and_triggers(&raw, "trellis").await, (0, 0));
+    let types: Vec<String> = raw
+        .query(
+            "select typname::text from pg_type where typnamespace = 'trellis'::regnamespace \
+             order by 1",
+            &[],
+        )
+        .await
+        .expect("read the schema's types")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        types,
+        ["_restore_queue", "restore_queue"],
+        "only the queue's row type"
+    );
+
+    // The poisoned row is fixed while rolled back; the rebuild reads it.
+    raw.batch_execute("update public.q set d = 4 where id = 3")
+        .await
+        .expect("fix the row");
+    t.migrate().await.expect("migrate restores the queue");
+    pipeline::bring_live_all(&mut raw, t.pool()).await;
+    assert_eq!(count(&raw, "select count(*) from trellis.poison").await, 0);
+    for target in ["paused", "poisoned", "fused", "building"] {
+        assert_exact(&raw, target).await;
+    }
+    t.shutdown().await.expect("shutdown");
+}
+
+/// A rollback interrupted after it wrote the hold and dropped some capture
+/// triggers (killed, or out of time behind a lock) leaves an instance its
+/// owner still runs; `rollback` run again finishes it, and the restore is
+/// exact.
+#[tokio::test]
+async fn a_rollback_run_again_after_an_interruption_completes() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    raw.batch_execute(SOURCES).await.expect("sources");
+    raw.batch_execute(&rows(1)).await.expect("rows");
+    let t = handle(config(&db)).await;
+    t.migrate().await.expect("migrate");
+    define_everything(&t, &mut raw).await;
+
+    // Where an interrupted rollback stops: the hold written, the triggers on
+    // `orders` and one partition dropped, nothing else.
+    raw.batch_execute(&format!(
+        "comment on schema trellis is 'trellis rollback hold: {}'; \
+         do $$ declare r record; begin \
+           for r in select t.tgname, t.tgrelid::regclass as rel from pg_trigger t \
+                      join pg_proc p on p.oid = t.tgfoid \
+                     where p.pronamespace = 'trellis'::regnamespace \
+                       and t.tgrelid in ('public.orders'::regclass, 'public.r1'::regclass) \
+                       and not t.tgisinternal and t.tgparentid = 0 loop \
+             execute format('drop trigger %I on %s', r.tgname, r.rel); \
+           end loop; end $$",
+        env!("CARGO_PKG_VERSION")
+    ))
+    .await
+    .expect("an interrupted rollback");
+
+    let plan = t.rollback_plan(None).await.expect("the owner still plans");
+    assert!(!plan.captured_tables.contains(&"public.orders".to_string()));
+    assert!(plan.captured_tables.contains(&"public.cats".to_string()));
+    t.rollback(None).await.expect("rollback again");
+    assert_eq!(
+        relations(&raw, "trellis").await,
+        ["restore_queue", "restore_queue_pkey"]
+    );
+    assert_eq!(functions_and_triggers(&raw, "trellis").await, (0, 0));
+
+    raw.batch_execute(&rows(100)).await.expect("rows meanwhile");
+    t.migrate().await.expect("migrate restores");
+    pipeline::bring_live_all(&mut raw, t.pool()).await;
+    for target in TARGETS {
+        assert_exact(&raw, target).await;
+    }
     t.shutdown().await.expect("shutdown");
 }
