@@ -139,7 +139,7 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
     golden.add("staged_ddl", &plan.staged_ddl());
     golden.add("working_ddl", &plan.working_ddl());
     golden.add("name_groups_sql", &plan.name_groups_sql());
-    golden.add("stage_sql", &plan.stage_sql());
+    golden.add("stage_sql", &plan.stage_sql(&plan.test_image_types()));
     golden.add("lock_sql", &plan.lock_sql());
     golden.add("apply_sql", &plan.apply_sql(None));
     golden.add("apply_sql images", &plan.apply_sql(Some(&images)));
@@ -273,7 +273,7 @@ fn join_partials(golden: &mut Golden, plan: &GroupTargetPlan) {
     golden.add("working_ddl", &plan.working_ddl());
     golden.add("deltas_ddl", &plan.deltas_ddl().expect("a side has deltas"));
     golden.add("name_groups_sql", &plan.name_groups_sql());
-    golden.add("stage_sql", &plan.stage_sql());
+    golden.add("stage_sql", &plan.stage_sql(&plan.test_image_types()));
     golden.add("lock_sql", &plan.lock_sql());
     golden.add("apply_sql", &plan.apply_sql(None));
     golden.add("probe_rows_sql", &plan.probe_rows_sql());
@@ -375,7 +375,10 @@ fn a_join_structure_plan_emits_its_golden_sql() {
 /// `join::golden`'s plans built from a definition.
 pub(in crate::staging) fn structure(golden: &mut Golden, label: &str, plan: &GroupTargetPlan) {
     if let Writer::JoinPartials { .. } = plan.writer {
-        golden.add(&format!("{label} stage_sql"), &plan.stage_sql());
+        golden.add(
+            &format!("{label} stage_sql"),
+            &plan.stage_sql(&plan.test_image_types()),
+        );
         golden.add(
             &format!("{label} recompute_sql"),
             &plan.recompute_sql(None, None),

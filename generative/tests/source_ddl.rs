@@ -3048,11 +3048,11 @@ async fn a_joined_tables_rewrite_beside_a_default_is_the_listed_gap_for_a_join()
     }
 }
 
-/// A column narrowed to `integer` beside a definition that doesn't read it:
-/// that definition's drain poisons a key (`invalid input syntax for type
-/// integer: "24.00"`) and the run never converges (#2313). Fails today.
+/// A column narrowed to `integer` beside a definition that doesn't read it
+/// (#2313): the images captured before the retype hold the old text
+/// (`24.00`), and that definition reads only its own columns of them, so it
+/// stays exact while the reader of the column pauses.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "engine bug #2313: a definition not reading a narrowed column is poisoned"]
 async fn a_column_narrowed_beside_a_definition_that_does_not_read_it_converges() {
     let program = build_program_multi_with_shapes(
         &[TableSpec {

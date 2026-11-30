@@ -544,7 +544,7 @@ fn page_sql(
          unc as ( \
             select distinct ({unc_key}) collate {BYTE_ORDER} as __k{unc_carried} \
             from ({uncertain}) u \
-            cross join lateral jsonb_populate_record(null::{source}, u.__i) as r), ",
+            cross join lateral {image} as r), ",
         ring_ctes = ring.ctes(&lands),
         ext = ext
             .as_ref()
@@ -560,7 +560,7 @@ fn page_sql(
         unc_key = ddl::pk_key_sql_expr(identity, Some("r")),
         unc_carried = keyset.select_carried(&keyset.refs(Some("r"))),
         uncertain = ring.uncertain_images_sql(),
-        source = ring.source_row,
+        image = ring.populate("u.__i"),
     );
     // An uncertain image's key is the page's equal key's text, which may not
     // be the image's own (`1.250` of the group the page reports as `1.25`).
@@ -789,6 +789,7 @@ async fn statement(
         source_pk: &source_pk,
         transform_id: def.id,
         tag: "s",
+        reads: shape.reads.clone(),
     };
     let mut keyset = Keyset::resolve(client, identity).await?;
     keyset.set_cursor(after)?;

@@ -128,6 +128,12 @@ mod tests {
             "a partition key's type name for the partition key allowlist",
         ),
         (
+            "staging/group_basis.rs",
+            1,
+            "the source's own current column types, with modifiers, in the \
+             drain's `jsonb_to_record` column list; no column is created from it",
+        ),
+        (
             "staging/schema_change.rs",
             2,
             "the recorded and live types a pause's reason names",

@@ -75,6 +75,10 @@ pub(super) struct Ring<'a> {
     pub(super) transform_id: i64,
     /// A prefix naming this source's CTEs, unique within the statement.
     pub(super) tag: &'a str,
+    /// The source columns the audited definition reads: an image is
+    /// populated with these and the source key only
+    /// ([`super::populate_image`]).
+    pub(super) reads: Vec<String>,
 }
 
 /// Where a side of an unapplied change lands, for the page that would apply
@@ -114,6 +118,19 @@ pub(super) struct Basis<'a> {
 }
 
 impl Ring<'_> {
+    /// The source row populated from the jsonb `image` as the audited
+    /// definition reads it: its columns and the source key.
+    pub(super) fn populate(&self, image: &str) -> String {
+        super::populate_image(
+            &self.source_row,
+            image,
+            self.reads
+                .iter()
+                .chain(self.source_pk.iter().map(|c| &c.name))
+                .map(String::as_str),
+        )
+    }
+
     /// The name of this source's CTE `what`.
     fn cte(&self, what: &str) -> String {
         format!("__{}_{what}", self.tag)
@@ -260,9 +277,8 @@ impl Ring<'_> {
         let member = member
             .map(|member| {
                 format!(
-                    " and exists (select 1 from jsonb_populate_record(null::{}, __i) \
-                     where {member})",
-                    self.source_row
+                    " and exists (select 1 from {} where {member})",
+                    self.populate("__i")
                 )
             })
             .unwrap_or_default();
@@ -313,9 +329,9 @@ impl Ring<'_> {
         }
         format!(
             "select d.__txid, d.__sgn, d.__i from {sides} d \
-             cross join lateral jsonb_populate_record(null::{src}, d.__i) as r \
+             cross join lateral {image} as r \
              where {floor}{basis}{filter}",
-            src = self.source_row,
+            image = self.populate("d.__i"),
             basis = unseen_by_basis(lands, "d", "r"),
             filter = lands.filter,
         )
@@ -337,9 +353,10 @@ impl Ring<'_> {
             "(select 1 as {WEIGHT}, s.* from {src} s \
               union all \
               select -k.__sgn, r.* from {kept} k \
-              cross join lateral jsonb_populate_record(null::{src}, k.__i) as r \
+              cross join lateral {image} as r \
               where true{late})",
             src = self.source_row,
+            image = self.populate("k.__i"),
             kept = self.cte("kept"),
         )
     }

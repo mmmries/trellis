@@ -525,6 +525,7 @@ impl Audit<'_> {
                 source_pk: &self.from_pk,
                 transform_id: self.id,
                 tag: "a",
+                reads: spec::side_columns(self.def, side).into_iter().collect(),
             },
             JoinSide::Joined(_) => Ring {
                 src_table: self.joined_src,
@@ -532,6 +533,7 @@ impl Audit<'_> {
                 source_pk: &self.joined_pk,
                 transform_id: self.id,
                 tag: "b",
+                reads: spec::side_columns(self.def, side).into_iter().collect(),
             },
         }
     }
@@ -577,14 +579,11 @@ impl Audit<'_> {
     /// columns as `__s`'s; `None`: `__s` is the populated row itself).
     fn uncertain_keys(ring: &Ring<'_>, key: &[PrimaryKeyColumn], rename: Option<&str>) -> String {
         let populated = match rename {
-            None => format!(
-                "cross join lateral jsonb_populate_record(null::{}, u.__i) as __s",
-                ring.source_row
-            ),
+            None => format!("cross join lateral {} as __s", ring.populate("u.__i")),
             Some(rename) => format!(
-                "cross join lateral jsonb_populate_record(null::{}, u.__i) as __r \
+                "cross join lateral {} as __r \
                  cross join lateral (select {rename}) as __s",
-                ring.source_row
+                ring.populate("u.__i")
             ),
         };
         let carried: String = key
