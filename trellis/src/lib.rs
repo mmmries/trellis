@@ -153,6 +153,7 @@ mod pool;
 pub mod pool;
 pub(crate) mod refused_steps;
 pub(crate) mod release_version;
+pub(crate) mod takeover;
 pub(crate) mod tls;
 
 // Tier 3 (the engine) — see ADR-0012. Crate-private: no external crate names

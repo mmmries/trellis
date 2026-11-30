@@ -60,6 +60,17 @@ pub enum Error {
     /// functions after the filter (`trellis::dump::filter_pg_dump`), so it
     /// would fail to load: a form of the output the filter doesn't know.
     SchemaDump(String),
+    /// An explicit `migrate` taking the instance over from a release before
+    /// the claim ran out of its budget waiting for that release to yield
+    /// (ADR-0023, rule 11). It raised the catalog floor, so that release's
+    /// processes stand by, and changed nothing else. Running `migrate` again
+    /// finishes it.
+    TakeoverTimeout {
+        /// The budget the wait had.
+        budget: std::time::Duration,
+        /// What it still waited on.
+        waiting_on: String,
+    },
     /// `rollback --to` named a release it can't roll back to: not a
     /// release version, not older than this binary, or older than 0.2.0,
     /// the first release that restores a queue. Nothing changed.
@@ -90,6 +101,7 @@ impl Error {
             Error::MigrationHistory(_) => ErrorCode::Internal,
             Error::RestoreDefinition { code, .. } => *code,
             Error::SchemaDump(_) => ErrorCode::Internal,
+            Error::TakeoverTimeout { .. } => ErrorCode::Timeout,
             Error::RollbackTarget(_) => ErrorCode::Validation,
         }
     }
@@ -109,6 +121,7 @@ impl Error {
             Error::MigrationHistory(..) => ErrorId(230),
             Error::RestoreDefinition { .. } => ErrorId(231),
             Error::SchemaDump(..) => ErrorId(232),
+            Error::TakeoverTimeout { .. } => ErrorId(256),
             Error::RollbackTarget(..) => ErrorId(257),
         }
     }
@@ -159,6 +172,16 @@ impl crate::error_code::Message for Error {
                 "can't restore transform {target} from the schema dump: {message}"
             ),
             Error::SchemaDump(msg) => write!(f, "can't write the schema dump: {msg}"),
+            Error::TakeoverTimeout { budget, waiting_on } => write!(
+                f,
+                "migrate is taking this instance over from a Trellis release before {first} and \
+                 didn't finish within its {}s budget ({waiting_on}); it raised the catalog floor \
+                 to {first}, so that release's processes stand by and nothing drains until this \
+                 version claims the instance: run migrate again, which doesn't wait again for \
+                 what has already stood by",
+                budget.as_secs(),
+                first = crate::takeover::FIRST_CLAIM_RELEASE,
+            ),
             Error::RollbackTarget(msg) => write!(f, "refusing to roll back: {msg}"),
         }
     }
@@ -192,6 +215,7 @@ impl std::error::Error for Error {
             | Error::MigrationHistory(_)
             | Error::RestoreDefinition { .. }
             | Error::SchemaDump(_)
+            | Error::TakeoverTimeout { .. }
             | Error::RollbackTarget(_) => None,
         }
     }

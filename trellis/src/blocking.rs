@@ -816,11 +816,11 @@ async fn run(
         // at once on the stack of a thread that keeps the default size.
         match job {
             Job::Migrate(reply) => calls.spawn(trellis, submitted, reply, move |t, at| {
-                Box::pin(async move { t.submitted(at, t.migrate()).await })
+                Box::pin(async move { t.migrate_submitted(at).await.map(drop) })
             }),
             Job::MigrateWithReport(reply) => {
                 calls.spawn(trellis, submitted, reply, move |t, at| {
-                    Box::pin(async move { t.submitted(at, t.migrate_with_report()).await })
+                    Box::pin(async move { t.migrate_submitted(at).await })
                 })
             }
             Job::Apply(text, reply) => calls.spawn(trellis, submitted, reply, move |t, at| {

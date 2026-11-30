@@ -67,6 +67,11 @@ impl CallDeadline {
         self.at.saturating_duration_since(crate::clock::now())
     }
 
+    /// The budget the deadline was set with.
+    pub(crate) fn budget(&self) -> Duration {
+        self.budget
+    }
+
     pub(crate) fn passed(&self) -> bool {
         crate::clock::now() >= self.at
     }
