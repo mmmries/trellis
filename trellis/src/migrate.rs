@@ -1492,6 +1492,186 @@ mod tests {
         );
     }
 
+    /// #2337 rule 1: an old drain paging a large share keeps its claim fresh
+    /// and opens a transaction per page, with no standby check between
+    /// pages. The takeover waits until that claim goes quiet before its
+    /// `pg_locks` snapshot, so the share's later pages commit before the
+    /// claim, not after it.
+    #[tokio::test]
+    async fn a_takeover_waits_for_an_old_paged_drain_to_finish_its_share() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string())
+            .expect("dsn")
+            .with_binary_version("0.4.0");
+        let pool = Pool::new(&config).expect("pool");
+        let raw = pre_claim_catalog(&config).await;
+        raw.batch_execute(
+            "insert into worker_registry (worker_id, version, last_seen) values \
+               ('old-drainer', '0.3.1', now() - interval '1 minute'); \
+             insert into seg_claims (seg_seq, bucket, claimed_by) values (1, 0, 'old-drainer')",
+        )
+        .await
+        .expect("an old drain's claim, its process's row aged out");
+        let old = pool.connect_unpooled().await.expect("connect");
+        let drain = tokio::spawn(async move {
+            // The heartbeat refreshes the claim while the first page applies.
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                old.execute(
+                    "update seg_claims set claimed_at = clock_timestamp() \
+                     where claimed_by = 'old-drainer'",
+                    &[],
+                )
+                .await
+                .expect("a heartbeat");
+            }
+            // The second and last page: its own transaction, begun now.
+            old.batch_execute(
+                "begin; select count(*) from segments; \
+                 delete from seg_claims where claimed_by = 'old-drainer'",
+            )
+            .await
+            .expect("the last page");
+            let last: std::time::SystemTime = old
+                .query_one("select clock_timestamp()", &[])
+                .await
+                .expect("its last statement")
+                .get(0);
+            old.batch_execute("commit").await.expect("it commits");
+            last
+        });
+
+        migrate_call_carrying(
+            &pool,
+            &config,
+            &Migrations::embedded(),
+            crate::clock::now(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("migrate");
+        let page_ended = drain.await.expect("the drain");
+        let claimed_at: std::time::SystemTime = raw
+            .query_one("select claimed_at from trellis_instance", &[])
+            .await
+            .expect("the claim")
+            .get(0);
+        assert!(
+            claimed_at > page_ended,
+            "the claim ({claimed_at:?}) came after the old drain's last page ({page_ended:?})"
+        );
+    }
+
+    /// #2337 rules 1 and 2: a fresh build-chunk claim holds the takeover, and
+    /// an explicit `migrate` past its budget fails with the takeover timeout
+    /// naming it, leaving only the raised floor. Claims not refreshed within
+    /// the quiet window (a dead process's) hold nothing, and the takeover
+    /// reclaims none of them before the claim.
+    #[tokio::test]
+    async fn fresh_claims_hold_a_takeover_and_stale_ones_dont() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string())
+            .expect("dsn")
+            .with_binary_version("0.4.0");
+        let pool = Pool::new(&config).expect("pool");
+        let raw = pre_claim_catalog(&config).await;
+        // No definition behind the chunks: the foreign key isn't the point.
+        raw.batch_execute(
+            "set session_replication_role = replica; \
+             insert into seg_claims (seg_seq, bucket, claimed_by, claimed_at) values \
+               (1, 0, 'dead-drainer', now() - interval '1 minute'); \
+             insert into backfill_chunks (id, definition_id, kind, claimed_by, claimed_at) values \
+               (1, 1, 'sweep', 'dead-builder', now() - interval '1 minute'), \
+               (2, 1, 'sweep', 'old-builder', now()); \
+             set session_replication_role = origin",
+        )
+        .await
+        .expect("old claims");
+        let migrate = async || {
+            migrate_call_carrying(
+                &pool,
+                &config,
+                &Migrations::embedded(),
+                crate::clock::now(),
+                Duration::from_secs(30),
+                Duration::from_secs(2),
+            )
+            .await
+        };
+
+        let err = migrate().await.expect_err("old-builder's claim is fresh");
+        assert!(
+            matches!(
+                &err,
+                crate::TrellisError::Engine(Error::TakeoverTimeout { .. })
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("1 drain or build claim refreshed in the last 20 s"),
+            "{err}"
+        );
+        assert_eq!(
+            owner_and_floor(&raw).await,
+            (Some("0.3.1".to_string()), "0.4.0".to_string()),
+            "only the floor moved"
+        );
+        let left: i64 = raw
+            .query_one(
+                "select (select count(*) from seg_claims) \
+                      + (select count(*) from backfill_chunks where claimed_by is not null)",
+                &[],
+            )
+            .await
+            .expect("claims")
+            .get(0);
+        assert_eq!(left, 3, "the takeover reclaims nothing before the claim");
+
+        raw.batch_execute(
+            "update backfill_chunks set claimed_at = now() - interval '1 minute' where id = 2",
+        )
+        .await
+        .expect("old-builder went quiet");
+        migrate().await.expect("stale claims don't hold the retry");
+        assert_eq!(owner_and_floor(&raw).await.0, Some("0.4.0".to_string()));
+    }
+
+    /// #2337 rule 1, the window: an old release may refresh its claims as
+    /// rarely as half its default reclaim TTL (15 s), so a claim that old
+    /// still holds the takeover; one past the window, below the TTL, doesn't.
+    #[tokio::test]
+    async fn the_quiet_window_covers_the_slowest_old_heartbeat() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let config = Config::from_dsn(db.dsn().to_string())
+            .expect("dsn")
+            .with_binary_version("0.4.0");
+        let raw = pre_claim_catalog(&config).await;
+        raw.batch_execute(
+            "set session_replication_role = replica; \
+             insert into seg_claims (seg_seq, bucket, claimed_by, claimed_at) values \
+               (1, 0, 'slow-drainer', now() - interval '15 seconds'), \
+               (2, 0, 'dead-drainer', now() - interval '25 seconds'); \
+             insert into backfill_chunks (id, definition_id, kind, claimed_by, claimed_at) values \
+               (1, 1, 'sweep', 'slow-builder', now() - interval '15 seconds'), \
+               (2, 1, 'sweep', 'dead-builder', now() - interval '25 seconds'); \
+             set session_replication_role = origin",
+        )
+        .await
+        .expect("old claims");
+        assert_eq!(
+            takeover::claims_held(&raw, config.schema())
+                .await
+                .expect("claims"),
+            2,
+            "the slow heartbeat's claims hold; the dead ones don't"
+        );
+    }
+
     /// #2302 rule 2: the staging-worker lock holds a takeover until no
     /// session but one a registry row of this version names holds it; a
     /// row of another version naming the holder doesn't count.

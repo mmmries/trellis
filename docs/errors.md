@@ -1411,7 +1411,8 @@ out of its 60-second budget waiting for that release to stand by
 raised the catalog floor and changed nothing else, so the old release drains
 nothing. Run `migrate` again: it doesn't wait again for what has stood by. If
 it keeps timing out, the message names what it waits on: an old process still
-live, or a long transaction on Trellis's tables.
+live, an old drain still working through its share, or a long transaction on
+Trellis's tables.
 
 ### T0222 Config
 

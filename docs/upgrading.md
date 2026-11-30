@@ -89,10 +89,14 @@ background process's claim):
    release's processes stand by at their next poll, and its calls refuse
    with `version_floor`.
 2. It waits until their registry rows age out (about 30 seconds: they don't
-   say they stand by) and every transaction they had in flight has ended.
+   say they stand by), the drains they had started finish (their claims go
+   quiet), and every transaction they had in flight has ended.
 3. It migrates and claims.
 
-So that deploy's migration step takes about half a minute longer. `migrate`
+So that deploy's migration step takes about half a minute longer, more if
+the old release was draining a large batch. One old build chunk can still
+commit after the claim
+([gap](known-correctness-gaps.md#an-old-releases-build-chunk-after-the-claim)). `migrate`
 waits up to 60 seconds, apart from its call budget; past that it fails with
 [T0256](errors.md#t0256-takeovertimeout) having raised only the floor, and
 running it again finishes. A background process of the new release that
