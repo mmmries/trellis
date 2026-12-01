@@ -603,11 +603,12 @@ impl TestCluster {
         }
     }
 
-    /// Polls `pg_isready` until it succeeds, the server exits, or 15 s pass.
+    /// Polls `pg_isready` until it succeeds, the server exits, or 60 s pass
+    /// (a loaded CI runner can take over 10 s).
     /// Returns as soon as the server has exited rather than waiting out the
     /// deadline, reaping it.
     fn poll_ready(&self) -> Result<(), ReadyFailure> {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let status = Command::new("pg_isready")
                 .arg("-h")
