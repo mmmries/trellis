@@ -62,6 +62,10 @@ defmodule Trellis.Native do
   # `timeout` error a call that ran out of its deadline gets.
   @reply_backstop_ms 35_000
 
+  # `migrate` that takes the instance over from a release before 0.4.0 first
+  # waits up to 60 seconds of its own, then has its 30-second call deadline.
+  @migrate_reply_backstop_ms 95_000
+
   @doc """
   Runs `function` on `handle` (a handle's `ref`) with `args` and waits for its
   result, in the calling process.
@@ -70,11 +74,14 @@ defmodule Trellis.Native do
           {:ok, term()} | {:error, {String.t(), String.t() | nil, String.t()}}
   def call(handle, function, args) do
     case Kernel.apply(__MODULE__, function, [handle | args]) do
-      {:ok, call_ref} when is_reference(call_ref) -> await(call_ref, @reply_backstop_ms)
+      {:ok, call_ref} when is_reference(call_ref) -> await(call_ref, backstop_ms(function))
       # Refused before it was submitted: a shut-down handle, a bad argument.
       {:error, _} = refused -> refused
     end
   end
+
+  defp backstop_ms(:migrate), do: @migrate_reply_backstop_ms
+  defp backstop_ms(_function), do: @reply_backstop_ms
 
   @doc false
   # The wait for call `call_ref`'s reply, public so a test can drive the
@@ -88,7 +95,7 @@ defmodule Trellis.Native do
       backstop_ms ->
         {:error,
          {"timeout", nil,
-          "no reply from the engine within #{backstop_ms} ms, past the call's 30-second deadline"}}
+          "no reply from the engine within #{backstop_ms} ms, past the call's deadline"}}
     end
   end
 

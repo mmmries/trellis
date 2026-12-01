@@ -399,12 +399,31 @@ impl Trellis {
     /// [`Trellis::migrate`], returning what it left for the operator: the
     /// source tables whose capture functions are still out of date
     /// ([`crate::Migrated`]).
+    ///
+    /// Taking the instance over from a Trellis release before the claim
+    /// first waits for that release's processes to stand by and its
+    /// transactions in flight to end, for up to 60 seconds, apart from the
+    /// call's own deadline (`docs/upgrading.md`).
     pub async fn migrate_with_report(&self) -> Result<crate::Migrated, TrellisError> {
-        self.call(async {
-            crate::migrate::migrate_with_report(&self.pool, &self.config)
-                .await
-                .map_err(TrellisError::Engine)
-        })
+        self.migrate_submitted(crate::clock::now()).await
+    }
+
+    /// [`Trellis::migrate_with_report`] for a call submitted at `submitted`
+    /// ([`Trellis::submitted`]): its deadlines are its own
+    /// (`crate::migrate::migrate_call`).
+    pub(crate) async fn migrate_submitted(
+        &self,
+        submitted: std::time::Instant,
+    ) -> Result<crate::Migrated, TrellisError> {
+        crate::instance_log::scoped(
+            self.instance.clone(),
+            Box::pin(crate::migrate::migrate_call(
+                &self.pool,
+                &self.config,
+                submitted,
+                self.call_budget,
+            )),
+        )
         .await
     }
 

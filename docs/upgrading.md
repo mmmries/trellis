@@ -79,6 +79,35 @@ the claim in detail, and
 [Migrations and transactions](embedding.md#migrations-and-transactions) the
 order of migrations and defines.
 
+### From a release before 0.4.0
+
+Releases before 0.4.0 don't check the owner, so the first claim by 0.4.0 or
+later takes the instance from them once, inside its `migrate` (or a
+background process's claim):
+
+1. It raises the [catalog floor](#the-catalog-floor) to 0.4.0. The old
+   release's processes stand by at their next poll, and its calls refuse
+   with `version_floor`.
+2. It waits until their registry rows age out (about 30 seconds: they don't
+   say they stand by), the drains they had started finish (their claims go
+   quiet), and every transaction they had in flight has ended.
+3. It migrates and claims.
+
+So that deploy's migration step takes about half a minute longer, more if
+the old release was draining a large batch. One old build chunk can still
+commit after the claim
+([gap](known-correctness-gaps.md#an-old-releases-build-chunk-after-the-claim)). `migrate`
+waits up to 60 seconds, apart from its call budget; past that it fails with
+[T0256](errors.md#t0256-takeovertimeout) having raised only the floor, and
+running it again finishes. A background process of the new release that
+claims by itself waits as long as it takes.
+
+Raising the floor is the point of no return: from then on the old release
+drains nothing, and the floor stays at 0.4.0. If the deploy stops after it,
+finish it forward: run `migrate`, then start a process of the new release.
+Bump Trellis in a deploy of its own, so nothing else in that deploy can stop
+it there.
+
 ### The quiet window
 
 Between a claim and the owner's first background process nothing stages,
