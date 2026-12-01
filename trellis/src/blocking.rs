@@ -70,6 +70,11 @@ enum Job {
     DumpDefinitionsSql(oneshot::Sender<Result<String, TrellisError>>),
     SchemaDump(oneshot::Sender<Result<crate::dump::SchemaDump, TrellisError>>),
     RequestBackfill(String, oneshot::Sender<Result<(), TrellisError>>),
+    Leave(
+        crate::leave::Leave,
+        bool,
+        oneshot::Sender<Result<crate::LeavePlan, TrellisError>>,
+    ),
     PoisonedSince(
         SystemTime,
         oneshot::Sender<Result<Vec<PoisonEntry>, TrellisError>>,
@@ -337,6 +342,57 @@ impl BlockingTrellis {
     pub fn filter_schema_dump(&self, pg_dump_output: &str) -> Result<String, TrellisError> {
         crate::dump::filter_pg_dump(pg_dump_output, self.config.schema())
             .map_err(TrellisError::Engine)
+    }
+
+    /// What [`BlockingTrellis::rollback`] would do. See
+    /// [`Trellis::rollback_plan`].
+    pub fn rollback_plan(&self, to: Option<&str>) -> Result<crate::LeavePlan, TrellisError> {
+        self.start_rollback_plan(to).wait()
+    }
+
+    /// Submits [`BlockingTrellis::rollback_plan`] and returns without waiting
+    /// for it.
+    pub fn start_rollback_plan(&self, to: Option<&str>) -> PendingCall<crate::LeavePlan> {
+        self.start_leave(rollback_to(to), false)
+    }
+
+    /// Leaves this release for an earlier one. See [`Trellis::rollback`].
+    pub fn rollback(&self, to: Option<&str>) -> Result<crate::LeavePlan, TrellisError> {
+        self.start_rollback(to).wait()
+    }
+
+    /// Submits [`BlockingTrellis::rollback`] and returns without waiting for
+    /// it.
+    pub fn start_rollback(&self, to: Option<&str>) -> PendingCall<crate::LeavePlan> {
+        self.start_leave(rollback_to(to), true)
+    }
+
+    /// What [`BlockingTrellis::uninstall`] would do. See
+    /// [`Trellis::uninstall_plan`].
+    pub fn uninstall_plan(&self) -> Result<crate::LeavePlan, TrellisError> {
+        self.start_uninstall_plan().wait()
+    }
+
+    /// Submits [`BlockingTrellis::uninstall_plan`] and returns without
+    /// waiting for it.
+    pub fn start_uninstall_plan(&self) -> PendingCall<crate::LeavePlan> {
+        self.start_leave(crate::leave::Leave::Uninstall, false)
+    }
+
+    /// Removes everything Trellis has in the database. See
+    /// [`Trellis::uninstall`].
+    pub fn uninstall(&self) -> Result<crate::LeavePlan, TrellisError> {
+        self.start_uninstall().wait()
+    }
+
+    /// Submits [`BlockingTrellis::uninstall`] and returns without waiting for
+    /// it.
+    pub fn start_uninstall(&self) -> PendingCall<crate::LeavePlan> {
+        self.start_leave(crate::leave::Leave::Uninstall, true)
+    }
+
+    fn start_leave(&self, leave: crate::leave::Leave, run: bool) -> PendingCall<crate::LeavePlan> {
+        self.start(|reply| Job::Leave(leave, run, reply))
     }
 
     /// Rebuilds every definition applying from `source_table`. See
@@ -781,6 +837,11 @@ async fn run(
             Job::SchemaDump(reply) => calls.spawn(trellis, submitted, reply, move |t, at| {
                 Box::pin(async move { t.submitted(at, t.schema_dump()).await })
             }),
+            Job::Leave(leave, run, reply) => {
+                calls.spawn(trellis, submitted, reply, move |t, at| {
+                    Box::pin(async move { t.submitted(at, t.leave(leave, run)).await })
+                })
+            }
             Job::RequestBackfill(table, reply) => {
                 calls.spawn(trellis, submitted, reply, move |t, at| {
                     Box::pin(async move { t.submitted(at, t.request_backfill(&table)).await })
@@ -910,6 +971,12 @@ impl Calls {
             };
             let _ = reply.send(result);
         });
+    }
+}
+
+fn rollback_to(to: Option<&str>) -> crate::leave::Leave {
+    crate::leave::Leave::Rollback {
+        to: to.map(str::to_string),
     }
 }
 

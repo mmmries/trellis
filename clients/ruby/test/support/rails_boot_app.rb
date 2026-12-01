@@ -93,6 +93,14 @@ when "rake", "rake_without_active_record"
       seen[:connected] = Trellis.connected?
       Rake::Task["trellis:migrate"].invoke
       seen[:connected_after_migrate] = Trellis.connected?
+      # With no terminal and no CONFIRM=yes, trellis:uninstall prints its
+      # plan and aborts, changing nothing.
+      $stdin = StringIO.new
+      begin
+        Rake::Task["trellis:uninstall"].invoke
+      rescue SystemExit => e
+        seen[:uninstall_refused] = !e.success?
+      end
       # The scenario's premise: nothing loaded ActiveRecord.
       seen[:active_record] = defined?(::ActiveRecord) ? true : false if WITHOUT_ACTIVE_RECORD
     end

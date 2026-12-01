@@ -136,6 +136,7 @@ pub(crate) mod instance_log;
 mod integer;
 #[cfg(feature = "internals")]
 pub mod integer;
+pub(crate) mod leave;
 #[cfg(not(feature = "internals"))]
 mod metrics;
 #[cfg(feature = "internals")]
@@ -246,6 +247,7 @@ pub use dump::SchemaDump;
 pub use error::Error;
 pub use error_code::{ErrorCode, ErrorId};
 pub use handover::{MigrationsPending, NotOwner, OtherProcess};
+pub use leave::{LeavePlan, LeftDefinition};
 pub use metrics::Metrics;
 pub use migrate::{Migrated, migrate};
 #[cfg(feature = "otlp")]

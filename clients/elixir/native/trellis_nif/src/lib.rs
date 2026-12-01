@@ -982,6 +982,96 @@ fn filter_schema_dump(handle: ResourceArc<Handle>, pg_dump_output: String) -> Ni
         .map_err(plain)
 }
 
+/// What `rollback` or `uninstall` drops and empties (a `trellis::LeavePlan`),
+/// with `above_to` and the text every surface prints for confirmation.
+#[derive(NifMap)]
+struct LeavePlanTerm {
+    schema: String,
+    captured_tables: Vec<String>,
+    ledgers: Vec<String>,
+    targets: Vec<String>,
+    definitions: Vec<LeftDefinitionTerm>,
+    above_to: Vec<LeftDefinitionTerm>,
+    to: Option<String>,
+    description: String,
+}
+
+#[derive(NifMap)]
+struct LeftDefinitionTerm {
+    target: String,
+    floor: String,
+    one_to_one: bool,
+}
+
+impl From<&trellis::LeftDefinition> for LeftDefinitionTerm {
+    fn from(definition: &trellis::LeftDefinition) -> Self {
+        LeftDefinitionTerm {
+            target: definition.target.clone(),
+            floor: definition.floor.clone(),
+            one_to_one: definition.one_to_one,
+        }
+    }
+}
+
+impl From<trellis::LeavePlan> for LeavePlanTerm {
+    fn from(plan: trellis::LeavePlan) -> Self {
+        LeavePlanTerm {
+            above_to: plan.above_to().into_iter().map(Into::into).collect(),
+            definitions: plan.definitions.iter().map(Into::into).collect(),
+            description: plan.describe(),
+            schema: plan.schema,
+            captured_tables: plan.captured_tables,
+            ledgers: plan.ledgers,
+            targets: plan.targets,
+            to: plan.to,
+        }
+    }
+}
+
+fn leave_plan(_: Env, plan: trellis::LeavePlan) -> NifReply<LeavePlanTerm> {
+    Ok(plan.into())
+}
+
+/// What `rollback` would do, read now; changes nothing (`rollback_plan`).
+#[rustler::nif]
+fn rollback_plan<'a>(
+    env: Env<'a>,
+    handle: ResourceArc<Handle>,
+    to: Option<String>,
+) -> NifReply<Term<'a>> {
+    handle.submit(
+        env,
+        |trellis| trellis.start_rollback_plan(to.as_deref()),
+        leave_plan,
+    )
+}
+
+/// Leaves this release for an earlier one (`rollback`).
+#[rustler::nif]
+fn rollback<'a>(
+    env: Env<'a>,
+    handle: ResourceArc<Handle>,
+    to: Option<String>,
+) -> NifReply<Term<'a>> {
+    handle.submit(
+        env,
+        |trellis| trellis.start_rollback(to.as_deref()),
+        leave_plan,
+    )
+}
+
+/// What `uninstall` would do, read now; changes nothing (`uninstall_plan`).
+#[rustler::nif]
+fn uninstall_plan<'a>(env: Env<'a>, handle: ResourceArc<Handle>) -> NifReply<Term<'a>> {
+    handle.submit(env, BlockingTrellis::start_uninstall_plan, leave_plan)
+}
+
+/// Removes everything Trellis has in the database (`uninstall`).
+#[rustler::nif]
+fn uninstall<'a>(env: Env<'a>, handle: ResourceArc<Handle>) -> NifReply<Term<'a>> {
+    handle.submit(env, BlockingTrellis::start_uninstall, leave_plan)
+}
+
 /// Rebuilds every applying definition that reads `source_table`
 /// (`live -> backfilling`).
 #[rustler::nif]

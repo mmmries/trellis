@@ -70,6 +70,8 @@ module Trellis
   # - Quarantine: quarantined, quarantine_status, sample_quarantined,
   #   poisoned_since, release_key. Pausing and resuming are statements:
   #   instance.apply("RESUME TRANSFORM order_totals.total").
+  # - Leaving: rollback and uninstall, each with a _plan variant that
+  #   changes nothing (rails trellis:rollback and trellis:uninstall).
   # - Operations: request_backfill, detect_capture_disruptions, has_live_drain_workers?,
   #   has_live_staging_worker?, the read-your-writes pair watermark_token and
   #   await_converged, and the audit self_check, a background job that
@@ -382,6 +384,44 @@ module Trellis
       handle.filter_schema_dump(pg_dump_output)
     end
 
+    # What rollback would do, read now, as rollback returns it; changes
+    # nothing. Raises what rollback raises.
+    def rollback_plan(to: nil)
+      leave_plan(handle.rollback_plan(rollback_to!(to)))
+    end
+
+    # Leaves this release for an earlier one, below the catalog floor
+    # included (docs/upgrading.md, "Below the catalog floor"). Run it with the
+    # release being left, which must own the instance, with its background
+    # processes stopped. It drops Trellis's schema, the capture triggers and
+    # the ledgers and empties every target, leaving a restore queue of the
+    # definitions and a version hold; the earlier release's migrate restores
+    # them and rebuilds every target. `to:` names that release (a String
+    # such as "0.3.1"), for the plan's :above_to.
+    #
+    # Returns what it did, a frozen Hash: :schema, :captured_tables,
+    # :ledgers, :targets, :definitions (each { target:, floor:, one_to_one:
+    # }, in restore order), :above_to (those the release named by `to:`
+    # won't run; every one without it), :to, and :description, the text
+    # `rails trellis:rollback` prints for confirmation.
+    def rollback(to: nil)
+      leave_plan(handle.rollback(rollback_to!(to)))
+    end
+
+    # What uninstall would do, read now, as uninstall returns it; changes
+    # nothing.
+    def uninstall_plan
+      leave_plan(handle.uninstall_plan)
+    end
+
+    # Removes everything Trellis has in the database: its schema, the
+    # capture triggers on the source tables, the ledgers and the targets. Run
+    # it with the release that owns the instance, with every Trellis process
+    # stopped. Returns what it did, shaped as rollback's.
+    def uninstall
+      leave_plan(handle.uninstall)
+    end
+
     # Rebuilds every definition that reads source_table (a bare table name,
     # resolved like one in a statement), and returns once that rebuild is
     # queued.
@@ -597,6 +637,23 @@ module Trellis
     alias to_s inspect
 
     private
+
+    def rollback_to!(to)
+      return to if to.nil? || to.is_a?(String)
+
+      raise ValidationError, "to: must be a release version String, got: #{to.inspect}"
+    end
+
+    def leave_plan(plan)
+      freeze_list = ->(list) { list.map(&:freeze).freeze }
+      plan.merge(
+        captured_tables: freeze_list.(plan[:captured_tables]),
+        ledgers: freeze_list.(plan[:ledgers]),
+        targets: freeze_list.(plan[:targets]),
+        definitions: freeze_list.(plan[:definitions]),
+        above_to: freeze_list.(plan[:above_to])
+      ).freeze
+    end
 
     def handle
       @handle or raise ValidationError,

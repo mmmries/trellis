@@ -10,8 +10,8 @@
 //!
 //! Each subcommand lives in its own `commands::<name>` module; this file is
 //! just the top-level usage/help and the match that dispatches to one.
-//! The commands are `apply`, `migrate`, `run`, `status`, `release`, `dump`
-//! and `restore`.
+//! The commands are `apply`, `migrate`, `run`, `status`, `release`, `dump`,
+//! `restore`, `rollback` and `uninstall`.
 
 mod commands;
 mod connection;
@@ -34,6 +34,9 @@ Commands:
   dump                Write a schema-only dump that carries the definitions.
   restore <FILE>      Load such a dump into an empty database and restore
                        its definitions.
+  rollback            Leave this release for an earlier one: empty the
+                       targets and queue the definitions for it.
+  uninstall           Remove everything Trellis has in the database.
 
 Options:
   -d, --database-url <URL>  Postgres connection string. May be given before
@@ -107,6 +110,8 @@ fn run(mut args: Vec<String>) -> ExitCode {
         "release" => run_release(args, database_url),
         "dump" => run_dump(args, database_url),
         "restore" => run_restore(args, database_url),
+        "rollback" => run_leave(commands::leave::Command::Rollback, args, database_url),
+        "uninstall" => run_leave(commands::leave::Command::Uninstall, args, database_url),
         _ if wants_help(std::slice::from_ref(&command)) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -221,6 +226,50 @@ fn run_migrate(args: Vec<String>, database_url: Option<String>) -> ExitCode {
         }
     };
     match runtime.block_on(commands::migrate::run(parsed, database_url)) {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Dispatches `trellis rollback` and `trellis uninstall`: handles
+/// `-h`/`--help` itself (so it works without a database connection),
+/// otherwise runs the command on a single-use tokio runtime.
+fn run_leave(
+    command: commands::leave::Command,
+    args: Vec<String>,
+    database_url: Option<String>,
+) -> ExitCode {
+    if wants_help(&args) {
+        print!(
+            "{}",
+            match command {
+                commands::leave::Command::Rollback => commands::leave::ROLLBACK_USAGE,
+                commands::leave::Command::Uninstall => commands::leave::UNINSTALL_USAGE,
+            }
+        );
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match commands::leave::parse(command, &args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("error: failed to start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(commands::leave::run(parsed, database_url)) {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS

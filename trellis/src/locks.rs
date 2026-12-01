@@ -466,6 +466,7 @@ pub(crate) async fn fence_call_txn(
                 by_rollback: false,
                 processes: Vec::new(),
                 claims_at: None,
+                rollback_hold: None,
             };
             scope
                 .refused

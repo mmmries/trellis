@@ -25,6 +25,7 @@ module mainly writes. Hidden per-definition tables are in the
 | `config`, `pool`, `tls`, `migrate`, `identity`, `instance_log` | Connections, migrations, instance identity. Tables: `trellis_instance`, `catalog_floor`. |
 | `handover`, `catalog_floor`, `release_version`, `locks` | Version handover, the catalog floor's checks, lock discipline. |
 | `dump` | Definitions as SQL for a schema dump. |
+| `leave` | `rollback` and `uninstall`: the wipe, the restore queue and the version hold. |
 | `metrics`, `otel`, `error`, `error_code` | Observability and errors. |
 | `plant`, `dev` | Planted bugs and the dev door for the generative suite. |
 | `float`, `integer`, `jsonb`, `netaddr`, `temporal` | Per-family type rules shared by define and render. |

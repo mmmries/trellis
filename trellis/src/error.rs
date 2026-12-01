@@ -71,6 +71,10 @@ pub enum Error {
         /// What it still waited on.
         waiting_on: String,
     },
+    /// `rollback --to` named a release it can't roll back to: not a
+    /// release version, not older than this binary, or older than 0.2.0,
+    /// the first release that restores a queue. Nothing changed.
+    RollbackTarget(String),
 }
 
 impl Error {
@@ -98,6 +102,7 @@ impl Error {
             Error::RestoreDefinition { code, .. } => *code,
             Error::SchemaDump(_) => ErrorCode::Internal,
             Error::TakeoverTimeout { .. } => ErrorCode::Timeout,
+            Error::RollbackTarget(_) => ErrorCode::Validation,
         }
     }
 
@@ -117,6 +122,7 @@ impl Error {
             Error::RestoreDefinition { .. } => ErrorId(231),
             Error::SchemaDump(..) => ErrorId(232),
             Error::TakeoverTimeout { .. } => ErrorId(256),
+            Error::RollbackTarget(..) => ErrorId(257),
         }
     }
 }
@@ -176,6 +182,7 @@ impl crate::error_code::Message for Error {
                 budget.as_secs(),
                 first = crate::takeover::FIRST_CLAIM_RELEASE,
             ),
+            Error::RollbackTarget(msg) => write!(f, "refusing to roll back: {msg}"),
         }
     }
 }
@@ -208,7 +215,8 @@ impl std::error::Error for Error {
             | Error::MigrationHistory(_)
             | Error::RestoreDefinition { .. }
             | Error::SchemaDump(_)
-            | Error::TakeoverTimeout { .. } => None,
+            | Error::TakeoverTimeout { .. }
+            | Error::RollbackTarget(_) => None,
         }
     }
 }

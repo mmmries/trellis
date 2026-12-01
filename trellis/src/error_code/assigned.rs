@@ -263,6 +263,7 @@ const ASSIGNED: &[&str] = &[
     "T0254 SharedCondition::RawKeyNowNullable",
     "T0255 SharedCondition::CaptureRefreshRefused",
     "T0256 Error::TakeoverTimeout",
+    "T0257 Error::RollbackTarget",
 ];
 
 /// Every `.rs` file under `src/` but this one, as (path, text): read at test

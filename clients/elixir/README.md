@@ -96,6 +96,9 @@ Connect directly or through a session-mode pooler, never a transaction-mode one 
   that owns the handle, so every function above also takes its name.
 - `Trellis.Migration`: `define`, `apply` and `status` in an Ecto migration; `migrate!` and `migrate_repos!` for a release.
 - `mix trellis.migrate`: Trellis's `migrate` as a Mix task.
+- `rollback/2`, `uninstall/1`, `mix trellis.rollback` and
+  `mix trellis.uninstall`: leave this release (see
+  [Rolling back and uninstalling](#rolling-back-and-uninstalling)).
 - `schema_dump/1`, `filter_schema_dump/2`, `mix trellis.dump`,
   `mix trellis.load` and `Trellis.StructureDump`: the definitions in the
   structure file, restored when it loads (see [Schema dumps](#schema-dumps)).
@@ -323,6 +326,21 @@ Add `import_deps: [:trellis_pg]` to the app's `.formatter.exs` to keep
 ### Upgrading the package
 
 [Upgrading](../../docs/upgrading.md) explains what a version change does to a running instance and how to roll back.
+
+### Rolling back and uninstalling
+
+Both are destructive, run by the release being left with every Trellis
+process stopped. Each prints what it drops and empties, then asks you to
+type its name; `--yes` skips the question.
+
+- `mix trellis.rollback [--to RELEASE]` hands the database to an earlier
+  release, below the catalog floor included. Then deploy that release and
+  run its migrate; it rebuilds every target. Keep an alias that runs
+  `trellis.migrate` with the newer package from running in the meantime:
+  it takes the database back. See
+  [below the catalog floor](../../docs/upgrading.md#below-the-catalog-floor).
+- `mix trellis.uninstall` removes everything Trellis has in the database,
+  targets included ([uninstalling](../../docs/operations.md#uninstalling)).
 
 ## Testing
 

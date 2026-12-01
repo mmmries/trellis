@@ -500,9 +500,11 @@ const TAKEOVER_MARGIN: Duration = Duration::from_millis(500);
 
 /// Whether a claim still holds: an explicit `migrate` (rule 3) claims every
 /// time; a background process's claim only while the rules still say so, with
-/// its grace period. Every claim asks this before it changes anything: as it
-/// starts the takeover from a release before the claim, and under the
-/// handover lock.
+/// its grace period, and no `rollback`'s version hold stops it
+/// ([`handover::decide`]). Every claim asks this before it changes anything:
+/// as it starts the takeover from a release before the claim, so a held
+/// process never raises the floor on a catalog an older release rebuilt, and
+/// under the handover lock.
 async fn claim_holds(
     client: &impl tokio_postgres::GenericClient,
     config: &Config,
@@ -595,11 +597,25 @@ async fn attach_under_handover(
     let txn = crate::fence::begin(pg_client).await?;
     let unrunnable = crate::defs::grammar::check_stored_versions(&txn, &config.floors()).await?;
     identity::seed_marker(&*txn, config, when == Attach::Always).await?;
+    // Rule 4: an explicit `migrate`, of any version, takes the instance and
+    // clears a `rollback`'s version hold. A background claim never gets
+    // here while the hold stops it (`handover::decide`).
+    let cleared = if when == Attach::Always {
+        handover::clear_rollback_hold(&*txn, config.schema()).await?
+    } else {
+        None
+    };
     // Rule 8: what another version's processes held is freed now, as their
     // own releases would be fenced out.
     let released = handover::release_other_versions(&*txn, config.binary_version()).await?;
     txn.commit().await?;
     crate::defs::grammar::log_unrunnable_pauses(&unrunnable);
+    if let Some(hold) = cleared {
+        crate::instance_log::info!(
+            "migrate took the instance and cleared the version hold version {hold}'s `rollback` \
+             left"
+        );
+    }
     if released.any() {
         crate::instance_log::info!(
             "the claim freed what other versions' processes held: {} segment claims, {} \
@@ -1754,6 +1770,62 @@ mod tests {
                 Some("0.4.0".to_string()),
                 catalog_floor::CATALOG_FLOOR.to_string()
             )
+        );
+    }
+
+    /// #2304 rule 5: after a `rollback` by 0.4.0, the older release rebuilds
+    /// the catalog and owns it, and the hold the rollback left survives the
+    /// rebuild. A background process at or above the hold stands by: it
+    /// doesn't raise the floor on the rebuilt catalog, though the old
+    /// release's processes stand by and it would otherwise take over. An
+    /// explicit `migrate` then takes over and clears the hold.
+    #[tokio::test]
+    async fn a_rollback_hold_stops_a_background_takeover_until_migrate() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let base = Config::from_dsn(db.dsn().to_string()).expect("dsn");
+        let pool = Pool::new(&base).expect("pool");
+        let raw = pre_claim_catalog(&base).await;
+        raw.batch_execute(&format!(
+            "comment on schema {} is {}; \
+             insert into worker_registry (worker_id, version, standby) \
+             values ('old', '0.3.1', true)",
+            quote_ident(base.schema()),
+            crate::pool::quote_literal(&handover::rollback_hold_comment("0.4.0")),
+        ))
+        .await
+        .expect("the hold, and 0.3.1 standing by");
+
+        for version in ["0.4.0", "0.5.0"] {
+            let worker = base.clone().with_binary_version(version);
+            let ran = claim_as_worker(&pool, &worker, Duration::from_secs(600))
+                .await
+                .expect("a held process stands by");
+            assert_eq!(ran, None, "{version} claimed past the hold");
+            assert_eq!(
+                owner_and_floor(&raw).await,
+                (Some("0.3.1".to_string()), "0.2.0".to_string()),
+                "{version} raised the floor past the hold"
+            );
+        }
+
+        let migrate = base.clone().with_binary_version("0.4.0");
+        migrate_with_pool(&pool, &migrate)
+            .await
+            .expect("an explicit migrate takes over");
+        assert_eq!(
+            owner_and_floor(&raw).await,
+            (
+                Some("0.4.0".to_string()),
+                catalog_floor::CATALOG_FLOOR.to_string()
+            )
+        );
+        assert_eq!(
+            handover::rollback_hold(&raw, base.schema())
+                .await
+                .expect("hold"),
+            None,
+            "migrate cleared the hold"
         );
     }
 

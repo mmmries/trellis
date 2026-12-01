@@ -222,6 +222,12 @@ async fn a_call_stuck_on_a_lock_ends_at_its_deadline_and_the_server_drops_it() {
     // a worker's, not a call's.
     stuck!(f, "self_check", t => t.self_check("widget_totals", SelfCheckMode::Strict, Duration::from_secs(1)));
     stuck!(f, "self_check_job", t => t.self_check_job(1));
+    // The plans read the catalog; the commands read it (owner and floor)
+    // before they change anything, so a stuck one leaves the instance whole.
+    stuck!(f, "rollback_plan", t => t.rollback_plan(None));
+    stuck!(f, "uninstall_plan", t => t.uninstall_plan());
+    stuck!(f, "rollback", t => t.rollback(None));
+    stuck!(f, "uninstall", t => t.uninstall());
 
     holder.rollback().await;
 }
@@ -405,6 +411,10 @@ fn every_public_method_is_tested_or_exempt() {
         "await_converged",
         "self_check",
         "self_check_job",
+        "rollback_plan",
+        "rollback",
+        "uninstall_plan",
+        "uninstall",
     ];
     const EXEMPT: &[(&str, &str)] = &[
         (

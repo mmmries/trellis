@@ -24,6 +24,8 @@ defmodule Trellis do
     `has_live_staging_worker/1`, the read-your-writes pair
     `watermark_token/1` and `await_converged/3`, and the audit
     `self_check/3`, a background job that `self_check_job/2` reads back.
+  - **Leaving:** `rollback/2` and `uninstall/1`, each with a `_plan`
+    variant that changes nothing.
   - **Observability:** `Trellis.Metrics.render_prometheus/0` for a scrape
     route the host serves, and `Trellis.LogBridge`, which forwards the
     engine's log lines to `Logger` from the moment `:trellis_pg` starts.
@@ -466,6 +468,91 @@ defmodule Trellis do
   @doc "Like `schema_dump/1`, but raises `Trellis.Error`."
   @spec schema_dump!(trellis()) :: %{pg_dump_args: [String.t()], appendix: String.t()}
   def schema_dump!(trellis), do: bang(schema_dump(trellis))
+
+  @typedoc """
+  What `rollback/2` or `uninstall/1` drops and empties. `:definitions` are
+  the definitions `rollback/2` queues for the earlier release (empty for
+  `uninstall/1`); `:above_to` those of them the release named by `:to`
+  won't run (every one without `:to`), each with its floor, and a 1-1 one
+  is dropped and defined again after rolling forward. `:description` is the
+  text the CLI and `mix trellis.rollback` print for confirmation.
+  """
+  @type leave_plan :: %{
+          schema: String.t(),
+          captured_tables: [String.t()],
+          ledgers: [String.t()],
+          targets: [String.t()],
+          definitions: [left_definition()],
+          above_to: [left_definition()],
+          to: String.t() | nil,
+          description: String.t()
+        }
+
+  @typedoc "A definition `rollback/2` queues, with its floor."
+  @type left_definition :: %{target: String.t(), floor: String.t(), one_to_one: boolean()}
+
+  @doc """
+  What `rollback/2` would do, read now; changes nothing. Refuses as
+  `rollback/2` does.
+  """
+  @spec rollback_plan(trellis(), [{:to, String.t()}]) ::
+          {:ok, leave_plan()} | {:error, Error.t()}
+  def rollback_plan(trellis, opts \\ []) when is_trellis(trellis) and is_list(opts) do
+    with {:ok, to} <- rollback_to(opts), do: native(run(trellis, :rollback_plan, [to]))
+  end
+
+  @doc """
+  Leaves this release for an earlier one, below the catalog floor included
+  (`docs/upgrading.md`, "Below the catalog floor"). Run it with the release
+  being left, which must own the instance, with its background processes
+  stopped. It drops Trellis's schema, the capture triggers and the ledgers
+  and empties every target, leaving a restore queue of the definitions and a
+  version hold; the earlier release's `migrate/1` restores them and rebuilds
+  every target. `to:` names that release, for the plan's `:above_to`.
+  Returns what it did. `mix trellis.rollback` asks for confirmation first.
+  """
+  @spec rollback(trellis(), [{:to, String.t()}]) :: {:ok, leave_plan()} | {:error, Error.t()}
+  def rollback(trellis, opts \\ []) when is_trellis(trellis) and is_list(opts) do
+    with {:ok, to} <- rollback_to(opts), do: native(run(trellis, :rollback, [to]))
+  end
+
+  @doc "Like `rollback/2`, but raises `Trellis.Error`."
+  @spec rollback!(trellis(), [{:to, String.t()}]) :: leave_plan()
+  def rollback!(trellis, opts \\ []), do: bang(rollback(trellis, opts))
+
+  @doc """
+  What `uninstall/1` would do, read now; changes nothing. Refuses as
+  `uninstall/1` does.
+  """
+  @spec uninstall_plan(trellis()) :: {:ok, leave_plan()} | {:error, Error.t()}
+  def uninstall_plan(trellis) when is_trellis(trellis),
+    do: native(run(trellis, :uninstall_plan, []))
+
+  @doc """
+  Removes everything Trellis has in the database: its schema, the capture
+  triggers on the source tables, the ledgers and the targets. Run it with
+  the release that owns the instance, with every Trellis process stopped.
+  Returns what it did. `mix trellis.uninstall` asks for confirmation first.
+  """
+  @spec uninstall(trellis()) :: {:ok, leave_plan()} | {:error, Error.t()}
+  def uninstall(trellis) when is_trellis(trellis), do: native(run(trellis, :uninstall, []))
+
+  @doc "Like `uninstall/1`, but raises `Trellis.Error`."
+  @spec uninstall!(trellis()) :: leave_plan()
+  def uninstall!(trellis), do: bang(uninstall(trellis))
+
+  defp rollback_to(opts) do
+    case Keyword.keys(opts) -- [:to] do
+      [] ->
+        case Keyword.get(opts, :to) do
+          to when is_nil(to) or is_binary(to) -> {:ok, to}
+          to -> invalid(":to must be a release version string, got: #{inspect(to)}")
+        end
+
+      unknown ->
+        invalid("rollback takes only :to, got: #{inspect(unknown)}")
+    end
+  end
 
   @doc """
   `pg_dump_output`, the output of a `pg_dump` run with `schema_dump/1`'s

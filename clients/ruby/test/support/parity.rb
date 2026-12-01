@@ -70,7 +70,13 @@ module Parity
     # shared fixture has nothing to shape; test/schema_dump_test.rb runs it.
     "dump_definitions_sql" => "SQL text for the schema-dump hook, tested by test/schema_dump_test.rb",
     "schema_dump" => "pg_dump arguments and SQL text for the schema-dump hook, tested by test/schema_dump_test.rb",
-    "filter_schema_dump" => "rewrites pg_dump output for the schema-dump hook, tested by test/schema_dump_test.rb"
+    "filter_schema_dump" => "rewrites pg_dump output for the schema-dump hook, tested by test/schema_dump_test.rb",
+    # Destructive, and their plans are text for a confirmation prompt;
+    # test/leave_test.rb runs them through the rake tasks.
+    "rollback_plan" => "what `rails trellis:rollback` prints, tested by test/leave_test.rb",
+    "rollback" => "destructive: `rails trellis:rollback`, tested by test/leave_test.rb",
+    "uninstall_plan" => "what `rails trellis:uninstall` prints, tested by test/leave_test.rb",
+    "uninstall" => "destructive: `rails trellis:uninstall`, tested by test/leave_test.rb"
   }.freeze
 
   # The Rails integration's public calls outside the migration helpers, none

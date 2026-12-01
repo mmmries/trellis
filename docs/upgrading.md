@@ -129,7 +129,9 @@ a status.
 
 ## Rolling back
 
-Roll back the same way, with the older release's `migrate`: it claims the
+Roll back the same way, with the older release's `migrate`, when it meets the
+[catalog floor](#the-catalog-floor) (otherwise see [below the catalog
+floor](#below-the-catalog-floor)): it claims the
 instance from the newer one, and the claim sticks. A newer release's process
 started meanwhile (a container that restarts) stands by instead of claiming
 the instance back; the next `migrate` of a newer release ends it. A rollback
@@ -186,7 +188,8 @@ floor changes nothing:
   `trellis status` prints it as a `Standing by:` line.
 
 Roll forward to the floor or later. Nothing changed, and the newer release
-attaches as before.
+attaches as before. To stay on the older release, leave the newer one with
+[`rollback`](#below-the-catalog-floor) first.
 
 A release at or above the floor attaches to a catalog a later release
 migrated. It runs none of the later release's migrations and none of its own
@@ -275,6 +278,46 @@ Roll forward to the floor or later, then `RESUME` it, which rebuilds it from
 its sources, or drop it there. Rolling forward alone leaves it paused: it
 resumes only when you resume it, like every other pause. A definition whose
 floor the older release meets runs and drops as usual.
+
+### Below the catalog floor
+
+Every target is a deterministic transform of its sources, so the newer
+release's state can be thrown away and rebuilt by the older one. Two steps:
+
+1. Stop every process of the newer release, and keep them stopped. Then run
+   its `rollback`: `trellis rollback --to <release>`, `mix trellis.rollback
+   --to <release>`, `bin/rails trellis:rollback TO=<release>`, or
+   `Trellis::rollback` with `rollback_plan` to list first. It lists what it
+   drops and empties and asks you to type `rollback` (`--yes`, or
+   `CONFIRM=yes` for Rails, without a terminal). It
+   drops Trellis's schema, the capture triggers and the ledgers, empties every
+   target (indexes, grants and triggers stay), and leaves a restore queue of
+   the definitions ([schema dumps](embedding.md#schema-dumps)) and a version
+   hold. It names each definition whose floor is above the release you roll
+   back to.
+2. Run the older release's `migrate` (a CLI before 0.4.0 has none: its
+   `trellis run` migrates), then its workers. It creates its catalog, restores
+   the queue and rebuilds every target from the source rows. A definition
+   above its floor is stored paused, and its target stays empty.
+
+The hold stops background processes of the release that ran `rollback`, and
+of later releases, from creating, migrating or claiming the instance by
+themselves, or raising its floor: they stand by and say why. An older release's processes claim as
+usual. Any explicit `migrate` takes the instance and clears the hold, so a
+newer container that runs `migrate` as it boots undoes the rollback.
+
+What it costs:
+
+- Targets are empty, then partial, until the rebuild ends (about 1 minute for
+  1M source rows). Readers get wrong answers, not errors.
+- Runtime state is gone: pauses, quarantined and held keys, pending
+  backfills, `self_check` history, watermark tokens.
+- Each source table is locked `ACCESS EXCLUSIVE` while its triggers drop, and
+  each target while it is emptied. A long-open application transaction on a
+  source makes the drop wait and retry, stalling that table's writers one
+  lock timeout (50 ms) per try.
+- After rolling forward, `RESUME` each definition the older release stored
+  paused. A 1-1 one can't be resumed: drop it and define it again.
 
 ### To a release before 0.2.0
 

@@ -48,6 +48,74 @@ pub fn handover_lock_key(schema: &str) -> i64 {
     (crate::staging::session::fnv1a_64(schema) ^ HANDOVER_LOCK_NAMESPACE) as i64
 }
 
+/// The start of the comment on the instance schema that carries `rollback`'s
+/// version hold (ADR-0023, rule 4), followed by the version that ran it. A
+/// comment on the schema survives the wipe and an earlier release's rebuild,
+/// which create the schema only if it is missing and never comment on it.
+pub(crate) const ROLLBACK_HOLD_PREFIX: &str = "trellis rollback hold: ";
+
+/// The schema comment that holds the instance for a `rollback` by `version`.
+pub(crate) fn rollback_hold_comment(version: &str) -> String {
+    format!("{ROLLBACK_HOLD_PREFIX}{version}")
+}
+
+/// The version whose `rollback` left `comment`, when `comment` (the instance
+/// schema's) is a version hold.
+pub(crate) fn rollback_hold_of(comment: Option<&str>) -> Option<String> {
+    comment
+        .and_then(|comment| comment.strip_prefix(ROLLBACK_HOLD_PREFIX))
+        .map(str::to_string)
+}
+
+/// Whether a hold left by a `rollback` of `hold` stops a background process
+/// of `own_version` from creating, migrating or claiming the instance by
+/// itself: it is at or above `hold`. Only an older release claims past it.
+/// A version that doesn't parse is held, either side.
+pub(crate) fn held_back(own_version: &str, hold: &str) -> bool {
+    let parse = crate::release_version::ReleaseVersion::parse;
+    match (parse(own_version), parse(hold)) {
+        (Some(own), Some(hold)) => own >= hold,
+        _ => true,
+    }
+}
+
+/// The version hold on `schema`'s instance, if `rollback` left one.
+pub(crate) async fn rollback_hold(
+    client: &impl GenericClient,
+    schema: &str,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let row = client
+        .query_one(
+            "select (select d.description from pg_catalog.pg_namespace n \
+                       join pg_catalog.pg_description d on d.objoid = n.oid \
+                        and d.classoid = 'pg_catalog.pg_namespace'::regclass \
+                        and d.objsubid = 0 \
+                      where n.nspname = $1)",
+            &[&schema],
+        )
+        .await?;
+    Ok(rollback_hold_of(row.get::<_, Option<&str>>(0)))
+}
+
+/// Clears `schema`'s version hold, if it has one: an explicit `migrate`
+/// takes the instance whatever holds it (ADR-0023, rule 4). Returns the
+/// version whose hold it cleared.
+pub(crate) async fn clear_rollback_hold(
+    client: &impl GenericClient,
+    schema: &str,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let hold = rollback_hold(client, schema).await?;
+    if hold.is_some() {
+        client
+            .batch_execute(&format!(
+                "comment on schema {} is null",
+                quote_ident(schema)
+            ))
+            .await?;
+    }
+    Ok(hold)
+}
+
 /// What [`decide`] decides from: the owner as the catalog records it, and
 /// whether its version is alive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +134,10 @@ pub(crate) struct Observed {
     pub(crate) migrations_pending: bool,
     /// A schema dump's restore queue waits (`crate::dump`).
     pub(crate) restore_queued: bool,
+    /// The version whose `rollback` left a version hold on the instance
+    /// schema ([`ROLLBACK_HOLD_PREFIX`]), until an explicit `migrate`
+    /// clears it.
+    pub(crate) rollback_hold: Option<String>,
     /// The instance has a registry to register in (it has been migrated).
     /// Not read by [`decide`].
     pub(crate) registry_exists: bool,
@@ -78,6 +150,14 @@ impl Observed {
     /// Whether a binary of `version` owns the instance.
     pub(crate) fn owned_by(&self, version: &str) -> bool {
         self.owner.as_deref() == Some(version)
+    }
+
+    /// The version hold that stops a background process of `version` from
+    /// claiming by itself, if one does ([`held_back`]).
+    pub(crate) fn hold_on(&self, version: &str) -> Option<&str> {
+        self.rollback_hold
+            .as_deref()
+            .filter(|hold| held_back(version, hold))
     }
 
     /// Why a binary of `version` that doesn't own the instance stands by and
@@ -95,6 +175,7 @@ impl Observed {
                     .checked_add(wait)
                     .unwrap_or_else(|| SystemTime::UNIX_EPOCH + FAR_FUTURE)
             }),
+            rollback_hold: self.hold_on(version).map(Box::from),
         }
     }
 }
@@ -107,12 +188,16 @@ const FAR_FUTURE: Duration = Duration::from_secs(1 << 40);
 /// the instance, claims it by itself (rules 5 and 6): zero when its next
 /// pass claims, the rest of the grace period while the owner's version is
 /// silent, and `None` while no rule lets it claim. [`decide`] claims exactly
-/// where this is zero.
+/// where this is zero. A version hold that holds this version back
+/// ([`Observed::hold_on`]) makes it `None`.
 pub(crate) fn claims_in(
     own_version: &str,
     observed: &Observed,
     grace: Duration,
 ) -> Option<Duration> {
+    if observed.hold_on(own_version).is_some() {
+        return None;
+    }
     let Some(owner) = observed.owner.as_deref() else {
         return Some(Duration::ZERO);
     };
@@ -176,7 +261,23 @@ pub(crate) enum StandBy {
 /// above the catalog floor, over what [`observe`] read: rules 5 and 6, with
 /// `grace` the grace period. Rule 3, an explicit `migrate`, claims without
 /// asking.
+///
+/// Rule 4's version hold comes first: while a `rollback` of a version at or
+/// below this one holds the instance, a process that would create, migrate
+/// or claim it (every [`Verdict::Claim`], rules 5 and 6 included) stands by
+/// instead. Every claim a background process makes is decided here, and
+/// decided again under the handover lock (`crate::migrate::claim_as_worker`).
 pub(crate) fn decide(own_version: &str, observed: &Observed, grace: Duration) -> Verdict {
+    match decide_unheld(own_version, observed, grace) {
+        Verdict::Claim(_) if observed.hold_on(own_version).is_some() => {
+            Verdict::StandBy(StandBy::NotOwner(observed.not_owner(own_version, grace)))
+        }
+        verdict => verdict,
+    }
+}
+
+/// [`decide`] without the version hold.
+fn decide_unheld(own_version: &str, observed: &Observed, grace: Duration) -> Verdict {
     let Some(owner) = observed.owner.as_deref() else {
         return Verdict::Claim(Claim::Unclaimed);
     };
@@ -235,8 +336,15 @@ pub struct NotOwner {
     /// version is newer than the owner and no rollback set it, or once the
     /// owner's version has been silent for the grace period (rules 5 and 6).
     /// `None` while the owner's version is live and no rule lets this one
-    /// claim: only this version's `migrate` claims it then.
+    /// claim, or a version hold stops it: only this version's `migrate`
+    /// claims it then.
     pub claims_at: Option<SystemTime>,
+    /// The version that ran `rollback` on the instance, while the hold it
+    /// left stops this version's background processes from creating,
+    /// migrating or claiming the instance by themselves (this version is at
+    /// or above it). Any explicit `migrate` clears it (ADR-0023, rule 4).
+    /// Boxed, so [`crate::TrellisError`] stays small.
+    pub rollback_hold: Option<Box<str>>,
 }
 
 /// One live process of another version (see [`NotOwner`]).
@@ -264,6 +372,16 @@ impl NotOwner {
 impl fmt::Display for NotOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let this = &self.this_version;
+        if let (None, Some(hold)) = (&self.owner, &self.rollback_hold) {
+            return write!(
+                f,
+                "version {hold} ran `rollback` on this instance, and its hold stops background \
+                 processes of version {hold} or later from creating, migrating or claiming it by \
+                 themselves, so this binary (version {this}) changes nothing and its background \
+                 processes stand by. Run `migrate` with the release you are rolling back to; or, \
+                 to take the instance back and clear the hold, run `migrate` with this version"
+            );
+        }
         let Some(owner) = &self.owner else {
             return write!(
                 f,
@@ -296,6 +414,14 @@ impl fmt::Display for NotOwner {
             at.duration_since(SystemTime::now())
                 .unwrap_or(Duration::ZERO)
         });
+        if let Some(hold) = &self.rollback_hold {
+            return write!(
+                f,
+                "Version {hold} ran `rollback`, and its hold stops background processes of \
+                 version {hold} or later from claiming the instance by themselves: run `migrate` \
+                 with this version to take it and clear the hold"
+            );
+        }
         match remaining {
             Some(wait) if !wait.is_zero() => write!(
                 f,
@@ -411,8 +537,13 @@ pub(crate) async fn observe(
     let present = client
         .query_one(
             "select to_regclass($1) is not null, to_regclass($2) is not null, \
-                    to_regclass($3) is not null, now()",
-            &[&marker, &registry, &restore_queue],
+                    to_regclass($3) is not null, now(), \
+                    (select d.description from pg_catalog.pg_namespace n \
+                       join pg_catalog.pg_description d on d.objoid = n.oid \
+                        and d.classoid = 'pg_catalog.pg_namespace'::regclass \
+                        and d.objsubid = 0 \
+                      where n.nspname = $4)",
+            &[&marker, &registry, &restore_queue, &schema],
         )
         .await?;
     let (has_marker, registry_exists) = (present.get::<_, bool>(0), present.get::<_, bool>(1));
@@ -424,6 +555,7 @@ pub(crate) async fn observe(
         silent_for: None,
         migrations_pending,
         restore_queued,
+        rollback_hold: rollback_hold_of(present.get::<_, Option<&str>>(4)),
         registry_exists,
         observed_at: present.get(3),
     };
@@ -598,9 +730,92 @@ mod tests {
             silent_for: Some(Duration::ZERO),
             migrations_pending: false,
             restore_queued: false,
+            rollback_hold: None,
             registry_exists: true,
             observed_at: SystemTime::now(),
         }
+    }
+
+    fn held_by(mut observed: Observed, version: &str) -> Observed {
+        observed.rollback_hold = Some(version.to_string());
+        observed
+    }
+
+    /// Rule 4's version hold: a process at or above the version that ran
+    /// `rollback` doesn't create, migrate or claim the instance by itself,
+    /// by any rule; an older one decides as if there were none. The owner's
+    /// own processes keep working.
+    #[test]
+    fn a_rollback_hold_stops_every_claim_at_or_above_its_version() {
+        let mut unclaimed = owned_by(OWN);
+        unclaimed.owner = None;
+        unclaimed.silent_for = None;
+        let mut pending = owned_by(OWN);
+        pending.migrations_pending = true;
+        let claims = [
+            unclaimed,
+            pending,
+            owned_by("0.4.0"),
+            silent_for(owned_by("9.0.0"), 601),
+        ];
+        for observed in claims {
+            assert!(
+                matches!(decide(OWN, &observed, GRACE), Verdict::Claim(_)),
+                "{observed:?}"
+            );
+            for hold in ["0.5.0", "0.4.0", "0.5.0-rc.1", "not a version"] {
+                let held = held_by(observed.clone(), hold);
+                let verdict = decide(OWN, &held, GRACE);
+                let Verdict::StandBy(StandBy::NotOwner(seen)) = &verdict else {
+                    panic!("{hold}: {verdict:?}");
+                };
+                assert_eq!(seen.rollback_hold.as_deref(), Some(hold));
+                assert_eq!(seen.claims_at, None, "held: no claim by itself");
+                assert_eq!(claims_in(OWN, &held, GRACE), None);
+            }
+            let newer_hold = held_by(observed.clone(), "0.6.0");
+            assert_eq!(
+                decide(OWN, &newer_hold, GRACE),
+                decide(OWN, &observed, GRACE),
+                "an older process claims past a newer release's hold"
+            );
+            assert_eq!(
+                newer_hold.not_owner(OWN, GRACE).rollback_hold,
+                None,
+                "and isn't told about it"
+            );
+        }
+        assert_eq!(
+            decide(OWN, &held_by(live(owned_by(OWN)), OWN), GRACE),
+            Verdict::Work
+        );
+    }
+
+    /// The hold is a comment on the instance schema; any other comment is
+    /// none.
+    #[test]
+    fn the_hold_round_trips_through_its_comment() {
+        let comment = rollback_hold_comment("0.5.0");
+        assert_eq!(rollback_hold_of(Some(&comment)).as_deref(), Some("0.5.0"));
+        assert_eq!(rollback_hold_of(Some("the app's notes")), None);
+        assert_eq!(rollback_hold_of(None), None);
+    }
+
+    /// The message of a process the hold stops names the version that ran
+    /// `rollback` and both ways out.
+    #[test]
+    fn the_held_message_names_the_hold_and_the_remedies() {
+        let mut unclaimed = held_by(owned_by(OWN), "0.5.0");
+        unclaimed.owner = None;
+        let text = unclaimed.not_owner(OWN, GRACE).to_string();
+        assert!(text.contains("version 0.5.0 ran `rollback`"), "{text}");
+        assert!(text.contains("release you are rolling back to"), "{text}");
+        assert!(text.contains("clear the hold"), "{text}");
+        let text = held_by(owned_by("0.4.0"), "0.5.0")
+            .not_owner(OWN, GRACE)
+            .to_string();
+        assert!(text.contains("version 0.4.0 owns it"), "{text}");
+        assert!(text.contains("Version 0.5.0 ran `rollback`"), "{text}");
     }
 
     fn live(mut observed: Observed) -> Observed {

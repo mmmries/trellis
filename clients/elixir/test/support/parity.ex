@@ -97,7 +97,13 @@ defmodule Trellis.Parity do
       "enabled?" => "a predicate on application config, with no handle to call it on",
       "dump_definitions_sql" => "SQL text for the older schema-dump format",
       "schema_dump" => "pg_dump arguments and SQL text for `mix trellis.dump`",
-      "filter_schema_dump" => "rewrites pg_dump output for `mix trellis.dump`"
+      "filter_schema_dump" => "rewrites pg_dump output for `mix trellis.dump`",
+      "rollback_plan" =>
+        "what `mix trellis.rollback` prints, tested by test/trellis/leave_test.exs",
+      "rollback" => "destructive: `mix trellis.rollback`, tested by test/trellis/leave_test.exs",
+      "uninstall_plan" =>
+        "what `mix trellis.uninstall` prints, tested by test/trellis/leave_test.exs",
+      "uninstall" => "destructive: `mix trellis.uninstall`, tested by test/trellis/leave_test.exs"
     }
   end
 
