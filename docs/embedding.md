@@ -112,38 +112,24 @@ once per forked worker, so every worker after the first is a standby. That is
 harmless; each one polls every 5 seconds.
 
 **Across a version boundary** the instance belongs to the release that last
-claimed it, and the two versions never run side by side
-([version handover](decisions/0023-version-handover.md)). Versions match
-exactly: any change of release is a claim. The new release's `migrate` claims
-at once, whatever is running; without a `migrate` step, the new release's
-first background process claims by itself, since it is newer, and runs the
-migrations as it does. The old release's processes stand by within a 5-second
-poll, and the new release's state-changing calls refuse until it owns the
-instance, a web process's handle as much as the worker's; `status()`, the
-listings and the health checks keep working. Between the claim and the new
-release's first background process nothing drains: targets catch up once it
-starts ([the quiet window](upgrading.md#the-quiet-window)). [Upgrading and rolling back](upgrading.md) gives the steps, and what
-rolling the application back does to its definitions.
-
-Once the new release owns the instance, every write of the old one refuses
-([write fence](glossary.md#fences)). The claim frees the work the old processes
-held, so the new release's workers take it at once
-([claims](staging-and-claiming/04-claiming-and-the-fold.md#three-ways-a-claim-comes-back)). An old
-web process's call that the claim, or a `migrate` raising the catalog floor,
-overtakes part way refuses at its next write with the steps before it
-committed; making it again under the new release finishes it.
-
-An application that runs `migrate` at every process start, not once per
-deploy, makes every such start a claim: an old container that restarts
-mid-deploy takes the instance back until the next new one starts.
-
-**Rolled back below the catalog floor,** a worker that only connects, and
-never runs `migrate`, is covered too: every handle checks the
-[catalog floor](upgrading.md#the-catalog-floor) before it starts background
-work and before each state-changing call. Below it, the worker connects and
-stands by, checking again every 5 seconds rather than exiting, and every
-handle's state-changing calls refuse with the `version_floor` code, while
-`status()` names the floor in `below_catalog_floor`.
+claimed it, and two releases never run side by side
+([upgrading](upgrading.md#upgrading)). Versions match exactly: any change of
+release is a claim. The new release's `migrate` claims at once; without one,
+its first background process claims by itself. A handle with no background
+work never claims, so a canary web pod of the new release reads and reports
+status but its state-changing calls refuse until its release owns the
+instance. Once a claim lands, the old release's processes stand by, every
+write of theirs refuses ([write fence](glossary.md#fences)), and the work they
+held is freed for the new release's workers
+([claims](staging-and-claiming/04-claiming-and-the-fold.md#three-ways-a-claim-comes-back)).
+Nothing drains until the new release's first background process starts
+([the quiet window](upgrading.md#the-quiet-window)). Where the deploy runs
+`migrate` decides what an old container's restart does
+([where `migrate` runs](upgrading.md#where-migrate-runs)), and
+`claim_grace_period` ([configuration](#configuration-from-the-environment))
+how long a rollback with no `migrate` waits. Below the
+[catalog floor](upgrading.md#the-catalog-floor), a handle that only connects
+stands by too.
 
 ### What a handle uses
 
