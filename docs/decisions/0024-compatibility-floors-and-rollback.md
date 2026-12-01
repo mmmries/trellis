@@ -53,8 +53,10 @@ what that release does with the state a newer one left. At or above the catalog 
    - The catalog floor is the one row of the catalog's `catalog_floor` table.
      The migration that creates it seeds it at 0.2.0. A migration that raises
      it does so in its own SQL, to the greater of the stored floor and its
-     own, so the floor and the applied history never disagree. It replaces the
-     marker's `instance_format_version`, which no release from 0.2.0 on reads
+     own, so the floor is never below what the applied history needs. A claim
+     from a release without the owner record raises the floor too, ahead of
+     its migrations ([ADR-0023](0023-version-handover.md), rule 11). It
+     replaces the marker's `instance_format_version`, which no release from 0.2.0 on reads
      or writes; it stays at 2, which every release before 0.2.0 refuses.
    - A build carries its release's migrations, so it meets every floor they
      declare, whatever its version string says: a pre-release, or a
@@ -259,7 +261,7 @@ A rollback is a claim by the older release ([ADR-0023](0023-version-handover.md)
 
 ## Rolling back below the catalog floor
 
-Every target is a deterministic transform of source data, so what a release leaves in the database can be thrown away and rebuilt. `rollback`, run with the release being left, removes everything Trellis has there (its schema, the capture triggers and functions, the ledgers) except three things: the targets, emptied, with their indexes and grants; a restore queue with one row per definition ([ADR-0025](0025-schema-dumps-restore-definitions.md)); and a hold that keeps this release's background processes from taking the database again by themselves ([ADR-0023](0023-version-handover.md), rule 4). The older release's ordinary `migrate` then creates its own catalog, restores the queue and rebuilds each target from the source rows, as it does for a loaded schema dump.
+Every target is a deterministic transform of source data, so what a release leaves in the database can be thrown away and rebuilt. `rollback`, run with the release being left, removes everything Trellis has there (its schema, the capture triggers and functions, the ledgers) except three things: the targets, emptied, with their indexes and grants; a restore queue with one row per definition ([ADR-0025](0025-schema-dumps-restore-definitions.md)); and a hold that keeps background processes of this release and later ones from taking the database again by themselves ([ADR-0023](0023-version-handover.md), rule 4). The older release's ordinary `migrate` then creates its own catalog, restores the queue and rebuilds each target from the source rows, as it does for a loaded schema dump.
 
 The release being left runs it because only that release reads its own catalog and knows everything it owns; no release ever has to understand a newer one. It is explicit and nothing runs it for the operator: targets are empty, then partial, until they are rebuilt, and runtime state (pauses, quarantined keys, `self_check` history) is gone.
 

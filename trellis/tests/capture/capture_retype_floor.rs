@@ -13,7 +13,8 @@
 use testkit::TestCluster;
 use tokio_postgres::Client;
 use trellis::defs::TransformStatus;
-use trellis::{Config, Trellis, TrellisOptions};
+use trellis::staging::self_check::{CheckPageExt, SelfCheckScope};
+use trellis::{Config, SelfCheckMode, SelfCheckOutcome, Trellis, TrellisOptions};
 
 use crate::support::attver;
 use crate::support::pipeline;
@@ -414,4 +415,77 @@ async fn a_key_retype_to_a_domain_named_like_a_key_type_is_refused() {
             "{target}"
         );
     }
+}
+
+/// A column narrowed to `integer` beside an aggregate that doesn't read it
+/// (#2313): the images captured before the retype hold the column's old
+/// text (`24.00`), which the new type can't take. The definition reading
+/// the column pauses; the one that doesn't reads only its own columns of
+/// each image, so it applies them and stays exact.
+#[tokio::test]
+async fn a_narrowing_beside_a_definition_not_reading_the_column_applies_its_images() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    raw.batch_execute(
+        "create table public.n (id int primary key, g int not null, a int, b numeric(14,2)); \
+         insert into public.n values (1, 0, 1, 24), (2, 1, 1, 22);",
+    )
+    .await
+    .expect("source");
+    let trellis = pipeline::definer(db.dsn()).await;
+    for text in [
+        "TRANSFORM r_na FROM public.n GROUP BY g WITHOUT SOURCE INDEX \
+         SELECT g AS g, SUM(a) AS total, COUNT(*) AS n",
+        "TRANSFORM r_nb FROM public.n GROUP BY g WITHOUT SOURCE INDEX \
+         SELECT g AS g, SUM(b) AS total, COUNT(*) AS n",
+    ] {
+        trellis.apply(text).await.expect(text);
+    }
+    pipeline::bring_live(&mut raw, trellis.pool(), &["r_na", "r_nb"]).await;
+
+    // Captured while `b` is `numeric(14,2)`, applied after it is `integer`.
+    raw.batch_execute(
+        "insert into public.n values (3, 0, 5, 95); \
+         update public.n set a = 2 where id = 2; \
+         alter table public.n alter column b type integer;",
+    )
+    .await
+    .expect("write, then narrow");
+    pass(&mut raw, &trellis).await;
+    pipeline::settle(trellis.pool(), &mut raw).await;
+    let settled = self_check(&trellis, "r_na").await;
+    assert!(
+        matches!(settled, SelfCheckOutcome::Converged),
+        "{settled:?}"
+    );
+
+    let poisoned = pipeline::rows(&raw, "select p.key from poison p").await;
+    assert!(poisoned.is_empty(), "{poisoned:?}");
+    assert_eq!(pipeline::status(&raw, "r_na").await, TransformStatus::Live);
+    assert_eq!(
+        pipeline::status(&raw, "r_nb").await,
+        TransformStatus::Paused
+    );
+    assert_eq!(
+        pipeline::rows(&raw, "select g, total, n from public.r_na order by g").await,
+        ["(0,6,2)", "(1,2,1)"]
+    );
+}
+
+/// One self-check page of `target`, which must not fail.
+async fn self_check(trellis: &Trellis, target: &str) -> SelfCheckOutcome {
+    trellis
+        .self_check_page(
+            target,
+            SelfCheckScope {
+                after: None,
+                limit: 100,
+            },
+            SelfCheckMode::Standard,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("self-check {target}: {e}"))
+        .outcome
 }

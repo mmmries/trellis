@@ -52,7 +52,9 @@ segment with one `INSERT … SELECT`:
   Trellis session (`DateStyle`, `TimeZone`, `IntervalStyle`, `bytea_output`,
   `extra_float_digits`), set as the function's own `SET` clauses. So an image
   doesn't depend on the writing session's settings. `old_image` comes from
-  the OLD transition table, which carries the whole row, detoasted.
+  the OLD transition table, which carries the whole row, detoasted. Each
+  definition reads only the key and its own columns of an image, so a column
+  retyped after an image was captured reaches only the definitions reading it.
 - **`new_image` is the live row.** When another write to the table ran during
   the statement, capture re-reads each row by primary key (see "When capture
   re-reads" below); otherwise it images the transition table. The re-read

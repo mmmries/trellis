@@ -168,11 +168,21 @@ impl Observed {
             owner: self.owner.clone(),
             by_rollback: self.by_rollback,
             processes: self.owner_processes.clone(),
-            claims_at: claims_in(version, self, grace).map(|wait| self.observed_at + wait),
+            claims_at: claims_in(version, self, grace).map(|wait| {
+                // A grace period past what the clock holds claims when the
+                // clock's range ends, rather than overflowing it.
+                self.observed_at
+                    .checked_add(wait)
+                    .unwrap_or_else(|| SystemTime::UNIX_EPOCH + FAR_FUTURE)
+            }),
             rollback_hold: self.hold_on(version).map(Box::from),
         }
     }
 }
+
+/// About 34,800 years past the epoch: in every platform's `SystemTime`
+/// range, and past any grace period that runs out.
+const FAR_FUTURE: Duration = Duration::from_secs(1 << 40);
 
 /// How long until a background process of `own_version`, which doesn't own
 /// the instance, claims it by itself (rules 5 and 6): zero when its next
@@ -1015,6 +1025,21 @@ mod tests {
                 OLD_WORDING,
             );
         }
+    }
+
+    /// A grace period too long for the clock to hold (`trellis run
+    /// --claim-grace-period` takes any whole number of seconds) names a claim
+    /// time far off rather than overflowing the clock.
+    #[test]
+    fn a_grace_period_past_the_clocks_range_does_not_overflow() {
+        let observed = silent_for(owned_by("0.6.0"), 348);
+        let seen = observed.not_owner(OWN, Duration::from_secs(u64::MAX));
+        assert_eq!(seen.claims_at, Some(SystemTime::UNIX_EPOCH + FAR_FUTURE));
+        assert_says(
+            &seen.to_string(),
+            &["claims the instance by itself in about"],
+            OLD_WORDING,
+        );
     }
 
     /// A newer process with no rollback in its way claims at its next pass,

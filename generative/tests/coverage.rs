@@ -2671,3 +2671,214 @@ async fn source_ddl_actions_reach_their_verdict_floors() {
         );
     }
 }
+
+/// #2275: [`source_ddl_actions_reach_their_verdict_floors`] over the `JOIN`
+/// key spaces. A program is a `JOIN`, a 1-1 `JOIN`, a star or a chained
+/// `JOIN` (a reader of another definition's target); an event on a table
+/// it reads is judged per definition, and the floors are per key space, so a
+/// space that stops reaching a pause or a repair path fails here even while
+/// another keeps the tally green.
+///
+/// - `resumed_exact`: the capture triggers disabled, the table renamed or
+///   moved and back, or dropped and created again, pause every kind of
+///   reader; each `RESUME` makes them exact.
+/// - `resume_refused`: a read column renamed away or dropped pauses its
+///   readers, and their `RESUME` refuses while it is missing.
+/// - `listed_gap`: a same-type rewrite beside a `SET DEFAULT` inside one
+///   interval (the aggregate `JOIN`'s `alter-type-rewrite`), and a read
+///   column's name taken and given back inside one interval
+///   (`column-name-swap`; a chained reader is excused through its
+///   upstream's target). A plain joined table has no `source-rename-roundtrip`
+///   shape: its rename and back is a purge pause, `resumed_exact`.
+///
+/// Draws are deterministic, and only a draw with an event a floor still
+/// waits for is run.
+#[tokio::test(flavor = "multi_thread")]
+async fn join_source_ddl_actions_reach_their_verdict_floors() {
+    use generative::backend::{CaseDatabase, ManualBackend};
+    use generative::generate::join::join_case_strategy;
+    use generative::generate::join_chained::chained_case_strategy;
+    use generative::generate::join_one_to_one::{one_to_one_case_strategy, star_case_strategy};
+    use generative::generate::source_ddl::source_ddl_plan_for;
+    use generative::model::{Program, Server, reads};
+    use generative::run::run_convergence_with_source_ddl;
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+    use trellis::Config as TrellisConfig;
+    use trellis::dev::pool::Pool;
+
+    const DRAWS: usize = 30000;
+    const MAX_RUNS: usize = 250;
+    const MAX_JOIN_OPS: usize = 16;
+    /// A key space, the actions a floor counts, and the verdict one of them
+    /// must reach in a definition of that space.
+    const FLOORS: &[(&str, &[&str], &str)] = &[
+        ("join", &["disable_capture_triggers"], "resumed_exact"),
+        ("join", &["rename_column", "drop_column"], "resume_refused"),
+        (
+            "join",
+            &["rename_table", "move_schema", "recreate_table"],
+            "resumed_exact",
+        ),
+        ("join", &["rewrite_beside_default"], "listed_gap"),
+        (
+            "join",
+            &["swap_column_names", "shadow_column"],
+            "listed_gap",
+        ),
+        (
+            "one_to_one_join",
+            &["disable_capture_triggers"],
+            "resumed_exact",
+        ),
+        (
+            "one_to_one_join",
+            &["rename_column", "drop_column"],
+            "resume_refused",
+        ),
+        (
+            "one_to_one_join",
+            &["rename_table", "move_schema", "recreate_table"],
+            "resumed_exact",
+        ),
+        ("star", &["disable_capture_triggers"], "resumed_exact"),
+        ("star", &["rename_column", "drop_column"], "resume_refused"),
+        (
+            "star",
+            &["rename_table", "move_schema", "recreate_table"],
+            "resumed_exact",
+        ),
+        ("chained", &["disable_capture_triggers"], "resumed_exact"),
+        (
+            "chained",
+            &["rename_column", "drop_column"],
+            "resume_refused",
+        ),
+        (
+            "chained",
+            &["rename_table", "move_schema", "recreate_table"],
+            "resumed_exact",
+        ),
+    ];
+    let space_of =
+        |program: &Program, def: &trellis::dev::defs::ast::TransformDef| match &def.key_space {
+            KeySpace::Join(_) if program.defs.iter().any(|d| d.target == def.source) => "chained",
+            KeySpace::Join(_) => "join",
+            KeySpace::JoinOneToOne(_) if program.defs.iter().any(|d| d.target == def.source) => {
+                "chained"
+            }
+            KeySpace::JoinOneToOne(spec) if spec.joins.len() > 1 => "star",
+            KeySpace::JoinOneToOne(_) => "one_to_one_join",
+            _ => "other",
+        };
+    let writes_in_window = |program: &Program, e: &generative::model::SourceDdlEvent| {
+        program.ops[e.op + 1..=e.last_op()].iter().any(|o| {
+            o.table() == e.table
+                && *o.expect() == generative::model::OpOutcome::Succeeds
+                && matches!(
+                    o.write(),
+                    Op::Insert { .. } | Op::Update { .. } | Op::BulkInsert { .. }
+                )
+        })
+    };
+    let cluster = testkit::TestCluster::start();
+    let server = {
+        let db = CaseDatabase::provision(&cluster).await;
+        let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect the probe");
+        tokio::spawn(connection);
+        Server::probe(&client).await.expect("probe the server")
+    };
+    let mut runner = TestRunner::deterministic();
+    let strategy = prop_oneof![
+        join_case_strategy().prop_map(|case| case.program),
+        one_to_one_case_strategy().prop_map(|case| case.program),
+        star_case_strategy().prop_map(|star| star.case.program),
+        chained_case_strategy().prop_map(|case| case.program),
+    ]
+    .prop_map(|mut program| {
+        program.ops.truncate(MAX_JOIN_OPS);
+        program.def_install_after_op = vec![0; program.defs.len()];
+        program.restart_after_ops.clear();
+        program.scale_out_after_ops.clear();
+        program
+    })
+    .prop_flat_map(|program| {
+        let plan = source_ddl_plan_for(&program);
+        (Just(program), plan)
+    });
+    // Key space, action kind, then verdict kind, to the number of definitions.
+    let mut tally: BTreeMap<(&'static str, &'static str, &'static str), usize> = BTreeMap::new();
+    let holds = |tally: &BTreeMap<(&'static str, &'static str, &'static str), usize>,
+                 (space, actions, verdict): &(&str, &[&str], &str)| {
+        tally
+            .iter()
+            .any(|((s, a, v), n)| s == space && actions.contains(a) && v == verdict && *n > 0)
+    };
+    let mut runs = 0;
+    for _ in 0..DRAWS {
+        let waiting: Vec<_> = FLOORS.iter().filter(|f| !holds(&tally, f)).collect();
+        if runs == MAX_RUNS || waiting.is_empty() {
+            break;
+        }
+        let (program, plan) = strategy
+            .new_tree(&mut runner)
+            .expect("strategy must produce a value")
+            .current();
+        let wanted = plan.events.iter().any(|e| {
+            waiting.iter().any(|(space, actions, verdict)| {
+                actions.contains(&e.action.kind())
+                    && program
+                        .defs
+                        .iter()
+                        .any(|d| reads(d, &e.table) && space_of(&program, d) == *space)
+                    && (*verdict != "listed_gap"
+                        || (!e.listed_gaps(&program, server).is_empty()
+                            && writes_in_window(&program, e)))
+            })
+        });
+        if !wanted {
+            continue;
+        }
+        let db = CaseDatabase::provision(&cluster).await;
+        let mut backend =
+            ManualBackend::connect_as_with_options(db.roles(), plan.lanes.max(1), None)
+                .await
+                .expect("connect manual backend");
+        let pool = Pool::new(&TrellisConfig::from_dsn(db.dsn().to_string()).expect("config"))
+            .expect("pool");
+        let run = run_convergence_with_source_ddl(&mut backend, &pool, &program, &plan)
+            .await
+            .unwrap_or_else(|err| panic!("{err:?}\n{program:#?}\n{plan:?}"));
+        runs += 1;
+        for (event, judged) in &run.checks {
+            let Some(event) = event else { continue };
+            for j in judged {
+                let def = program
+                    .defs
+                    .iter()
+                    .find(|d| d.target == j.target)
+                    .expect("a judged definition");
+                *tally
+                    .entry((
+                        space_of(&program, def),
+                        event.action.kind(),
+                        j.verdict.kind(),
+                    ))
+                    .or_default() += 1;
+            }
+        }
+    }
+    let report = format!("{runs} runs; verdicts per key space and action:\n{tally:#?}");
+    eprintln!("{report}");
+    for floor in FLOORS {
+        assert!(
+            holds(&tally, floor),
+            "coverage floor failed: no {:?} reached {} in a {} definition:\n{report}",
+            floor.1,
+            floor.2,
+            floor.0
+        );
+    }
+}

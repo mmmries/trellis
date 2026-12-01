@@ -283,6 +283,7 @@ class OperationalMetrics(unittest.TestCase):
         self.assertEqual(idle["wal_bytes"], 4420)
         self.assertEqual(idle["wal_bytes_per_hour_settled"], 3600)  # 3420 bytes over 3420 s after settling
         self.assertEqual(idle["error"], {"trellis: boom N": 1})
+        self.assertEqual(steady["warn_span_s"]["trellis::client: LISTEN closed trellis_instance=… retry_in=…"], 10)
         self.assertEqual(idle["warn_per_hour"], 0)
         lines, short = chaos.metrics_lines(m)
         self.assertIn("3.0x steady", lines[1])

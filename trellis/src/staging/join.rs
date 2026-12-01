@@ -543,6 +543,7 @@ impl JoinTargetPlan {
             aggs: Vec::new(),
             fields: Vec::new(),
             predicate: None,
+            reads: Vec::new(),
         };
         let type_of = |arg: &Expr| {
             let side = side_of(arg)?;
@@ -628,6 +629,9 @@ impl JoinTargetPlan {
                             aggs: Vec::new(),
                             fields: Vec::new(),
                             predicate: planted_unfiltered_m(side, predicate),
+                            reads: crate::defs::join::side_columns(def, side)
+                                .into_iter()
+                                .collect(),
                         },
                         Writer::JoinPartials {
                             deltas: deltas.clone(),

@@ -416,7 +416,7 @@ In Rust they are `TrellisOptions::max_call_pool_size` and
 `call_pool_wait_timeout_ms:`, and Elixir's `Trellis.connect` takes
 `:max_call_pool_size` and `:call_pool_wait_timeout_ms`. The grace period is
 `TrellisOptions::claim_grace_period`, `claim_grace_period_ms:` and
-`:claim_grace_period_ms`.
+`:claim_grace_period_ms`; `trellis run` takes `--claim-grace-period <seconds>`.
 
 A schema name that is empty, holds a NUL byte or is over 63 bytes, is a configuration error at startup; it is not
 ignored. An empty connection string, passed or in `TRELLIS_DATABASE_URL`, fails

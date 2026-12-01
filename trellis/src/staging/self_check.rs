@@ -1365,6 +1365,9 @@ fn page_sql(
         source_pk: pk,
         transform_id: def.id,
         tag: "s",
+        reads: crate::capture::columns::columns_read(&def.def, None)
+            .into_iter()
+            .collect(),
     };
     let pend = ring.pend_cte();
     let expected = format!(
@@ -1372,9 +1375,10 @@ fn page_sql(
           where not exists (select 1 from {pend} p where p.__k = {skey}) \
           union all \
           select r.* from {pend} p \
-          cross join lateral jsonb_populate_record(null::{source_ident}, p.__i) r \
+          cross join lateral {image} r \
           where jsonb_typeof(p.__i) = 'object') e",
         skey = ddl::pk_key_sql_expr(pk, Some("s")),
+        image = ring.populate("p.__i"),
     );
     let expected = match &member {
         Some(member) => format!("(select e.* from {expected} where {member}) e"),

@@ -9,7 +9,7 @@ use trellis::dev::defs::ast::{Expr, FieldDef, KeySpace, Operator, TransformDef, 
 use super::wiring::with_wiring;
 use crate::model::{
     Collation, ConcurrentPlan, IndexChange, Op, OpOutcome, PartitionAction, Program, RetypeShape,
-    SourceDdl, SourceDdlEvent, SourceDdlPlan, SqlType, Table, columns_read_of, reads,
+    SourceDdl, SourceDdlEvent, SourceDdlPlan, SqlType, Table, reads,
 };
 
 /// The most events one plan draws.
@@ -17,6 +17,8 @@ pub const MAX_SOURCE_DDL_EVENTS: usize = 2;
 
 /// The most ops one event's window spans.
 pub const MAX_SOURCE_DDL_WINDOW: usize = 3;
+/// The most ops a plan's lanes issue together just before an event.
+pub const MAX_SOURCE_DDL_LEAD: usize = 4;
 
 /// One drawn event before it is fitted to the program: where it falls as a
 /// share of the ops, which action, the table and column picks as indexes
@@ -162,15 +164,21 @@ fn plan_for(program: &Program, menu: Menu) -> impl Strategy<Value = SourceDdlPla
     );
     // A privilege change's window is the application's own session's.
     let lanes = match menu {
-        Menu::Maintenance => prop_oneof![Just(1), 2..=super::MAX_LANES].boxed(),
-        Menu::Privilege => Just(1).boxed(),
+        Menu::Maintenance => prop_oneof![
+            Just((1, 0, false)),
+            (2..=super::MAX_LANES, 0..=MAX_SOURCE_DDL_LEAD, any::<bool>()),
+        ]
+        .boxed(),
+        Menu::Privilege => Just((1, 0, false)).boxed(),
     };
     (
         prop::collection::vec(draw, 0..=MAX_SOURCE_DDL_EVENTS),
         lanes,
     )
-        .prop_map(move |(draws, lanes)| SourceDdlPlan {
+        .prop_map(move |(draws, (lanes, lead, race_pass))| SourceDdlPlan {
             lanes,
+            lead,
+            race_pass,
             ..fit(&program, &draws, menu)
         })
 }
@@ -428,14 +436,25 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
                         scale: 2,
                     }
                 },
-                using: last.op % 2 == 1,
+                // A value-changing rewrite would collide on a `UNIQUE` column.
+                using: last.op % 2 == 1
+                    && !program.tables.iter().any(|t| {
+                        t.name == last.table
+                            && (t.unique_cols.contains(column)
+                                || t.unique_sets.iter().any(|set| set.contains(column)))
+                    }),
                 shape: RetypeShape::Outgrow,
             },
             window: 0,
             pass_inside: !last.pass_inside,
         });
     }
-    SourceDdlPlan { events, lanes: 1 }
+    SourceDdlPlan {
+        events,
+        lanes: 1,
+        lead: 0,
+        race_pass: false,
+    }
 }
 
 /// The maintenance action `action` names, on `column` where it takes one.
@@ -776,15 +795,7 @@ fn retype(
             .any(|set| set.iter().any(|u| u == column));
     let using = (rest / 4) % 2 == 1 && !unique;
     // `integer` holds no `NaN`: the re-type, or a later write, would fail.
-    // And no plain definition over the table may leave the column unread: a
-    // narrowing to `integer` beside one poisons its drain (#2313). Drop
-    // `all_read` once #2313 is fixed and its pin no longer `#[ignore]`d.
-    let all_read = program
-        .defs
-        .iter()
-        .filter(|d| reads(d, &table.name) && !is_join(d))
-        .all(|d| columns_read_of(d, &table.name).iter().any(|c| c == column));
-    let integer = |shape| (all_read && !writes_nan(program, &table.name, column)).then_some(shape);
+    let integer = |shape| (!writes_nan(program, &table.name, column)).then_some(shape);
     let wider = |precision: u8| SqlType::Numeric {
         precision: precision + 2,
         scale: 2,

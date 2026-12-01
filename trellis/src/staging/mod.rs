@@ -145,6 +145,32 @@ pub(crate) mod status_gauges;
 pub(crate) mod target_mutations;
 pub mod worker_registry;
 
+/// `jsonb_populate_record(null::<row_type>, …)` over the jsonb `image`, as
+/// one reader of it: only `columns`' keys are kept. A ring image holds every
+/// column some reader of its table reads, at the type it was captured at,
+/// so a column retyped since (`24.00` in a column now `integer`) would fail
+/// the population of every reader. The readers of that column pause on the
+/// retype; this keeps it from reaching the others (#2313). A key the image
+/// lacks reads as `NULL`, as it does unprojected.
+pub(crate) fn populate_image<'a>(
+    row_type: &str,
+    image: &str,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> String {
+    let columns: std::collections::BTreeSet<&str> = columns.into_iter().collect();
+    let pairs: Vec<String> = columns
+        .into_iter()
+        .map(|column| {
+            let key = crate::pool::quote_literal(column);
+            format!("{key}, ({image}) -> {key}")
+        })
+        .collect();
+    format!(
+        "jsonb_populate_record(null::{row_type}, {})",
+        crate::pool::jsonb_build_object_sql(&pairs)
+    )
+}
+
 // This module is tier 3 (`pub(crate)`, ADR-0012), so these flattened
 // re-exports are a convenience for the engine itself and for the two gated
 // doors onto it — see `crate::dev` and `Cargo.toml`'s `internals` feature.

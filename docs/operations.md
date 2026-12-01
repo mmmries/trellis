@@ -582,7 +582,7 @@ so it doesn't fail an application transaction.
   `TRELLIS_TARGET_SCHEMA` has to resolve each definition's bare names to the
   tables the dump recorded; a definition that doesn't, or whose target can't
   be adopted, fails the restore naming it. The ones before it stay restored,
-  and the next command that migrates (`trellis run`, `trellis apply`)
+  and the next claim (`trellis apply`, or a `trellis run` of this version)
   restores the rest once the cause is fixed. `pg_dump` 15.14, 16.10, 17.6
   and later write `\restrict` lines with a key chosen per run, so two dumps
   of the same database differ in those two lines; the definitions are the
