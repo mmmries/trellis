@@ -304,11 +304,19 @@ audit_after_claim() {
       count(distinct xid) filter (where tbl = 'public.${3:-none}' and cts > (select ts from f) and cts <= (select ts from c))
     from o" | tr '|' ' '
 }
-# audit_record <port> <db> <label>: the audit's verdict. An old drain write
-# after the claim fails; an old build chunk after it is the documented
-# transition gap (docs/known-correctness-gaps.md), so INFO.
+# old_gone <port> <db>: no session of the old role on <db>.
+old_gone() { [ "$(scalar "$1" "$2" "select count(*) from pg_stat_activity where usename = 'trellis_old' and datname = '$2'")" = 0 ]; }
+# audit_record <port> <db> <label> <old run name>: the audit's verdict. The old
+# instance is killed first (a graceful stop's own writes aren't the question)
+# and its sessions waited out, so a write it still had in flight is either
+# committed and counted, or never commits. An old drain write after the claim
+# fails; an old build chunk after it is the documented transition gap
+# (docs/known-correctness-gaps.md), so INFO.
 audit_record() {
-  local claimed drain chunk before
+  local claimed drain chunk before pid
+  if pid=$(cat "$work/run-$4.pid" 2>/dev/null); then kill -KILL "$pid" 2>/dev/null || true; fi
+  wait_for 30 "$old_tag's sessions to end" old_gone "$1" "$2" ||
+    record FAIL mixed "$3: $old_tag's sessions outlived its process, so the audit can't be final"
   read -r claimed drain chunk before _ <<<"$(audit_after_claim "$1" "$2")"
   if [ "$claimed" != t ]; then
     record FAIL mixed "$3: the audit saw no claim by $cand_ver"
@@ -929,8 +937,10 @@ fi
 sleep 8
 stop_writers
 # The stored statuses read live before the claim; wait for it on both databases.
-wait_for 120 "the candidate's claim on shapes" owner_is "$port" shapes "$cand_ver" || true
-wait_for 120 "the candidate's claim on inflight" owner_is "$port" inflight "$cand_ver" || true
+wait_for 120 "the candidate's claim on shapes" owner_is "$port" shapes "$cand_ver" ||
+  record FAIL upgrade "the candidate did not claim shapes within 120 s (owner $(scalar "$port" shapes "select coalesce(attached_version, 'none') from trellis.trellis_instance"))"
+wait_for 120 "the candidate's claim on inflight" owner_is "$port" inflight "$cand_ver" ||
+  record FAIL upgrade "$inflight_candidate did not claim inflight within 120 s (owner $(scalar "$port" inflight "select coalesce(attached_version, 'none') from trellis.trellis_instance"))"
 live_shapes=$shapes_expected_live
 WAIT=240 wait_all "$port" shapes "$candidate_bin" live $live_shapes || true
 WAIT=240 wait_all "$port" inflight "$candidate_bin" live live_ok rebuild_me held_t big_agg wait_agg || true
@@ -1437,7 +1447,7 @@ mixed_trellis_run() {
   wait_for 60 "m_agg to equal m" m_agg_exact mixed || true
   m_agg_exact mixed && record PASS mixed "m_agg equals a recompute from m" || record FAIL mixed "m_agg differs from a recompute from m"
   check_self "$port" mixed mixed m_agg
-  audit_record "$port" mixed "trellis run beside $old_tag"
+  audit_record "$port" mixed "trellis run beside $old_tag" old-mixed
   stop_run new-mixed; stop_run old-mixed
 }
 cand_worker_live() { [ "$(scalar "$1" "$2" "select count(*) from trellis.worker_registry where version = '$cand_ver' and not standby and last_seen > now() - interval '30 seconds'" 2>/dev/null || echo 0)" -ge 1 ]; } # port db
@@ -1483,7 +1493,7 @@ mixed_embedded() {
   wait_for 60 "m_agg to equal m" m_agg_exact mixedemb || true
   m_agg_exact mixedemb && record PASS mixed "embedded: m_agg equals a recompute from m" || record FAIL mixed "embedded: m_agg differs from a recompute from m"
   check_self "$port" mixedemb mixed m_agg
-  audit_record "$port" mixedemb "embedded worker beside $old_tag"
+  audit_record "$port" mixedemb "embedded worker beside $old_tag" old-mixedemb
   stop_run new-mixedemb; stop_run old-mixedemb
 }
 
@@ -1520,7 +1530,7 @@ mixed_paged() {
   run_bg new-page "$port" "$db" "$candidate_bin"
   WAIT=300 wait_all "$port" "$db" "$candidate_bin" live p_copy p_tot || true
   read -r claimed drain chunk before across <<<"$(audit_after_claim "$port" "$db" p_copy)"
-  xids=$(scalar "$port" "$db" "select count(distinct xid) from audit.w where usr = 'trellis_old' and tbl = 'public.p_copy'")
+  xids=$(scalar "$port" "$db" "select count(distinct xid) from audit.w where usr = 'trellis_old' and tbl = 'public.p_copy' and app is distinct from 'trellis build chunk'")
   if [ "${across:-0}" -ge 1 ] && [ "$xids" -ge 3 ]; then
     record PASS mixed "paged: $old_tag paged the share ($xids transactions on p_copy), $across of them committed after the floor was raised and before the claim"
   else
@@ -1531,7 +1541,7 @@ mixed_paged() {
   p_exact "$db" && record PASS mixed "paged: p_copy and p_tot equal a recompute from p" ||
     record FAIL mixed "paged: p_copy or p_tot differs from a recompute from p"
   check_self "$port" "$db" mixed p_copy p_tot
-  audit_record "$port" "$db" "paged drain across the yield"
+  audit_record "$port" "$db" "paged drain across the yield" old-page
   stop_run new-page; stop_run old-page
 }
 p_exact() { # db
@@ -1885,7 +1895,7 @@ rollback_below_floor() {
   else
     record FAIL rollback "forward: migrate: $(tail -c 300 "$logs/migrate-$db.log" | tr '\n' ' '); owner $(scalar "$port" "$db" "select coalesce(attached_version, 'none') from trellis.trellis_instance"), schema comment '$(hold_of "$port" "$db")'"
   fi
-  wait_for 60 "the standing-by candidate to take over" cand_worker_live "$port" "$db" &&
+  wait_for 60 "the standing-by candidate to take over" cand_worker_live "$port" "$db" && run_alive cand-held &&
     record PASS rollback "forward: the candidate worker that stood by drains again" ||
     record FAIL rollback "forward: no live candidate worker (log: $(tail -c 200 "$logs/run-cand-held.log" | tr '\n' ' '))"
   for n in $cand_only; do
