@@ -56,9 +56,11 @@ Pick one place:
 
 - **At every container boot** (the generated Rails Dockerfile's
   `db:prepare`, Kamal, a release's start script). Nothing else to wire, and a
-  rollback deploy rolls back by itself. But every boot is a claim: an old
-  container that restarts mid-deploy takes the instance back until the next
-  new one boots, and a crash-looping old one keeps it while it loops.
+  rollback deploy rolls back by itself at or above the
+  [catalog floor](#the-catalog-floor) (below it, the older `migrate` refuses:
+  use [`rollback`](#below-the-catalog-floor)). But every boot is a claim: an
+  old container that restarts mid-deploy takes the instance back until the
+  next new one boots, and a crash-looping old one keeps it while it loops.
 - **As one deploy job** (a Heroku release phase, a Helm pre-upgrade Job, an
   Argo PreSync hook). The instance moves once per deploy, and restarts of old
   containers don't move it back. A rollback that skips the job (`helm

@@ -95,8 +95,8 @@ while every rule holds.
   ([below](#a-read-column-given-a-nondeterministic-collation)).
 * **Run every Trellis process as the one Trellis role**, which owns the
   sources ([recommendations](recommendations.md#one-trellis-role)). A worker
-  role that can't install capture misses writes to a new partition of a
-  source.
+  role that doesn't own a partitioned source misses changes through a new
+  partition while the source's readers report `live`.
 * **Connect every Trellis process directly or through a session-mode
   pooler**
   ([below](#a-trellis-process-behind-a-transaction-mode-pooler)).
