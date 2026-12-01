@@ -254,6 +254,9 @@ These don't reach a custom `Ecto.Migrator.run` call, an umbrella app (edit
 each app), or a release function not named `migrate/0`: call
 `Trellis.Migration.migrate_repos!/1` from those yourself. A worker's own
 claim is the backstop.
+Whether the release's `migrate/0` runs at every boot or as one deploy job
+changes what an old node's restart does
+([where `migrate` runs](../../docs/upgrading.md#where-migrate-runs)).
 
 Let the application's supervisor own the handle. `{Trellis, options}` starts
 a process that connects with `connect/1`'s options as it starts, hands the

@@ -93,6 +93,10 @@ while every rule holds.
 * **Change a read column to a nondeterministic collation only while the
   transforms that read it are paused**
   ([below](#a-read-column-given-a-nondeterministic-collation)).
+* **Run every Trellis process as the one Trellis role**, which owns the
+  sources ([recommendations](recommendations.md#one-trellis-role)). A worker
+  role that doesn't own a partitioned source misses changes through a new
+  partition while the source's readers report `live`.
 * **Connect every Trellis process directly or through a session-mode
   pooler**
   ([below](#a-trellis-process-behind-a-transaction-mode-pooler)).

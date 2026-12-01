@@ -9,9 +9,10 @@
 //! own version's pending migrations, and stands by and says why while another
 //! version owns the instance, the binary is below the catalog floor, the role
 //! can't alter Trellis's tables or the history doesn't fit. A `run` start is
-//! never an explicit claim: a newer one takes the instance by itself, an older
-//! one claims only after `--claim-grace-period`. The process's log goes to
-//! stderr (see [`init_logging`]).
+//! never an explicit claim: a newer one takes the instance by itself unless an
+//! explicit rollback set the owner, and any other one claims only once the
+//! owner's version has been silent for `--claim-grace-period`. The process's
+//! log goes to stderr (see [`init_logging`]).
 //!
 //! No definitions need to be registered yet: the staging worker
 //! captures nothing until `trellis apply` registers something, then picks
@@ -71,7 +72,7 @@ Options:
                              without) and closes connections idle for 60s.
   --claim-grace-period <SECONDS>
                              How long the owner's version may be silent before
-                             this process, if older than the owner, claims the
+                             this process, while it stands by, claims the
                              database. A positive integer. Default: 600.
   --prometheus-bind <ADDR>  host:port to serve this process's metrics
                              registry as Prometheus text exposition on,

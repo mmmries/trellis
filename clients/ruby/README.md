@@ -568,12 +568,9 @@ A gem-only bump, with nothing pending, claims the instance too, and so does
 - **Off with** `config.trellis.task_hooks = false`. The schema load still
   restores a dump's definitions ("Schema dumps").
 
-Where `migrate` runs is your choice. At every container boot (the generated
-Dockerfile's `db:prepare`, Kamal), an old container that restarts mid-deploy
-claims the instance back until the next new boot. As one deploy job (a
-Heroku release phase, a Helm pre-upgrade Job), a rollback that doesn't rerun
-the job leaves the instance with the newer version until the older workers
-claim it, a grace period after the newer ones stop. No hook covers Capistrano's
+Whether `migrate` runs at every container boot or as one deploy job is your
+choice ([where `migrate` runs](../../docs/upgrading.md#where-migrate-runs)).
+No hook covers Capistrano's
 `conditionally_migrate` on a gem-only bump (it skips `db:migrate`), `helm
 rollback` (it runs no pre-upgrade job) or a programmatic caller. A worker's
 own claim is the backstop there.
