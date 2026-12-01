@@ -18,9 +18,12 @@
 #   pgrestore     5b. a pg_dump/pg_restore of an old-release database (documented pauses, then RESUME)
 #   basebackup    5c. a pg_basebackup restore of a running old-release database
 #   clients       6. Ruby gem and Elixir package (manual)
-#   mixed         7. the candidate stands by beside a live old release, then takes over;
-#                    an embedded candidate worker with no migrate step migrates itself
-#   downgrade     8. rollback: the old release on a database the candidate wrote (ADR-0024)
+#   mixed         7. the candidate takes over from a live old release: it raises the floor, the
+#                    old one stands by, its drains in flight end, then the candidate claims
+#                    (`trellis run`, an embedded worker, and `migrate` + define with a paged
+#                    drain in flight), audited: no old write commits after the claim
+#   downgrade     8. the old release on a database the candidate wrote (ADR-0024)
+#   rollback      9. `rollback --to` the old release, its rebuild, the hold, then forward again
 #
 # Options:
 #   --candidate REV|DIR   the release candidate: a directory or a git revision.
@@ -46,7 +49,7 @@
 #                         (also the fallback when the download fails)
 #   --pg-bin DIR          PostgreSQL 15+ bin directory (default PGBIN, then
 #                         ~/.asdf/installs/postgres/17.11/bin, then PATH)
-#   --port N              cluster port (default 54920; the basebackup clone uses N+1)
+#   --port N              cluster port (default 31920, below Linux's ephemeral range; the basebackup clone uses N+1)
 #   --work DIR            scratch directory (default <repo>/target/upgrade-battery)
 #   --keep                keep clusters running and files in place on exit
 #   -h, --help            this text
@@ -75,7 +78,7 @@ candidate="$repo"
 candidate_bin=""
 cand_ver_req="" # empty: the release the candidate develops
 pg_bin="${PGBIN:-}"
-port=54920
+port=31920
 work="$repo/target/upgrade-battery"
 keep=0
 steps=()
@@ -103,7 +106,7 @@ while [ $# -gt 0 ]; do
 done
 [ -z "$cand_ver_req" ] || [ "$cand_ver_req" = none ] || [[ "$cand_ver_req" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
   die "--candidate-version $cand_ver_req is not a version (want e.g. 0.3.0, or none)"
-all_steps="migrations definitions grammar inflight structure pgrestore basebackup clients mixed downgrade"
+all_steps="migrations definitions grammar inflight structure pgrestore basebackup clients mixed downgrade rollback"
 [ ${#steps[@]} -gt 0 ] || read -r -a steps <<< "$all_steps"
 for s in "${steps[@]}"; do
   case " $all_steps " in *" $s "*) ;; *) die "unknown step $s (steps: $all_steps)" ;; esac
@@ -163,7 +166,7 @@ trellis() { # port db bin args...  (the CLI against a database)
 start_cluster() { # dir port
   local dir=$1 p=$2
   mkdir -p "$dir/sock"
-  "$pg_bin/pg_ctl" -D "$dir/data" -o "-p $p -k $dir/sock -c listen_addresses=127.0.0.1 -c fsync=off -c max_connections=300" \
+  "$pg_bin/pg_ctl" -D "$dir/data" -o "-p $p -k $dir/sock -c listen_addresses=127.0.0.1 -c fsync=off -c max_connections=300 -c track_commit_timestamp=on" \
     -l "$logs/pg-$p.log" -w start >/dev/null
   clusters+=("$dir/data")
 }
@@ -223,6 +226,116 @@ paused_with() { # port db name pattern: stored paused, and capture_failures.erro
   [ "$(stored_status "$1" "$2" "$3")" = paused ] && failure_reason "$1" "$2" "$3" | grep -qE "$4"
 }
 history() { scalar "$1" "$2" "select version, name, checksum, applied_on from trellis.refinery_schema_history order by version"; }
+
+# ver_cmp <a> <b>: -1, 0 or 1, comparing two major.minor.patch releases.
+ver_cmp() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) {
+      if (x[i] + 0 < y[i] + 0) { print -1; exit }
+      if (x[i] + 0 > y[i] + 0) { print 1; exit }
+    }
+    print 0 }'
+}
+# release_of <version>: its major.minor.patch (`trellis 0.3.0-rc.1` is 0.3.0).
+release_of() { local v=${1#trellis }; echo "${v%%[-+]*}"; }
+# ---------------------------------------------------------------- takeover audit
+# The old release runs as role trellis_old in the mixed step (run_old_bg), so
+# every write it commits is told from the candidate's by session_user, even in
+# a build chunk's transaction, which sets its own application_name.
+run_old_bg() { # name port db: the old release's `trellis run`, as trellis_old
+  TRELLIS_DATABASE_URL="postgres://trellis_old@127.0.0.1:$2/$3?application_name=trellis-old" "$old_bin" run >"$logs/run-$1.log" 2>&1 &
+  echo $! >"$work/run-$1.pid"
+  bg_pids+=("$!")
+}
+# audit_install <port> <db>: statement triggers on every Trellis table and every
+# target recording (session_user, application_name, xid, table), and a row
+# trigger recording the transaction that changes the owner (the claim). With
+# track_commit_timestamp, audit_after_claim compares commits with the claim's.
+# audit.slow(seconds) is a trigger a case puts on a target to hold each old
+# transaction writing there once, so a paged drain stays in flight across the
+# yield.
+audit_install() {
+  sql "$1" "$2" <<'EOF'
+create schema audit;
+create table audit.w(usr text not null, app text, xid bigint not null, tbl text not null);
+create table audit.claim(version text, xid bigint not null);
+create function audit.stmt() returns trigger language plpgsql as $f$
+begin
+  insert into audit.w values (session_user, current_setting('application_name'), txid_current(), tg_table_schema || '.' || tg_table_name);
+  return null;
+end $f$;
+create function audit.inst() returns trigger language plpgsql as $f$
+begin insert into audit.claim values (new.attached_version, txid_current()); return null; end $f$;
+create function audit.slow() returns trigger language plpgsql as $f$
+begin
+  -- Once per transaction: a drain page writes its target in many statements.
+  if session_user = 'trellis_old' and current_setting('battery.slept', true) is distinct from txid_current()::text then
+    perform set_config('battery.slept', txid_current()::text, true);
+    perform pg_sleep(tg_argv[0]::float8);
+  end if;
+  return null;
+end $f$;
+do $d$ declare r record; begin
+  for r in select c.oid::regclass t from pg_class c
+            where c.relkind in ('r', 'p')
+              and (c.relnamespace = 'trellis'::regnamespace
+                   or c.oid in (select to_regclass(target_table) from trellis.transform_definitions)) loop
+    execute format('create trigger zz_battery_audit after insert or update or delete or truncate on %s for each statement execute function audit.stmt()', r.t);
+  end loop;
+end $d$;
+create trigger zz_battery_claim after update on trellis.trellis_instance for each row
+  when (new.attached_version is distinct from old.attached_version) execute function audit.inst();
+EOF
+}
+# audit_after_claim <port> <db> [target]: "claimed drain chunk before across",
+# counting the old release's committed transactions: those after the claim
+# (drain and the rest; build chunks apart), those before it, and those on
+# [target] committed after the floor was raised and before the claim.
+audit_after_claim() {
+  local cts='pg_xact_commit_timestamp((xid % 4294967296)::text::xid)'
+  scalar "$1" "$2" "with c as (select min($cts) ts from audit.claim where version = '$cand_ver'),
+      f as (select min($cts) ts from audit.w where tbl = 'trellis.catalog_floor' and usr <> 'trellis_old'),
+      o as (select *, $cts cts from audit.w where usr = 'trellis_old' and $cts is not null)
+    select (select ts is not null from c),
+      count(distinct xid) filter (where cts > (select ts from c) and app is distinct from 'trellis build chunk'),
+      count(distinct xid) filter (where cts > (select ts from c) and app = 'trellis build chunk'),
+      count(distinct xid) filter (where cts <= (select ts from c)),
+      count(distinct xid) filter (where tbl = 'public.${3:-none}' and cts > (select ts from f) and cts <= (select ts from c))
+    from o" | tr '|' ' '
+}
+# audit_record <port> <db> <label>: the audit's verdict. An old drain write
+# after the claim fails; an old build chunk after it is the documented
+# transition gap (docs/known-correctness-gaps.md), so INFO.
+audit_record() {
+  local claimed drain chunk before
+  read -r claimed drain chunk before _ <<<"$(audit_after_claim "$1" "$2")"
+  if [ "$claimed" != t ]; then
+    record FAIL mixed "$3: the audit saw no claim by $cand_ver"
+  elif [ "${before:-0}" -eq 0 ]; then
+    record FAIL mixed "$3: the audit saw no $old_tag write at all, so it shows nothing"
+  elif [ "$drain" -eq 0 ]; then
+    record PASS mixed "$3: no $old_tag write committed after the claim ($before of its transactions before it)"
+  else
+    record FAIL mixed "$3: $drain $old_tag transactions committed after the claim, on $(scalar "$1" "$2" "select string_agg(distinct tbl, ',') from audit.w where usr = 'trellis_old' and pg_xact_commit_timestamp((xid % 4294967296)::text::xid) > (select min(pg_xact_commit_timestamp((xid % 4294967296)::text::xid)) from audit.claim where version = '$cand_ver')")"
+  fi
+  [ "${chunk:-0}" -eq 0 ] || record INFO mixed "$3: $chunk $old_tag build chunks committed after the claim (the documented transition gap; self_check detects it)"
+}
+owner_is() { [ "$(scalar "$1" "$2" "select coalesce(attached_version, '') from trellis.trellis_instance" 2>/dev/null)" = "$3" ]; } # port db version
+catalog_floor() { scalar "$1" "$2" "select version from trellis.catalog_floor" 2>/dev/null; } # port db
+floor_raised() { local f; f=$(catalog_floor "$1" "$2") && [ -n "$f" ] && [ "$(ver_cmp "$f" "$old_rel")" -gt 0 ]; } # port db
+# migrate_new <port> <db>: the candidate's `migrate`, run again while it fails
+# with the takeover's timeout (T0256), as docs/upgrading.md says; prints the
+# number of runs. Fails on any other error or after 5 runs.
+migrate_new() {
+  local i out
+  for i in 1 2 3 4 5; do
+    if out=$(trellis "$1" "$2" "$candidate_bin" migrate 2>&1); then echo "$out" >>"$logs/migrate-$2.log"; echo "$i"; return 0; fi
+    echo "$out" >>"$logs/migrate-$2.log"
+    grep -q T0256 <<<"$out" || { echo "$i"; return 1; }
+  done
+  echo "$i"; return 1
+}
 
 # ---------------------------------------------------------------- writers
 writer_sql="$work/writer.sql"
@@ -331,6 +444,7 @@ if [ "$build_old" -eq 1 ] && [ -z "$old_bin" ]; then
 fi
 old_version=$("$old_bin" --version)
 echo "old: $old_bin ($old_version)"
+old_rel=$(release_of "$old_version")
 # 0.2.0 and later accept the grammar, keys and literals the candidate does: the
 # cases that exist because a release before 0.2.0 read them differently are not
 # upgrade cases from it (old_pre020=0 skips them).
@@ -456,7 +570,10 @@ mkdir -p "$work/cluster-a"
 start_cluster "$work/cluster-a" "$port"
 pg_major=$("$pg_bin/psql" -X -At -h 127.0.0.1 -p "$port" -U postgres -d postgres -c "show server_version_num")
 [ "$pg_major" -ge 150000 ] || die "PostgreSQL 15 or later is required (partitioned sources); this is $pg_major"
-for d in shapes inflight ctl mixed mixedemb clients keys consts; do sql "$port" postgres -c "create database $d"; done
+for d in shapes inflight ctl mixed mixedemb mixedpage clients keys consts; do sql "$port" postgres -c "create database $d"; done
+# The mixed step runs the old release as a role of its own, so the audit tells
+# its writes from the candidate's whatever application_name a transaction sets.
+sql "$port" postgres -c "create role trellis_old superuser login"
 
 # ---------------------------------------------------------------- prep: shapes
 say "building the $old_tag databases"
@@ -811,6 +928,9 @@ fi
 ! want grammar || [ "$old_pre020" -eq 0 ] || run_bg new-consts "$port" consts "$candidate_bin"
 sleep 8
 stop_writers
+# The stored statuses read live before the claim; wait for it on both databases.
+wait_for 120 "the candidate's claim on shapes" owner_is "$port" shapes "$cand_ver" || true
+wait_for 120 "the candidate's claim on inflight" owner_is "$port" inflight "$cand_ver" || true
 live_shapes=$shapes_expected_live
 WAIT=240 wait_all "$port" shapes "$candidate_bin" live $live_shapes || true
 WAIT=240 wait_all "$port" inflight "$candidate_bin" live live_ok rebuild_me held_t big_agg wait_agg || true
@@ -869,7 +989,7 @@ if want migrations; then
     else
       record PASS migrations "the $old_mig_n migration files of $old_tag are byte-identical at the candidate"
       [ -z "$mig_added" ] ||
-        record INFO migrations "the candidate adds migrations: ${mig_added% } (the upgrade path runs them; $old_tag can't open a database they ran on, so downgrade is ruled out)"
+        record INFO migrations "the candidate adds migrations: ${mig_added% } (the upgrade path runs them; the downgrade and rollback steps cover going back to $old_tag)"
     fi
   else
     record SKIP migrations "the candidate checkout does not have the old build's commit (${old_src_dir:+the HEAD of $old_src_dir}${old_src_dir:-tag $old_tag}), so its migration files were not compared"
@@ -1236,6 +1356,10 @@ if want basebackup; then
   rm -rf "$work/cluster-b/data"; mv "$work/cluster-b-data" "$work/cluster-b/data"; chmod 700 "$work/cluster-b/data"
   if start_cluster "$work/cluster-b" "$port_b"; then
     run_bg new-backup "$port_b" shapes "$candidate_bin"
+    # The stored statuses read live before the claim (the old build wrote
+    # them), and the candidate's calls refuse until it owns the instance.
+    wait_for 120 "the candidate's claim" owner_is "$port_b" shapes "$cand_ver" ||
+      record FAIL basebackup "the candidate did not claim the restored cluster within 120 s"
     WAIT=240 wait_all "$port_b" shapes "$candidate_bin" live $shapes_expected_live || true
     bad=$(missing_status "$port_b" shapes "$candidate_bin" live $shapes_expected_live)
     [ -z "$bad" ] && record PASS basebackup "the restored cluster opens under the candidate and every expected definition is live (no pause, no RESUME)" ||
@@ -1259,137 +1383,179 @@ else
   record SKIP clients "not selected"
 fi
 
-if want mixed; then
-  say "7. two instances of different versions"
+# mixed_trellis_run: the candidate's `trellis run` started beside a live old
+# instance. From a release before the claim (ADR-0023 rule 11) it raises the
+# catalog floor, the old instance stands by below it and stays up, and once
+# the old registry rows age out and its drains end the candidate migrates and
+# claims. The writes made across the yield converge.
+mixed_trellis_run() {
+  local t0 secs floor out
   sql "$port" mixed -c "create table m(id bigint primary key, g bigint not null)" -c "create index on m(g)" -c "insert into m select g, g % 5 from generate_series(1,200) g"
   apply_old mixed 'TRANSFORM m_agg FROM m GROUP BY g SELECT g AS g, COUNT(*) AS n'
-  run_bg old-mixed "$port" mixed "$old_bin"
+  audit_install "$port" mixed
+  run_old_bg old-mixed "$port" mixed
   WAIT=120 wait_all "$port" mixed "$old_bin" live m_agg || true
+  sql "$port" mixed -c "insert into m select g, g % 5 from generate_series(201,300) g"
+  sleep 3
   pre_mixed_history=$(history "$port" mixed)
+  t0=$SECONDS
   run_bg new-mixed "$port" mixed "$candidate_bin"
-  sleep 15
-  workers=$(scalar "$port" mixed "select count(*) from trellis.worker_registry where last_seen > now() - interval '30 seconds'")
-  paused_n=$(scalar "$port" mixed "select count(*) from trellis.capture_failures")
-  # ADR-0023: the candidate's `trellis run` stands by, logging this message,
-  # and runs no migration while the old instance is live.
-  standby_msg='standing by: .*migrations are pending and Trellis processes are live'
-  if run_alive new-mixed && grep -qE "$standby_msg" "$logs/run-new-mixed.log" &&
-     [ "$(history "$port" mixed)" = "$pre_mixed_history" ] && [ "$paused_n" -eq 0 ]; then
-    record PASS mixed "the candidate stands by beside a live $old_tag instance: no migration ran, nothing paused ($(grep -E "$standby_msg" "$logs/run-new-mixed.log" | head -1 | cut -c1-200))"
+  sql "$port" mixed -c "insert into m select g, g % 5 from generate_series(301,400) g"
+  if wait_for 30 "the raised floor" floor_raised "$port" mixed; then
+    floor=$(catalog_floor "$port" mixed)
+    if wait_for 30 "$old_tag status to name the floor" old_sees_floor "$port" mixed "$floor"; then
+      record PASS mixed "the candidate's trellis run raised the catalog floor to $floor; $old_tag's status names it (its process logs nothing to stderr; the audit shows it stands by)"
+    else
+      record FAIL mixed "$old_tag's status does not name the floor $floor: $(trellis "$port" mixed "$old_bin" status 2>&1 | head -c 300 | tr '\n' ' ')"
+    fi
   else
-    record FAIL mixed "the candidate did not stand by beside a live $old_tag instance ($workers workers registered, $paused_n paused, candidate process $(run_alive new-mixed && echo running || echo exited), history $( [ "$(history "$port" mixed)" = "$pre_mixed_history" ] && echo unchanged || echo changed), log: $(tr '\n' ' ' <"$logs/run-new-mixed.log" | cut -c1-300))"
+    record FAIL mixed "the candidate's trellis run did not raise the catalog floor above $old_rel within 30 s (floor $(catalog_floor "$port" mixed))"
   fi
-  # The message must name the candidate's exact version and the old build as a
-  # release with no registered version. With migrations pending the candidate
-  # stands by beside a live process of any version, its own included, so the
-  # standby alone does not show a handover between two versions: a candidate
-  # that reports the old build's version string fails here.
-  case "$old_tag" in
-    v0.1.*)
-      if [ "$cand_ver" = "${old_version#trellis }" ]; then
-        record FAIL mixed "the candidate reports version $cand_ver, the same string as $old_tag, so this is no handover between two versions: build it as the release version (--candidate-version)"
-      elif grep -qF "this binary is version $cand_ver;" "$logs/run-new-mixed.log" &&
-         grep -qF 'at a release before 0.2.0' "$logs/run-new-mixed.log"; then
-        record PASS mixed "the standby message names this binary's version $cand_ver and $old_tag as a release before 0.2.0 (it registers no version)"
-      else
-        record FAIL mixed "the standby message does not name 'this binary is version $cand_ver;' and 'at a release before 0.2.0': $(head -c 300 "$logs/run-new-mixed.log" | tr '\n' ' ')"
-      fi ;;
-    *) record INFO mixed "$old_tag may register a version, so the standby message's version names were not asserted" ;;
-  esac
-  # The old instance keeps the pipeline: the writes made now converge under it.
-  sql "$port" mixed -c "insert into m select g, g % 5 from generate_series(201,400) g"
-  # Stopping the old instance hands over: the candidate migrates and takes over.
-  stop_run old-mixed
-  taken=0
-  for _ in $(seq 1 120); do
-    if [ "$(history "$port" mixed | wc -l)" -gt "$(wc -l <<<"$pre_mixed_history")" ] &&
-       grep -q 'pending migrations (.*); taking over' "$logs/run-new-mixed.log"; then taken=1; break; fi
-    sleep 0.5
-  done
-  if [ "$taken" -eq 1 ] && run_alive new-mixed; then
-    record PASS mixed "once $old_tag stopped, the candidate migrated and took over"
+  if wait_for 180 "the claim" owner_is "$port" mixed "$cand_ver" && run_alive new-mixed; then
+    secs=$((SECONDS - t0))
+    if [ "$(history "$port" mixed | wc -l)" -gt "$(wc -l <<<"$pre_mixed_history")" ]; then
+      record PASS mixed "the candidate migrated and claimed ${secs}s after it started, once the yield ended"
+    else
+      record FAIL mixed "the candidate claimed but ran no migration"
+    fi
     reg=$(scalar "$port" mixed "select count(*) from trellis.worker_registry where version = '$cand_ver' and last_seen > now() - interval '30 seconds'")
     [ "$reg" -ge 1 ] &&
       record PASS mixed "the candidate's live worker_registry row carries version $cand_ver" ||
-      record FAIL mixed "no live worker_registry row carries version $cand_ver (versions: $(scalar "$port" mixed "select coalesce(string_agg(distinct coalesce(version, 'none'), ','), '') from trellis.worker_registry where last_seen > now() - interval '30 seconds'"))"
+      record FAIL mixed "no live worker_registry row carries version $cand_ver"
   else
-    record FAIL mixed "the candidate did not take over within 60 s of $old_tag stopping (process $(run_alive new-mixed && echo running || echo exited), log: $(tail -c 300 "$logs/run-new-mixed.log" | tr '\n' ' '))"
+    record FAIL mixed "the candidate did not claim within 180 s (owner $(scalar "$port" mixed "select attached_version from trellis.trellis_instance"), process $(run_alive new-mixed && echo running || echo exited), log: $(tail -c 300 "$logs/run-new-mixed.log" | tr '\n' ' '))"
   fi
-  sql "$port" mixed -c "insert into m select g, g % 5 from generate_series(401,600) g"
-  WAIT=120 wait_all "$port" mixed "$candidate_bin" live m_agg || true
-  check_self "$port" mixed mixed m_agg
-  stop_run new-mixed
-
-  # The same deploy with no `migrate` step anywhere (ADR-0023 rule 3): the
-  # candidate is an embedded application's worker, not `trellis run`, so
-  # nothing else migrates. It stands by beside the old instance, and once the
-  # old instance stops it runs the migrations itself and takes over. Beside a
-  # release before 0.2.0 its `status()` refuses naming the pending migrations;
-  # from 0.2.0 on the catalog still reads, so `status()` answers and the
-  # standby shows in its log (the probe prints the engine's log events).
-  if [ -z "$probe_new" ]; then
-    record FAIL mixed "the probe does not build against the candidate, so the embedded handover did not run (see $logs/build-probe-candidate.log)"
+  run_alive old-mixed && record PASS mixed "$old_tag stays up, standing by" || record FAIL mixed "$old_tag exited: $(tail -c 240 "$logs/run-old-mixed.log" | tr '\n' ' ')"
+  if out=$(trellis "$port" mixed "$old_bin" apply 'PAUSE TRANSFORM m_agg' 2>&1); then
+    record FAIL mixed "$old_tag apply changed the catalog after the claim"
   else
-    sql "$port" mixedemb -c "create table m(id bigint primary key, g bigint not null)" -c "create index on m(g)" -c "insert into m select g, g % 5 from generate_series(1,200) g"
-    apply_old mixedemb 'TRANSFORM m_agg FROM m GROUP BY g SELECT g AS g, COUNT(*) AS n'
-    run_bg old-mixedemb "$port" mixedemb "$old_bin"
-    WAIT=120 wait_all "$port" mixedemb "$old_bin" live m_agg || true
-    pre_emb_history=$(history "$port" mixedemb)
-    worker_bg new-mixedemb "$port" mixedemb "$probe_new" m_agg
-    sleep 15
-    if [ "$old_pre020" -eq 1 ]; then
-      standby_re="this binary's migrations haven't run on this instance" standby_says="status() says the migrations are pending"
+    grep -q "the catalog floor is" <<<"$out" && record PASS mixed "$old_tag apply refuses, naming the floor" ||
+      record FAIL mixed "$old_tag apply failed without the floor error: ${out:0:240}"
+  fi
+  sql "$port" mixed -c "insert into m select g, g % 5 from generate_series(401,600) g" -c "update m set g = g + 1 where id % 7 = 0"
+  WAIT=120 wait_all "$port" mixed "$candidate_bin" live m_agg || true
+  wait_for 60 "m_agg to equal m" m_agg_exact mixed || true
+  m_agg_exact mixed && record PASS mixed "m_agg equals a recompute from m" || record FAIL mixed "m_agg differs from a recompute from m"
+  check_self "$port" mixed mixed m_agg
+  audit_record "$port" mixed "trellis run beside $old_tag"
+  stop_run new-mixed; stop_run old-mixed
+}
+cand_worker_live() { [ "$(scalar "$1" "$2" "select count(*) from trellis.worker_registry where version = '$cand_ver' and not standby and last_seen > now() - interval '30 seconds'" 2>/dev/null || echo 0)" -ge 1 ]; } # port db
+old_sees_floor() { trellis "$1" "$2" "$old_bin" status 2>&1 | grep -q "the catalog floor is $3"; } # port db floor
+old_page_held() { [ "$(scalar "$1" "$2" "select count(*) from pg_stat_activity where usename = 'trellis_old' and wait_event = 'PgSleep'")" -ge 1 ]; } # port db
+m_agg_exact() { # db: m_agg equals a recompute from m
+  [ "$(scalar "$port" "$1" "select count(*) from ((select g, count(*)::bigint from m group by g except select g, n from m_agg) union all (select g, n from m_agg except select g, count(*)::bigint from m group by g)) d")" = 0 ]
+}
+
+# mixed_embedded: the same with no migrate step anywhere (ADR-0023 rule 3): an
+# embedded application's worker (the library probe's `worker`) claims by itself.
+mixed_embedded() {
+  local t0 secs att
+  sql "$port" mixedemb -c "create table m(id bigint primary key, g bigint not null)" -c "create index on m(g)" -c "insert into m select g, g % 5 from generate_series(1,200) g"
+  apply_old mixedemb 'TRANSFORM m_agg FROM m GROUP BY g SELECT g AS g, COUNT(*) AS n'
+  audit_install "$port" mixedemb
+  run_old_bg old-mixedemb "$port" mixedemb
+  WAIT=120 wait_all "$port" mixedemb "$old_bin" live m_agg || true
+  sql "$port" mixedemb -c "insert into m select g, g % 5 from generate_series(201,300) g"
+  sleep 3
+  t0=$SECONDS
+  worker_bg new-mixedemb "$port" mixedemb "$probe_new" m_agg
+  sql "$port" mixedemb -c "insert into m select g, g % 5 from generate_series(301,400) g"
+  if wait_for 30 "the raised floor" floor_raised "$port" mixedemb &&
+     wait_for 30 "$old_tag status to name the floor" old_sees_floor "$port" mixedemb "$(catalog_floor "$port" mixedemb)"; then
+    record PASS mixed "an embedded candidate worker raised the catalog floor to $(catalog_floor "$port" mixedemb); $old_tag's status names it"
+  else
+    record FAIL mixed "embedded: the floor is $(catalog_floor "$port" mixedemb) and $old_tag's status does not name it: $(trellis "$port" mixedemb "$old_bin" status 2>&1 | head -c 300 | tr '\n' ' ')"
+  fi
+  if wait_for 180 "the claim" owner_is "$port" mixedemb "$cand_ver" && run_alive new-mixedemb &&
+     wait_for 30 "a live candidate worker" cand_worker_live "$port" mixedemb; then
+    secs=$((SECONDS - t0))
+    record PASS mixed "the embedded candidate worker, with no migrate step, migrated and claimed ${secs}s after it started (its live worker_registry row carries version $cand_ver)"
+    att=$(scalar "$port" mixedemb "select coalesce(attached_version, 'none') from trellis.trellis_instance")
+    [ "$att" = "$cand_ver" ] &&
+      record PASS mixed "the embedded candidate recorded the takeover work as version $cand_ver's" ||
+      record FAIL mixed "after the embedded candidate took over, trellis_instance.attached_version is $att, not $cand_ver"
+  else
+    record FAIL mixed "the embedded candidate worker did not claim within 180 s (process $(run_alive new-mixedemb && echo running || echo exited), log: $(tail -c 300 "$logs/run-new-mixedemb.log" | tr '\n' ' '))"
+  fi
+  sql "$port" mixedemb -c "insert into m select g, g % 5 from generate_series(401,600) g"
+  WAIT=120 wait_all "$port" mixedemb "$candidate_bin" live m_agg || true
+  wait_for 60 "m_agg to equal m" m_agg_exact mixedemb || true
+  m_agg_exact mixedemb && record PASS mixed "embedded: m_agg equals a recompute from m" || record FAIL mixed "embedded: m_agg differs from a recompute from m"
+  check_self "$port" mixedemb mixed m_agg
+  audit_record "$port" mixedemb "embedded worker beside $old_tag"
+  stop_run new-mixedemb; stop_run old-mixedemb
+}
+
+# mixed_paged: a deploy whose migrate step is followed by a define, while an
+# old drain pages through a share of five times drain_batch_cap (100,000
+# records), each old page held 10 s so the share is in
+# flight across the yield (#2337). The takeover waits for it to end, so
+# `migrate` may run out of its budget (T0256) and be run again.
+mixed_paged() {
+  local db=mixedpage runs claimed drain chunk before across xids
+  sql "$port" "$db" -c "create table p(id bigint primary key, g bigint not null, v bigint not null)" -c "create index on p(g)" -c "insert into p select g, g % 7, g from generate_series(1,1000) g"
+  apply_old "$db" 'TRANSFORM p_copy FROM p SELECT v AS v'
+  audit_install "$port" "$db"
+  run_old_bg old-page "$port" "$db"
+  WAIT=120 wait_all "$port" "$db" "$old_bin" live p_copy || true
+  sql "$port" "$db" -c "create trigger aa_battery_slow after insert or update or delete on public.p_copy for each statement execute function audit.slow(10)"
+  sql "$port" "$db" -c "insert into p select g, g % 7, g from generate_series(1001, 501000) g"
+  seed_rows=$((seed_rows + 501000))
+  if ! wait_for 180 "an old drain page in flight" old_page_held "$port" "$db"; then
+    record FAIL mixed "paged: no $old_tag drain of the 500,000-row share was in flight, so the case did not run"
+    stop_run old-page; return 0
+  fi
+  if runs=$(migrate_new "$port" "$db"); then
+    record PASS mixed "paged: the candidate's migrate claimed with an old paged drain in flight, in $runs run(s)$([ "$runs" -gt 1 ] && echo ", the first ones out of budget (T0256), as documented")"
+  else
+    record FAIL mixed "paged: the candidate's migrate failed after $runs run(s): $(tail -c 300 "$logs/migrate-$db.log" | tr '\n' ' ')"
+    stop_run old-page; return 0
+  fi
+  if trellis "$port" "$db" "$candidate_bin" apply 'TRANSFORM p_tot FROM p GROUP BY g SELECT g AS g, COUNT(*) AS n, SUM(v) AS s' >>"$logs/apply-page.log" 2>&1; then
+    record PASS mixed "paged: a define in the same deploy, right after migrate, is accepted"
+  else
+    record FAIL mixed "paged: the define after migrate refused: $(tail -c 300 "$logs/apply-page.log" | tr '\n' ' ')"
+  fi
+  run_bg new-page "$port" "$db" "$candidate_bin"
+  WAIT=300 wait_all "$port" "$db" "$candidate_bin" live p_copy p_tot || true
+  read -r claimed drain chunk before across <<<"$(audit_after_claim "$port" "$db" p_copy)"
+  xids=$(scalar "$port" "$db" "select count(distinct xid) from audit.w where usr = 'trellis_old' and tbl = 'public.p_copy'")
+  if [ "${across:-0}" -ge 1 ] && [ "$xids" -ge 3 ]; then
+    record PASS mixed "paged: $old_tag paged the share ($xids transactions on p_copy), $across of them committed after the floor was raised and before the claim"
+  else
+    record FAIL mixed "paged: precondition: $old_tag's drain was not paged across the yield ($xids transactions on p_copy, $across between the floor and the claim)"
+  fi
+  sql "$port" "$db" -c "drop trigger aa_battery_slow on public.p_copy" -c "update p set v = v + 1 where id % 1000 = 0"
+  wait_for 120 "p_copy and p_tot to equal p" p_exact "$db" || true
+  p_exact "$db" && record PASS mixed "paged: p_copy and p_tot equal a recompute from p" ||
+    record FAIL mixed "paged: p_copy or p_tot differs from a recompute from p"
+  check_self "$port" "$db" mixed p_copy p_tot
+  audit_record "$port" "$db" "paged drain across the yield"
+  stop_run new-page; stop_run old-page
+}
+p_exact() { # db
+  [ "$(scalar "$port" "$1" "select (select count(*) from ((select id, v from p except select id, v from p_copy) union all (select id, v from p_copy except select id, v from p)) d)
+     + (select count(*) from ((select g, count(*)::bigint, sum(v) from p group by g except select g, n, s from p_tot) union all (select g, n, s from p_tot except select g, count(*)::bigint, sum(v) from p group by g)) d)")" = 0 ]
+}
+
+if want mixed; then
+  say "7. the candidate takes over from a live $old_tag instance"
+  if [ "$(ver_cmp "$old_rel" 0.2.0)" -lt 0 ]; then
+    record INFO mixed "not run: $old_tag predates the catalog floor, so it can't stand by below the floor the takeover raises"
+  else
+    mixed_trellis_run
+    if [ -z "$probe_new" ]; then
+      record FAIL mixed "the probe does not build against the candidate, so the embedded takeover did not run (see $logs/build-probe-candidate.log)"
     else
-      standby_re='standing by: .*migrations are pending and Trellis processes are live' standby_says="its log says it stands by"
+      mixed_embedded
     fi
-    paused_n=$(scalar "$port" mixedemb "select count(*) from trellis.capture_failures")
-    if run_alive new-mixedemb && [ "$(history "$port" mixedemb)" = "$pre_emb_history" ] &&
-       [ "$paused_n" -eq 0 ] && grep -qE "$standby_re" "$logs/run-new-mixedemb.log"; then
-      record PASS mixed "an embedded candidate worker stands by beside a live $old_tag instance: no migration ran, nothing paused, and $standby_says ($(grep -E "$standby_re" "$logs/run-new-mixedemb.log" | head -1 | cut -c1-200))"
-    else
-      record FAIL mixed "the embedded candidate worker did not stand by beside a live $old_tag instance ($paused_n paused, process $(run_alive new-mixedemb && echo running || echo exited), history $( [ "$(history "$port" mixedemb)" = "$pre_emb_history" ] && echo unchanged || echo changed), log: $(tr '\n' ' ' <"$logs/run-new-mixedemb.log" | cut -c1-300))"
-    fi
-    sql "$port" mixedemb -c "insert into m select g, g % 5 from generate_series(201,400) g"
-    stop_run old-mixedemb
-    taken=0
-    for _ in $(seq 1 120); do
-      if [ "$(history "$port" mixedemb | wc -l)" -gt "$(wc -l <<<"$pre_emb_history")" ] &&
-         [ "$(scalar "$port" mixedemb "select count(*) from trellis.worker_registry where version = '$cand_ver' and not standby and last_seen > now() - interval '30 seconds'" 2>/dev/null || echo 0)" -ge 1 ]; then
-        taken=1; break
-      fi
-      sleep 0.5
-    done
-    if [ "$taken" -eq 1 ] && run_alive new-mixedemb; then
-      record PASS mixed "once $old_tag stopped, the embedded candidate worker ran the migrations itself, with no migrate step, and took over (its live worker_registry row carries version $cand_ver)"
-      # ADR-0023 rule 3: it ran the takeover work too, recorded with it.
-      att=$(scalar "$port" mixedemb "select coalesce(attached_version, 'none') from trellis.trellis_instance")
-      [ "$att" = "$cand_ver" ] &&
-        record PASS mixed "the embedded candidate recorded the takeover work as version $cand_ver's" ||
-        record FAIL mixed "after the embedded candidate took over, trellis_instance.attached_version is $att, not $cand_ver"
-    else
-      record FAIL mixed "the embedded candidate worker did not migrate and take over within 60 s of $old_tag stopping (process $(run_alive new-mixedemb && echo running || echo exited), log: $(tail -c 300 "$logs/run-new-mixedemb.log" | tr '\n' ' '))"
-    fi
-    sql "$port" mixedemb -c "insert into m select g, g % 5 from generate_series(401,600) g"
-    WAIT=120 wait_all "$port" mixedemb "$candidate_bin" live m_agg || true
-    check_self "$port" mixedemb mixed m_agg
-    stop_run new-mixedemb
+    mixed_paged
   fi
 else
   record SKIP mixed "not selected"
 fi
 
-# ver_cmp <a> <b>: -1, 0 or 1, comparing two major.minor.patch releases.
-ver_cmp() {
-  awk -v a="$1" -v b="$2" 'BEGIN {
-    split(a, x, "."); split(b, y, ".")
-    for (i = 1; i <= 3; i++) {
-      if (x[i] + 0 < y[i] + 0) { print -1; exit }
-      if (x[i] + 0 > y[i] + 0) { print 1; exit }
-    }
-    print 0 }'
-}
-# release_of <version>: its major.minor.patch (`trellis 0.3.0-rc.1` is 0.3.0).
-release_of() { local v=${1#trellis }; echo "${v%%[-+]*}"; }
 # manifest_ids <manifest> <release>: the identity of each line of a
 # feature-floor manifest whose release is after <release> (check-floors.py's:
 # the line without its release, and an admission without its case).
@@ -1443,14 +1609,47 @@ rollback_before_floors() {
   record INFO downgrade "rolling back to $old_tag means restoring a backup taken before the upgrade, which discards the application's writes since: $old_tag carries no floors (ADR-0024 rule 8, docs/upgrading.md); the release notes say so"
 }
 
-# From 0.2.0 on: the candidate defines every shape and the candidate-only
-# definitions, with writes; the old release then runs on that database.
-rollback_with_floors() {
-  local db=rollback n e rest name text floor id out first missing covered stmt
-  local cand_only="" shared="orders_copy chain1 orders_wide cust_totals cust_join cust_join_left tenant_totals tenant_join"
+# cand_define_all <db> <label>: on a new database of the shapes schema, the
+# candidate defines every shape and one definition per candidate-only feature
+# (rollback_new_defs), runs as `trellis run` (process cand-<db>) and has them
+# all live. Sets shared (the shapes) and cand_only (the candidate-only names),
+# and cand_text[name] to each candidate-only definition.
+declare -A cand_text=()
+cand_define_all() {
+  local db=$1 label=$2 e rest name text
+  shared="orders_copy chain1 orders_wide cust_totals cust_join cust_join_left tenant_totals tenant_join"
+  cand_only=""
   sql "$port" postgres -c "create database $db"
   sql "$port" "$db" <<<"$shapes_schema"
   seed_rows=$((seed_rows + 3180))
+  apply_new() { trellis "$port" "$db" "$candidate_bin" apply "$1" >>"$logs/apply-$db.log" 2>&1 || { record FAIL "$label" "the candidate refused: $1"; return 1; }; }
+  apply_new 'TRANSFORM orders_copy FROM orders SELECT amount AS amount, amount + 1 AS plus' || return 1
+  apply_new 'TRANSFORM cust_totals FROM orders GROUP BY customer_id SELECT customer_id AS customer_id, COUNT(*) AS n, SUM(amount) AS total' || return 1
+  apply_new 'TRANSFORM cust_join FROM orders JOIN customers ON orders.customer_id = customers.id GROUP BY customers.region SELECT customers.region AS region, COUNT(*) AS n, SUM(orders.amount) AS total' || return 1
+  apply_new 'TRANSFORM cust_join_left FROM orders LEFT JOIN customers ON orders.customer_id = customers.id GROUP BY customers.region SELECT customers.region AS region, COUNT(*) AS n' || return 1
+  apply_new 'TRANSFORM tenant_totals FROM events GROUP BY tenant SELECT tenant AS tenant, COUNT(*) AS n, SUM(v) AS s' || return 1
+  apply_new 'TRANSFORM tenant_join FROM events JOIN customers ON events.tenant = customers.id GROUP BY events.tenant SELECT events.tenant AS tenant, COUNT(*) AS n' || return 1
+  apply_new 'TRANSFORM orders_wide FROM orders SELECT amount AS amount, amount + 2 AS plus2, amount + 3 AS plus3' || return 1
+  for e in ${rollback_new_defs[@]+"${rollback_new_defs[@]}"}; do
+    rest=${e#*|}; name=${rest%%|*}; text=${rest#*|}
+    apply_new "$text" || return 1
+    cand_only="$cand_only $name"
+    cand_text[$name]=$text
+  done
+  run_bg "cand-$db" "$port" "$db" "$candidate_bin"
+  WAIT=240 wait_all "$port" "$db" "$candidate_bin" live orders_copy || { record FAIL "$label" "orders_copy did not go live under the candidate"; return 1; }
+  apply_new 'TRANSFORM chain1 FROM orders_copy SELECT plus AS plus_again' || return 1
+  # shellcheck disable=SC2086
+  if ! WAIT=240 wait_all "$port" "$db" "$candidate_bin" live $shared $cand_only; then
+    record FAIL "$label" "under the candidate, not live:$(missing_status "$port" "$db" "$candidate_bin" live $shared $cand_only)"
+    return 1
+  fi
+}
+
+# From 0.2.0 on: the candidate defines every shape and the candidate-only
+# definitions, with writes; the old release then runs on that database.
+rollback_with_floors() {
+  local db=rollback n e floor id out first missing covered stmt
   # Every manifest line after the old release is covered by a definition.
   if [ -f "$cand_src/.github/feature-floors.txt" ]; then
     covered=$(for e in ${rollback_new_defs[@]+"${rollback_new_defs[@]}"}; do echo "${e%%|*}" | tr ';' '\n'; done)
@@ -1463,27 +1662,7 @@ rollback_with_floors() {
   else
     record FAIL downgrade "the candidate has no .github/feature-floors.txt"
   fi
-  apply_new() { trellis "$port" "$db" "$candidate_bin" apply "$1" >>"$logs/apply-rollback.log" 2>&1 || { record FAIL downgrade "the candidate refused: $1"; return 1; }; }
-  apply_new 'TRANSFORM orders_copy FROM orders SELECT amount AS amount, amount + 1 AS plus' || return 0
-  apply_new 'TRANSFORM cust_totals FROM orders GROUP BY customer_id SELECT customer_id AS customer_id, COUNT(*) AS n, SUM(amount) AS total' || return 0
-  apply_new 'TRANSFORM cust_join FROM orders JOIN customers ON orders.customer_id = customers.id GROUP BY customers.region SELECT customers.region AS region, COUNT(*) AS n, SUM(orders.amount) AS total' || return 0
-  apply_new 'TRANSFORM cust_join_left FROM orders LEFT JOIN customers ON orders.customer_id = customers.id GROUP BY customers.region SELECT customers.region AS region, COUNT(*) AS n' || return 0
-  apply_new 'TRANSFORM tenant_totals FROM events GROUP BY tenant SELECT tenant AS tenant, COUNT(*) AS n, SUM(v) AS s' || return 0
-  apply_new 'TRANSFORM tenant_join FROM events JOIN customers ON events.tenant = customers.id GROUP BY events.tenant SELECT events.tenant AS tenant, COUNT(*) AS n' || return 0
-  apply_new 'TRANSFORM orders_wide FROM orders SELECT amount AS amount, amount + 2 AS plus2, amount + 3 AS plus3' || return 0
-  for e in ${rollback_new_defs[@]+"${rollback_new_defs[@]}"}; do
-    rest=${e#*|}; name=${rest%%|*}; text=${rest#*|}
-    apply_new "$text" || return 0
-    cand_only="$cand_only $name"
-  done
-  run_bg cand-rb "$port" "$db" "$candidate_bin"
-  WAIT=240 wait_all "$port" "$db" "$candidate_bin" live orders_copy || { record FAIL downgrade "orders_copy did not go live under the candidate"; return 0; }
-  apply_new 'TRANSFORM chain1 FROM orders_copy SELECT plus AS plus_again' || return 0
-  # shellcheck disable=SC2086
-  if ! WAIT=240 wait_all "$port" "$db" "$candidate_bin" live $shared $cand_only; then
-    record FAIL downgrade "under the candidate, not live:$(missing_status "$port" "$db" "$candidate_bin" live $shared $cand_only)"
-    return 0
-  fi
+  cand_define_all "$db" downgrade || return 0
   start_writers "$port" "$db"
   sleep 5
   for n in $cand_only; do
@@ -1495,7 +1674,7 @@ rollback_with_floors() {
     fi
   done
   floor=$(scalar "$port" "$db" "select version from trellis.catalog_floor")
-  stop_run cand-rb
+  stop_run "cand-$db"
 
   if [ "$(ver_cmp "$floor" "$old_rel")" -gt 0 ]; then
     # The candidate raised the catalog floor: every handle of the old release
@@ -1522,7 +1701,7 @@ rollback_with_floors() {
       record FAIL downgrade "$old_tag status does not name the catalog floor $floor: ${out:0:240}"
     fi
     stop_writers
-    record INFO downgrade "the candidate raised the catalog floor to $floor, above $old_rel: rolling back to $old_tag means restoring a backup taken before the upgrade; the release notes say so"
+    record INFO downgrade "the candidate raised the catalog floor to $floor, above $old_rel: rolling back to $old_tag is the candidate's rollback command (the rollback step)"
     return 0
   fi
 
@@ -1611,7 +1790,6 @@ if want downgrade; then
   say "8. rollback: $old_tag against a database the candidate wrote"
   stop_run new-shapes; stop_run new-inflight
   sleep 1
-  old_rel=$(release_of "$old_version")
   if [ "$(ver_cmp "$old_rel" 0.2.0)" -lt 0 ]; then
     rollback_before_floors
   else
@@ -1619,6 +1797,132 @@ if want downgrade; then
   fi
 else
   record SKIP downgrade "not selected"
+fi
+
+# shapes_exact <db>: cust_totals and orders_copy equal a recompute from orders.
+shapes_exact() {
+  [ "$(scalar "$port" "$1" "select (select count(*) from ((select customer_id, count(*)::bigint, sum(amount) from orders group by 1 except select customer_id, n, total from cust_totals) union all (select customer_id, n, total from cust_totals except select customer_id, count(*)::bigint, sum(amount) from orders group by 1)) d)
+     + (select count(*) from ((select id, amount, amount + 1 from orders except select id, amount, plus from orders_copy) union all (select id, amount, plus from orders_copy except select id, amount, amount + 1 from orders)) d)")" = 0 ]
+}
+target_rows() { local n t=0; for n in "${@:3}"; do t=$((t + $(scalar "$1" "$2" "select count(*) from public.$n"))); done; echo "$t"; } # port db names...
+hold_of() { scalar "$1" "$2" "select coalesce(obj_description('trellis'::regnamespace, 'pg_namespace'), '')" 2>/dev/null; } # port db
+
+# Below the catalog floor (docs/upgrading.md): the candidate's `rollback --to`
+# the old release, whose `trellis run` (a CLI before 0.4.0 migrates in `run`)
+# restores the queue and rebuilds every target, while the hold keeps a
+# restarted candidate worker standing by; then forward with the candidate's
+# `migrate`. Writers run throughout.
+rollback_below_floor() {
+  local db=rollbk out above one11 n bad runs
+  cand_define_all "$db" rollback || return 0
+  start_writers "$port" "$db"
+  sleep 5
+  stop_run "cand-$db"
+  if ! out=$(trellis "$port" "$db" "$candidate_bin" rollback --to "$old_rel" --yes 2>&1); then
+    record FAIL rollback "the candidate's rollback --to $old_rel failed: ${out:0:300}"
+    stop_writers; return 0
+  fi
+  echo "$out" >"$logs/rollback-plan.log"
+  above=$(sed -n 's/^  public\.\([^ ]*\) (floor [^)]*).*/\1/p' <<<"$out" | sort | tr '\n' ' ')
+  one11=$(sed -n 's/^  public\.\([^ ]*\) (floor [^)]*): 1-1.*/\1/p' <<<"$out" | tr '\n' ' ')
+  record INFO rollback "the plan lists as above $old_rel: ${above:-none} (1-1, so dropped and defined again forward: ${one11:-none})"
+  # shellcheck disable=SC2086
+  if [ "$above" = "$(sorted_words $cand_only)" ]; then
+    record PASS rollback "the plan names exactly the candidate-only definitions as above $old_rel"
+  else
+    record FAIL rollback "the plan names [$above] as above $old_rel, expected [$(sorted_words $cand_only)]"
+  fi
+  # shellcheck disable=SC2086
+  n=$(target_rows "$port" "$db" $shared $cand_only)
+  if [ "$n" = 0 ] && [[ "$(hold_of "$port" "$db")" == "trellis rollback hold: $cand_ver" ]]; then
+    record PASS rollback "rollback emptied every target and left the hold for $cand_ver"
+  else
+    record FAIL rollback "after rollback: $n target rows, schema comment '$(hold_of "$port" "$db")'"
+  fi
+  # A candidate worker restarted now stands by under the hold, before and
+  # while the old release rebuilds.
+  run_bg cand-held "$port" "$db" "$candidate_bin"
+  sleep 10
+  if run_alive cand-held && grep -q "clear the hold" "$logs/run-cand-held.log" &&
+     [ -z "$(scalar "$port" "$db" "select to_regclass('trellis.refinery_schema_history')")" ]; then
+    record PASS rollback "a restarted candidate trellis run stands by under the hold and creates nothing ($(grep -m1 'clear the hold' "$logs/run-cand-held.log" | cut -c1-200))"
+  else
+    record FAIL rollback "a restarted candidate under the hold: process $(run_alive cand-held && echo running || echo exited), log: $(tail -c 300 "$logs/run-cand-held.log" | tr '\n' ' ')"
+  fi
+  run_bg old-rbk "$port" "$db" "$old_bin"
+  # shellcheck disable=SC2086
+  if WAIT=300 wait_all "$port" "$db" "$old_bin" live $shared; then
+    record PASS rollback "$old_tag restored the queue and rebuilt every definition it meets: $shared"
+  else
+    record FAIL rollback "under $old_tag, not live:$(missing_status "$port" "$db" "$old_bin" live $shared) (log: $(tail -c 200 "$logs/run-old-rbk.log" | tr '\n' ' '))"
+  fi
+  bad=""
+  for n in $cand_only; do
+    [ "$(stored_status "$port" "$db" "$n")" = paused ] && [ "$(target_rows "$port" "$db" "$n")" = 0 ] || bad="$bad $n($(stored_status "$port" "$db" "$n"))"
+  done
+  [ -z "$bad" ] && record PASS rollback "$old_tag stores each candidate-only definition paused, its target empty" ||
+    record FAIL rollback "candidate-only definitions under $old_tag not paused and empty:$bad"
+  if run_alive cand-held && ! owner_is "$port" "$db" "$cand_ver" && [ -n "$(hold_of "$port" "$db")" ]; then
+    record PASS rollback "the hold kept the candidate standing by while $old_tag ran (owner $(scalar "$port" "$db" "select coalesce(attached_version, 'none') from trellis.trellis_instance"))"
+  else
+    record FAIL rollback "the hold: candidate $(run_alive cand-held && echo running || echo exited), owner $(scalar "$port" "$db" "select coalesce(attached_version, 'none') from trellis.trellis_instance"), schema comment '$(hold_of "$port" "$db")'"
+  fi
+  stop_writers
+  # shellcheck disable=SC2086
+  WAIT=120 wait_all "$port" "$db" "$old_bin" live $shared || true
+  wait_for 60 "the rebuilt targets to equal their sources" shapes_exact "$db" || true
+  shapes_exact "$db" && record PASS rollback "under $old_tag, cust_totals and orders_copy equal a recompute from orders" ||
+    record FAIL rollback "under $old_tag, cust_totals or orders_copy differs from a recompute from orders"
+  # shellcheck disable=SC2086
+  PROBE=$probe_old check_self "$port" "$db" rollback $shared
+
+  # Forward again: the candidate's migrate takes the instance from the live
+  # old release (the transition again), clears the hold, and the candidate
+  # worker that stood by takes over.
+  start_writers "$port" "$db"
+  if runs=$(migrate_new "$port" "$db") && owner_is "$port" "$db" "$cand_ver" && [ -z "$(hold_of "$port" "$db")" ]; then
+    record PASS rollback "forward: the candidate's migrate claimed and cleared the hold ($runs run(s))"
+  else
+    record FAIL rollback "forward: migrate: $(tail -c 300 "$logs/migrate-$db.log" | tr '\n' ' '); owner $(scalar "$port" "$db" "select coalesce(attached_version, 'none') from trellis.trellis_instance"), schema comment '$(hold_of "$port" "$db")'"
+  fi
+  wait_for 60 "the standing-by candidate to take over" cand_worker_live "$port" "$db" &&
+    record PASS rollback "forward: the candidate worker that stood by drains again" ||
+    record FAIL rollback "forward: no live candidate worker (log: $(tail -c 200 "$logs/run-cand-held.log" | tr '\n' ' '))"
+  for n in $cand_only; do
+    if [[ " $one11 " == *" $n "* ]]; then
+      { trellis "$port" "$db" "$candidate_bin" apply "DROP TRANSFORM $n" && trellis "$port" "$db" "$candidate_bin" apply "${cand_text[$n]}"; } >>"$logs/apply-$db.log" 2>&1 ||
+        record FAIL rollback "forward: dropping and defining $n again failed (see $logs/apply-$db.log)"
+    else
+      trellis "$port" "$db" "$candidate_bin" apply "RESUME TRANSFORM $n" >>"$logs/apply-$db.log" 2>&1 ||
+        record FAIL rollback "forward: RESUME TRANSFORM $n refused (see $logs/apply-$db.log)"
+    fi
+  done
+  sleep 5
+  stop_writers
+  # shellcheck disable=SC2086
+  if WAIT=300 wait_all "$port" "$db" "$candidate_bin" live $shared $cand_only; then
+    record PASS rollback "forward: every definition is live again (resumed or defined again: $cand_only)"
+  else
+    record FAIL rollback "forward: not live:$(missing_status "$port" "$db" "$candidate_bin" live $shared $cand_only)"
+  fi
+  wait_for 60 "the targets to equal their sources" shapes_exact "$db" || true
+  shapes_exact "$db" && record PASS rollback "forward: cust_totals and orders_copy equal a recompute from orders" ||
+    record FAIL rollback "forward: cust_totals or orders_copy differs from a recompute from orders"
+  # shellcheck disable=SC2086
+  check_self "$port" "$db" rollback $shared $cand_only
+  stop_run cand-held; stop_run old-rbk
+}
+
+if want rollback; then
+  say "9. rollback below the catalog floor to $old_tag, then forward"
+  stop_run new-shapes; stop_run new-inflight
+  if [ "$(ver_cmp "$old_rel" 0.2.0)" -lt 0 ]; then
+    record INFO rollback "not run: rolling back to $old_tag, a release before 0.2.0, is restoring a backup (docs/upgrading.md)"
+  else
+    rollback_below_floor
+  fi
+else
+  record SKIP rollback "not selected"
 fi
 
 # ---------------------------------------------------------------- summary
@@ -1635,6 +1939,6 @@ for r in "${results[@]}"; do
 done
 echo "PASS=$npass FAIL=$nfail INFO=$ninfo MANUAL=$nman SKIP=$nskip"
 if [ "$keep" -eq 1 ]; then
-  echo "kept: the cluster on port $port ($work/cluster-a/data; databases shapes, inflight, ctl, mixed, mixedemb, clients, keys, loaded, restored) and, if the basebackup step ran, the clone on port '$port_b' stay running; stop with $pg_bin/pg_ctl -D $work/cluster-a/data stop"
+  echo "kept: the cluster on port $port ($work/cluster-a/data; databases shapes, inflight, ctl, mixed, mixedemb, mixedpage, rollback, rollbk, clients, keys, loaded, restored) and, if the basebackup step ran, the clone on port '$port_b' stay running; stop with $pg_bin/pg_ctl -D $work/cluster-a/data stop"
 fi
 [ "$nfail" -eq 0 ] || exit 1
