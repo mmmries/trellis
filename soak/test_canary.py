@@ -170,6 +170,7 @@ class Daemon(unittest.TestCase):
                 mock.patch.object(canary.Canary, "harness", return_value=h),
                 mock.patch.object(canary.Canary, "version", return_value="0.4.0"),
                 mock.patch.object(canary.Canary, "reserve"),
+                mock.patch.object(canary, "due", return_value=False),
                 mock.patch.object(canary, "quiet_point", lambda *a, **k: order.append("quiet_point")),
                 mock.patch.object(canary, "adopt", lambda *a, **k: order.append("adopt")),
                 mock.patch.object(canary, "run_round", lambda *a, **k: order.append("round")),
