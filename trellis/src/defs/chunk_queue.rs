@@ -732,7 +732,7 @@ pub async fn fail_chunk(
     error: &ChunkQueueError,
 ) -> Result<ChunkFailure, ChunkQueueError> {
     let kind = FailureKind::of(error);
-    let message = error.to_string();
+    let message = crate::staging::quarantine::cap_message(&error.to_string());
     let sqlstate = crate::staging::quarantine::sqlstate_of(error);
     let (outcome, attempts, location) = match &chunk.work {
         // A Re-derive chunk narrows a data failure to a key as a 1-1 range
