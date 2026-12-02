@@ -115,9 +115,9 @@ soak/canary.py status                                       # status.json and th
   point holds only on correctness or a fault that doesn't recover:
   - every definition `live` and the oracle at no differences within 15 minutes;
   - `trellis self-check` on every live definition, after the oracle converges: exit 1 (an error
-    or failed job) or 2 (a divergence) holds; exit 3 (inconclusive) is retried 3 times, then only
-    logged. A release without the subcommand (before 0.5.0) is skipped, and the quiet point's
-    summary line says so;
+    or failed job) or 2 (a divergence) holds; exit 3 (inconclusive) or only cancelled jobs is
+    retried 3 times, then logged, and holds at the third such quiet point running. A release
+    without the subcommand (before 0.5.0) is skipped, and the quiet point's summary line says so;
   - no Trellis table with dead tuples after a `VACUUM` (vacuumed again while the workers' writes
     leave some, as the generative suite does). The pages backstop is the growth check below;
   - a committed first write after idle reaches its target within 5 minutes;

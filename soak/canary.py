@@ -54,6 +54,7 @@ SELF_CHECK_TIMEOUT_S = 120  # per page of a job, waiting for a target to catch u
 SELF_CHECK_TRIES = 3  # an inconclusive run (exit 3) is retried this many times, then logged
 SELF_CHECK_RETRY_S = 30
 SELF_CHECK_RUN_S = 1800  # the whole command
+SELF_CHECK_INCONCLUSIVE_POINTS = 3  # quiet points running whose self-check concluded nothing, then it holds
 VACUUM_TRIES = 20  # the workers write between a VACUUM and the read, so a table with dead tuples is vacuumed again
 VACUUM_RETRY_S = 0.5
 # The probe's target: a 1-1 of accounts every release can define (acct_view needs WHERE, 0.4.0).
@@ -599,12 +600,26 @@ def self_check_supported(h):
     return r.returncode == 0 and "trellis self-check" in (r.stdout or "")
 
 
+def self_check_verdict(rc, stdout):
+    """The exit status, with a run whose only failed jobs were cancelled (a worker shut down
+    under them: nothing concluded) read as 3, or 2 if a target diverged, whichever exit status
+    the release gives a cancelled job."""
+    if rc != 1:
+        return rc
+    heads = [line for line in stdout.splitlines() if line and not line[0].isspace()]
+    failed = [line for line in heads if ": failed" in line]
+    if failed and all(line.endswith(": failed (cancelled)") for line in failed):
+        return 2 if any(": diverged" in line for line in heads) else 3
+    return rc
+
+
 def self_check(h, sleep=time.sleep):
-    """Run `trellis self-check` on every live definition. Returns (failures, note): exit 1 or 2
-    (an error or failed job, a divergence) fails; exit 3 (inconclusive) retries, then is only
-    noted; a release without the subcommand is skipped, and the note says so."""
+    """Run `trellis self-check` on every live definition. Returns (failures, note, inconclusive):
+    exit 1 or 2 (an error or failed job, a divergence) fails; exit 3 (inconclusive, or only
+    cancelled jobs) retries, then is noted and `inconclusive` is set; a release without the
+    subcommand is skipped, and the note says so."""
     if not self_check_supported(h):
-        return [], "self-check skipped (release has no subcommand)"
+        return [], "self-check skipped (release has no subcommand)", False
     for attempt in range(1, SELF_CHECK_TRIES + 1):
         try:
             r = h.sh(
@@ -614,19 +629,20 @@ def self_check(h, sleep=time.sleep):
                 timeout=SELF_CHECK_RUN_S,
             )
         except subprocess.TimeoutExpired:
-            return [f"self-check ran over {SELF_CHECK_RUN_S}s"], ""
+            return [f"self-check ran over {SELF_CHECK_RUN_S}s"], "", False
         out = ((r.stdout or "") + (r.stderr or "")).strip()
-        if r.returncode == 0:
-            return [], "self-check converged"
-        if r.returncode in (1, 2):
-            what = "failed (error or failed job)" if r.returncode == 1 else "diverged"
-            return [f"self-check {what}, exit {r.returncode}: {out[-600:]}"], ""
-        if r.returncode != 3:
-            return [f"self-check exited {r.returncode}: {out[-600:]}"], ""
+        rc = self_check_verdict(r.returncode, r.stdout or "")
+        if rc == 0:
+            return [], "self-check converged", False
+        if rc in (1, 2):
+            what = "failed (error or failed job)" if rc == 1 else "diverged"
+            return [f"self-check {what}, exit {r.returncode}: {out[-600:]}"], "", False
+        if rc != 3:
+            return [f"self-check exited {r.returncode}: {out[-600:]}"], "", False
         h.event(f"self-check inconclusive (try {attempt}/{SELF_CHECK_TRIES}): {out[-300:]}")
         if attempt < SELF_CHECK_TRIES:
             sleep(SELF_CHECK_RETRY_S)
-    return [], f"self-check inconclusive after {SELF_CHECK_TRIES} tries (logged)"
+    return [], f"self-check inconclusive after {SELF_CHECK_TRIES} tries (logged)", True
 
 
 def residue_failures(h, sleep=time.sleep):
@@ -652,7 +668,9 @@ def residue_failures(h, sleep=time.sleep):
                     )
                 )
             except (subprocess.CalledProcessError, ValueError) as exc:
-                out.append(f"residue: vacuum or stats read of {table} failed: {str(exc)[:200]}")
+                err = getattr(exc, "stderr", None) or str(exc)
+                if "does not exist" not in err:  # one dropped since the listing has no residue
+                    out.append(f"residue: vacuum or stats read of {table} failed: {err.strip()[:200]}")
                 break
             if dead == 0:
                 break
@@ -670,7 +688,14 @@ def quiet_point(c, h, kind, detail, rows=0, extra_failures=(), gate=None):
     failures, waited = converge(c, h)
     note = ""
     if not failures:  # a target that isn't live and equal can only come back inconclusive
-        checked, note = self_check(h)
+        checked, note, inconclusive = self_check(h)
+        # A target stuck behind a page the oracle can't see stays not_caught_up: hold on a streak.
+        streak = c.state.get("self_check_inconclusive", 0) + 1 if inconclusive else 0
+        if streak >= SELF_CHECK_INCONCLUSIVE_POINTS:
+            checked.append(f"self-check inconclusive at {streak} quiet points running: {note}; see events.log")
+            streak = 0
+        c.state["self_check_inconclusive"] = streak
+        c.save_state()
         failures += checked + residue_failures(h)
     gated, lines = gate() if gate else ([], [])
     peak = h.peak_rss_kb / 1024 if gate else rss_mb(h)
