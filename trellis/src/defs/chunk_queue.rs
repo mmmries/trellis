@@ -978,9 +978,7 @@ async fn fail_range_chunk(
             backfill::narrow_one_to_one_chunk(
                 &*txn,
                 &source_table,
-                target_table
-                    .split_once('.')
-                    .map_or(target_table.as_str(), |(_, target)| target),
+                &target_table,
                 lo,
                 hi,
                 key_collations.as_deref(),
