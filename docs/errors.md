@@ -1244,7 +1244,7 @@ A drain page fails, no key of it fails alone, but one definition's share of
 it does: several of its rows fail only together. Two `float8` or `interval`
 values whose `SUM` overflows, or a trigger or constraint on the target that
 refuses two rows, say. The definition pauses with this reason, naming its
-tables, the page's keys and Postgres's error, and the page commits for every
+tables, the page's keys and Postgres's error (cut to 300 characters), and the page commits for every
 other definition. Only a data exception (class `22`), an integrity violation
 (class `23`), a `RAISE` (`P0001`) or an error code of your own pauses; any
 other failure leaves the page a

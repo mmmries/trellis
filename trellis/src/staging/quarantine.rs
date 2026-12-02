@@ -314,11 +314,30 @@ pub(crate) fn pg_message(err: &(dyn std::error::Error + 'static)) -> Option<Stri
     let mut link: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(err) = link {
         if let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() {
-            return pg.as_db_error().map(|db| db.message().to_string());
+            return pg.as_db_error().map(|db| cap_message(db.message()));
         }
         link = err.source();
     }
     None
+}
+
+/// The longest error text a pause reason or status line carries.
+const MAX_MESSAGE_CHARS: usize = 300;
+
+/// `message`, cut to at most [`MAX_MESSAGE_CHARS`] characters with a count
+/// of what was dropped. Postgres can print a whole value in an error (a
+/// `float8` overflow spells out a 1,300-digit number); the start says what
+/// failed. Capping a capped message changes nothing.
+pub(crate) fn cap_message(message: &str) -> String {
+    let total = message.chars().count();
+    if total <= MAX_MESSAGE_CHARS {
+        return message.to_string();
+    }
+    // Room for the marker, whose own length depends on the digits of the count.
+    let marker = |kept: usize| format!("... ({} more characters)", total - kept);
+    let kept = MAX_MESSAGE_CHARS - marker(0).chars().count();
+    let head: String = message.chars().take(kept).collect();
+    format!("{head}{}", marker(kept))
 }
 
 /// The SQLSTATE of the first [`tokio_postgres::Error`] on `err`'s
@@ -1826,6 +1845,7 @@ const DESCRIBED_FAILING_KEYS: usize = 5;
 /// spelled out, e.g. `numeric field overflow (tables public.m; keys public.m
 /// key=3, public.m key=4)`.
 fn describe_failing_share(message: &str, tables: &[String], keys: &[String]) -> String {
+    let message = cap_message(message);
     let mut detail = format!(
         "{message} (tables {}; keys {}",
         tables.join(", "),
@@ -7717,6 +7737,26 @@ mod unit_tests {
             "value out of range (tables public.m; keys public.m key=1, public.m key=2, \
              public.m key=3, public.m key=4, public.m key=5, and 2 more)"
         );
+    }
+
+    /// A message with a huge value in it (a `float8` overflow prints its
+    /// whole 1,300-digit sum) is cut to a bounded reason that keeps its start.
+    #[test]
+    fn a_failing_shares_reason_caps_a_huge_message() {
+        let tables = vec!["public.m".to_string()];
+        let keys = vec!["public.m key=1".to_string()];
+        let huge = format!(
+            "\"2{}1.1\" is out of range for type double precision",
+            "0".repeat(1300)
+        );
+        let detail = describe_failing_share(&huge, &tables, &keys);
+        assert!(detail.len() < 450, "{} chars", detail.len());
+        assert!(detail.starts_with("\"2000"));
+        assert!(detail.contains("more characters) (tables public.m; keys public.m key=1)"));
+        let capped = cap_message(&huge);
+        assert_eq!(capped.chars().count(), MAX_MESSAGE_CHARS);
+        assert_eq!(cap_message(&capped), capped);
+        assert_eq!(cap_message("short"), "short");
     }
 
     /// Rules 6 and 8 of #2130: no share is probed for an error outside the
