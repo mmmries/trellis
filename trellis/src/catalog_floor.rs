@@ -231,6 +231,25 @@ pub(crate) fn decide(
     Verdict::Attach { future }
 }
 
+/// The floor half a background process's write fence decides
+/// (`crate::fence`) from the floor it read under the handover lock: the
+/// refusal when a binary of `own_version`, whose migrations leave
+/// `own_floor`, doesn't meet `catalog_floor`.
+///
+/// It reads no history, so it can't tell whether the catalog has run a
+/// migration this binary lacks: it counts `own_floor` as [`floor_refusal`]
+/// does on a catalog that has run none. Only a later build of the same
+/// release can leave such a catalog without moving the floor, and that
+/// build carries the same version, so the owner fence can't tell them apart
+/// either; the process's per-pass check ([`check_floor`]) still does.
+pub(crate) fn fence_refusal(
+    own_version: &str,
+    own_floor: &str,
+    catalog_floor: Option<&str>,
+) -> Option<Refusal> {
+    floor_refusal(own_version, own_floor, catalog_floor, &[], &[])
+}
+
 /// [`decide`]'s floor half: the refusal when the binary doesn't meet
 /// `catalog_floor`, or can't tell whether it does (a floor or a version that
 /// isn't semver). `None` when it meets the floor, and on a catalog that
@@ -715,5 +734,28 @@ mod tests {
             None
         );
         assert!(floor_refusal("0.1.0", OWN, Some("0.2.0"), &ms(1..=12), &ms(1..=11)).is_some());
+    }
+
+    /// The write fence's floor half (#2348): a release below the floor
+    /// refuses, a development build meets the floor its own migrations
+    /// leave, and a catalog with no floor or a floor this binary can't read
+    /// decide as the attach does.
+    #[test]
+    fn the_fence_refuses_a_release_below_the_floor() {
+        assert_eq!(
+            fence_refusal("0.4.0", "0.4.0", Some("0.4.1")),
+            Some(Refusal::BelowFloor {
+                floor: "0.4.1".to_string(),
+                this_version: "0.4.0".to_string(),
+            })
+        );
+        assert_eq!(fence_refusal("0.4.0", "0.4.0", Some("0.4.0")), None);
+        assert_eq!(fence_refusal("0.4.1", "0.4.0", Some("0.4.0")), None);
+        assert_eq!(fence_refusal("0.4.0", "0.4.1", Some("0.4.1")), None);
+        assert_eq!(fence_refusal("0.4.0", "0.4.0", None), None);
+        assert!(matches!(
+            fence_refusal("0.4.0", "0.4.0", Some("next")),
+            Some(Refusal::UnreadableFloor { .. })
+        ));
     }
 }
