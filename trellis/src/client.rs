@@ -2687,14 +2687,27 @@ pub async fn restore_gate_closed(pool: &Pool) -> bool {
 /// to the restore itself; that is the staging pass's job. A check that fails
 /// holds too and is retried the same way; each kind of hold is logged once.
 /// Returns `false` when shutdown arrived first.
-async fn wait_out_restore(
-    pool: &Pool,
+///
+/// A process that stands by for another version (ADR-0023) or below the
+/// catalog floor (ADR-0024) doesn't check at all, whatever the catalog holds:
+/// it waits on `active` first, before every check. After a `rollback` the
+/// catalog the check reads is gone, and a missing catalog is not a finished
+/// restore.
+async fn wait_out_restore<F>(
+    active: &mut watch::Receiver<bool>,
     poll_interval: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+    mut check: impl FnMut() -> F,
+) -> bool
+where
+    F: Future<Output = Result<bool, String>>,
+{
     let (mut warned_restore, mut warned_failure) = (false, false);
     loop {
-        match restore_pending(pool).await {
+        if !wait_while_standing_by(active, shutdown_rx).await {
+            return false;
+        }
+        match check().await {
             Ok(false) => return true,
             Ok(true) if !warned_restore => {
                 warned_restore = true;
@@ -2771,7 +2784,11 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
     let mut build_failures = StepFailures::default();
     let mut backoff = IdleBackoff::new(poll_interval, idle_wake_cap);
 
-    if !wait_out_restore(&pool, poll_interval, &mut shutdown_rx).await {
+    if !wait_out_restore(&mut active, poll_interval, &mut shutdown_rx, || {
+        restore_pending(&pool)
+    })
+    .await
+    {
         return;
     }
 
@@ -3458,10 +3475,14 @@ async fn handover_pass_reading_gauges(
     between: impl AsyncFnOnce(),
 ) -> Result<PassOutcome, StagingError> {
     let outcome = handover_pass_with(process, drain, between).await?;
-    if matches!(
-        outcome.verdict,
-        Verdict::StandBy(handover::StandBy::NotOwner(_) | handover::StandBy::CannotClaim(_))
-    ) {
+    // Not under a version hold: the `rollback` that left it dropped the ring.
+    if match &outcome.verdict {
+        Verdict::StandBy(handover::StandBy::NotOwner(not_owner)) => {
+            not_owner.rollback_hold.is_none()
+        }
+        Verdict::StandBy(handover::StandBy::CannotClaim(_)) => true,
+        _ => false,
+    } {
         read_ring_gauges(&process.pool).await;
     }
     Ok(outcome)
@@ -6876,5 +6897,60 @@ mod restore_gate_tests {
         })
         .await
         .expect("shutdown ends the wait");
+    }
+}
+
+#[cfg(test)]
+mod restore_gate_standby_tests {
+    //! A process standing by never runs the restore check (#2350). No
+    //! Postgres.
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// While standing by, the check never runs; once active, it runs and a
+    /// clear check ends the wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_standing_by_worker_runs_no_restore_check() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (active_tx, mut active) = watch::channel(false);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let counted = calls.clone();
+        let gate = wait_out_restore(
+            &mut active,
+            Duration::from_millis(200),
+            &mut shutdown_rx,
+            async || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            },
+        );
+        tokio::pin!(gate);
+        tokio::select! {
+            _ = &mut gate => panic!("the gate opened while standing by"),
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        active_tx.send(true).unwrap();
+        assert!(gate.await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Shutdown while standing by ends the wait without a check.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_while_standing_by_ends_the_gate() {
+        let (_active_tx, mut active) = watch::channel(false);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        shutdown_tx.send(true).unwrap();
+        let open = wait_out_restore(
+            &mut active,
+            Duration::from_millis(200),
+            &mut shutdown_rx,
+            async || panic!("checked while standing by"),
+        )
+        .await;
+        assert!(!open);
     }
 }
