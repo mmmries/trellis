@@ -704,7 +704,6 @@ async fn changes_not_applied_yet_are_subtracted_on_every_part() {
 /// subtracted to what the target applied; a page that took the earliest
 /// change's old image for it reports the statement's value instead.
 #[tokio::test]
-#[ignore = "#2209: the earliest pending change's old image is the statement's own value"]
 async fn a_pending_write_an_application_trigger_rewrote_is_subtracted() {
     let mut d = start(true).await;
     write(

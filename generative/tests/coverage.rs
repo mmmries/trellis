@@ -2037,8 +2037,7 @@ fn a_held_prepared_transaction_is_drawn_in_a_pausing_burst() {
 
 /// #2181 2c: every application wiring shape (a shadow kept by each kind of
 /// trigger, in the same table and another, each foreign-key action, each
-/// rewrite) is drawn, on a table a definition of each key space reads. The
-/// `AFTER` rewrite isn't drawn on a 1-1 `JOIN`'s tables until #2209 is fixed.
+/// rewrite) is drawn, on a table a definition of each key space reads.
 #[test]
 fn every_wiring_shape_is_drawn_against_every_key_space() {
     // A wiring is drawn per table, not per op: a larger sample.
@@ -2046,10 +2045,6 @@ fn every_wiring_shape_is_drawn_against_every_key_space() {
     let mut missing = Vec::new();
     for shape in generative::generate::wiring::SHAPES {
         for key_space in ["Aggregate", "OneToOne", "Join", "JoinOneToOne"] {
-            // Not drawn under a 1-1 `JOIN` until #2209 is fixed.
-            if *shape == "rewrite_after" && key_space == "JoinOneToOne" {
-                continue;
-            }
             if coverage
                 .txn_shapes
                 .get(&(*shape, key_space))

@@ -193,20 +193,6 @@ fn flip_column(program: &Program, table: &Table, pick: u64) -> Option<Flip> {
     Some(candidates.swap_remove(index))
 }
 
-/// Whether a 1-1 `JOIN` definition of `program` reads `table`. Its in-run
-/// invariant reads `self_check`'s subtraction, which mistakes a pending
-/// `AFTER` rewrite's nested old image for what was applied (#2209), so such
-/// a table draws only the `BEFORE` rewrite until that is fixed.
-fn read_by_one_to_one_join(program: &Program, table: &Table) -> bool {
-    use trellis::dev::defs::ast::KeySpace;
-    program.defs.iter().any(|def| match &def.key_space {
-        KeySpace::JoinOneToOne(join) => {
-            def.source == table.name || join.joins.iter().any(|j| j.right == table.name)
-        }
-        _ => false,
-    })
-}
-
 /// `plan` with [`ConcurrentPlan::wiring`] drawn for `program`: each
 /// [`wirable`] table, [`WIRE_SHARE`] in 256 of the time, gets a [`Shadow`]
 /// in a wirable table with no `UNIQUE` constraint or source key not yet
@@ -280,7 +266,7 @@ pub fn with_wiring(mut plan: ConcurrentPlan, program: &Program) -> ConcurrentPla
             .flatten()
             .map(|(column, a, b)| Rewrite {
                 column,
-                timing: if (d >> 22).is_multiple_of(4) || read_by_one_to_one_join(program, table) {
+                timing: if (d >> 22).is_multiple_of(4) {
                     Timing::Before
                 } else {
                     Timing::After
