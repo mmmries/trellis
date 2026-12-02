@@ -91,9 +91,21 @@ if Code.ensure_loaded?(Mix.Tasks.Ecto.Migrate) do
       end
     end
 
-    # Tests set `:leave_terminal` to stand in for a terminal.
-    defp terminal?,
-      do: Application.get_env(:trellis_pg, :leave_terminal, match?({:ok, _}, :io.columns()))
+    # Whether the prompt can be answered: stdin is a terminal (as the Rails
+    # tasks check). OTP 26 reports only `:terminal` (stdout). Tests set
+    # `:leave_terminal` to stand in for a terminal.
+    defp terminal? do
+      case Application.fetch_env(:trellis_pg, :leave_terminal) do
+        {:ok, terminal?} -> terminal?
+        :error -> stdin_terminal?(:io.getopts())
+      end
+    end
+
+    @doc false
+    def stdin_terminal?(opts) when is_list(opts),
+      do: Keyword.get(opts, :stdin, Keyword.get(opts, :terminal)) == true
+
+    def stdin_terminal?(_error), do: false
 
     defp done_message(:rollback, repo, plan) do
       "#{inspect(repo)}: rolled back: #{length(plan.definitions)} definitions queued. Now " <>

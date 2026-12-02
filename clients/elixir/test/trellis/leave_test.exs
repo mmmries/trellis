@@ -98,6 +98,21 @@ defmodule Trellis.LeaveTest do
     assert rows(pg, "select count(*) from leave_widgets") == [[2]]
   end
 
+  test "without --yes and with no terminal, it prints the plan, asks nothing and changes nothing",
+       %{pg: pg} do
+    Application.put_env(:trellis_pg, :leave_terminal, false)
+    on_exit(fn -> Application.delete_env(:trellis_pg, :leave_terminal) end)
+
+    assert_raise Mix.Error, ~r/nothing changed.*pass --yes/, fn ->
+      Mix.Tasks.Trellis.Uninstall.run(~w(-r Trellis.TestRepo))
+    end
+
+    assert_received {:mix_shell, :info, [plan]}
+    assert plan =~ "Drops the targets"
+    refute_received {:mix_shell, :prompt, _}
+    assert rows(pg, "select to_regclass('public.leave_prices') is not null") == [[true]]
+  end
+
   test "without --yes, anything but the command's name changes nothing", %{pg: pg} do
     Application.put_env(:trellis_pg, :leave_terminal, true)
     on_exit(fn -> Application.delete_env(:trellis_pg, :leave_terminal) end)

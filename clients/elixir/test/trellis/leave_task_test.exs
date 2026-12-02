@@ -31,4 +31,13 @@ defmodule Trellis.LeaveTaskTest do
       Trellis.LeaveTask.confirm!(:uninstall, Repo, [], true)
     end
   end
+
+  test "the terminal is stdin's, falling back to OTP 26's stdout-only :terminal" do
+    assert Trellis.LeaveTask.stdin_terminal?(stdin: true, stdout: false, terminal: false)
+    refute Trellis.LeaveTask.stdin_terminal?(stdin: false, stdout: true, terminal: true)
+    assert Trellis.LeaveTask.stdin_terminal?(terminal: true)
+    refute Trellis.LeaveTask.stdin_terminal?(terminal: false)
+    refute Trellis.LeaveTask.stdin_terminal?(binary: true, encoding: :unicode)
+    refute Trellis.LeaveTask.stdin_terminal?({:error, :enotsup})
+  end
 end
