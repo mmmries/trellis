@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -171,6 +172,8 @@ class Daemon(unittest.TestCase):
                 mock.patch.object(canary.Canary, "version", return_value="0.4.0"),
                 mock.patch.object(canary.Canary, "reserve"),
                 mock.patch.object(canary, "due", return_value=False),
+                # A bench reservation on the box would yield forever under the mocked sleep.
+                mock.patch.object(canary, "bench_active", return_value=False),
                 mock.patch.object(canary, "quiet_point", lambda *a, **k: order.append("quiet_point")),
                 mock.patch.object(canary, "adopt", lambda *a, **k: order.append("adopt")),
                 mock.patch.object(canary, "run_round", lambda *a, **k: order.append("round")),
@@ -442,6 +445,163 @@ class Perf(unittest.TestCase):
         text = canary.weekly_summary([], now, now - 30 * DAY, now - 3600, "0.4.0", w)
         self.assertIn("hourly windows", text)
         self.assertIn("perf: write-to-target p50", text)
+
+
+class FakeHarness:
+    """Just enough of chaos.Harness for self_check and residue_failures."""
+
+    bin = "/x/trellis"
+
+    def __init__(self, help_rc=0, check_rcs=(0,), tables=("trellis.a",), dead=(0,), stdout="t: out", gone=()):
+        self.help_rc, self.check_rcs, self.tables = help_rc, list(check_rcs), tables
+        self.dead, self.stdout, self.gone = list(dead), stdout, gone
+        self.events, self.runs, self.sql = [], [], []
+
+    def dsn(self):
+        return "dsn"
+
+    def event(self, msg):
+        self.events.append(msg)
+
+    def sh(self, cmd, check=True, **kw):
+        self.runs.append(cmd)
+        if "--help" in cmd:
+            return mock.Mock(returncode=self.help_rc, stdout="Usage: trellis self-check [..]", stderr="")
+        rc = self.check_rcs.pop(0) if len(self.check_rcs) > 1 else self.check_rcs[0]
+        return mock.Mock(returncode=rc, stdout=self.stdout, stderr="")
+
+    def psql(self, sql):
+        self.sql.append(sql)
+        if sql.startswith("select format"):
+            return "\n".join(self.tables)
+        if sql.startswith("vacuum"):
+            table = sql.split()[1]
+            if table in self.gone:
+                raise subprocess.CalledProcessError(1, "psql", stderr=f'ERROR:  relation "{table}" does not exist')
+            return ""
+        return str(self.dead.pop(0) if len(self.dead) > 1 else self.dead[0])
+
+
+class SelfCheck(unittest.TestCase):
+    def run_check(self, **kw):
+        h = FakeHarness(**kw)
+        return h, canary.self_check(h, sleep=lambda s: None)
+
+    def test_older_release_is_skipped_and_says_so(self):
+        h, (failures, note, inconclusive) = self.run_check(help_rc=2)
+        self.assertFalse(inconclusive)
+        self.assertEqual(failures, [])
+        self.assertIn("skipped", note)
+        self.assertEqual(len(h.runs), 1)  # only the probe
+
+    def test_converged_passes(self):
+        self.assertEqual(self.run_check(check_rcs=[0])[1], ([], "self-check converged", False))
+
+    def test_divergence_and_failure_hold(self):
+        for rc in (1, 2):
+            failures = self.run_check(check_rcs=[rc])[1][0]
+            self.assertEqual(len(failures), 1, rc)
+            self.assertIn(f"exit {rc}", failures[0])
+
+    def test_inconclusive_retries_then_passes(self):
+        h, result = self.run_check(check_rcs=[3, 3, 0])
+        self.assertEqual(result, ([], "self-check converged", False))
+        self.assertEqual(len(h.events), 2)
+
+    def test_inconclusive_throughout_is_logged_not_held(self):
+        h, (failures, note, inconclusive) = self.run_check(check_rcs=[3])
+        self.assertEqual(failures, [])
+        self.assertIn("inconclusive", note)
+        self.assertTrue(inconclusive)
+        self.assertEqual(len(h.events), canary.SELF_CHECK_TRIES)
+
+    def test_divergence_after_an_inconclusive_try_holds(self):
+        self.assertEqual(len(self.run_check(check_rcs=[3, 2])[1][0]), 1)
+
+    def test_unknown_exit_status_holds(self):
+        self.assertEqual(len(self.run_check(check_rcs=[7])[1][0]), 1)
+
+    def test_a_cancelled_job_is_inconclusive_whatever_its_exit_status(self):
+        """A worker that shuts down under a job cancels it: 0.5.0 may exit 1 or 3 for that."""
+        cancelled = "a: converged (3 keys compared)\nb: failed (cancelled)\n  cancelled: the worker shut down\n"
+        for rc in (1, 3):
+            h, (failures, _, inconclusive) = self.run_check(check_rcs=[rc], stdout=cancelled)
+            self.assertEqual((failures, inconclusive), ([], True), rc)
+            self.assertEqual(len(h.events), canary.SELF_CHECK_TRIES, rc)
+
+    def test_a_cancelled_job_beside_a_failure_or_divergence_still_holds(self):
+        failed = "a: failed (failed)\n  boom\nb: failed (cancelled)\n  cancelled\n"
+        diverged = "a: diverged (3 keys compared)\n  k: 1\nb: failed (cancelled)\n  cancelled\n"
+        self.assertIn("exit 1", self.run_check(check_rcs=[1], stdout=failed)[1][0][0])
+        self.assertIn("diverged", self.run_check(check_rcs=[1], stdout=diverged)[1][0][0])
+        gone = "a: failed\n  the job is gone\n"
+        self.assertIn("exit 1", self.run_check(check_rcs=[1], stdout=gone)[1][0][0])
+
+
+class Residue(unittest.TestCase):
+    def test_clean_after_one_vacuum(self):
+        self.assertEqual(canary.residue_failures(FakeHarness(dead=[0]), sleep=lambda s: None), [])
+
+    def test_dead_tuples_that_clear_on_retry_pass(self):
+        h = FakeHarness(dead=[5, 2, 0])
+        self.assertEqual(canary.residue_failures(h, sleep=lambda s: None), [])
+        self.assertEqual(sum(q.startswith("vacuum") for q in h.sql), 3)
+
+    def test_a_table_dropped_since_the_listing_is_skipped(self):
+        h = FakeHarness(tables=("trellis.gone", "trellis.a"), gone=("trellis.gone",))
+        self.assertEqual(canary.residue_failures(h, sleep=lambda s: None), [])
+
+    def test_persistent_dead_tuples_fail(self):
+        h = FakeHarness(dead=[4])
+        out = canary.residue_failures(h, sleep=lambda s: None)
+        self.assertEqual(len(out), 1)
+        self.assertIn("trellis.a has 4 dead tuples", out[0])
+        self.assertEqual(sum(q.startswith("vacuum") for q in h.sql), canary.VACUUM_TRIES)
+
+
+class QuietPointWiring(unittest.TestCase):
+    def point(self, converged, check, residue, c=None):
+        with tempfile.TemporaryDirectory() as d:
+            c = c or canary.Canary(d)
+            h = mock.Mock(bin="/x/trellis", failures=[], peak_rss_kb=0)
+            failed = []
+            with (
+                mock.patch.object(canary, "converge", return_value=(converged, 1.0)),
+                mock.patch.object(canary, "self_check", return_value=check) as sc,
+                mock.patch.object(canary, "residue_failures", return_value=residue),
+                mock.patch.object(canary, "sizes", return_value=["1", "1", "1"]),
+                mock.patch.object(canary, "rss_mb", return_value=1),
+                mock.patch.object(canary.Canary, "version", return_value="0.5.0"),
+                mock.patch.object(canary.Canary, "history"),
+                mock.patch.object(canary.Canary, "beat"),
+                mock.patch.object(canary, "fail", lambda c, h, k, d, f, m=(): failed.append(f)),
+            ):
+                canary.quiet_point(c, h, "round", "n", 0)
+            return failed, sc.called
+
+    def test_a_divergence_or_residue_fails_the_point(self):
+        self.assertEqual(self.point([], (["self-check diverged"], "", False), [])[0], [["self-check diverged"]])
+        self.assertEqual(self.point([], ([], "ok", False), ["residue: x"])[0], [["residue: x"]])
+
+    def test_clean_point_passes_and_unconverged_skips_self_check(self):
+        self.assertEqual(self.point([], ([], "ok", False), []), ([], True))
+        failed, called = self.point(["oracle differs"], ([], "ok", False), [])
+        self.assertEqual((failed, called), ([["oracle differs"]], False))
+
+    def test_inconclusive_quiet_points_running_hold(self):
+        """A target stuck not_caught_up behind a page the oracle can't see must not hide forever."""
+        with tempfile.TemporaryDirectory() as d:
+            c = canary.Canary(d)
+            inconclusive = ([], "self-check inconclusive", True)
+            for _ in range(canary.SELF_CHECK_INCONCLUSIVE_POINTS - 1):
+                self.assertEqual(self.point([], inconclusive, [], c)[0], [])
+            self.assertEqual(self.point([], ([], "self-check converged", False), [], c)[0], [])  # resets
+            for _ in range(canary.SELF_CHECK_INCONCLUSIVE_POINTS - 1):
+                self.assertEqual(self.point([], inconclusive, [], c)[0], [])
+            failed = self.point([], inconclusive, [], c)[0]
+            self.assertEqual(len(failed), 1)
+            self.assertIn("inconclusive at 3 quiet points running", failed[0][0])
+            self.assertEqual(c.state["self_check_inconclusive"], 0)  # a hold, once cleared, starts over
 
 
 if __name__ == "__main__":
