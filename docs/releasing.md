@@ -89,6 +89,8 @@ doesn't carry it: the alpha reads a definition using it as one it can run.
 3. Push the annotated tag `v<version>` on that commit to
    `salesforce-misc/trellis`.
 4. For a final release cut from `main`, start the next release on `main`:
+   first pin every feature floor still written as `DEVELOPING` to the
+   release's literal (`Release::new(..)`; the script refuses otherwise), then
    run `.github/scripts/start-next-release.sh <next>` (the next minor, e.g.
    `0.3.0` after `v0.2.0`) and commit what it changes, `DEVELOPING` alone, as
    an ordinary pull request. It mustn't be in the tagged commit, which would
