@@ -375,7 +375,7 @@ impl Feature {
                 | Layout::Join
                 | Layout::JoinOneToOne
                 | Layout::NumericSums => BASELINE,
-                Layout::FloatIntervalSums => DEVELOPING,
+                Layout::FloatIntervalSums => Release::new(0, 4, 0),
             }),
             Feature::TypeRule(rule) => Some(rule.since()),
             Feature::Value(value) => value.since(),
