@@ -8702,10 +8702,9 @@ mod tests {
         );
         assert_eq!(validate(&counted, &columns), Ok(()));
 
-        // `ALTER TRANSFORM ... ADD` parses its field as a 1-1 one.
-        assert!(
-            crate::defs::parser::parse_statement("ALTER TRANSFORM t ADD MIN(v) AS lo").is_err()
-        );
+        // `ALTER TRANSFORM ... ADD` parses the aggregate; the catalog refuses
+        // the edit of an aggregate target.
+        assert!(crate::defs::parser::parse_statement("ALTER TRANSFORM t ADD MIN(v) AS lo").is_ok());
         // A merged definition that gains a MIN/MAX field is refused as define
         // refuses it.
         let mut merged = counted.clone();
