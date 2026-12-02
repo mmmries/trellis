@@ -810,9 +810,7 @@ def upgrade(c, h):
     t0 = time.time()
     took = False
     while time.time() - t0 < HANDOVER_SECS and not took:
-        took = any(
-            "taking over" in open(os.path.join(h.run_dir, f"{w}.log"), errors="replace").read() for w in new_names
-        )
+        took = any(chaos.took_over(h, os.path.join(h.run_dir, f"{w}.log"), new_version, old_version) for w in new_names)
         c.beat("upgrading")
         time.sleep(1)
     h.bin = h.cfg["bin"] = new

@@ -507,6 +507,49 @@ class LoadgenWorker(unittest.TestCase):
         self.assertEqual((counts, log, pending), ((2, 0), ["write", "probe", "write"], []))
 
 
+class TookOver(unittest.TestCase):
+    """The handover check reads the catalog's owner, then falls back to the release's log line."""
+
+    class Harness:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def psql(self, sql, **kw):
+            if isinstance(self.owner, Exception):
+                raise self.owner
+            return self.owner
+
+    def log(self, text):
+        f = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
+        self.addCleanup(os.unlink, f.name)
+        f.write(text)
+        f.close()
+        return f.name
+
+    def test_catalog_owner_is_enough(self):
+        log = self.log("press Ctrl-C to stop\n")
+        self.assertTrue(chaos.took_over(self.Harness("0.4.0"), log, "0.4.0", "0.3.1"))
+
+    def test_old_owner_without_log_line_is_not_a_takeover(self):
+        log = self.log("press Ctrl-C to stop\n")
+        self.assertFalse(chaos.took_over(self.Harness("0.3.1"), log, "0.4.0", "0.3.1"))
+
+    def test_040_claim_log_line(self):
+        log = self.log(
+            "claimed the instance: this version is newer than the owner (rule 5); ran its pending migrations\n"
+        )
+        self.assertTrue(chaos.took_over(self.Harness("0.3.1"), log, "0.4.0", "0.3.1"))
+
+    def test_pre_040_log_line_when_the_catalog_cannot_say(self):
+        log = self.log("INFO taking over\n")
+        harness = self.Harness(subprocess.CalledProcessError(1, "psql"))
+        self.assertTrue(chaos.took_over(harness, log, "0.3.1", "0.3.0"))
+
+    def test_same_version_ignores_the_catalog(self):
+        log = self.log("")
+        self.assertFalse(chaos.took_over(self.Harness("0.4.0"), log, "0.4.0", "0.4.0"))
+
+
 class RunUsage(unittest.TestCase):
     def test_schedule_errors_are_usage_errors(self):
         with tempfile.TemporaryDirectory() as tmp:

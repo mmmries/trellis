@@ -820,6 +820,12 @@ def action(usage):
     return deco
 
 
+def bin_version(path):
+    """The version a binary reports (`--version`'s last word); None if it won't say."""
+    r = subprocess.run([path, "--version"], capture_output=True, text=True)
+    return r.stdout.split()[-1] if r.returncode == 0 and r.stdout.split() else None
+
+
 def secs(arg):
     v = float(arg)
     if v < 0:
@@ -1078,18 +1084,38 @@ def volume_full(h, n):
     fill_and_hold(h, "", n, 20000)
 
 
+# What a release logs when it takes an instance over. The releases before 0.4.0 log "taking over";
+# 0.4.0's claim protocol (ADR-0023) logs the "claim" lines. The catalog's owner is the stable signal.
+TAKEOVER_LOG_PHRASES = ("taking over", "claimed the instance")
+
+
+def took_over(h, log, new_version, old_version=None):
+    """Whether the worker logging to `log` (running `new_version`) now runs the instance: the
+    catalog names it as owner (releases that record one), or its log says it took over."""
+    if new_version and new_version != old_version:
+        try:
+            if h.psql("select attached_version from trellis.trellis_instance", user=ROLE) == new_version:
+                return True
+        except Exception:  # no such table/column on a release that predates the owner, or Postgres busy
+            pass
+    text = open(log, errors="replace").read()
+    return any(p in text for p in TAKEOVER_LOG_PHRASES)
+
+
 @action("handover:NEW_BIN[:MAX_SECS=300]")
 def handover(h, new_bin, max_secs="300"):
     """Start a worker from NEW_BIN beside the running ones, kill -9 them, wait for it to take over."""
     old = [w for w in h.worker_names() if h.workers[w]["proc"].poll() is None]
     name = f"w{max(int(w[1:]) for w in h.workers) + 1}"
-    h.start_worker(name, os.path.abspath(new_bin))
+    new_bin = os.path.abspath(new_bin)
+    new_version, old_version = bin_version(new_bin), bin_version(h.bin)
+    h.start_worker(name, new_bin)
     h.sleep(30)
     for w in old:
         h.stop_worker(w, signal.SIGKILL)
     t0, log = time.time(), os.path.join(h.run_dir, f"{name}.log")
     while time.time() - t0 < secs(max_secs):
-        if "taking over" in open(log, errors="replace").read():
+        if took_over(h, log, new_version, old_version):
             h.event(f"{name} took over after {time.time() - t0:.1f}s")
             return
         h.sleep(0.5)
