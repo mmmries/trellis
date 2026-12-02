@@ -153,6 +153,32 @@ class Daemon(unittest.TestCase):
                 canary.cmd_run(args)
             self.assertEqual(failed, [("error", ["harness error: RuntimeError: no postgres"])])
 
+    def test_start_adopts_what_a_failed_upgrade_left_undefined(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "cluster"))
+            open(os.path.join(d, "cluster", "setup.json"), "w").close()
+            h = mock.Mock()
+            order = []
+            args = argparse.Namespace(
+                home=d,
+                port=canary.PORT,
+                converge_secs=1,
+                rounds=1,
+                round="idle:1",
+            )
+            with (
+                mock.patch.object(canary.Canary, "harness", return_value=h),
+                mock.patch.object(canary.Canary, "version", return_value="0.4.0"),
+                mock.patch.object(canary.Canary, "reserve"),
+                mock.patch.object(canary, "quiet_point", lambda *a, **k: order.append("quiet_point")),
+                mock.patch.object(canary, "adopt", lambda *a, **k: order.append("adopt")),
+                mock.patch.object(canary, "run_round", lambda *a, **k: order.append("round")),
+                mock.patch.object(canary.time, "sleep"),
+                mock.patch.object(canary.chaos, "no_interrupts"),
+            ):
+                canary.cmd_run(args)
+            self.assertEqual(order, ["quiet_point", "adopt", "round"])
+
     def test_provision_never_touches_an_existing_cluster(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "cluster", "data"))  # a provision that never wrote setup.json

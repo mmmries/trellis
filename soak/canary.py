@@ -916,6 +916,7 @@ def cmd_run(args):
         c.beat("running", version=c.version(h.bin))
         time.sleep(5)
         quiet_point(c, h, "start", c.version(h.bin))
+        adopt(c, h)  # idempotent; finishes an upgrade whose own adopt never ran (it failed or was killed)
         done = 0
         while not args.rounds or done < args.rounds:
             if bench_active():
