@@ -69,19 +69,43 @@ if Code.ensure_loaded?(Mix.Tasks.Ecto.Migrate) do
     defp call(repo, {:error, error}), do: Mix.raise("#{inspect(repo)}: #{error.message}")
 
     # Typed, not a yes/no: both commands drop data. With no terminal the
-    # prompt reads end of input and nothing runs.
-    defp confirm!(command, repo, opts) do
-      unless opts[:yes] do
-        answer = Mix.shell().prompt("Type `#{command}` to go on:")
+    # question is never asked (as the Rails tasks do): nothing runs.
+    @doc false
+    def confirm!(command, repo, opts, terminal? \\ terminal?()) do
+      cond do
+        opts[:yes] ->
+          :ok
 
-        unless is_binary(answer) and String.trim(answer) == "#{command}" do
+        not terminal? ->
           Mix.raise(
-            "nothing changed for #{inspect(repo)}: not confirmed (pass --yes to run " <>
-              "mix trellis.#{command} without a terminal)"
+            "nothing changed for #{inspect(repo)}: pass --yes to run " <>
+              "mix trellis.#{command} without a terminal"
           )
-        end
+
+        true ->
+          answer = Mix.shell().prompt("Type `#{command}` to go on:")
+
+          unless is_binary(answer) and String.trim(answer) == "#{command}" do
+            Mix.raise("nothing changed for #{inspect(repo)}: not confirmed")
+          end
       end
     end
+
+    # Whether the prompt can be answered: stdin is a terminal (as the Rails
+    # tasks check). OTP 26 reports only `:terminal` (stdout). Tests set
+    # `:leave_terminal` to stand in for a terminal.
+    defp terminal? do
+      case Application.fetch_env(:trellis_pg, :leave_terminal) do
+        {:ok, terminal?} -> terminal?
+        :error -> stdin_terminal?(:io.getopts())
+      end
+    end
+
+    @doc false
+    def stdin_terminal?(opts) when is_list(opts),
+      do: Keyword.get(opts, :stdin, Keyword.get(opts, :terminal)) == true
+
+    def stdin_terminal?(_error), do: false
 
     defp done_message(:rollback, repo, plan) do
       "#{inspect(repo)}: rolled back: #{length(plan.definitions)} definitions queued. Now " <>
