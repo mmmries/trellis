@@ -3855,11 +3855,15 @@ impl GroupTargetPlan {
     /// the dead row, never another key's cell in a freed line pointer.
     /// Its held partials were zero, as the collection
     /// deletes only zero cells, so its change is the same either way. The
-    /// cells to insert are those the update didn't write, an anti-join of the
-    /// cells against the update's rows (a cell with no hidden row has a
-    /// `NULL` `__hc`, which matches none). It is the bare `not exists`: an
-    /// `or` beside it keeps it a subplan, which rescans the update's rows
-    /// once per cell when they outgrow memory. They are inserted in group
+    /// cells to insert are those with no hidden row (a `NULL` `__hc`) and
+    /// those the update didn't write, an anti-join of the held cells
+    /// against the update's rows. The two are a `union all`: an `or` keeps
+    /// the `not exists` a subplan, which rescans the update's rows once per
+    /// cell. The anti-join takes only the held cells because, with hash
+    /// joins off, it may be a nested loop over the update's rows, planned
+    /// from `cells`' statistics: a rebuild over a hidden table holding too
+    /// few of the cells for `analyze`'s sample to see estimates the update
+    /// at one row. They are inserted in group
     /// order, so the hidden table's group index fills in order: in hash
     /// order, each insert dirties a random index page, written again as a
     /// full-page image after every checkpoint.
@@ -3917,8 +3921,12 @@ impl GroupTargetPlan {
              ), \
              ins as ( \
                  insert into {hidden} ({insert_cols}) \
-                 select {insert_values} from {cells} r, snap \
-                 where not exists (select from up where up.__hc = r.__hc) \
+                 select {insert_values} from ( \
+                     select * from {cells} r where r.__hc is null \
+                     union all \
+                     select * from {cells} r where r.__hc is not null \
+                         and not exists (select from up where up.__hc = r.__hc) \
+                 ) r, snap \
                  order by {r_cols} \
              ), \
              d as (insert into {deltas} ({delta_cols}) select {delta_values} from {cells} r) \
@@ -5428,9 +5436,9 @@ pub(super) async fn write_join_build_cells(
 /// W2). A hash join hands them over in `cells`' order, or batch by batch
 /// past `work_mem`, scattered over the table. The insert's anti-join
 /// against the update's rows is then a merge join, sorting `ctid`s.
-const CELL_WRITE_SETTINGS: &str =
+pub(super) const CELL_WRITE_SETTINGS: &str =
     "set local enable_hashjoin = off; set local enable_mergejoin to default";
-const CELL_WRITE_RESET: &str = "set local enable_hashjoin to default";
+pub(super) const CELL_WRITE_RESET: &str = "set local enable_hashjoin to default";
 
 /// The cursor [`write_join_build_cells`] holds open from before its match
 /// statement until its write is done, for its snapshot alone.

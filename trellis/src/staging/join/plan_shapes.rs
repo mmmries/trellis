@@ -77,16 +77,31 @@ async fn a_join_builds_statements_over_every_cell_keep_their_plans() {
         .await
         .expect("settings");
 
-    // `P`'s new cells are inserted in cell order.
+    // `P`'s new cells are inserted in cell order, and only the cells `P`
+    // held are matched against the update's rows (#1934).
     let side = &plan.from;
     let [_, write] = (side.plan).join_build_sql(&side.grouped, &side.matched, &side.deltas);
+    txn.batch_execute(group_basis::CELL_WRITE_SETTINGS)
+        .await
+        .expect("settings");
     let cells = explain(&txn, &write).await;
+    txn.batch_execute(group_basis::CELL_WRITE_RESET)
+        .await
+        .expect("reset");
+    txn.batch_execute(group_basis::BULK_PLAN_SETTINGS)
+        .await
+        .expect("settings");
     let insert = section(
         &cells,
         &format!("Insert on {}", HiddenTable::FromPartials.name(id)),
         "CTE d",
     );
-    assert!(insert.contains("Sort Key: r_1.post, r_1.tag"), "{cells}");
+    let anti = section(insert, "Anti Join", "CTE Scan on up");
+    assert!(anti.contains("Filter: (__hc IS NOT NULL)"), "{cells}");
+    assert!(
+        insert.contains(r#"Sort Key: "*SELECT* 1".post, "*SELECT* 1".tag"#),
+        "{cells}"
+    );
 
     // `J.__matches` is updated in key order, each key through `J`'s index.
     let product = explain(&txn, &plan.product_sql()).await;
