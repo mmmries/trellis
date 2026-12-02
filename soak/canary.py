@@ -49,6 +49,13 @@ CHURN_EVERY = 86400
 SUMMARY_EVERY = 7 * 86400
 HANDOVER_SECS = 300
 MIN_FREE_GB = 20
+# `trellis self-check` (0.5.0 on): exit 0 converged, 1 error or failed job, 2 diverged, 3 inconclusive.
+SELF_CHECK_TIMEOUT_S = 120  # per page of a job, waiting for a target to catch up
+SELF_CHECK_TRIES = 3  # an inconclusive run (exit 3) is retried this many times, then logged
+SELF_CHECK_RETRY_S = 30
+SELF_CHECK_RUN_S = 1800  # the whole command
+VACUUM_TRIES = 20  # the workers write between a VACUUM and the read, so a table with dead tuples is vacuumed again
+VACUUM_RETRY_S = 0.5
 # The probe's target: a 1-1 of accounts every release can define (acct_view needs WHERE, 0.4.0).
 PROBE_TARGET = "acct_names"
 PROBE_DEF = f"TRANSFORM {PROBE_TARGET} FROM accounts SELECT name AS uname"
@@ -586,12 +593,85 @@ def rss_mb(h):
     return kb / 1024
 
 
+def self_check_supported(h):
+    """Whether the release's CLI has `self-check` (0.5.0 on); older ones reject the subcommand."""
+    r = h.sh([h.bin, "self-check", "--help"], check=False, capture_output=True)
+    return r.returncode == 0 and "trellis self-check" in (r.stdout or "")
+
+
+def self_check(h, sleep=time.sleep):
+    """Run `trellis self-check` on every live definition. Returns (failures, note): exit 1 or 2
+    (an error or failed job, a divergence) fails; exit 3 (inconclusive) retries, then is only
+    noted; a release without the subcommand is skipped, and the note says so."""
+    if not self_check_supported(h):
+        return [], "self-check skipped (release has no subcommand)"
+    for attempt in range(1, SELF_CHECK_TRIES + 1):
+        try:
+            r = h.sh(
+                [h.bin, "self-check", "-d", h.dsn(), "--timeout", str(SELF_CHECK_TIMEOUT_S)],
+                check=False,
+                capture_output=True,
+                timeout=SELF_CHECK_RUN_S,
+            )
+        except subprocess.TimeoutExpired:
+            return [f"self-check ran over {SELF_CHECK_RUN_S}s"], ""
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        if r.returncode == 0:
+            return [], "self-check converged"
+        if r.returncode in (1, 2):
+            what = "failed (error or failed job)" if r.returncode == 1 else "diverged"
+            return [f"self-check {what}, exit {r.returncode}: {out[-600:]}"], ""
+        if r.returncode != 3:
+            return [f"self-check exited {r.returncode}: {out[-600:]}"], ""
+        h.event(f"self-check inconclusive (try {attempt}/{SELF_CHECK_TRIES}): {out[-300:]}")
+        if attempt < SELF_CHECK_TRIES:
+            sleep(SELF_CHECK_RETRY_S)
+    return [], f"self-check inconclusive after {SELF_CHECK_TRIES} tries (logged)"
+
+
+def residue_failures(h, sleep=time.sleep):
+    """Trellis tables with dead tuples after a VACUUM. The workers keep writing (registry,
+    gauges, seals), so a table that shows some is vacuumed again, as the generative suite does."""
+    try:
+        tables = h.psql(
+            "select format('%I.%I', n.nspname, c.relname) from pg_class c join pg_namespace n"
+            " on n.oid = c.relnamespace where n.nspname = 'trellis' and c.relkind = 'r' order by 1"
+        ).splitlines()
+    except subprocess.CalledProcessError as exc:
+        return [f"residue: listing the trellis tables failed: {(exc.stderr or '').strip()[:200]}"]
+    out = []
+    for table in tables:
+        dead = 0
+        for _ in range(VACUUM_TRIES):
+            try:
+                h.psql(f"vacuum {table}")
+                dead = int(
+                    h.psql(
+                        "select coalesce((select n_dead_tup from pg_stat_all_tables"
+                        f" where relid = '{table}'::regclass), 0)"
+                    )
+                )
+            except (subprocess.CalledProcessError, ValueError) as exc:
+                out.append(f"residue: vacuum or stats read of {table} failed: {str(exc)[:200]}")
+                break
+            if dead == 0:
+                break
+            sleep(VACUUM_RETRY_S)
+        else:
+            out.append(f"residue: {table} has {dead} dead tuples after {VACUUM_TRIES} VACUUMs")
+    return out
+
+
 def quiet_point(c, h, kind, detail, rows=0, extra_failures=(), gate=None):
     """Check at a quiet point: every definition live, the oracle at no differences, no worker
     lost, and what `gate()` (after the oracle) returns as (failures, metric lines). Records it;
     on failure stops, reports and holds, and never returns."""
     c.add_rows(rows)
     failures, waited = converge(c, h)
+    note = ""
+    if not failures:  # a target that isn't live and equal can only come back inconclusive
+        checked, note = self_check(h)
+        failures += checked + residue_failures(h)
     gated, lines = gate() if gate else ([], [])
     peak = h.peak_rss_kb / 1024 if gate else rss_mb(h)
     if peak > MAX_RSS_MB:
@@ -605,7 +685,7 @@ def quiet_point(c, h, kind, detail, rows=0, extra_failures=(), gate=None):
     c.history(kind, detail, rows, f"{peak:.0f}", sz, waited, "fail" if failures else "ok")
     if failures:
         fail(c, h, kind, detail, failures, lines)
-    msg = f"{kind} {detail}: oracle 0 diffs after {waited:.0f}s, {rows} rows, RSS {peak:.0f} MB"
+    msg = f"{kind} {detail}: oracle 0 diffs after {waited:.0f}s, {rows} rows, RSS {peak:.0f} MB, {note}"
     h.event(f"quiet point ok: {msg}")
     c.beat(c.status["phase"], state="ok", checked_at=now_iso(), summary=msg, report=None, version=c.version(h.bin))
 

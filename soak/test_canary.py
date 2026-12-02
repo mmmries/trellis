@@ -446,3 +446,120 @@ class Perf(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeHarness:
+    """Just enough of chaos.Harness for self_check and residue_failures."""
+
+    bin = "/x/trellis"
+
+    def __init__(self, help_rc=0, check_rcs=(0,), tables=("trellis.a",), dead=(0,)):
+        self.help_rc, self.check_rcs, self.tables = help_rc, list(check_rcs), tables
+        self.dead = list(dead)
+        self.events, self.runs, self.sql = [], [], []
+
+    def dsn(self):
+        return "dsn"
+
+    def event(self, msg):
+        self.events.append(msg)
+
+    def sh(self, cmd, check=True, **kw):
+        self.runs.append(cmd)
+        if "--help" in cmd:
+            return mock.Mock(returncode=self.help_rc, stdout="Usage: trellis self-check [..]", stderr="")
+        rc = self.check_rcs.pop(0) if len(self.check_rcs) > 1 else self.check_rcs[0]
+        return mock.Mock(returncode=rc, stdout="t: out", stderr="")
+
+    def psql(self, sql):
+        self.sql.append(sql)
+        if sql.startswith("select format"):
+            return "\n".join(self.tables)
+        if sql.startswith("vacuum"):
+            return ""
+        return str(self.dead.pop(0) if len(self.dead) > 1 else self.dead[0])
+
+
+class SelfCheck(unittest.TestCase):
+    def run_check(self, **kw):
+        h = FakeHarness(**kw)
+        return h, canary.self_check(h, sleep=lambda s: None)
+
+    def test_older_release_is_skipped_and_says_so(self):
+        h, (failures, note) = self.run_check(help_rc=2)
+        self.assertEqual(failures, [])
+        self.assertIn("skipped", note)
+        self.assertEqual(len(h.runs), 1)  # only the probe
+
+    def test_converged_passes(self):
+        self.assertEqual(self.run_check(check_rcs=[0])[1], ([], "self-check converged"))
+
+    def test_divergence_and_failure_hold(self):
+        for rc in (1, 2):
+            failures, _ = self.run_check(check_rcs=[rc])[1]
+            self.assertEqual(len(failures), 1, rc)
+            self.assertIn(f"exit {rc}", failures[0])
+
+    def test_inconclusive_retries_then_passes(self):
+        h, (failures, note) = self.run_check(check_rcs=[3, 3, 0])
+        self.assertEqual((failures, note), ([], "self-check converged"))
+        self.assertEqual(len(h.events), 2)
+
+    def test_inconclusive_throughout_is_logged_not_held(self):
+        h, (failures, note) = self.run_check(check_rcs=[3])
+        self.assertEqual(failures, [])
+        self.assertIn("inconclusive", note)
+        self.assertEqual(len(h.events), canary.SELF_CHECK_TRIES)
+
+    def test_divergence_after_an_inconclusive_try_holds(self):
+        self.assertEqual(len(self.run_check(check_rcs=[3, 2])[1][0]), 1)
+
+    def test_unknown_exit_status_holds(self):
+        self.assertEqual(len(self.run_check(check_rcs=[7])[1][0]), 1)
+
+
+class Residue(unittest.TestCase):
+    def test_clean_after_one_vacuum(self):
+        self.assertEqual(canary.residue_failures(FakeHarness(dead=[0]), sleep=lambda s: None), [])
+
+    def test_dead_tuples_that_clear_on_retry_pass(self):
+        h = FakeHarness(dead=[5, 2, 0])
+        self.assertEqual(canary.residue_failures(h, sleep=lambda s: None), [])
+        self.assertEqual(sum(q.startswith("vacuum") for q in h.sql), 3)
+
+    def test_persistent_dead_tuples_fail(self):
+        h = FakeHarness(dead=[4])
+        out = canary.residue_failures(h, sleep=lambda s: None)
+        self.assertEqual(len(out), 1)
+        self.assertIn("trellis.a has 4 dead tuples", out[0])
+        self.assertEqual(sum(q.startswith("vacuum") for q in h.sql), canary.VACUUM_TRIES)
+
+
+class QuietPointWiring(unittest.TestCase):
+    def point(self, converged, check, residue):
+        with tempfile.TemporaryDirectory() as d:
+            c = canary.Canary(d)
+            h = mock.Mock(bin="/x/trellis", failures=[], peak_rss_kb=0)
+            failed = []
+            with (
+                mock.patch.object(canary, "converge", return_value=(converged, 1.0)),
+                mock.patch.object(canary, "self_check", return_value=check) as sc,
+                mock.patch.object(canary, "residue_failures", return_value=residue),
+                mock.patch.object(canary, "sizes", return_value=["1", "1", "1"]),
+                mock.patch.object(canary, "rss_mb", return_value=1),
+                mock.patch.object(canary.Canary, "version", return_value="0.5.0"),
+                mock.patch.object(canary.Canary, "history"),
+                mock.patch.object(canary.Canary, "beat"),
+                mock.patch.object(canary, "fail", lambda c, h, k, d, f, m=(): failed.append(f)),
+            ):
+                canary.quiet_point(c, h, "round", "n", 0)
+            return failed, sc.called
+
+    def test_a_divergence_or_residue_fails_the_point(self):
+        self.assertEqual(self.point([], (["self-check diverged"], ""), [])[0], [["self-check diverged"]])
+        self.assertEqual(self.point([], ([], "ok"), ["residue: x"])[0], [["residue: x"]])
+
+    def test_clean_point_passes_and_unconverged_skips_self_check(self):
+        self.assertEqual(self.point([], ([], "ok"), []), ([], True))
+        failed, called = self.point(["oracle differs"], ([], "ok"), [])
+        self.assertEqual((failed, called), ([["oracle differs"]], False))
