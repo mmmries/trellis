@@ -420,7 +420,8 @@ def cmd_notes(tag_name):
     elif new_floor > old_floor:
         print(
             f"  - raised from {show(old_floor)} to {show(new_floor)}: {tag[0]} refuses this "
-            f"release's catalog (version_floor); rolling back means restoring a backup"
+            f"release's catalog (version_floor); rolling back means `trellis rollback --to "
+            f"{tag[0].lstrip('v')}` (docs/upgrading.md#below-the-catalog-floor)"
         )
     else:
         print(f"  - unchanged at {show(new_floor)}: {tag[0]} attaches to this release's catalog")

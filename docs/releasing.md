@@ -244,6 +244,7 @@ then, from the candidate's checkout:
 
 ```sh
 export DSN=postgres://postgres@127.0.0.1:31920/clients
+old=0.3.1   # the predecessor (the battery's --old-tag, without the v)
 tmp=$(mktemp -d)
 cat >"$tmp/open.rb" <<'RUBY'
 require "trellis/pg"
@@ -253,8 +254,8 @@ Trellis.migrate
 Trellis.definitions.each { |d| puts "#{d.target_table} #{d.status}" }
 RUBY
 # Ruby: the predecessor's published gem, then the candidate's, from source.
-gh release download v0.1.0 --repo salesforce-misc/trellis -p 'trellis-pg-0.1.0-x86_64-linux.gem' --dir "$tmp"
-(cd clients/ruby && gem install --local --no-document --ignore-dependencies --install-dir "$tmp/gems-old" "$tmp"/trellis-pg-0.1.0-x86_64-linux.gem)
+gh release download "v$old" --repo salesforce-misc/trellis -p "trellis-pg-$old-x86_64-linux.gem" --dir "$tmp"
+(cd clients/ruby && gem install --local --no-document --ignore-dependencies --install-dir "$tmp/gems-old" "$tmp/trellis-pg-$old-x86_64-linux.gem")
 (cd clients/ruby && GEM_HOME=$tmp/gems-old GEM_PATH=$tmp/gems-old ruby "$tmp/open.rb")  # old
 (cd clients/ruby && bundle install && bundle exec rake compile)
 (cd clients/ruby && bundle exec ruby -Ilib "$tmp/open.rb")                           # candidate
