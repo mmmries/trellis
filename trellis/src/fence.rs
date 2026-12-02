@@ -7,7 +7,11 @@
 //!   takes the handover lock shared, then reads the owner (`trellis_instance.
 //!   attached_version`), and raises when the owner isn't this binary's
 //!   version. A claim holds the handover lock exclusive, so it waits for the
-//!   writes in flight, and none of another version commits after it.
+//!   writes in flight, and none of another version commits after it. The
+//!   same message reads the catalog floor under that lock, and the commit
+//!   refuses when this binary is below it (ADR-0024, rule 2): a claim
+//!   stopped after a floor-raising migration has released the lock with the
+//!   old owner still recorded.
 //! - **A state-changing call** (`crate::locks::in_state_changing_call`): each
 //!   write transaction runs the call's fence (`crate::locks::fence_call_txn`)
 //!   first.
@@ -26,7 +30,10 @@
 //! statement behind it fails with `25P02`, and a `COMMIT` would be answered
 //! `ROLLBACK` with no error. So [`Transaction::commit`] awaits the fence's
 //! answer first and returns its refusal (SQLSTATE
-//! [`crate::locks::CALL_FENCE_REFUSED_SQLSTATE`]).
+//! [`crate::locks::CALL_FENCE_REFUSED_SQLSTATE`]). A floor refusal is
+//! decided in Rust, from the floor the fence's message read, and raised on
+//! the server with that SQLSTATE before the commit, so the transaction ends
+//! as an owner refusal does.
 //!
 //! **READ COMMITTED only.** The fence reads the owner in a statement that
 //! starts after the lock is granted, which only READ COMMITTED gives a
@@ -60,21 +67,49 @@ pub(crate) const ISOLATION_REFUSED_SQLSTATE: &str = "TRVFI";
 
 /// The owner a background process's transactions fence against.
 pub(crate) struct Background {
-    /// `select <schema>.trellis_fence(<key>, '<version>')`, rendered once.
+    /// `select <schema>.trellis_fence(<key>, '<version>'); select version
+    /// from <schema>.catalog_floor`, rendered once: the owner check, then
+    /// the floor read under the lock it took, in one message.
     sql: String,
+    /// This binary's version, which the floor is compared with.
+    version: String,
 }
 
 impl Background {
     fn new(schema: &str, version: &str) -> Self {
+        let schema_ident = crate::pool::quote_ident(schema);
         let sql = format!(
-            "select {}.trellis_fence({}, {})",
-            crate::pool::quote_ident(schema),
+            "select {schema_ident}.trellis_fence({}, {}); \
+             select version as {FLOOR_COLUMN} from {schema_ident}.catalog_floor",
             crate::handover::handover_lock_key(schema),
             crate::pool::quote_literal(version)
         );
-        Background { sql }
+        Background {
+            sql,
+            version: version.to_string(),
+        }
+    }
+
+    /// Why this binary can't write under the catalog floor `floor` the fence
+    /// read: [`crate::catalog_floor::fence_refusal`] for this binary's
+    /// version and the floor its migrations leave.
+    fn floor_refusal(&self, floor: Option<&str>) -> Option<String> {
+        crate::catalog_floor::fence_refusal(
+            &self.version,
+            crate::catalog_floor::CATALOG_FLOOR,
+            floor,
+        )
+        .map(|refusal| refusal.to_string())
     }
 }
+
+/// The column name the fence's floor read answers under, so its row is told
+/// from `trellis_fence`'s.
+const FLOOR_COLUMN: &str = "trellis_fence_floor";
+
+/// The fence's answer: `Err` when the server refused (the owner fence), else
+/// the floor refusal this binary decided, if any.
+type Verdict = Result<Option<String>, tokio_postgres::Error>;
 
 /// Which fence the running task's transactions take.
 #[derive(Clone)]
@@ -151,7 +186,7 @@ pub(crate) enum Exempt {
 pub struct Transaction<'a> {
     inner: Inner<'a>,
     /// The pipelined fence's answer, until [`Transaction::commit`] reads it.
-    verdict: Option<tokio::sync::oneshot::Receiver<Result<(), tokio_postgres::Error>>>,
+    verdict: Option<tokio::sync::oneshot::Receiver<Verdict>>,
     /// Counts this transaction against its task's open fenced transactions
     /// ([`nesting`]); debug builds only.
     #[cfg(debug_assertions)]
@@ -214,10 +249,13 @@ impl Transaction<'_> {
     /// Waits for the fence's answer: its refusal, or `Ok` once it passed (or
     /// when none was sent). A later call returns `Ok`.
     pub async fn fence_passed(&mut self) -> Result<(), tokio_postgres::Error> {
-        match self.verdict.take() {
-            // A dropped sender means the connection ended before it answered:
-            // the transaction's own next statement reports that.
-            Some(verdict) => verdict.await.unwrap_or(Ok(())),
+        let Some(verdict) = self.verdict.take() else {
+            return Ok(());
+        };
+        // A dropped sender means the connection ended before it answered:
+        // the transaction's own next statement reports that.
+        match verdict.await.unwrap_or(Ok(None))? {
+            Some(refusal) => refuse(self.client(), &refusal).await,
             None => Ok(()),
         }
     }
@@ -386,9 +424,11 @@ pub(crate) async fn execute(
     let _open = nesting::enter();
     client.batch_execute("begin").await?;
     let fenced = async {
-        let verdict = queue(client, &background.sql).await?;
+        let verdict = queue(client, &background).await?;
         let work = client.execute(sql, params).await;
-        verdict.await.unwrap_or(Ok(()))?;
+        if let Some(refusal) = verdict.await.unwrap_or(Ok(None))? {
+            refuse(client, &refusal).await?;
+        }
         let n = work?;
         client.batch_execute("commit").await?;
         Ok(n)
@@ -449,7 +489,7 @@ async fn fence(
     {
         txn._open = nesting::enter();
     }
-    send(&mut txn, &background.sql).await?;
+    send(&mut txn, &background).await?;
     if options
         .isolation
         .is_some_and(|level| !matches!(level, IsolationLevel::ReadCommitted))
@@ -460,38 +500,76 @@ async fn fence(
     Ok(txn)
 }
 
-/// Queues `sql`, the fence's call, on `txn`'s connection without waiting for
-/// its answer, for [`Transaction::fence_passed`] to read.
-async fn send(txn: &mut Transaction<'_>, sql: &str) -> Result<(), tokio_postgres::Error> {
-    txn.verdict = Some(queue(txn.client(), sql).await?);
+/// Queues the fence's message on `txn`'s connection without waiting for its
+/// answer, for [`Transaction::fence_passed`] to read.
+async fn send(
+    txn: &mut Transaction<'_>,
+    background: &Arc<Background>,
+) -> Result<(), tokio_postgres::Error> {
+    txn.verdict = Some(queue(txn.client(), background).await?);
     Ok(())
 }
 
-/// Queues `sql` on `client` and returns, once it is queued, its answer to
-/// come: whatever is sent on the connection next goes out behind it. A task
-/// of its own reads the answer (the connection delivers answers in order, so
-/// it must be read).
+/// Queues `background`'s fence on `client` and returns, once it is queued,
+/// its answer to come: whatever is sent on the connection next goes out
+/// behind it. A task of its own reads the answer (the connection delivers
+/// answers in order, so it must be read) and decides the floor half.
 async fn queue(
     client: &tokio_postgres::Client,
-    sql: &str,
-) -> Result<tokio::sync::oneshot::Receiver<Result<(), tokio_postgres::Error>>, tokio_postgres::Error>
-{
-    let answer = client.simple_query_raw(sql).await?;
+    background: &Arc<Background>,
+) -> Result<tokio::sync::oneshot::Receiver<Verdict>, tokio_postgres::Error> {
+    let answer = client.simple_query_raw(&background.sql).await?;
+    let background = Arc::clone(background);
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let mut answer = std::pin::pin!(answer);
-        let mut verdict = Ok(());
+        let mut floor = None;
+        let mut failed = None;
         while let Some(message) =
             std::future::poll_fn(|cx| futures_core::Stream::poll_next(answer.as_mut(), cx)).await
         {
-            if let Err(err) = message {
-                verdict = Err(err);
-                break;
+            match message {
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+                Ok(tokio_postgres::SimpleQueryMessage::Row(row))
+                    if row.columns().first().map(|c| c.name()) == Some(FLOOR_COLUMN) =>
+                {
+                    floor = row.get(0).map(str::to_string);
+                }
+                Ok(_) => {}
             }
         }
+        let verdict = match failed {
+            Some(err) => Err(err),
+            None => Ok(background.floor_refusal(floor.as_deref())),
+        };
         let _ = tx.send(verdict);
     });
     Ok(rx)
+}
+
+/// Aborts the transaction open on `client` with the floor refusal `refusal`,
+/// raised on the server with the fence's SQLSTATE
+/// ([`crate::locks::CALL_FENCE_REFUSED_SQLSTATE`]), so it fails as an owner
+/// refusal does and its `COMMIT` can't land. Always an `Err`.
+async fn refuse(
+    client: &tokio_postgres::Client,
+    refusal: &str,
+) -> Result<(), tokio_postgres::Error> {
+    client
+        .batch_execute(&format!(
+            "do $fence$ begin raise exception using errcode = '{}', message = {}; end $fence$",
+            crate::locks::CALL_FENCE_REFUSED_SQLSTATE,
+            crate::pool::quote_literal(refusal)
+        ))
+        .await?;
+    // A raise always fails; this only gives the arm its type.
+    client
+        .query_one("select 1 where false", &[])
+        .await
+        .map(|_| ())
 }
 
 /// Debug-build accounting of each task's open fenced transactions (rule 6 of
@@ -719,6 +797,69 @@ mod tests {
         assert_eq!(written(&db).await, 0);
         in_background(crate::config::DEFAULT_SCHEMA, OWNER, async {
             assert_eq!(execute(&client, insert, &[]).await.expect("the owner's"), 1);
+        })
+        .await;
+        assert_eq!(written(&db).await, 1);
+    }
+
+    /// #2348: the owner's write refuses once the catalog floor is above it
+    /// (a claim stopped after a floor-raising migration left it the owner),
+    /// in a transaction and as an autocommit write alike, and nothing lands.
+    /// Its version (`0.0.1-owner`) is below the floor this build's
+    /// migrations leave too: it meets that one through them, as a
+    /// development build does, so only the raise refuses it.
+    #[tokio::test]
+    async fn the_owners_write_refuses_below_the_catalog_floor() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        scratch(&db).await;
+        owned_by(&db, OWNER).await;
+        let set_floor = async |floor: &str| {
+            db.pool
+                .get()
+                .await
+                .expect("connect")
+                .execute("update catalog_floor set version = $1", &[&floor])
+                .await
+                .expect("set the floor");
+        };
+        set_floor("99.0.0").await;
+        let insert = "insert into public.fenced values (1)";
+        let mut raw = pool(&db).connect_unpooled().await.expect("connect");
+        in_background(crate::config::DEFAULT_SCHEMA, OWNER, async {
+            let mut pooled = pool(&db).get().await.expect("connect");
+            let txn = pooled.transaction().await.expect("begin");
+            txn.execute(insert, &[]).await.expect("the work runs");
+            let err = txn.commit().await.expect_err("refused at the commit");
+            assert_eq!(
+                sqlstate(&err),
+                Some(crate::locks::CALL_FENCE_REFUSED_SQLSTATE)
+            );
+            assert!(
+                err.as_db_error().is_some_and(
+                    |db| db.message().contains("99.0.0") && db.message().contains(OWNER)
+                ),
+                "{err:?}"
+            );
+            let err = execute(&raw, insert, &[]).await.expect_err("refused");
+            assert_eq!(
+                sqlstate(&err),
+                Some(crate::locks::CALL_FENCE_REFUSED_SQLSTATE),
+                "{err:?}"
+            );
+            let err = write(&mut raw, insert, &[]).await.expect_err("refused");
+            assert_eq!(
+                sqlstate(&err),
+                Some(crate::locks::CALL_FENCE_REFUSED_SQLSTATE),
+                "{err:?}"
+            );
+        })
+        .await;
+        assert_eq!(written(&db).await, 0);
+
+        set_floor(crate::catalog_floor::CATALOG_FLOOR).await;
+        in_background(crate::config::DEFAULT_SCHEMA, OWNER, async {
+            assert_eq!(execute(&raw, insert, &[]).await.expect("the owner's"), 1);
         })
         .await;
         assert_eq!(written(&db).await, 1);

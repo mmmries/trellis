@@ -75,11 +75,12 @@ what that release does with the state a newer one left. At or above the catalog 
    the floor and its own version. Every handle runs the check, a define-only
    one included, not only `migrate` ([ADR-0010](0010-embeddable-clients.md)):
    before it starts background work, which stands by below the floor and
-   checks again every standby poll, and in each of a state-changing call's
-   write transactions, which refuse (before the call starts, and under the
+   checks again every standby poll, and in each write transaction of a
+   background process or a state-changing call, which refuses (a call also
+   before it starts). The write transaction's check runs under the
    handover lock taken shared, so a migration that raises the floor can't
-   land between the check and the write:
-   [ADR-0023](0023-version-handover.md), rule 8). Read-only calls keep
+   land between the check and the write
+   ([ADR-0023](0023-version-handover.md), rule 8). Read-only calls keep
    working, and `status` names the floor. A binary at or above the floor
    tolerates applied migrations it doesn't carry, runs none of them, and runs
    none of its own again: it classifies the applied history before refinery
