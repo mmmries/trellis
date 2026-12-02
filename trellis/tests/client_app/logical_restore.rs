@@ -345,6 +345,28 @@ async fn resume_groups_and_check_the_reset(raw: &Client, trellis: &Trellis) {
 /// query's.
 async fn resume_and_write(raw: &mut Client, trellis: &Trellis, pool: &trellis::pool::Pool) {
     resume_groups_and_check_the_reset(raw, trellis).await;
+    // The pass reinstalls capture, and a write before any seal is staged in
+    // the active segment's slot, whatever slot the dump's mirror named: a
+    // write staged in another slot would sit where no seal looks (the worker
+    // seals only a non-empty active segment), and no change after the
+    // restore would ever apply.
+    reconcile_pass(raw, pool).await;
+    raw.batch_execute("update public.g set amt = amt + 1 where id = 1")
+        .await
+        .expect("a write after the resume");
+    let slot: i16 = raw
+        .query_one("select ring_slot from segment_pointer", &[])
+        .await
+        .expect("the active slot")
+        .get(0);
+    assert_eq!(
+        (
+            count(raw, &format!("select count(*) from seg_{slot}")).await,
+            ring_rows(raw).await
+        ),
+        (1, 1),
+        "the write is staged in the active segment's slot"
+    );
     // The 1-1 `JOIN`'s resume rebuilt its tables, keeping its target: zero
     // diff, and later changes on either side apply.
     bring_live_only(raw, pool, "jo").await;
@@ -396,22 +418,6 @@ async fn resume_and_write(raw: &mut Client, trellis: &Trellis, pool: &trellis::p
     )
     .await
     .expect("writes");
-    // Staged in the active segment's slot, whatever slot the dump's mirror
-    // named: a write staged in another slot would sit where no seal looks
-    // (the worker seals only a non-empty active segment), and no change
-    // after the restore would ever apply.
-    let slot: i16 = raw
-        .query_one("select ring_slot from segment_pointer", &[])
-        .await
-        .expect("the active slot")
-        .get(0);
-    let staged = ring_rows(raw).await;
-    assert!(staged > 0, "the writes after the resume are captured");
-    assert_eq!(
-        count(raw, &format!("select count(*) from seg_{slot}")).await,
-        staged,
-        "the writes are staged in the active segment's slot"
-    );
     settle(pool, raw).await;
     assert_oracle(
         raw,
@@ -533,6 +539,72 @@ async fn a_logical_restore_behind_the_original_pauses_everything_and_resume_conv
         .await,
         vec![vec![Some("555".to_string())], vec![Some("200".to_string())]]
     );
+}
+
+/// A dump taken while every definition was paused holds no capture record:
+/// the pass removed every source's capture. The restore is still found, so
+/// the resumes reset the ordering state, and a write to a key the dump held
+/// applies.
+#[tokio::test]
+async fn a_logical_restore_of_a_database_whose_definitions_are_all_paused_is_found() {
+    let a = TestCluster::start();
+    let mut original = original(&a).await;
+    let trellis = definer(original.db.dsn()).await;
+    for target in TARGETS {
+        trellis
+            .apply(&format!("PAUSE TRANSFORM {target}"))
+            .await
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+    }
+    capture_pass(&mut original.raw, &original.db.pool).await;
+    assert_eq!(
+        count(
+            &original.raw,
+            "select (select count(*) from capture_triggers) \
+                  + (select count(*) from partition_sources)"
+        )
+        .await,
+        0,
+        "no capture record is left"
+    );
+    let dump = a.root().join("all_paused.dump");
+    run(Command::new("pg_dump")
+        .args(["-Fc", "-f"])
+        .arg(&dump)
+        .arg(original.db.dsn()));
+
+    let b = TestCluster::start();
+    let restored = b.create_empty_database().await;
+    run(Command::new("pg_restore")
+        .args(["--no-owner", "-d", restored.dsn()])
+        .arg(&dump));
+    let mut raw = connect(restored.dsn()).await;
+    let trellis = definer(restored.dsn()).await;
+    // The attach's work, which ties a schema dump's records, leaves the
+    // restore's to the pass, which finds them.
+    trellis.migrate().await.expect("migrate");
+    capture_pass(&mut raw, &restored.pool).await;
+    // Paused already, so the record's kind is `capture`.
+    for target in TARGETS {
+        let status = trellis
+            .status(target)
+            .await
+            .expect("status")
+            .expect("defined");
+        let failure = status.capture_failure.expect("a capture_failure");
+        assert!(
+            failure.error.contains("restored from a logical dump"),
+            "{target}: {}",
+            failure.error
+        );
+        assert_eq!(failure.kind.as_str(), "capture", "{target}");
+    }
+    assert_eq!(
+        ring_rows(&raw).await,
+        0,
+        "no ring row survives the detection"
+    );
+    resume_and_write(&mut raw, &trellis, &restored.pool).await;
 }
 
 /// A restore into another database of the same cluster, whose counters only
