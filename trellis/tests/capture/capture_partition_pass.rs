@@ -753,16 +753,15 @@ async fn a_sub_level_outside_the_group_key_pauses_the_reader() {
         "{err:?}"
     );
 
-    // The pass looks again every pass while the source doesn't comply, and
-    // leaves capture as it is: the non-complying sub-level gets none.
+    // With its only reader paused, the next pass removes the tree's capture
+    // and checks the tree no more: the resume re-validates it.
     for _ in 0..2 {
         let outcome = clean_pass(&mut it).await;
-        assert_eq!(outcome.partition_deep_checks, [SOURCE]);
-        assert!(
-            !tables_with_triggers(&it.raw)
-                .await
-                .contains(&"public.items_d0".to_string()),
-            "a held source gets no capture"
+        assert!(outcome.partition_deep_checks.is_empty(), "{outcome:?}");
+        assert_eq!(
+            tables_with_triggers(&it.raw).await,
+            Vec::<String>::new(),
+            "a source whose readers are all paused has no capture"
         );
     }
 

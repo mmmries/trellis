@@ -4345,6 +4345,8 @@ pub(crate) struct CaptureReaderRow {
     /// The stamp its paused message was written at
     /// (`capture_failures.refresh_stamp`, `staging::pause_message`).
     pub refresh_stamp: Option<String>,
+    /// It is paused or quarantined ([`StoredStatus::is_frozen`]).
+    pub frozen: bool,
     /// The qualified `target_table`.
     pub target: String,
     /// A `JOIN`'s qualified joined tables, by position; empty for any
@@ -4375,11 +4377,12 @@ pub(crate) async fn capture_readers(
                 "select d.id, d.source_table, d.definition_text, \
                     exists (select 1 from capture_failures f where f.transform_id = d.id), \
                     d.target_table, d.grammar_version, {}, d.floor_version, \
-                    (select f.refresh_stamp from capture_failures f where f.transform_id = d.id) \
+                    (select f.refresh_stamp from capture_failures f where f.transform_id = d.id), \
+                    d.status <> all($1) \
              from transform_definitions d order by d.id",
                 joined_tables_array_sql("d")
             ),
-            &[],
+            &[(&StoredStatus::dispatchable(), Type::TEXT_ARRAY)],
         )
         .await?
         .into_iter()
@@ -4391,6 +4394,7 @@ pub(crate) async fn capture_readers(
                     def,
                     capture_failed: row.get(3),
                     refresh_stamp: row.get(8),
+                    frozen: row.get(9),
                     target: row.get(4),
                     joined: row.get(6),
                 })),

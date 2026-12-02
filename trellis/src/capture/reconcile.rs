@@ -7,8 +7,11 @@
 //! - a table some definition reads ([`crate::defs::tables_to_capture`]) is
 //!   installed, widened or narrowed to its [`super::columns::capture_spec`]
 //!   ([`super::install::reconcile`]);
-//! - a table this instance captures that nothing reads any more is
-//!   uninstalled.
+//! - a table this instance captures that nothing reads any more, or whose
+//!   readers are all paused or quarantined, is uninstalled. A resume
+//!   rebuilds from the source, so it has no use for what capture stages
+//!   while it is paused; once a reader resumes, the pass installs capture
+//!   again before its rebuild is ready.
 //!
 //! First, the pass pauses every definition that reads a table in a
 //! partition or inheritance hierarchy, which it can't capture
@@ -165,8 +168,9 @@ pub struct PassOutcome {
 }
 
 /// One pass: brings every table in `desired` (the tables some definition
-/// reads, as [`crate::defs::tables_to_capture`] lists them) to its capture
-/// spec, uninstalls this instance's capture from every other table, and
+/// reads, as [`crate::defs::tables_to_capture`] lists them) that some
+/// unpaused reader reads to its capture spec, uninstalls this instance's
+/// capture from every other table, and
 /// works out which waiting definitions are ready. `deadline` bounds the
 /// retries on locked tables, shared by the whole pass.
 ///
@@ -279,6 +283,14 @@ pub(crate) async fn reconcile_with_floors(
                 outcome.failed.push((table.clone(), err));
                 continue;
             }
+        }
+        // Every reader paused or quarantined: each resume rebuilds from the
+        // source, so nothing staged until then is ever applied. The resume
+        // makes the table served again, and the pass installs capture before
+        // the rebuild is ready ([`ready_definitions`]).
+        if !snapshot.catalog.serves(table) {
+            unserved.insert(table.clone());
+            continue;
         }
         // ADR-0017, "The reconcile pass detects tree changes by two persisted
         // fingerprints": a partitioned root that is no partition and in no

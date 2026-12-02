@@ -116,8 +116,10 @@ naming both. It repairs what a rebuild repairs, with the same exceptions
 `PAUSE TRANSFORM <target>` freezes a definition, holding its last values
 ([ADR-0014](decisions/0014-pause-and-drop-a-transform.md)).
 `RESUME TRANSFORM <target>` rebuilds it from its sources, returning it to
-`waiting_to_backfill`. A `PAUSE` of a definition whose resume is still
-waiting (below) withdraws the resume, and its `capture_failure` says so.
+`waiting_to_backfill`. A source whose readers are all paused loses its
+capture triggers at the next reconcile pass, until a reader resumes. A
+`PAUSE` of a definition whose resume is still waiting (below) withdraws the
+resume, and its `capture_failure` says so.
 
 **What a resume checks.** A resume first runs define's validation against the
 live schema, and refuses while define would (a column it reads is gone or
