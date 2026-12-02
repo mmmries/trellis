@@ -26,7 +26,8 @@ Every gap below is silent. "Detected by" says whether `self_check` finds the
 wrong rows. It compares every shape of target with a recompute of it in
 Postgres, hidden tables included, detects and never repairs
 ([embedding — `self_check` is a background job](embedding.md#self_check-is-a-background-job),
-[ADR-0013](decisions/0013-self-check-production-recompute-audit.md)).
+[ADR-0013](decisions/0013-self-check-production-recompute-audit.md)); `trellis
+self-check` runs it from the CLI.
 
 | Gap | Detected by | Ends with |
 |---|---|---|
@@ -663,11 +664,11 @@ makes a trailing write commit before the claim or roll back.
 
 Each entry names its repair.
 [Operations — Repair tools](operations.md#repair-tools) says what each tool
-fixes and what it costs:
+fixes, what it costs and its `trellis` command:
 
-* **`request_backfill(source_table)`** re-reads one source table for every
-  definition that reads it, without pausing them. It's the cheapest repair
-  when you know which table missed changes.
+* **`request_backfill(source_table)`** (`trellis backfill <table>`) re-reads
+  one source table for every definition that reads it, without pausing them.
+  It's the cheapest repair when you know which table missed changes.
 * **`PAUSE TRANSFORM` then `RESUME TRANSFORM`** rebuilds one definition from
   its sources.
 * **`PAUSE`, `DROP TRANSFORM` and define again** builds the target from empty.
