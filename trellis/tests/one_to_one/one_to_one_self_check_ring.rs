@@ -1,7 +1,7 @@
 //! `self_check` of a 1-1 target compares it against its source minus the ring
 //! rows the target hasn't applied yet (ADR-0013 "Quiescence"): a key
-//! with an unapplied change is expected as that change's old image (no row
-//! for an insert), any other key as its live row.
+//! with unapplied changes is expected as the row before them (no row if
+//! there was none), any other key as its live row.
 //!
 //! Every test drives the pipeline by hand through `support/drain_driver.rs`
 //! and never polls for convergence: a page is compared while a sealed
@@ -446,4 +446,106 @@ async fn a_pending_write_an_application_trigger_rewrote_is_subtracted() {
     let batch = d.seal().await;
     d.drain(batch, "the rewritten write").await;
     assert_eq!(compare(&d, 100).await, (vec![], vec![], false));
+}
+
+/// Review of #2209: reading the row before a key's unapplied changes off
+/// their transition rows hides no error. A planted error on a key with a
+/// pending rewritten write is reported against the row before it, and so is
+/// one on a key whose pending writes return it to where it began. A target
+/// that applied a rewritten write's statement value rather than its live row
+/// (a drain applying the wrong image) is reported once it has drained, and
+/// still while a later rewritten write of the key is pending.
+#[tokio::test]
+async fn an_error_under_a_pending_rewritten_write_is_caught() {
+    let mut d = start().await;
+    d.step("insert into public.src values (1, 10, 1), (2, 20, 2), (3, 30, 3)")
+        .await;
+    d.write(
+        "create function public.bump() returns trigger language plpgsql as $$ \
+         begin \
+             if new.v = 500 then update public.src set v = 501 where id = new.id; end if; \
+             return null; \
+         end $$; \
+         create trigger bump after update on public.src \
+             for each row execute function public.bump()",
+    )
+    .await;
+    d.write("update public.t set total = total + 1000 where id in (1, 2)")
+        .await;
+    d.write(
+        "update public.src set v = 500 where id in (1, 2); \
+         update public.src set v = 20 where id = 2",
+    )
+    .await;
+    assert_eq!(
+        compare(&d, 1).await,
+        (
+            vec![
+                cell("1", "total", "1011", "11"),
+                cell("2", "total", "1022", "22")
+            ],
+            vec![],
+            false
+        ),
+    );
+    d.write("update public.t set total = total - 1000 where id in (1, 2)")
+        .await;
+    d.write("update public.src set v = 500 where id = 3").await;
+    let batch = d.seal().await;
+    d.drain(batch, "the rewritten writes").await;
+    // As a drain applying the statement's value (500) instead of the live
+    // row (501) would leave it.
+    d.write("update public.t set total = 503 where id = 3")
+        .await;
+    assert_eq!(
+        compare(&d, 100).await,
+        (vec![cell("3", "total", "503", "504")], vec![], false)
+    );
+    d.write("update public.src set v = 500 where id = 3").await;
+    assert_eq!(
+        compare(&d, 1).await,
+        (vec![cell("3", "total", "503", "504")], vec![], false)
+    );
+}
+
+/// Review of #2209: a rewrite nested twice (the trigger's own write fires it
+/// again), and a rewrite of a row whose statement moved it to a new key. The
+/// re-keyed statement is a delete of the old key and an insert of the new
+/// one, so the new key is expected as no row and the old as it was.
+#[tokio::test]
+async fn a_twice_nested_or_re_keyed_rewrite_is_expected_as_the_row_before_it() {
+    let mut d = start().await;
+    d.step("insert into public.src values (1, 10, 1), (2, 20, 2)")
+        .await;
+    d.write(
+        "create function public.bump() returns trigger language plpgsql as $$ \
+         begin \
+             if new.v in (500, 501) then \
+                 update public.src set v = new.v + 1 where id = new.id; \
+             end if; \
+             return null; \
+         end $$; \
+         create trigger bump after update on public.src \
+             for each row execute function public.bump()",
+    )
+    .await;
+    d.write(
+        "update public.src set v = 500 where id = 1; \
+         update public.src set id = 8, v = 500 where id = 2",
+    )
+    .await;
+    for limit in [1, 100] {
+        assert_eq!(
+            compare(&d, limit).await,
+            (vec![], vec![], false),
+            "limit {limit}"
+        );
+    }
+    let batch = d.seal().await;
+    d.drain(batch, "the rewritten writes").await;
+    assert_eq!(compare(&d, 100).await, (vec![], vec![], false));
+    assert_eq!(
+        d.rows("select id, total from public.t order by id").await,
+        ["(1,503)", "(8,504)"]
+    );
 }
