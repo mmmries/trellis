@@ -286,8 +286,8 @@ pub enum ValidationError {
         operator: &'static str,
         lhs: ValueType,
         rhs: ValueType,
-        /// One side is an untyped `NULL`, which Postgres reads as the other
-        /// side's type.
+        /// One side is an untyped `NULL` (or a field holding one), which
+        /// Postgres reads as the other side's type.
         untyped_null: bool,
     },
     /// `NULLIF(a, b)` where Postgres casts `a` to compare it (an integer
@@ -1734,10 +1734,8 @@ impl std::fmt::Display for FieldMessage<'_> {
                 ..
             } => write!(
                 f,
-                "calculated field '{field}': '{operator}' cannot compare a {} value with NULL; \
-                 Postgres reads the NULL as that type, and the result is always NULL. Test for \
-                 NULL with IS NULL or IS NOT NULL",
-                type_display_name(*lhs)
+                "calculated field '{field}': '{operator}' cannot compare a {lhs} value with NULL, \
+                 which Postgres reads as that type. Test for NULL with IS NULL or IS NOT NULL"
             ),
             ValidationError::ComparisonTypeMismatch {
                 field,
@@ -1747,12 +1745,10 @@ impl std::fmt::Display for FieldMessage<'_> {
                 untyped_null: false,
             } => write!(
                 f,
-                "calculated field '{field}': '{operator}' cannot compare a {} value with a \
-                 {} value; it compares two exact numerics, two floats, two values of one \
+                "calculated field '{field}': '{operator}' cannot compare a {lhs} value with a \
+                 {rhs} value; it compares two exact numerics, two floats, two values of one \
                  temporal type (date, timestamp, timestamptz, time, timetz), two booleans, two \
-                 uuids, or two text values (text with =, <>, != and IS [NOT] DISTINCT FROM only)",
-                type_display_name(*lhs),
-                type_display_name(*rhs)
+                 uuids, or two text values (text with =, <>, != and IS [NOT] DISTINCT FROM only)"
             ),
             ValidationError::NullIfFirstArgumentCast {
                 field,
@@ -4768,17 +4764,6 @@ fn infer_case(
     Ok(common.unwrap_or(ValueType::Text))
 }
 
-/// A type as a user names it: an enum by its schema-qualified name
-/// (`public.status`), not its internal `enum:` token.
-fn type_display_name(t: ValueType) -> String {
-    match t {
-        ValueType::Other(pg) => pg
-            .enum_qualified_name()
-            .map_or_else(|| pg.to_string(), str::to_string),
-        other => other.to_string(),
-    }
-}
-
 /// The result type of the comparison `op` over `lhs` and `rhs` (typed
 /// `lhs_t` and `rhs_t`), or the refusal naming why the pair is not one a
 /// comparison family covers ([`super::registry::comparison_result_type`]).
@@ -4793,6 +4778,7 @@ fn comparison_type(
     rhs: &Expr,
     lhs_t: ValueType,
     rhs_t: ValueType,
+    untyped_null: bool,
     field_name: &str,
 ) -> Result<ValueType, ValidationError> {
     if let Some(result) = super::registry::comparison_result_type(op, lhs_t, rhs_t) {
@@ -4837,7 +4823,7 @@ fn comparison_type(
             operator,
             lhs: lhs_t,
             rhs: rhs_t,
-            untyped_null: matches!(lhs, Expr::Null) || matches!(rhs, Expr::Null),
+            untyped_null,
         }
     })
 }
@@ -5090,6 +5076,7 @@ fn infer_expr(
                 &args[1],
                 lhs_t,
                 rhs_t,
+                arg_types.contains(&None),
                 field_name,
             )?;
             // Postgres casts the first argument when no `=` takes the pair as
@@ -5630,7 +5617,7 @@ fn infer_binary_op(
         if let Some(result) = enum_literal_comparison(op, lhs, rhs, lhs_t, rhs_t) {
             return Ok(result);
         }
-        return comparison_type(op, lhs, rhs, lhs_t, rhs_t, field_name);
+        return comparison_type(op, lhs, rhs, lhs_t, rhs_t, null_operand, field_name);
     }
     // No operator takes the other operand's type on both sides (or
     // none this grammar admits), so Postgres's pick, if it has one,
