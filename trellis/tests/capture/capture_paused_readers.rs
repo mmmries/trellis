@@ -263,3 +263,61 @@ async fn a_join_counts_as_a_reader_of_each_table() {
     bring_live_all_but(&mut raw, &db.pool, "p_copy").await;
     assert_converged(&trellis, "c_named").await;
 }
+
+/// A table whose reader is paused because it was attached under a captured
+/// root carries the root's triggers, which the root's live reader needs:
+/// the pass leaves them, and the root's reader stays live and sees the
+/// writes routed to that leaf.
+#[tokio::test]
+async fn a_leaf_whose_own_reader_is_paused_keeps_its_roots_capture() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    raw.batch_execute(
+        "create table public.pr (id int primary key, b int) partition by range (id); \
+         create table public.pr_1 partition of public.pr for values from (0) to (100); \
+         insert into public.pr select i, i from generate_series(1, 20) i; \
+         create table public.x (id int primary key, b int); \
+         insert into public.x select i, i from generate_series(100, 120) i;",
+    )
+    .await
+    .expect("seed");
+    let trellis = definer(db.dsn()).await;
+    apply(
+        &trellis,
+        "TRANSFORM pr_sums FROM public.pr GROUP BY id WITHOUT SOURCE INDEX \
+         SELECT id AS id, SUM(b) AS total",
+    )
+    .await;
+    apply(&trellis, "TRANSFORM x_copy FROM public.x SELECT b AS b").await;
+    bring_live_all(&mut raw, &db.pool).await;
+
+    raw.batch_execute(
+        "alter table public.pr attach partition public.x for values from (100) to (200)",
+    )
+    .await
+    .expect("attach x under the captured root");
+    for pass in 0..3 {
+        let outcome = capture_pass(&mut raw, &db.pool).await;
+        assert!(outcome.failed.is_empty(), "{outcome:?}");
+        assert_eq!(
+            capture_triggers_on(&raw, "public.x").await,
+            5,
+            "pass {pass}: the root's triggers stay on the leaf"
+        );
+        let statuses = statuses(&raw).await;
+        assert_eq!(statuses["x_copy"], TransformStatus::Paused, "{statuses:?}");
+        assert_eq!(statuses["pr_sums"], TransformStatus::Live, "{statuses:?}");
+        if pass == 1 {
+            raw.batch_execute(
+                "insert into public.pr values (150, 150); \
+                 update public.pr set b = b + 1000 where id = 105; \
+                 delete from public.pr where id = 106",
+            )
+            .await
+            .expect("writes routed to the leaf");
+        }
+    }
+    bring_live_all_but(&mut raw, &db.pool, "x_copy").await;
+    assert_converged(&trellis, "pr_sums").await;
+}

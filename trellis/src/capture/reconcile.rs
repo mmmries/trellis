@@ -287,9 +287,17 @@ pub(crate) async fn reconcile_with_floors(
         // Every reader paused or quarantined: each resume rebuilds from the
         // source, so nothing staged until then is ever applied. The resume
         // makes the table served again, and the pass installs capture before
-        // the rebuild is ready ([`ready_definitions`]).
+        // the rebuild is ready ([`ready_definitions`]). A partition is left
+        // as it is: its readers are paused for the hierarchy, and its
+        // triggers may be a captured root's, which the root's readers need.
         if !snapshot.catalog.serves(table) {
-            unserved.insert(table.clone());
+            match is_partition(&*client, table).await {
+                Ok(false) => {
+                    unserved.insert(table.clone());
+                }
+                Ok(true) => {}
+                Err(err) => outcome.failed.push((table.clone(), err)),
+            }
             continue;
         }
         // ADR-0017, "The reconcile pass detects tree changes by two persisted
@@ -921,6 +929,18 @@ fn ready_definitions(
         })
         .map(|(id, _, _)| *id)
         .collect()
+}
+
+/// Whether the table at `table`'s name is a partition.
+async fn is_partition(client: &impl GenericClient, table: &str) -> Result<bool, CaptureError> {
+    Ok(client
+        .query_typed_one(
+            "select coalesce((select c.relispartition from pg_catalog.pg_class c \
+                 where c.oid = pg_catalog.to_regclass($1)), false)",
+            &[(&crate::defs::ddl::regclass_arg(table), Type::TEXT)],
+        )
+        .await?
+        .get(0))
 }
 
 /// Whether nothing is at `table`'s name: it was dropped, renamed away or

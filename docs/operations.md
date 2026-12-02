@@ -547,7 +547,12 @@ so it doesn't fail an application transaction.
     staging worker's first pass has responded. One already running when the
     database is restored under it can apply rows staged before the detection,
     until a staging pass runs; the `RESUME` rebuild overwrites them;
-  * the sources restored alone pause their readers: `RESUME` them;
+  * the sources restored alone pause their readers: `RESUME` them. A source
+    whose readers were all paused or dropped has no capture functions any
+    more, so `pg_restore` reports an error for each of its
+    `trellis_capture_*` triggers and restores the rest (with
+    `--exit-on-error` or `--single-transaction`, leave those triggers out
+    with `-L`). The `RESUME` installs capture afresh;
   * Trellis's schema or the targets restored without the rest need the
     affected transforms paused, dropped and defined again, or the whole
     database restored from one backup.

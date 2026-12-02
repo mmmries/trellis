@@ -406,8 +406,9 @@ async fn renaming_an_unread_column_marks_and_pauses_nothing() {
 
 /// Renaming a primary-key column: the writes succeed, the function writes
 /// the marker only (every image would be keyed by a column it can't name),
-/// and every definition on the table pauses. The next pass regenerates
-/// capture keyed by the new name, and writes stage images again.
+/// and every definition on the table pauses. The next pass removes the
+/// table's capture; a resume installs it keyed by the new name, and writes
+/// stage images again.
 #[tokio::test]
 async fn renaming_a_key_column_pauses_every_reader_and_never_fails_a_write() {
     let cluster = TestCluster::start();
@@ -466,6 +467,25 @@ async fn renaming_a_key_column_pauses_every_reader_and_never_fails_a_write() {
         .expect("a write with no capture");
     assert!(markers(&raw, since).await.is_empty());
     assert_eq!(imaged_keys(&raw, since).await, Vec::<String>::new());
+
+    trellis
+        .apply("RESUME TRANSFORM ta")
+        .await
+        .expect("resume ta");
+    capture_pass(&mut raw, &db.pool).await;
+    assert_eq!(
+        captured(&raw, "public.u").await,
+        (
+            vec!["uid".to_string()],
+            vec!["a".to_string(), "uid".to_string()]
+        )
+    );
+    let since = high_water(&raw).await;
+    app.batch_execute("delete from public.u where uid = 3")
+        .await
+        .expect("a write after the resume");
+    assert!(markers(&raw, since).await.is_empty());
+    assert_eq!(imaged_keys(&raw, since).await, vec!["3".to_string()]);
 }
 
 /// A ring row's key, op and images, as text.

@@ -866,10 +866,10 @@ async fn detect_capture_disruptions_pauses_readers_without_a_pass() {
 
 /// A disruption while a reader is paused by the operator is recorded on it
 /// with kind `capture`, not `disruption`, and on the live one with kind
-/// `disruption`. Their `RESUME`s repair it: the pass after the
-/// disruption finds every reader paused and removes the table's capture with
-/// its record, so the pass after the resumes reinstalls it rather than
-/// finding the disruption again and pausing the resumed readers.
+/// `disruption`. Their `RESUME`s, before any pass removes the table's
+/// capture, repair it in one go: they forget the table's recorded capture,
+/// so the next pass reinstalls it rather than finding the disruption again
+/// and pausing the resumed readers.
 #[tokio::test]
 async fn an_operator_resume_repairs_a_disruption_seen_while_paused() {
     let cluster = TestCluster::start();
@@ -898,8 +898,10 @@ async fn an_operator_resume_repairs_a_disruption_seen_while_paused() {
         let recorded = status.capture_failure.expect("the disruption is recorded");
         assert_eq!(recorded.kind, kind, "{target}");
     }
-    capture_pass(&mut raw, &db.pool).await;
 
+    // Resumed before a pass removes the paused table's capture, so the
+    // resumes' own forgetting of the record is what lets the next pass
+    // reinstall it.
     for target in ["r_op", "s_op"] {
         trellis
             .apply(&format!("RESUME TRANSFORM {target}"))
