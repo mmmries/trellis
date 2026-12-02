@@ -3468,14 +3468,15 @@ async fn handover_pass(
 }
 
 /// [`handover_pass_with`], then, for a process that stands by for another
-/// version, [`read_ring_gauges`].
+/// version and not under a `rollback` hold, [`read_ring_gauges`].
 async fn handover_pass_reading_gauges(
     process: &BackgroundProcess,
     drain: bool,
     between: impl AsyncFnOnce(),
 ) -> Result<PassOutcome, StagingError> {
     let outcome = handover_pass_with(process, drain, between).await?;
-    // Not under a version hold: the `rollback` that left it dropped the ring.
+    // Not under a version hold: the `rollback` that left it dropped the ring,
+    // and the older release that rebuilds it reports its own gauges.
     if match &outcome.verdict {
         Verdict::StandBy(handover::StandBy::NotOwner(not_owner)) => {
             not_owner.rollback_hold.is_none()
@@ -6898,6 +6899,139 @@ mod restore_gate_tests {
         .await
         .expect("shutdown ends the wait");
     }
+
+    /// After a `rollback`'s wipe, a drain worker of a process standing by
+    /// runs no restore check against the missing catalog (#2350); once
+    /// active, it checks, and that check fails and is logged. Shutdown ends
+    /// the stand-by.
+    #[tokio::test]
+    async fn a_standing_by_drain_worker_checks_nothing_in_a_wiped_catalog() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (_guard, captured) = install_capture();
+        let raw = connect_plain(db.dsn(), DEFAULT_SCHEMA)
+            .await
+            .expect("connect");
+        // What `rollback` leaves: the schema, without the catalog the check
+        // reads.
+        raw.batch_execute(&format!(
+            "drop schema {DEFAULT_SCHEMA} cascade; create schema {DEFAULT_SCHEMA}"
+        ))
+        .await
+        .expect("wipe the catalog");
+        let pool = crate::pool::Pool::new(
+            &crate::config::Config::from_dsn(db.dsn().to_string()).expect("valid config"),
+        )
+        .expect("build a same-crate pool");
+        let live = LiveWorkers::default();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (active_tx, active) = watch::channel(false);
+        let config = AppWorkerConfig {
+            pool,
+            claimed_by: "held-app-0".to_string(),
+            wake_channel: "wake".to_string(),
+            wake: test_listener(db.dsn(), "wake"),
+            drainer_window: staging::DEFAULT_DRAINER_WINDOW,
+            heartbeat: Arc::new(HeartbeatDaemon::spawn(
+                db.dsn().to_string(),
+                DEFAULT_SCHEMA,
+                HeartbeatDaemonConfig::default(),
+            )),
+            chunk_heartbeat_interval: HeartbeatDaemonConfig::default().interval,
+            poll_interval: Duration::from_millis(10),
+            idle_wake_cap: Duration::from_millis(10),
+            reclaim_ttl: staging::DEFAULT_RECLAIM_TTL,
+            alive: live.enter("held-app-0".to_string()),
+            active,
+            drain_batch_cap: staging::DEFAULT_DRAIN_BATCH_CAP,
+            build_chunk_rows: staging::build::DEFAULT_CHUNK_ROWS,
+        };
+        let failed_check = || {
+            captured.0.lock().unwrap().iter().any(|e| {
+                e.level == tracing::Level::WARN
+                    && e.fields
+                        .get("message")
+                        .is_some_and(|m| m.contains("could not check for a logical restore"))
+            })
+        };
+        let watcher = async {
+            // A gate that checks while standing by fails its first check at
+            // once; fifty poll intervals give it ample time to.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                !failed_check(),
+                "the drain worker checked while standing by"
+            );
+            // The control: once active, the check runs, fails, and is
+            // logged. An event, not a convergence budget.
+            active_tx.send(true).expect("activate");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !failed_check() {
+                assert!(Instant::now() < deadline, "the active worker never checked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            active_tx.send(false).expect("stand by again");
+            shutdown_tx.send(true).expect("signal shutdown");
+        };
+        let ((), ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(app_worker_loop(config, shutdown_rx), watcher)
+        })
+        .await
+        .expect("shutdown ends the loop");
+    }
+
+    /// A process standing by under a `rollback` hold, its catalog wiped,
+    /// reads no ring gauges: the ring is gone (#2350).
+    #[tokio::test]
+    async fn a_pass_under_the_rollback_hold_reads_no_ring_gauges() {
+        const VERSION: &str = "9.9.9-held";
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (_guard, captured) = install_capture();
+        let raw = connect_plain(db.dsn(), DEFAULT_SCHEMA)
+            .await
+            .expect("connect");
+        raw.batch_execute(&format!(
+            "drop schema {DEFAULT_SCHEMA} cascade; create schema {DEFAULT_SCHEMA}; \
+             comment on schema {DEFAULT_SCHEMA} is {}",
+            crate::pool::quote_literal(&handover::rollback_hold_comment(VERSION))
+        ))
+        .await
+        .expect("what `rollback` leaves: no catalog, and the hold");
+        let config = crate::config::Config::from_dsn(db.dsn().to_string())
+            .expect("valid config")
+            .with_binary_version(VERSION);
+        let process = BackgroundProcess {
+            pool: crate::pool::Pool::new(&config).expect("pool"),
+            schema: config.schema().to_string(),
+            worker_id: "held".to_string(),
+            version: VERSION.to_string(),
+            staging: false,
+            staging_pid: Arc::new(AtomicI32::new(0)),
+            migrate: Some(config.clone()),
+            grace: Duration::from_secs(600),
+            cannot_migrate: CannotMigrate::default(),
+            refused_steps: Default::default(),
+        };
+        let outcome = handover_pass_reading_gauges(&process, true, async || {})
+            .await
+            .expect("pass");
+        assert!(
+            matches!(
+                &outcome.verdict,
+                Verdict::StandBy(handover::StandBy::NotOwner(n)) if n.rollback_hold.is_some()
+            ),
+            "{:?}",
+            outcome.verdict
+        );
+        assert!(
+            !captured.0.lock().unwrap().iter().any(|e| e
+                .fields
+                .get("message")
+                .is_some_and(|m| m.contains("couldn't read the ring's gauges"))),
+            "the pass read the ring's gauges"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6936,6 +7070,44 @@ mod restore_gate_standby_tests {
         active_tx.send(true).unwrap();
         assert!(gate.await);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A process that stands by again while its check keeps failing stops
+    /// checking until it is active again.
+    #[tokio::test(start_paused = true)]
+    async fn standing_by_again_stops_the_retries() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (active_tx, mut active) = watch::channel(true);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let counted = calls.clone();
+        let gate = wait_out_restore(
+            &mut active,
+            Duration::from_millis(200),
+            &mut shutdown_rx,
+            async || {
+                let n = counted.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err("relation \"capture_triggers\" does not exist".to_string())
+                } else {
+                    Ok(false)
+                }
+            },
+        );
+        tokio::pin!(gate);
+        tokio::select! {
+            _ = &mut gate => panic!("the gate opened on a failed check"),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        active_tx.send(false).unwrap();
+        tokio::select! {
+            _ = &mut gate => panic!("the gate opened while standing by"),
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "checked while standing by");
+        active_tx.send(true).unwrap();
+        assert!(gate.await);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     /// Shutdown while standing by ends the wait without a check.
