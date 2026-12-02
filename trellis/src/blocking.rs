@@ -1,17 +1,15 @@
 //! A synchronous wrapper around [`Trellis`] for callers that can't assume a
-//! `tokio` runtime already exists on the calling thread — chiefly a
-//! future FFI embedding (Rustler/Magnus-style NIF bindings), whose
-//! calling convention is fundamentally synchronous: a call blocks until it
-//! returns. See `docs/decisions/0008-public-api-design.md`'s decision 1.
+//! `tokio` runtime already exists on the calling thread — chiefly the FFI
+//! bindings, whose calling convention is synchronous: a call blocks until it
+//! returns (ADR-0008).
 //!
-//! [`BlockingTrellis`] mirrors the pattern [`crate::client::Client::start`]
-//! already uses: a dedicated background thread builds its own `tokio`
-//! runtime and owns the real, async [`Trellis`] for as long as the handle
-//! lives; every [`BlockingTrellis`] method sends a [`Job`] to that thread
-//! and blocks the calling thread on the reply. The calling thread itself
-//! never needs a runtime of its own.
+//! A dedicated background thread builds its own `tokio` runtime and owns the
+//! real, async [`Trellis`] for as long as the handle lives; every
+//! [`BlockingTrellis`] method sends a [`Job`] to that thread and blocks the
+//! calling thread on the reply. The calling thread itself never needs a
+//! runtime of its own.
 //!
-//! **Every call returns within 30 seconds** (issue #599). The deadline counts
+//! **Every call returns within 30 seconds.** The deadline counts
 //! from when the call is submitted, so time a job spends queued for the
 //! background thread counts against it, and what the call started on the
 //! server is stopped by the server at the deadline (see `crate::deadline`).
@@ -125,18 +123,17 @@ type Submitted = (Instant, Job);
 /// A synchronous facade over [`Trellis`] — see the module doc comment.
 ///
 /// Every method blocks the calling thread until the background thread
-/// replies (within the call's 30-second deadline, see the module doc), but none of them (nor [`BlockingTrellis::connect`] itself)
-/// require that thread to already be inside a `tokio` runtime. Dropping a
+/// replies (within the call's 30-second deadline, see the module doc), but
+/// none of them (nor [`BlockingTrellis::connect`] itself) require that
+/// thread to already be inside a `tokio` runtime. Dropping a
 /// `BlockingTrellis` without calling [`BlockingTrellis::shutdown`] closes
 /// the job channel — ending the background thread's loop and dropping the
 /// `Trellis` it owns, best-effort — but doesn't wait for that thread to
-/// exit; call `shutdown` for a clean, joined stop, exactly like
-/// [`crate::client::Client`]'s own documented `Drop` discipline.
+/// exit; call `shutdown` for a clean, joined stop.
 ///
-/// The reverse also matters: calling a `BlockingTrellis` method from a
-/// thread that *does* already have a `tokio` runtime entered (a
-/// `#[tokio::test]` fn, a `tokio::spawn`ed task) is a usage error, not
-/// something this type can silently support — it returns
+/// Calling a `BlockingTrellis` method from a thread that *does* already
+/// have a `tokio` runtime entered (a `#[tokio::test]` fn, a `tokio::spawn`ed
+/// task) is a usage error: it returns
 /// [`TrellisError::CalledFromAsyncContext`] rather than blocking, since
 /// blocking such a thread would deadlock/panic inside `tokio` itself. Use
 /// the async [`Trellis`] directly in that context instead.
@@ -226,9 +223,8 @@ impl BlockingTrellis {
     }
 
     /// The resolved configuration (schema names, DSN) this instance connected
-    /// with. See [`Trellis::config`]. Like [`BlockingTrellis::metrics`], this
-    /// doesn't round-trip through the background thread: the handle keeps its
-    /// own copy of the (immutable) [`Config`] it was connected with.
+    /// with. See [`Trellis::config`]. Answered from the handle's own copy,
+    /// without a round trip through the background thread.
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -275,12 +271,9 @@ impl BlockingTrellis {
     }
 
     /// A handle onto this process's in-process metrics registry. See
-    /// [`Trellis::metrics`]. Unlike every other method here, this doesn't
-    /// round-trip through the background thread's job channel: the registry
-    /// is a process-wide global (see `trellis::metrics`'s module doc
-    /// comment), not state owned by the background thread's [`Trellis`], and
-    /// reading it is synchronous and side-effect-free, so there's nothing to
-    /// block on.
+    /// [`Trellis::metrics`]. This doesn't round-trip through the background
+    /// thread: the registry is a process-wide global, and reading it is
+    /// synchronous and side-effect-free.
     pub fn metrics(&self) -> crate::metrics::Metrics {
         crate::metrics::Metrics::new()
     }
@@ -635,8 +628,7 @@ impl BlockingTrellis {
     /// reply's receiving end, without waiting for it. The one primitive every
     /// method above is built from. A [`TrellisError::BlockingThreadGone`]
     /// means no reply came: the background thread panicked, or the call's own
-    /// task did (or the thread was never actually running the loop below,
-    /// which can't happen from this module's own `connect`).
+    /// task did.
     fn start<T: Send + 'static>(
         &self,
         make_job: impl FnOnce(oneshot::Sender<Result<T, TrellisError>>) -> Job,
@@ -650,7 +642,7 @@ impl BlockingTrellis {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         // The deadline runs from here: the time a job spends queued on the
-        // channel counts against it (issue #599).
+        // channel counts against it.
         match self.job_tx.send((crate::clock::now(), make_job(reply_tx))) {
             Ok(()) => PendingCall::waiting(reply_rx),
             Err(_) => PendingCall::failed(TrellisError::BlockingThreadGone),
@@ -668,8 +660,7 @@ impl BlockingTrellis {
 /// wait. [`PendingCall::wait`] is the plain blocking wait.
 ///
 /// Dropping it abandons the reply, not the call: the job keeps running until
-/// it finishes or reaches its deadline, and its reply is discarded (issue
-/// #599).
+/// it finishes or reaches its deadline, and its reply is discarded.
 #[must_use = "a dropped PendingCall discards the call's reply"]
 pub struct PendingCall<T> {
     state: Pending<T>,
@@ -742,10 +733,8 @@ impl Shutdown {
         let Shutdown { reply, thread } = self;
         let result = reply.wait();
         if let Some(thread) = thread {
-            // Unlike `Client::shutdown`'s `tokio::task::spawn_blocking`
-            // join, this call has no surrounding runtime of its own to keep
-            // free — that's the entire point of this wrapper — so a plain,
-            // directly blocking `join` is exactly right here.
+            // This call has no surrounding runtime to keep free, so a plain
+            // blocking `join` is right here.
             let _ = thread.join();
         }
         result
@@ -773,7 +762,7 @@ impl Future for Shutdown {
 /// closes (every [`BlockingTrellis`] handle dropped without calling
 /// `shutdown`) or [`Job::Shutdown`] is received.
 ///
-/// Each job runs as a task of its own (issue #599), so a call blocked on a
+/// Each job runs as a task of its own, so a call blocked on a
 /// lock doesn't hold up the ones behind it. The pool and each call's deadline
 /// bound how many run at once, and an in-flight job outlives the caller that
 /// stopped waiting for it only until its deadline.
@@ -796,8 +785,7 @@ async fn run(
     };
     if ready_tx.send(Ok(call_pool)).is_err() {
         // `BlockingTrellis::connect` gave up waiting on us — can't happen
-        // from this crate's own API, but a defensive exit here costs
-        // nothing (same reasoning as `Client::start`'s equivalent comment).
+        // from this crate's own API, but a defensive exit costs nothing.
         return;
     }
 

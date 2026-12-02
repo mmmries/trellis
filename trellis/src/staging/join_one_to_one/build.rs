@@ -1,36 +1,25 @@
-//! A 1-1 `JOIN`'s build (ADR-0021, #1400), one transaction's work at a time:
+//! A 1-1 `JOIN`'s build (ADR-0021), one transaction's work at a time:
 //! the `M` pass, a chunk of `a`'s primary key, and a Re-derive page of the
 //! rebuild sweep. The jobs that run them (claims, fences, the transactions)
 //! are `crate::staging::build`'s (`staging/build/join_one_to_one.rs`).
 //!
-//! Every step takes a page's locks in a page's order (the parent module): the
-//! pair's lock row `FOR SHARE`, `J` sorted, the entries sorted, then the
-//! target rows. So a build step and a drain page on one row queue on a `J`
-//! row or an entry, and the one that comes second reads what the first
-//! committed.
+//! Every step takes a page's locks in a page's order (the parent module), so
+//! a build step and a drain page on one row queue on a `J` row or an entry,
+//! and the one that comes second reads what the first committed. The steps
+//! and their order are
+//! docs/decisions/0021-one-to-one-join-transforms.md#a-build-fills-every-m-then-r-and-the-target.
 //!
 //! - **`M`**: every key of `b` ∪ `M` in batches, each a page of `b`
 //!   Re-derives without the fan-out: `b`'s rows in primary-key order
 //!   ([`m_batch`]), those with a `NULL` key part ([`m_null_batch`]), then
 //!   `M`'s live entries whose `b` row is gone ([`m_gone_batch`]). It is the
 //!   plan job's first step, before it enqueues a chunk, so every chunk reads
-//!   the `M` the build made. The chunks write every target row the fan-out
-//!   would have.
-//! - **A chunk** ([`run_chunk`]): `(lo, hi]` of `a`'s primary key.
-//!   1. The lock row `FOR SHARE`. K is the live join keys of the range's `a`
-//!      rows (read unlocked) plus the keys `R` holds for them.
-//!   2. `J` for K, insert-then-lock.
-//!   3. Insert-from-read: one statement reads the rows that have no `R`
-//!      entry live, with `pg_current_snapshot()` as their entries' basis,
-//!      and inserts their entries `on conflict do nothing`.
-//!   4. The remaining entries are locked and re-derived as a page's are.
-//!   5. Each row's target row is written from `R` and the newest live `M`
-//!      entry on its key, and staged for the target's readers.
-//!
-//!   Three checks roll the chunk back with
-//!   [`ApplyError::JoinKeyMoved`], a transient failure its retry gets past
-//!   with the late key in K: the insert's keys, the locked entries' held
-//!   keys and the Re-derive read's keys must each be in K (#1375 C10).
+//!   the `M` the build made.
+//! - **A chunk** ([`run_chunk`]): `(lo, hi]` of `a`'s primary key. Three
+//!   checks roll it back with [`ApplyError::JoinKeyMoved`], a transient
+//!   failure its retry gets past with the late key in K: the insert's keys
+//!   ([`insert_from_read`]), the locked entries' held keys and the Re-derive
+//!   read's keys must each be in K.
 //! - **A sweep page** ([`rederive`]): a page of `a` Re-derives.
 
 use std::collections::{BTreeMap, HashSet};
@@ -294,8 +283,7 @@ pub(crate) async fn m_gone_batch(
 /// Runs one build chunk, `(lo, hi]` of `a`'s primary key (encoded, as
 /// `backfill_chunks` stores the bounds; `lo` `None` for the first chunk), in
 /// `txn`, a `READ COMMITTED` transaction the caller commits. `range_pk` is
-/// `a`'s key with the collations its plan job walked under. See the module
-/// doc for the steps.
+/// `a`'s key with the collations its plan job walked under.
 ///
 /// A key quarantined for the definition (`poison`) is left out, as a plain 1-1
 /// chunk leaves it out, and so is a key with a `NULL` part, which no range
@@ -468,7 +456,7 @@ pub(crate) async fn run_chunk(
 /// from the insert, so it is locked already. Returns the keys it inserted.
 /// One whose join key isn't in `k` moved after the chunk's unlocked read, so
 /// the chunk rolls back with [`ApplyError::JoinKeyMoved`] and its retry locks
-/// that key [`join1_chunk_no_key`, #1375 C10].
+/// that key.
 async fn insert_from_read(
     txn: &Transaction<'_>,
     shape: &JoinShape,

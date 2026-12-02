@@ -1,26 +1,16 @@
 //! The ring rows a 1-1, group-basis or `JOIN` target hasn't applied yet, as
-//! `self_check` subtracts them (ADR-0013 "Quiescence").
+//! `self_check` subtracts them. The rule is ADR-0013's
+//! `docs/decisions/0013-self-check-production-recompute-audit.md#quiescence-distinguish-diverged-from-not-yet-caught-up`.
 //!
-//! Capture writes a change's ring row in the change's own transaction, so
-//! under one snapshot a source's current rows are exactly what its target
-//! has applied plus the changes its ring still holds unapplied. A page of
-//! [`super::self_check_groups`] or [`super::self_check_joins`] reads the
-//! source as *weighted rows* ([`Ring::weighted_sql`]): every current row at
-//! weight `+1`, and each unapplied change's images at the opposite of their
-//! sign (its old image `+1`, its new image `-1`). Their aggregates are what
-//! the target has applied, in the same statement that reads the target, so
-//! a correct target compares equal whatever the ring holds.
-//!
-//! A 1-1 page ([`super::self_check`]) reads no weighted rows: a row's
-//! target holds the row as of the *old image of its key's earliest unapplied
-//! change* ([`Ring::one_to_one_ctes`]), or no row for an insert, and the live
-//! row when the key has none. A change its page would refuse is not counted:
-//! at or below the truncate floor, at or below its key's ledger entry's
-//! `applied_lsn`, or seen by that entry's `basis`. A key with no ledger entry
-//! whose earliest unapplied change has an old image is uncertain
-//! ([`Ring::uncertain_keys_sql`]): a build read the source past that change.
-//! Under a `WHERE`, only an old image that is a member row makes it so: a
-//! failing row has no entry and no target row.
+//! - [`Ring::weighted_sql`]: the source as *weighted rows*, for a page of
+//!   [`super::self_check_groups`] or [`super::self_check_joins`]: every
+//!   current row at `+1`, each unapplied change's images at the opposite of
+//!   their sign. Their aggregates are what the target has applied.
+//! - [`Ring::one_to_one_ctes`]: for a 1-1 page ([`super::self_check`]), the
+//!   old image of each key's earliest unapplied change.
+//! - [`Ring::uncertain_keys_sql`], [`Ring::uncertain_images_sql`] and
+//!   [`Ring::global_sql`]: the unapplied rows that can't be subtracted, whose
+//!   keys, groups or whole page fall back to the re-check.
 //!
 //! "Unapplied" is a ring row of the source that
 //!
@@ -30,28 +20,17 @@
 //!   row's `origin_lsn` and later: once a key is held, every change to it
 //!   parks until its release, which recomputes its groups).
 //!
-//! Of those, an image is subtracted only where its page would apply it:
-//! above the truncate floor of the hidden table it applies to, and not seen
-//! by the basis of the group or cell it lands in (a basis's absolute write
-//! already counted it, and the page will refuse it).
+//! Of those, an image is subtracted only where its page would apply it
+//! ([`Lands`]): above its hidden table's truncate floor, and not seen by the
+//! basis of the group or cell it lands in.
 //!
-//! A ring slot whose rows are all applied is not read ([`ring_slot_applied_sql`],
-//! one condition per slot, evaluated once per statement), unless the
-//! definition holds keys of the source: their parked rows count wherever they
-//! sit. A page then reads the slots with undrained segments, not every row
-//! the ring still holds.
-//!
-//! Some unapplied rows can't be subtracted, and say only where the target may
-//! still differ ([`Ring::uncertain_images_sql`]): an image-less change (a
-//! `Recompute`, or a change missing an image its op needs) and the changes of
-//! a held key whose parked origin is unknown. Their groups fall back to the
-//! re-check. Any other unapplied op of the source (a `TRUNCATE`, a
-//! partition's truncate, a schema change) touches every group, and the whole
-//! page falls back ([`Ring::global_sql`]).
+//! A ring slot whose rows are all applied is not read ([`ring_slot_applied_sql`]),
+//! unless the definition holds keys of the source: their parked rows count
+//! wherever they sit.
 //!
 //! Every image is read as the audited definition's columns of the source
-//! ([`super::ImageColumns`]) and then evaluated by the audit's own renderer, never by the apply path's
-//! staging SQL (ADR-0013's independence).
+//! ([`super::ImageColumns`]) and evaluated by the audit's own renderer, never
+//! by the apply path's staging SQL.
 
 use crate::defs::ddl::{self, PrimaryKeyColumn};
 use crate::defs::ledger as ledger_schema;
@@ -93,11 +72,10 @@ pub(super) struct Lands<'a> {
     /// applies to nothing.
     pub(super) filter: String,
     /// Whether the basis is probed in [`Ring::weighted_sql`], after the
-    /// page's own conditions on the weighted rows have kept only the images
-    /// in its key range, rather than once per unapplied image in the CTEs. A
-    /// page whose key range bounds its weighted rows wants it: it probes a
-    /// page's images, not every page's. One that reads every weighted row,
-    /// several times over (`JOIN`'s target part), doesn't.
+    /// page's own conditions have kept only the images in its key range,
+    /// rather than once per unapplied image in the CTEs. A page whose key
+    /// range bounds its weighted rows wants it; one that reads every weighted
+    /// row several times over (`JOIN`'s target part) doesn't.
     pub(super) late_probe: bool,
 }
 
@@ -209,13 +187,12 @@ impl Ring<'_> {
     /// subtracted ([`Self::uncertain_keys_sql`]) isn't in it, and is compared
     /// against its live source row.
     ///
-    /// A change the page that applies it would refuse (ADR-0002's I2, against
-    /// the key's entry on `ledger`) never reaches the target, so it is no unapplied
-    /// change here: one at or below the entry's `applied_lsn` (a later batch
-    /// of the key drained first), one its `basis` saw (a Re-derive read the
-    /// live row after it), and one at or below the target's truncate floor.
-    /// The changes I2 refuses are always a prefix of a key's in `lsn` order,
-    /// so the earliest one it doesn't is the first the target hasn't applied.
+    /// A change its page would refuse (ADR-0002's I2, against the key's entry
+    /// on `ledger`) is no unapplied change here: one at or below the entry's
+    /// `applied_lsn`, one its `basis` saw, and one at or below the target's
+    /// truncate floor. The changes I2 refuses are always a prefix of a key's
+    /// in `lsn` order, so the earliest one it doesn't is the first the target
+    /// hasn't applied.
     ///
     /// `__unledgered` says the key has no entry on `ledger` at all, which
     /// [`Self::uncertain_keys_sql`] reads.
@@ -265,20 +242,17 @@ impl Ring<'_> {
     /// origin is unknown, and keys with no ledger entry whose earliest
     /// unapplied change has an old image. Applying a change always leaves an
     /// entry (a delete its tombstone), so only a build makes the last kind:
-    /// it read the source past a change still in the ring, and wrote no entry
-    /// for a row that change had already changed or deleted. Until the change
-    /// drains, its old image is not what the target holds. In a statement
-    /// with [`Self::one_to_one_ctes`]'s CTEs.
+    /// it read the source past a change still in the ring, whose old image is
+    /// not what the target holds until it drains. In a statement with
+    /// [`Self::one_to_one_ctes`]'s CTEs.
     pub(super) fn uncertain_keys_sql(&self) -> String {
         self.uncertain_keys_sql_where(None)
     }
 
     /// [`Self::uncertain_keys_sql`] for a 1-1 definition with a `WHERE`,
     /// `member` being its membership test over the source's bare column
-    /// names. A failing row has no ledger entry either, and holds no target
-    /// row: a key with no entry whose earliest unapplied old image is no
-    /// member is one the target agrees with, so only a member old image
-    /// makes the key uncertain.
+    /// names. A failing row has no ledger entry and no target row, so only
+    /// a member old image makes an unledgered key uncertain.
     pub(super) fn uncertain_keys_sql_where(&self, member: Option<&str>) -> String {
         let member = member
             .map(|member| {

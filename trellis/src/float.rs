@@ -9,8 +9,8 @@
 //! above `Infinity`), and `-0` and `0` are equal but render as different
 //! text. Trellis matches join, primary and `GROUP BY` keys by raw `::text`
 //! (`join_key_types::is_text_stable_join_key_type`), so `real` and
-//! `double precision` stay off `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`.
-//! See `docs/type-support.md`.
+//! `double precision` stay off `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`
+//! (`docs/type-support.md#numeric-and-floating-point`).
 
 use std::fmt;
 
@@ -69,14 +69,13 @@ impl FloatWidth {
     /// the SQL keyword a derived column is declared with, the token the
     /// catalog persists, and the keyword the typed-literal grammar accepts.
     ///
-    /// Deliberately the *standard* spelling rather than the `float4`/`float8`
-    /// alias, matching [`crate::integer::IntWidth::pg_name`]'s reasoning: it
-    /// has to double as a `format_type` rendering, and `format_type` emits
-    /// `real` and `double precision`.
+    /// The *standard* spelling rather than the `float4`/`float8` alias: it
+    /// doubles as a `format_type` rendering, and `format_type` emits `real`
+    /// and `double precision`.
     ///
-    /// Note `double precision` is the only two-word type keyword anywhere in
-    /// this grammar; [`crate::defs::parser`] joins the two identifiers back
-    /// together before looking a typed literal up.
+    /// `double precision` is the only two-word type keyword in this grammar;
+    /// [`crate::defs::parser`] joins the two identifiers back together
+    /// before looking a typed literal up.
     pub const fn pg_name(self) -> &'static str {
         match self {
             FloatWidth::Float4 => "real",
@@ -86,9 +85,7 @@ impl FloatWidth {
 
     /// The inverse of [`Self::pg_name`], for decoding a persisted catalog
     /// token. `None` for anything else, so an unknown token becomes a named
-    /// `CatalogError::UnknownValueType` rather than a silent misparse — the
-    /// same forward-compat guard [`crate::integer::IntWidth::from_pg_name`]
-    /// and [`crate::defs::pg_type::PgType::from_name`] give their tokens.
+    /// `CatalogError::UnknownValueType` rather than a silent misparse.
     pub fn from_pg_name(text: &str) -> Option<FloatWidth> {
         Some(match text {
             "real" => FloatWidth::Float4,
@@ -140,16 +137,14 @@ impl fmt::Display for FloatWidth {
 /// Parses Postgres's canonical text rendering of a float, rejecting anything
 /// [`render`] would not itself have produced for that width.
 ///
-/// The bar is *canonical form*, not "`float8in` would accept it", and it is
-/// the same bar [`crate::defs::typed_literal`] sets for every other family:
-/// a value travels through the staging ring as text, so a spelling
-/// Postgres accepts but renders back differently would make the target and
-/// the SQL oracle disagree — exactly the divergence ADR-0013 exists to
-/// catch. `float8in` accepts `1.5e1`, `+1.5`, ` 1.5 `, `inf`, `nan` and
-/// `1.50`; none of those is what `float8out` emits, so none is accepted
-/// here. The check is implemented as "parse, then round-trip through
-/// [`render`] and require byte equality", which makes the two functions
-/// inverses by construction rather than by two hand-maintained grammars.
+/// The bar is *canonical form*, not "`float8in` would accept it", as for
+/// every family in [`crate::defs::typed_literal`]: a value travels through
+/// the staging ring as text, so a spelling Postgres accepts but renders
+/// back differently would make the target and the SQL oracle disagree.
+/// `float8in` accepts `1.5e1`, `+1.5`, ` 1.5 `, `inf`, `nan` and `1.50`;
+/// none is what `float8out` emits, so none is accepted here. The check is
+/// "parse, then round-trip through [`render`] and require byte equality",
+/// which makes the two functions inverses by construction.
 ///
 /// `NaN`, `Infinity` and `-Infinity` *are* accepted: they are precisely what
 /// `float8out` emits for those values.
@@ -164,11 +159,10 @@ pub fn parse(text: &str, width: FloatWidth) -> Result<f64, FloatError> {
         "-Infinity" => f64::NEG_INFINITY,
         _ => {
             let parsed: f64 = text.parse().map_err(|_| invalid())?;
-            // Rust's `f64::from_str` accepts `inf`, `NaN`, `+1.5` and
-            // similar spellings Postgres would never emit; the round-trip
-            // check below rejects them, but a non-finite result here would
-            // round-trip to the three canonical spellings already handled
-            // above, so reject it outright rather than let it slip through.
+            // Rust's `f64::from_str` accepts `inf` and `NaN` spellings
+            // Postgres never emits. A non-finite result would round-trip to
+            // one of the three canonical spellings handled above and pass
+            // the check below, so reject it here.
             if !parsed.is_finite() {
                 return Err(invalid());
             }
@@ -192,11 +186,7 @@ pub fn parse(text: &str, width: FloatWidth) -> Result<f64, FloatError> {
 /// formatted with Postgres's own fixed-vs-scientific rule.
 ///
 /// `extra_float_digits` is pinned to `1` on every Trellis connection by
-/// [`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`], for the same reason
-/// `DateStyle` and `bytea_output` are: the default is `1` on Postgres 12+,
-/// but a server-level or role-level `SET` can change it, and a value that
-/// renders differently on two connections breaks the round-trip identity
-/// every text-carried value depends on.
+/// [`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`].
 ///
 /// # The algorithm
 ///
@@ -208,15 +198,13 @@ pub fn parse(text: &str, width: FloatWidth) -> Result<f64, FloatError> {
 /// signed and zero-padded to at least two digits (`1e+30`, `1e-08`,
 /// `5e-324`).
 ///
-/// Rust's `{:e}` already produces the same shortest digit string (it is the
-/// same shortest-round-trip problem, and `f32`'s formatter solves it for
-/// `f32`), just with Rust's own bare-exponent formatting — so this function
-/// takes those digits and re-formats them with Postgres's rule rather than
-/// vendoring a second Ryu. The `rendering_matches_postgres_over_a_value_grid`
-/// test in `trellis/tests/defs/defs_floats.rs` checks the result against a live
-/// `float4out`/`float8out` over a grid spanning both notations, both signs,
-/// the subnormal floor and the finite ceiling, so the equivalence is
-/// verified, not assumed.
+/// Rust's `{:e}` produces the same shortest digit string (`f32`'s
+/// formatter for `f32`) with its own exponent formatting, so this function
+/// re-formats those digits with Postgres's rule rather than vendoring a
+/// second Ryu. `rendering_matches_postgres_over_a_value_grid` in
+/// `trellis/tests/defs/defs_floats.rs` checks the result against a live
+/// `float4out`/`float8out` over both notations, both signs, the subnormal
+/// floor and the finite ceiling.
 pub fn render(value: f64, width: FloatWidth) -> String {
     if value.is_nan() {
         return "NaN".to_string();

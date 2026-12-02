@@ -89,10 +89,8 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
 /// Connects, migrates, runs `args.grammar`, and disconnects, returning a
 /// human-readable confirmation on success.
 ///
-/// `shutdown` is called even if migration or the statement itself failed, per
-/// [`Trellis::shutdown`]'s "correct lifecycle call" contract — but the
-/// earlier error (the one an operator actually needs to see) takes priority
-/// over a shutdown failure when both occur.
+/// `shutdown` is called even if migration or the statement itself failed;
+/// the earlier error takes priority over a shutdown failure when both occur.
 pub async fn run(args: Args, database_url: Option<String>) -> Result<String, String> {
     let config = Config::resolve(database_url).map_err(|err| err.to_string())?;
     let trellis = Trellis::connect(config, TrellisOptions::default())
@@ -129,10 +127,9 @@ async fn apply(trellis: &Trellis, grammar: &str) -> Result<String, String> {
 
 /// Phrases one [`Applied`] outcome as a line for an operator's terminal.
 ///
-/// [`Applied`] is `#[non_exhaustive]` (a new statement form is a new variant),
-/// so the catch-all arm is required rather than optional — it reports a plain
-/// success for a statement this CLI build has no wording for yet, which is
-/// better than refusing to print anything about work the engine already did.
+/// [`Applied`] is `#[non_exhaustive]`, so the catch-all arm is required: it
+/// reports a plain success for a statement this CLI build has no wording for
+/// yet.
 fn describe(applied: Applied) -> String {
     match applied {
         Applied::TransformDefined(target_table) => {

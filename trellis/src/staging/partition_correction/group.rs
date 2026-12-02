@@ -1,51 +1,36 @@
 //! The correction of an aggregate on the group basis over a partitioned
-//! source (ADR-0002 "Aggregates: a basis per group, kept by deltas";
-//! the parent module's "What a correction does"), and of a `JOIN` whose side is
-//! the partitioned source (ADR-0019), over that side's partial cells
-//! ([`Cells`]): below, a `JOIN`'s cells read as groups, its `P` or `M` as
-//! the hidden table, and the side's table as the source.
+//! source, and of a `JOIN` whose side is the partitioned source (ADR-0019),
+//! over that side's partial cells ([`Cells`]): below, a `JOIN`'s cells read
+//! as groups, its `P` or `M` as the hidden table, and the side's table as
+//! the source. The rule is ADR-0017's:
+//! `docs/decisions/0017-partitioned-sources.md#each-changed-node-is-corrected-in-the-pass-that-sees-it-with-no-full-rescan`.
 //!
-//! Every group key contains every partition-key column (ADR-0017), so each
-//! group routes to exactly one node of the tree. A node's operation is
-//! corrected by **recomputing the groups that route to it**, never by
-//! zeroing them (a `TRUNCATE` and an `INSERT` into the node in one
-//! transaction leaves a row a zero would erase). The set is, in one
-//! statement ([`routed_groups`]):
+//! Every group key contains every partition-key column, so each group routes
+//! to exactly one node of the tree. `correct` runs one correction:
 //!
-//! - the target's groups that route to the node: every row of its hidden
-//!   table, zero groups included;
-//! - the groups of the images of every change of the source still in the
-//!   ring that route to it: a change committed before the operation and not
-//!   yet applied may name a group the target doesn't have, which its page
-//!   would otherwise create with a member the operation removed;
-//! - the groups of the node's current rows, for a node in the tree (a new,
-//!   attached or truncated node, or a `DEFAULT` whose siblings changed):
-//!   rows written into it directly before its capture existed are counted
-//!   only here. A gone node without a usable text has its table read the
-//!   same way while it still exists: the
-//!   region it left is covered by the complement sweep, a `DEFAULT`'s
-//!   correction or the node that took it, with no full routing form.
+//! 1. [`record_started`], before anything of the node is read.
+//! 2. [`routed_groups`] reads the set in one statement: the hidden table's
+//!    groups that route to the node (zero groups included), those of the
+//!    ring's images of the source's changes, and those of the node's current
+//!    rows when it is read (`super::reads_node`). One statement, because a
+//!    page that applies a ring change and commits between two reads, its
+//!    ring rows retired after it, would be in neither. Whatever commits
+//!    after it is either in a group of the set, which the recompute's
+//!    snapshot counts and its basis then refuses, or in a group outside it,
+//!    which the operation didn't touch.
+//! 3. The recompute ([`group_basis::recompute_routed`], or a `JOIN`'s
+//!    `crate::staging::join::recompute_routed`) locks the set in one sorted
+//!    statement and rewrites each group from a `GROUP BY` of its rows, with
+//!    that statement's snapshot as the group's basis, in one transaction
+//!    that records the correction done. The rows are read through the root,
+//!    one index probe per group, or by one `GROUP BY` of the node while the
+//!    tree is exactly as recorded ([`node_to_read`]).
 //!
-//! One statement, because a page that applies a ring change and commits
-//! between two reads, its ring rows retired after it, would otherwise be in
-//! neither. Whatever commits after it is either in a group of the set, which
-//! the recompute's snapshot counts and its basis then refuses, or in a group
-//! outside it, which the operation didn't touch.
-//!
-//! The recompute ([`group_basis::recompute_routed`]) then locks the set in
-//! one sorted statement and rewrites each group from a `GROUP BY` of its
-//! rows, with that statement's snapshot as the group's basis, in one
-//! transaction that records the correction done. The rows are read through the
-//! root, one index probe per group, or, for a node in a tree that is still
-//! exactly as recorded, by one `GROUP BY` of the node ([`node_to_read`]).
 //! Every change the operation removed was committed before the reader
-//! recorded its start ([`record_started`], before the enumeration: an
-//! operation the pass detects after it queues an entry of its own), as the
-//! operation's lock on the node waits for its writers and a detach that is
-//! still pending is waited for, so the basis sees its
-//! transaction, and its page refuses it. No `build_seg` stamp and no fence
-//! are needed. The definition reports `backfilling` from the pass that
-//! schedules the correction until the transaction commits.
+//! recorded its start: the operation's lock on the node waits for its
+//! writers, and a detach that is still pending is waited for. So the basis
+//! sees its transaction and its page refuses it, with no `build_seg` stamp
+//! and no fence.
 
 use tokio_postgres::IsolationLevel;
 
@@ -245,8 +230,8 @@ async fn record_started(
     Ok(true)
 }
 
-/// The groups (or cells) `correction` recomputes for `definition` (see the
-/// module doc), each an object of the group columns as text, read in one
+/// The groups (or cells) `correction` recomputes for `definition` (the
+/// module doc's step 2), each an object of the group columns as text, read in one
 /// statement under the pinned settings (`partitions::pinned_settings`),
 /// which the constraint text's meaning depends on.
 async fn routed_groups(

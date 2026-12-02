@@ -1,5 +1,5 @@
 //! Dumping a database's Trellis definitions as SQL, so a schema-only dump
-//! can carry them (`docs/embedding.md`, schema dumps).
+//! can carry them (`docs/embedding.md#schema-dumps`).
 //!
 //! `pg_dump --schema-only` carries the Trellis schema's DDL, the target tables
 //! and the capture triggers, but no rows. Rails and Ecto solve the same
@@ -539,7 +539,7 @@ pub(crate) fn restore_order(mut definitions: Vec<Recorded>) -> Vec<Recorded> {
 
 /// The schema dump of this instance's definitions, for a dump of an
 /// embedded database that leaves Trellis's internal state out
-/// (`docs/embedding.md`, schema dumps): `pg_dump` with
+/// (`docs/embedding.md#schema-dumps`): `pg_dump` with
 /// [`SchemaDump::pg_dump_args`], its output through [`filter_pg_dump`],
 /// then [`SchemaDump::appendix`]. `migrate` on a database loaded from it
 /// restores each definition into its dumped target.

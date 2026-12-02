@@ -3,126 +3,41 @@
 //!
 //! A statement trigger fires only for the table a statement names, so
 //! `ATTACH`, `DETACH`, `DROP` and a new leaf change a partitioned root's rows
-//! without a write any trigger sees. The pass finds them by catalog state.
+//! without a write any trigger sees. The pass finds them by catalog state. No
+//! event trigger is used, and nothing here needs a superuser.
 //!
-//! # Two fingerprints, every pass
+//! # Entry points
 //!
-//! One statement per pass hashes two catalog views of the source, on the
-//! server (about 2-3 ms at 1,000 leaves,
-//! `tests/partition/partition_thousand_leaves.rs` records it):
+//! - [`begin`]: the first half of the pass for one table. One statement
+//!   hashes the lifecycle and compliance fingerprints on the server. A deep
+//!   check runs when either differs from the stored one, when none is
+//!   stored, once after the process starts, and every pass while the source
+//!   is recorded as non-compliant.
+//! - The deep check reads the tree, compares the cluster with the record
+//!   ([`classify_cluster`]: a restore, `pg_upgrade`, or neither), pauses
+//!   every reader the source no longer complies for
+//!   ([`PartitionTree::refusal`]), classifies each node against the recorded
+//!   ones ([`plan`]), and fetches `pg_get_partition_constraintdef` for the
+//!   new or changed nodes only.
+//! - [`commit`]: the second half, once capture is installed on every node
+//!   (`capture::install`). It records the nodes, the fingerprints and the
+//!   corrections in one transaction, so the fingerprints are stored once the
+//!   corrections are queued, not once they have drained, and a restart finds
+//!   the queue.
+//! - [`pending_corrections`] and [`complete_correction`]: the correction
+//!   engine's side ([`crate::staging::partition_correction`]).
 //!
-//! - the **lifecycle** fingerprint covers every node reached from the root
-//!   through `pg_inherits`: its oid, its parent, `inhdetachpending`, the
-//!   `pg_inherits` row's `xmin` and its `relpartbound`. The `xmin` is what
-//!   shows a leaf detached, modified and re-attached under the same bound
-//!   within one pass.
-//! - the **compliance** fingerprint covers the root's own identity (oid, kind,
-//!   whether it is a partition, schema and name) and its `pg_inherits` rows
-//!   in both directions. It sees the root joining a hierarchy or being
-//!   renamed, which the lifecycle fingerprint, walking down from the root,
-//!   cannot.
-//!
-//! It does not cover the root's `pg_class.xmin`, which moves on `GRANT` (a
-//! repeated one included), an owner change, `ADD COLUMN`, a `CHECK` change,
-//! an RLS toggle and `REPLICA IDENTITY`, and would force a deep check, and a
-//! correction, for each. (`VACUUM FULL`, `CLUSTER`, `REINDEX` and `ANALYZE`
-//! leave a partitioned root's row as it was.) (A `VACUUM FREEZE` of `pg_inherits`
-//! itself leaves the `xmin` column as it was: it reports the raw value, and
-//! freezing only sets a flag.)
-//!
-//! # The deep check
-//!
-//! A **deep check** runs when either fingerprint differs from the stored one,
-//! when none is stored, once after the process starts (the memory of having
-//! checked is per process), and every pass while the source is recorded as
-//! non-compliant. It reads the tree, then
-//!
-//! 1. pauses every reader the source no longer complies for (define's checks,
-//!    [`PartitionTree::refusal`]; ADR-0017, "Define refuses a shape routing
-//!    can't serve, and the pass pauses one that appears later"), recording why
-//!    in `capture_failure`; a `RESUME` refuses until it complies, and
-//!    rebuilds;
-//! 2. classifies each node against the recorded ones ([`plan`]): created,
-//!    attached or re-attached (a new `pg_inherits.xmin`, parent or bound),
-//!    a `DEFAULT` whose sibling set changed (treated as new), gone (dropped,
-//!    detached, or a detach pending: a pending detach already stages nothing,
-//!    so it is gone here), or the whole source renamed away and back;
-//! 3. fetches `pg_get_partition_constraintdef` for the new or changed nodes
-//!    only, in short transactions under a short `lock_timeout` and pinned
-//!    settings, retrying on a lock timeout (reading 1,000 texts holds 1,005
-//!    locks and blocks behind uncommitted DDL). A fetch that stays blocked
-//!    leaves the check for the next pass and records nothing.
-//!
-//! The pass then installs capture on every node (`capture::install`), and
-//! only when that completes does [`commit`] record the nodes, the
-//! fingerprints and the corrections in one transaction. The fingerprints are
-//! therefore stored once the corrections are queued, not once they have
-//! drained, and a restart finds the queue. A correction that is only
-//! queued is a request: the correction engine
-//! ([`crate::staging::partition_correction`]) consumes
-//! [`pending_corrections`] and calls [`complete_correction`] once a node's
-//! groups are corrected. A `gone_node` whose `pg_inherits` row is still
-//! detach-pending waits: a writer with an older snapshot can still write
-//! through the parent into the leaf, and the root's trigger stages that
-//! after `queued_lsn`, until the detach completes. The engine starts such a
-//! node only once that row is gone, and stamps the ring position after that
-//! (its `build_seg`). A `gone_node`'s text is `None` for a `DEFAULT` with no
-//! siblings (its constraint is empty: every group routes to it, and
-//! `node_default` says so) and for a node detached between the tree read and
-//! the fetch (no usable text, which routes nothing).
-//!
-//! A node queued again before the engine takes it adds nothing, unless it left the
-//! tree under another recorded text: its groups route by each.
-//!
-//! A leaf or middle `TRUNCATE` is no catalog change: the node's truncate
-//! trigger stages a `node_truncate` marker, and the seal, not the pass,
-//! queues its [`Kind::Truncated`] correction (`staging::seal::seal_phase2`;
-//! ADR-0017, "A leaf or middle `TRUNCATE` queues that node's correction").
+//! A leaf or middle `TRUNCATE` is no catalog change: the seal, not the pass,
+//! queues its [`Kind::Truncated`] correction (`staging::seal::seal_phase2`).
 //!
 //! # A renamed root
 //!
-//! Capture's guard names the root, so a renamed root stages nothing under the
-//! old name. A root that is renamed away, moved to another schema, swapped in
-//! by renames or dropped and recreated is table maintenance, not partition
-//! maintenance: before any fingerprint is read,
-//! [`super::triggers::pause_readers_of_gone_table`] finds the name missing or
-//! resolving to a root other than the recorded one and pauses every reader.
-//![`begin`] checks the root against the record again once it
-//! has read the fingerprints, for a swap that commits in between. Nothing is
-//! corrected or reinstalled until a resume, which forgets the recorded tree.
-//! A root renamed away and back after that
-//! queues nothing either: a source whose every reader is paused for a
-//! capture failure is recorded, not corrected.
-//!
-//! # `pg_upgrade` and a restore
-//!
-//! Each row also records the cluster's `system_identifier` and the oid of
-//! `partition_sources` itself. A deep check compares them first
-//! ([`classify_cluster`]):
-//!
-//! 1. a stored catalog oid that no longer names the table holding the row is
-//!    a **restore**: rows only reach a new table by being dumped and loaded
-//!    (or copied, which a migration must never do: [`crate::migrate`]);
-//! 2. otherwise a changed identifier with every recorded oid present under
-//!    the same bound is **`pg_upgrade`**: the pass records the live `xmin`s
-//!    and corrects nothing. Any other changed identifier is a restore;
-//! 3. otherwise the ordinary plan runs. A root dropped and recreated, or
-//!    swapped in by renames, keeps both values: it is gone plus created.
-//!
-//! On a restore the recorded texts name the dump's oids, so nothing is
-//! routed from them. A changed catalog oid is answered before any source is
-//! looked at ([`super::restore`]); the other restore shapes land here, and
-//! both answer the same way: one transaction pauses every definition of the
-//! database with a `capture_failure` naming the restore, discards the ring,
-//! removes the queued corrections and forgets the recorded tree, and the pass
-//! installs nothing and runs no sweep. [`pending_corrections`] hides a source's corrections
-//! while its stored catalog oid or identifier differs, so the engine runs
-//! none of them before the pass has classified the change (after
-//! `pg_upgrade` they are valid, and show again once the pass records the new
-//! identifier). The next pass records the live tree as a
-//! first sight, and a resume rebuilds each definition from its source.
-//!
-//! No event trigger is used, and nothing here needs a superuser.
+//! A root renamed away, moved to another schema, swapped in by renames or
+//! dropped and recreated is table maintenance, not partition maintenance:
+//! [`super::triggers::pause_readers_of_gone_table`] pauses every reader
+//! before any fingerprint is read, and [`begin`] checks the root against the
+//! record again for a swap that commits in between. Nothing is corrected or
+//! reinstalled until a resume, which forgets the recorded tree.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -223,8 +138,7 @@ pub enum Kind {
     GoneNode,
     /// Correct the groups that route to this node by its recorded constraint
     /// text and the groups of its current rows: a `TRUNCATE` emptied it
-    /// (ADR-0017, "A leaf or middle `TRUNCATE` queues that node's
-    /// correction"). The seal queues it from the node's `node_truncate` ring
+    /// (ADR-0017). The seal queues it from the node's `node_truncate` ring
     /// marker (`staging::seal`), not the pass, and only when no
     /// unstarted `new_leaf` or `truncated` correction of the node is queued:
     /// one that has started may have walked past the rows the truncate
@@ -428,9 +342,7 @@ pub fn plan(prev: Option<&Recorded>, live: &Recorded, renamed: bool) -> Plan {
     Plan { corrections, fetch }
 }
 
-/// What the recorded state says happened to the database (ADR-0017,
-/// "`pg_upgrade` re-baselines the recorded state; a restore pauses for a
-/// rebuild").
+/// What the recorded state says happened to the database (ADR-0017).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterChange {
     /// The catalog oid and the identifier are the ones recorded (or no
@@ -624,7 +536,18 @@ pub struct Fingerprints {
     /// Whether the table is a partitioned root that is itself no partition
     /// and sits in no inheritance hierarchy.
     pub servable: bool,
+    /// Every node reached from the root through `pg_inherits`: its oid, its
+    /// parent, `inhdetachpending`, the `pg_inherits` row's `xmin` and its
+    /// `relpartbound`. The `xmin` is what shows a leaf detached, modified
+    /// and re-attached under the same bound within one pass; a `VACUUM
+    /// FREEZE` of `pg_inherits` leaves the column as it was (it reports the
+    /// raw value, and freezing only sets a flag).
     pub lifecycle: String,
+    /// The root's own identity (oid, kind, whether it is a partition, schema
+    /// and name) and its `pg_inherits` rows in both directions: the root
+    /// joining a hierarchy or being renamed, which the walk down from the
+    /// root can't see. Not the root's `pg_class.xmin`, which moves on a
+    /// `GRANT`, an owner change, `ADD COLUMN` and more (ADR-0017).
     pub compliance: String,
     /// The cluster's `system_identifier` (`pg_control_system()`).
     pub system_identifier: String,

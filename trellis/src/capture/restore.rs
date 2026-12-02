@@ -1,59 +1,32 @@
-//! A logical restore of a Trellis database (ADR-0017, "`pg_upgrade`
-//! re-baselines the recorded state; a restore pauses for a rebuild").
+//! A logical restore of a Trellis database: every definition pauses for a
+//! rebuild (ADR-0017; ADR-0002 I2).
 //!
-//! A `pg_dump` and `pg_restore` of the whole database brings back every table
-//! Trellis keeps, ordering state included, into a cluster whose WAL position
-//! and transaction counter have nothing to do with the original's. Each
-//! definition's ledger, group basis and truncate floor then hold positions
-//! from the other cluster, and the apply rule (ADR-0002 I2) skips every later
-//! change to a key that existed before the dump, for as long as this
-//! cluster's counters stay behind.
+//! A `pg_dump` and `pg_restore` brings back every table Trellis keeps into a
+//! cluster whose WAL position and transaction counter have nothing to do
+//! with the original's. Each definition's ledger, group basis and truncate
+//! floor then hold positions from the other cluster, and the apply rule
+//! skips every later change to a key that existed before the dump.
 //!
-//! # The signal
-//!
-//! `capture_triggers` and `partition_sources` each store the oid of their own
-//! table. A restore creates the tables again, under new oids, so a stored oid
-//! that differs from the live one means the rows came from a logical dump.
-//! Every shape of logical restore trips it: into another cluster, into
-//! another database of this one, over the same one with `--clean`. None of
-//! the operations that keep the WAL and xid counters does (a physical
-//! restore, point-in-time recovery, `pg_upgrade`, a promoted replica,
-//! `CREATE DATABASE ... TEMPLATE`), and for those the ordering state stays
-//! valid. A changed `system_identifier` under the same oid is `pg_upgrade`:
-//! [`super::triggers`] re-records and nothing pauses.
-//!
-//! A logical restore into the same cluster, whose counters only move
-//! forward, trips it too and costs one `RESUME` per definition.
-//!
-//! # The response
-//!
-//! In one transaction ([`respond`]):
-//!
-//! - every definition, of every kind and on every source, pauses with
-//!   [`reason`] and `capture_failures.restored` set, kind `disruption`;
-//! - every change in the ring is discarded. Rows restored from the dump carry
-//!   the original cluster's positions and transaction ids, and the restored
-//!   sources already contain their changes, which every definition rebuilds
-//!   from on `RESUME`. Nothing staged before the detection ever applies,
-//!   with one exception (see "The drain side"). The
-//!   segment registry starts again with it, because its fences and transaction
-//!   ids are the original cluster's and would hold the seal gate until this
-//!   cluster's counter passed them, and the slot writers append to is the
-//!   active segment's again. A change captured after the detection stays in
-//!   the ring;
-//! - what the dump brought of the capture record (triggers, baselines,
-//!   partition trees, queued corrections) and the capture gates are
-//!   forgotten: the next pass records what it finds, and a resume rebuilds.
-//!
-//! # The drain side
-//!
-//! A drain worker never responds. Before its first claim it checks [`stale`]
-//! and claims nothing while the signal is set, so a fleet started on a
-//! restored database applies nothing until a staging worker's pass has
-//! responded. It checks once: a drain-only client already running when the
-//! database is restored under it can apply rows staged before the detection,
-//! until a staging pass runs. The `RESUME` the restore forces rebuilds those
-//! targets.
+//! - **The signal** ([`stale`], [`detect`]): `capture_triggers` and
+//!   `partition_sources` each store the oid of their own table, and a restore
+//!   creates the tables again under new oids. Every shape of logical restore
+//!   trips it, one into the same cluster too; nothing that keeps the WAL and
+//!   xid counters does. A changed `system_identifier` under the same oid is
+//!   `pg_upgrade`: [`super::triggers`] re-records and nothing pauses.
+//! - **The response** ([`respond`]), in one transaction: every definition
+//!   pauses (`PauseReason::Restore`, `capture_failures.restored`); every change
+//!   in the ring is discarded, since the restored sources already contain
+//!   them; the segment registry starts again; and what the dump brought of
+//!   the capture record (triggers, baselines, partition trees, queued
+//!   corrections) and the capture gates are forgotten, for the next pass to
+//!   record what it finds. A change captured after the detection stays in
+//!   the ring.
+//! - **The drain side.** A drain worker never responds. Before its first
+//!   claim it checks [`stale`] and claims nothing while the signal is set.
+//!   It checks once: a drain-only client already running when the database
+//!   is restored under it can apply rows staged before the detection, until
+//!   a staging pass runs. The `RESUME` the restore forces rebuilds those
+//!   targets.
 //!
 //! Nothing rebuilds on its own. `RESUME` of a definition paused here resets
 //! its ordering state before the rebuild (`staging::quarantine`).
@@ -87,8 +60,7 @@ pub(crate) async fn detect(client: &mut Client) -> Result<bool, CaptureError> {
     respond(client, true).await
 }
 
-/// Pauses everything and discards what a restore left (see the module doc),
-/// in one transaction. With `recheck`, a concurrent pass that already
+/// Pauses everything and discards what a restore left, in one transaction. With `recheck`, a concurrent pass that already
 /// responded (the records are forgotten, so none is stale any more) leaves
 /// nothing to do and this returns `false`.
 pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, CaptureError> {

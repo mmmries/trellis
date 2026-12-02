@@ -5,8 +5,8 @@
 //! structs live in the Elixir modules under `lib/`. The contract here is
 //! deliberately narrow:
 //!
-//! - **A call on a handle never holds a scheduler while it waits** (issue
-//!   #599). The BEAM can't interrupt a NIF running on a dirty scheduler:
+//! - **A call on a handle never holds a scheduler while it waits.** The
+//!   BEAM can't interrupt a NIF running on a dirty scheduler:
 //!   killing its caller ends the process, but the NIF keeps the scheduler
 //!   until it returns, so every call stuck on the database would hold one of
 //!   the node's few dirty IO schedulers, which the VM's file IO also runs on.
@@ -136,7 +136,7 @@ impl rustler::Resource for Handle {}
 
 /// The thread that waits for every pending call and sends its reply: one for
 /// the whole VM, because a call waiting for the engine is a task on it, not a
-/// thread (issue #599). A reply is encoded and sent here, which is a copy of
+/// thread. A reply is encoded and sent here, which is a copy of
 /// a result that is plain data, so one thread keeps up.
 static REPLY_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 

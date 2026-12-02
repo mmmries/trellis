@@ -1,133 +1,56 @@
 //! The one seam every write to a Trellis-owned target table goes through.
 //!
-//! # Why a seam, not capture
-//!
-//! A target table is never captured by this instance's triggers (see
-//! `defs::catalog::tables_to_capture`). A definition that reads another
-//! definition's target (a chained hop) learns about that target's changes
-//! only from the rows the writer stages here, inside the same transaction as
-//! the write itself: image-less `Recompute` rows, or CDC-shaped rows for a
-//! target whose readers need exact images (see "The image feed"). That gives
-//! properties
-//! capture would not:
-//!
-//! - **The key is correct by construction.** Each staged key is the target's
-//!   own row identity (`ddl::pk_key_sql_expr`), produced by the code that
-//!   wrote the row. Nothing reconstructs a NULL-safe group key from a
-//!   captured image, which can't be done correctly for an aggregate target:
-//!   it has no primary key to capture by.
-//! - **Crash safety.** The staged rows commit or roll back with the write, so
-//!   there is no window where a target changed but its downstream signal was
-//!   lost, and no window where the signal exists without the change.
-//!
-//! It also closes the double-apply class: a target change
-//! reaches the ring exactly once, not once from the apply and again from
-//! capture.
+//! A target is never trigger-captured. A definition reading another's target
+//! learns of its changes only from the rows the writer stages here, in the
+//! write's own transaction (ADR-0002, "Multi-hop";
+//! docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#downstream-propagation-and-why-it-terminates).
+//! Each staged key is the target's own row identity (`ddl::pk_key_sql_expr`),
+//! and the staged rows commit or roll back with the write.
 //!
 //! # Why it is structural
 //!
-//! Every target writer (`apply::apply_target`, `group_basis::apply_group_target`,
-//! the truncate clears (`apply::clear_target`), the Re-derive build's chunks
-//! (`staging::build`), a rebuild's sweep) takes a
-//! `&mut TargetMutations` and reports each physically-changed key into it. None of them returns the
-//! changed keys to its caller, so a caller cannot forget to propagate them:
-//! the only way a changed key leaves a writer is through [`TargetMutations::record`],
-//! and the only way a [`TargetMutations`] leaves a transaction is through
-//! [`TargetMutations::into_staged`] (or [`TargetMutations::flush`], which
-//! calls it). A new writer has to take this parameter to compile against the
-//! shared helpers, which is the point.
+//! Every target writer takes a `&mut TargetMutations` and reports each
+//! physically-changed key into it ([`TargetMutations::record`]). No writer
+//! returns the changed keys, so a caller cannot forget to propagate them, and
+//! a [`TargetMutations`] leaves a transaction only through
+//! [`TargetMutations::into_staged`] (or [`TargetMutations::flush`]).
 //!
-//! A group-basis build that starts from hidden state a `RESUME` emptied
-//! (`staging::group_basis`, `staging::join`) writes through the seam too, but
-//! the prior images it and the pages meanwhile send can match no row the
-//! readers hold, so when it finishes with readers already attached it
-//! rebuilds them (`intake::catch_up::park_target_catchup_if_read`). They read
-//! `backfilling` until then, so `live` holds along a chain. A chunk a worker
-//! held across a resume can't write once the rebuild has made the target
-//! applying again: its claim fences every write it makes
-//! (`defs::chunk_queue::ClaimFence`).
-//!
-//! The seam only stages for readers that are already applying when the
-//! writer checks, so a *new* reader built over a target waits on a fence
-//! until the writers that checked before it applied have ended.
-//!
-//! A reader built by the Re-derive build waits
-//! on a fence, a transaction id taken after the build's start
-//! commits, until every transaction with a lower id has ended
-//! (`staging::build`'s "Seam-fed sources"). That covers a writer
-//! that checked before the start only if the writer had its id when it
-//! checked, so the check takes the transaction's id first, in a statement
-//! of its own, so that the check's snapshot is taken after it. A writer that
-//! checks before its first write would otherwise take its id after the
-//! fence, and the build would read the target before the writer's write
-//! commits.
+//! The seam stages only for readers already applying when the writer checks.
+//! A new reader's build waits on a fence for the writers that checked earlier
+//! (docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence). The
+//! check therefore takes the transaction's id first, in a statement of its
+//! own, so its snapshot is taken after the id: a writer that checked before
+//! its first write would otherwise get an id above the fence.
 //!
 //! # The image feed
 //!
-//! Some readers of a target need exact, ordered images of its changes, as
-//! capture gives a source:
+//! A target with an applying group-basis aggregate or `JOIN` reader
+//! ([`TargetInfo::image_feed`]) stages each changed key as a
+//! [`StagedChange::Cdc`] row, not a `Recompute`, and every reader of that
+//! target consumes the same rows (one feed per target):
 //!
-//! - an applying aggregate on the group basis (`super::group_basis`), which
-//!   applies `f(new) - f(old)` per change: an image-less `Recompute` names a
-//!   row's new group but not the one it left (ADR-0002, "Multi-hop");
-//! - an applying `JOIN` transform with the target on either side.
+//! - `old_image` is the key's prior image; `new_image` is re-read by key in
+//!   [`TargetMutations::into_staged`] after every write, so no writer can
+//!   hand in a wrong one: every recorded key is still row-locked by this
+//!   transaction or gone. A key created and deleted in one transaction stages
+//!   nothing. An aggregate group with no visible row is absent from both.
+//! - `lsn` is the write token, `row_txid` the writer's transaction, and
+//!   `origin_lsn` the earliest source commit behind the key's writes.
 //!
-//! A `JOIN`
-//! side consumes the images as it consumes captured ones (`super::join`).
-//!
-//! A target with any of them ([`TargetInfo::image_feed`]) stages each
-//! changed key as a [`StagedChange::Cdc`] row rather than a `Recompute`:
-//!
-//! - **`old_image`** is the key's prior image (above), and **`new_image`**
-//!   is the row as this transaction left it, re-read by key in
-//!   [`TargetMutations::into_staged`] after every write. A re-read, rather
-//!   than each writer's own `RETURNING`, so that no writer can hand in a
-//!   wrong or missing new image: every recorded key is either still
-//!   row-locked by this transaction or gone. The op follows from which
-//!   images exist; a key created and deleted in the same transaction
-//!   changed nothing any consumer saw and stages nothing. An aggregate
-//!   group that has no visible row is absent from both, so a reader's sums
-//!   telescope across its writes.
-//! - **`lsn`** is the write token, so one key's seam rows order by the order
-//!   their writers committed, and its images chain: each row's old image is
-//!   the previous row's new image.
-//! - **`row_txid`** is the writer's transaction, as for any ring row, which
-//!   orders the change against a group-basis reader's bases.
-//! - **`origin_lsn`** is the earliest source commit behind the key's writes,
-//!   as for a `Recompute`.
-//!
-//! Every target without such a reader keeps the image-less `Recompute`, and
-//! a terminal target stages nothing. An aggregate target qualifies like any
-//! other: its NULL-able grouping key is re-read NULL-safely.
-//!
-//! **One feed per target.** Every reader of an image-fed target consumes the
-//! same rows: a 1-1 or ledger reader applies a delta from the images instead
-//! of re-reading. A seam row and a CDC row for the same write would be two
-//! deltas, applied twice when they land in different batches. Targets are
-//! not trigger-captured.
-//!
-//! **A target gaining a reader that needs images.** [`TargetInfo`] is
-//! resolved once per transaction, so a writer that resolved it before the
-//! reader existed stages its `Recompute` (or nothing, with no reader), not a
-//! CDC-shaped row.
-//!
-//! A group-basis or `JOIN` reader is built by the Re-derive build, whose plan
-//! waits on its fence (`staging::build`'s "Seam-fed sources") until every
-//! such writer has ended, so it reads their writes. The group basis' build
-//! runs after that fence, in the plan job.
+//! [`TargetInfo`] is resolved once per transaction, so a writer that resolved
+//! it before an image reader existed stages a `Recompute` (or nothing); the
+//! reader's build fence covers it.
 //!
 //! # The write token
 //!
 //! A seam row's `lsn` is `pg_current_wal_insert_lsn()`, read once per
 //! transaction in [`TargetMutations::into_staged`], after every row lock and
 //! write the transaction took. Writers of one key serialize on its row lock
-//! (on a 1-1 target, on its ledger entry first), and each reads its token
-//! after taking it, so the later committer has the higher token and one key's
-//! seam rows order by their writers' commits. A token read before the lock
-//! would not: a writer that began first but locked the key after another
-//! committed it would stage the newer image under the older token, and a
-//! reader would keep the older state (the `seam_token_early` plant). So no
-//! writer takes a row lock on a target after reading the token.
+//! (on a 1-1 target, on its ledger entry first), so the later committer reads
+//! the higher token and one key's images chain. A token read before the lock
+//! would let a writer stage the newer image under the older token (the
+//! `seam_token_early` plant). So no writer takes a row lock on a target after
+//! reading the token.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -315,8 +238,8 @@ impl TargetMutations {
         }
         if !self.targets.contains_key(target) {
             // The transaction's id before the first check, in a statement
-            // of its own: see the module doc on a reader's
-            // Re-derive build. A no-op once it has one.
+            // of its own (module doc, "Why it is structural"). A no-op once
+            // it has one.
             if self.targets.is_empty() {
                 txn.execute("select pg_current_xact_id()", &[]).await?;
             }
@@ -442,8 +365,8 @@ impl TargetMutations {
 
     /// Turns every recorded key of a target with an applying reader into its
     /// downstream `Recompute` row at `hop_gen + 1`, or, for a target on the
-    /// image feed, its CDC-shaped row (re-reading each
-    /// key's new image; see the module doc). A key whose next hop
+    /// image feed, its CDC-shaped row (re-reading each key's new image; see
+    /// the module doc). A key whose next hop
     /// would pass [`MAX_HOP_GEN`] is not staged; its target is reported in
     /// [`Propagation::hop_bound_tables`] instead, for the caller to fail the
     /// transaction with [`ApplyError::HopBoundExceeded`] (alongside any other
@@ -451,8 +374,7 @@ impl TargetMutations {
     ///
     /// Also reads [`Propagation::write_token`]. The caller must not take any
     /// further row lock on a target after this (see the module doc's "The
-    /// write token"). Every caller calls it after its last target write: the
-    /// drain's Phase 3 and the Re-derive build's chunks just before commit.
+    /// write token"), so it is called after the last target write.
     pub(crate) async fn into_staged(
         mut self,
         txn: &Transaction<'_>,
@@ -1047,9 +969,9 @@ mod tests {
 
     /// A batch of keys that includes NULL grouping components
     /// still re-reads through the target's `UNIQUE NULLS NOT DISTINCT`
-    /// index, at a single-column and a composite identity. Before the fix,
-    /// one NULL key switched the whole batch's match on that column to `is
-    /// not distinct from`, which can't use the index, so the plan was a
+    /// index, at a single-column and a composite identity. One NULL key
+    /// must not switch the whole batch's match on that column to `is not
+    /// distinct from`, which can't use the index: the plan would be a
     /// nested loop over a sequential scan of the target.
     #[tokio::test]
     async fn read_new_images_probes_the_index_when_a_batch_binds_a_null() {

@@ -1,34 +1,23 @@
-//! A small, stable set of coarse error categories (`docs/decisions/0008-public-api-design.md`,
-//! decision 3) that every error type in this crate can report via a `code()`
-//! method, independent of whichever internal Rust enum variant actually
-//! produced the failure.
+//! A small, stable set of coarse error categories (ADR-0008) that every
+//! error type in this crate reports via a `code()` method, independent of
+//! whichever internal enum variant produced the failure. [`ErrorCode`] is the
+//! shape a host language matches on once, while the Rust types underneath
+//! keep growing variants that fold into one of these. [`ErrorId`] is the
+//! stable per-error code.
 //!
-//! A future FFI boundary needs something with a stable shape to
-//! match on; a host language reimplementing a `match` over every internal
-//! enum this crate has — and keeps adding — isn't that. [`ErrorCode`] is the
-//! stable shape: a fixed, small set of categories a host language can match
-//! on once and never touch again, while the wrapped Rust type underneath is
-//! free to keep growing new variants that fold into one of these.
-//!
-//! This module intentionally depends on nothing else in the crate (only
-//! `tokio_postgres`, for [`classify_pg_error`]'s `SqlState` inspection) so
-//! every error type, at any layer, can report a code without creating a
-//! dependency-direction problem — `error.rs`, `client.rs`, `defs::catalog`,
-//! and everything each of those wraps, all sit "above" this module.
+//! This module depends on nothing else in the crate (only `tokio_postgres`,
+//! for [`classify_pg_error`]), so every error type, at any layer, can report
+//! a code.
 
 use std::fmt;
 
 /// A coarse category for any error this crate can produce. Deliberately
-/// small — on the order of the variants below, not one per internal error
-/// enum — and expected to grow rarely: adding a new internal error variant
-/// should fold into one of these existing categories, not add a new one.
+/// small and expected to grow rarely: a new internal error variant folds
+/// into one of these categories rather than adding one.
 ///
-/// `#[non_exhaustive]`: unlike [`crate::defs::TransformStatus`], which
-/// round-trips through a Postgres `check` constraint and so is exhaustively
-/// matched against a closed set of persisted strings, this type's whole purpose is to be
-/// matched on from outside this crate (eventually outside Rust entirely) as
-/// the taxonomy evolves — so a match on it must already tolerate an
-/// unrecognized category rather than assume the set is closed forever.
+/// `#[non_exhaustive]`: this type is matched on from outside this crate as
+/// the taxonomy evolves, so a match on it must tolerate an unrecognized
+/// category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErrorCode {
@@ -50,26 +39,21 @@ pub enum ErrorCode {
     /// Something the caller (or a persisted record) named — a table, a
     /// slot, a row — does not exist.
     NotFound,
-    /// A wait bounded by a timeout the caller passed to the call ran out
-    /// before the condition it waits for held: the caller's own deadline
-    /// expired, not a fault. Expected and retryable: retry with the same or a
-    /// wider budget, or look at why the engine is behind. Today that's
-    /// [`crate::Trellis::await_converged`] exhausting its `timeout`, and
-    /// [`crate::Trellis::release_key`] waiting out the lock timeout for the
-    /// drain pages in flight on the key's table, which changes
-    /// nothing and succeeds on a retry once they commit, and a column pause,
-    /// resume, define, `ALTER` or `DROP TRANSFORM` waiting out the lock
-    /// timeout for the column-pause lock, which is the same
-    /// kind of wait. So is any other lock wait that runs out the lock timeout
-    /// (`55P03`), whichever statement waited: a define, `ALTER` or `DROP
-    /// TRANSFORM` behind a drain page holding its source's version fence,
-    /// say. It is also any public call running out of its deadline
-    /// ([`crate::TrellisError::CallTimeout`], issue #599): the server stopped
-    /// what the call started and rolled it back. Kept apart from
-    /// `Internal` so a host can tell it from a bug. Not every
-    /// timeout is this: a pool checkout timing out before the call's deadline
-    /// is `Connectivity`, and a Postgres `statement_timeout` that fires
-    /// before it is classified by its SQLSTATE like any other server error.
+    /// A wait bounded by a timeout ran out before the condition it waits for
+    /// held: the caller's own deadline expired, not a fault. Expected and
+    /// retryable: retry with the same or a wider budget, or look at why the
+    /// engine is behind. Reported by [`crate::Trellis::await_converged`]
+    /// exhausting its `timeout`; by any lock wait that runs out the lock
+    /// timeout (`55P03`), which changes nothing and succeeds on a retry once
+    /// the other transaction commits ([`crate::Trellis::release_key`], a
+    /// column pause or resume, a define, `ALTER` or `DROP TRANSFORM`); and by
+    /// any public call running out of its deadline
+    /// ([`crate::TrellisError::CallTimeout`]): the server stopped what the
+    /// call started and rolled it back. Kept apart from `Internal` so a host
+    /// can tell it from a bug. Not every timeout is this: a pool checkout
+    /// timing out before the call's deadline is `Connectivity`, and a
+    /// Postgres `statement_timeout` that fires before it is classified by
+    /// its SQLSTATE like any other server error.
     Timeout,
     /// Another Trellis version owns the instance, so this binary changes
     /// nothing (ADR-0023, version handover): a state-changing call refuses
@@ -95,14 +79,9 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// Every variant, once — the list an embedding binding
-    /// (`docs/decisions/0010-embeddable-clients.md`, decision 4) checks its own
-    /// explicit code mapping against, since `#[non_exhaustive]` stops any
-    /// crate but this one from matching the enum exhaustively.
-    ///
-    /// Adding a variant fails `every_variant_is_listed_in_all` below until it
-    /// is added here as well (`assert_all_is_every_variant` in this module), and the
-    /// bindings' own test then fails until they map the new code deliberately.
+    /// Every variant, once — the list an embedding binding (ADR-0010) checks
+    /// its own explicit code mapping against, since `#[non_exhaustive]` stops
+    /// any crate but this one from matching the enum exhaustively.
     pub const ALL: [ErrorCode; 9] = [
         ErrorCode::Parse,
         ErrorCode::Validation,
@@ -139,8 +118,7 @@ impl fmt::Display for ErrorCode {
 }
 
 /// A stable per-error code: `T` and four digits (`T0042`), the thing a person
-/// looks up, where [`ErrorCode`] is the category a host branches on
-/// (`docs/decisions/0008-public-api-design.md`, decision 3).
+/// looks up, where [`ErrorCode`] is the category a host branches on.
 ///
 /// Every error variant a caller can see has one, and its message starts with
 /// it (`T0042: ...`). A variant that only wraps another error reports the
@@ -176,15 +154,15 @@ pub(crate) enum SharedCondition {
     /// A type a literal can't be spelled as.
     UnsupportedLiteralType,
     /// A `NULL` observed in a key column Postgres reads as `NOT NULL`, which
-    /// the table's recorded key renders raw (#2217).
+    /// the table's recorded key renders raw.
     NullInNotNullKey,
     /// A key column the table's recorded key renders raw can hold `NULL`
-    /// now (#2147, #2217).
+    /// now.
     RawKeyNowNullable,
     /// The role can't re-create a table's capture functions that are out of
     /// date but capture what their readers need: the staging worker reports
     /// it in `maintenance_refusals`, `migrate` in its output, and nothing
-    /// waits on it (#2291).
+    /// waits on it.
     CaptureRefreshRefused,
 }
 
@@ -275,31 +253,25 @@ macro_rules! assert_all_is_every_variant {
 #[cfg(test)]
 pub(crate) use assert_all_is_every_variant;
 
-/// Classifies a raw `tokio_postgres::Error` the way every error variant in
-/// this crate that wraps one directly (typically named `Db` or `Connect`)
-/// wants: a connection/protocol-level failure — [`tokio_postgres::Error::as_db_error`]
-/// is `None`, meaning the call never reached the server to get a SQLSTATE at
-/// all — is [`ErrorCode::Connectivity`]; a server-side `DbError` is
-/// classified by its `SqlState` where this crate's call sites can actually
-/// hit one with an obvious category (`unique_violation`/`foreign_key_violation`
+/// Classifies a raw `tokio_postgres::Error` for every error variant that
+/// wraps one directly. A connection/protocol-level failure
+/// ([`tokio_postgres::Error::as_db_error`] is `None`: the call never reached
+/// the server) is [`ErrorCode::Connectivity`]. A server-side `DbError` is
+/// classified by its `SqlState`: `unique_violation`/`foreign_key_violation`
 /// -> [`ErrorCode::Conflict`], `undefined_table` -> [`ErrorCode::NotFound`],
-/// `lock_not_available` -> [`ErrorCode::Timeout`],
-/// matching the same SQLSTATEs [`crate::staging::quarantine`] already keys
-/// off of for its own classification), and [`ErrorCode::Internal`]
-/// otherwise — most other server-side failures at this crate's call sites
-/// (a malformed generated statement, an unexpected type error) are engine
-/// bugs, not a condition a caller can act on differently.
+/// `lock_not_available` -> [`ErrorCode::Timeout`], and
+/// [`ErrorCode::Internal`] otherwise: most other server-side failures at this
+/// crate's call sites are engine bugs, not a condition a caller can act on.
 ///
-/// The exception to "a `DbError` reached the server, so it isn't
-/// connectivity" is the server telling us the connection itself is gone or
-/// unavailable: SQLSTATE class `08` (connection exception),
+/// The exception is the server reporting that the connection itself is gone
+/// or unavailable: SQLSTATE class `08` (connection exception),
 /// `57P01`/`57P02`/`57P03`/`57P05` (admin shutdown, which is what
 /// `pg_terminate_backend` sends; crash shutdown; cannot connect now; the
 /// server closing a session past `idle_session_timeout`) and `25P03`/`25P04`
 /// (the server closing a session past `idle_in_transaction_session_timeout`
-/// or `transaction_timeout`) are [`ErrorCode::Connectivity`]. Otherwise the same fault reads differently
-/// depending on whether the server's `FATAL` or the socket close reached the
-/// caller first.
+/// or `transaction_timeout`) are [`ErrorCode::Connectivity`]. Otherwise the
+/// same fault reads differently depending on whether the server's `FATAL` or
+/// the socket close reached the caller first.
 pub fn classify_pg_error(err: &tokio_postgres::Error) -> ErrorCode {
     match err.as_db_error() {
         Some(db_err) => classify_sqlstate(db_err.code()),

@@ -1,47 +1,30 @@
-//! The source index a `GROUP BY` or `JOIN` target needs.
+//! The source index a `GROUP BY` or `JOIN` target needs
+//! (`docs/transforms.md#a-source-without-the-index-its-self_check-walk-pages-by`,
+//! and `docs/transforms.md#index` for an index lost after define).
 //!
 //! A `self_check` walk of a group-basis aggregate or a `JOIN` pages its
 //! source by the key's own columns, and a page is a range scan only when an
-//! index leads with them (`staging::self_check_keyset`). Without one every
-//! page scans the source, so a walk reads it once per page. The index
-//! affects speed, never correctness.
+//! index leads with them (`staging::self_check_keyset`). The index affects
+//! speed, never correctness, and nothing builds one.
 //!
-//! | Target | Required on the source |
-//! |---|---|
-//! | 1-1 | nothing new (the primary key) |
-//! | group-basis aggregate | an index leading with the `GROUP BY` columns, in `GROUP BY` order |
-//! | `JOIN` | on each side, an index leading with that side's `ON` columns, in `ON` order |
-//!
-//! An index counts when it is a btree that is valid, ready and live, with no
-//! predicate, whose leading key columns are the plain columns (an expression
-//! has no column) under each column's own collation and its type's default
-//! operator class (a `text_pattern_ops` column orders by other operators than
-//! a page's), all ascending with `NULL` last as a page orders, or all
-//! descending with `NULL` first, which a backward scan reads in that order. A
-//! leading column in another direction leaves each page to sort every row
-//! sharing the columns before it. A primary key or a unique constraint is
-//! such an index. Nothing builds an index. `self_check` steers a page by the
-//! index ([`has_index`]) under the same rule.
-//!
-//! Define and a whole-transform `RESUME` refuse a definition whose index is
-//! missing ([`CatalogError::SourceIndexMissing`](super::catalog::CatalogError)),
-//! unless it was defined `WITHOUT SOURCE INDEX`. Later, `status` reports the
-//! index (`SourceIndexGap`) and `self_check` refuses to walk; nothing pauses.
-//! A `JOIN`'s `T` part, with group columns from both tables, is served by no
-//! one table's index and needs none.
+//! [`required`] lists what a definition needs, [`has_index`] is the
+//! predicate define requires and `self_check` steers a page by, and
+//! [`gaps`] is what `status` reports. An index counts when its leading key
+//! columns are the plain columns under each column's own collation and its
+//! type's default operator class (a `text_pattern_ops` column orders by
+//! other operators than a page's), all ascending with `NULL` last as a page
+//! orders, or all descending with `NULL` first, which a backward scan reads
+//! in that order. A leading column in another direction leaves each page to
+//! sort every row sharing the columns before it.
 //!
 //! A `MIN`/`MAX` field's probe reads the extreme of a group as one endpoint
 //! of an index on the `GROUP BY` columns then its argument
-//! ([`extreme_indexes`]), which also serves as the `GROUP BY` index. Define
-//! and a whole-transform `RESUME` refuse a definition that lacks one
-//! ([`CatalogError::ExtremeIndexMissing`](super::catalog::CatalogError)),
-//! and `WITHOUT SOURCE INDEX` doesn't waive it. The probe's statement
-//! doesn't depend on the index: without one Postgres scans the group (by
-//! the `GROUP BY` index when there is one), which is exact and slower, so
-//! the probe never reads the catalog. An index dropped later is reported by
-//! `status` (`ExtremeIndexGap`) and `self_check` still walks; once it has
-//! been missing on every check of the staging worker's pass for a grace,
-//! the pass pauses the definition
+//! ([`extreme_indexes`],
+//! `docs/transforms.md#min-or-max-in-a-plain-aggregate`). The probe's
+//! statement doesn't depend on the index: without one Postgres scans the
+//! group, which is exact and slower, so the probe never reads the catalog.
+//! Once the index has been missing on every check of the staging worker's
+//! pass for a grace, the pass pauses the definition
 //! (`staging::schema_change::pause_readers_of_missing_probe_index`).
 
 use std::collections::HashMap;
@@ -292,10 +275,7 @@ pub fn extreme_refusal_text(target: &str, indexes: &[SourceIndex], opted_out: bo
 }
 
 /// The gaps in `def`'s `MIN`/`MAX` probe indexes now, for `status` (read
-/// live, like [`gaps`]). The probe itself never reads the catalog: its
-/// statement is the same with or without the index, and Postgres plans it
-/// as an endpoint read where the index exists and a scan of the group
-/// where it doesn't.
+/// live, like [`gaps`]).
 pub(crate) async fn extreme_gaps(
     client: &impl GenericClient,
     def: &TransformDef,
@@ -409,9 +389,9 @@ pub(crate) async fn has_index(
     is_met(client, table, columns).await
 }
 
-/// Whether `table` has an index leading with `columns`. A table or a column that no
-/// longer exists is reported elsewhere (the definition's capture failure or
-/// resume refusal) and counts as met: there is no index to create.
+/// Whether `table` has an index leading with `columns`. A table or a column
+/// that no longer exists is reported elsewhere (the definition's capture
+/// failure or resume refusal) and counts as met: there is no index to create.
 ///
 /// One statement reads the wanted columns' attribute numbers and collations
 /// together with the table's indexes, so one catalog snapshot: a caller under
@@ -747,10 +727,7 @@ mod tests {
 }
 
 /// [`is_met`] reads the wanted columns and the table's indexes in one
-/// statement, so one catalog snapshot. Two statements under READ COMMITTED
-/// are two snapshots: a collation-changing `ALTER COLUMN TYPE` committing
-/// between them would leave the first read's old collation against the
-/// second read's rebuilt index, and a valid index would read as missing.
+/// statement, so one catalog snapshot.
 #[cfg(test)]
 mod one_snapshot_tests {
     use super::*;

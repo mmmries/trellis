@@ -9,14 +9,15 @@ use super::ast::TransformDef;
 
 /// A field `f` reads sibling `g` when `f`'s expression names `g` and `g`
 /// isn't `f` itself. A field naming itself reads its source column
-/// (`c AS c`), the carve-out `validate`'s cycle detection makes, and a persisted definition passed `validate`, which refuses a field
-/// naming itself that isn't a source column.
+/// (`c AS c`), the carve-out `validate`'s cycle detection makes, and a
+/// persisted definition passed `validate`, which refuses a field naming
+/// itself that isn't a source column.
 ///
 /// ADR-0003 freezes a paused field rather than nulling it, and a field that
 /// reads a paused one by alias is paused too: rendering it would read the
-/// paused field as absent and write NULL. [`Self::close`] is how every paused-field read
-/// (`staging::quarantine::paused_columns_for` and its copies) takes that in,
-/// and how a field build adds the fields that read the ones it rebuilds.
+/// paused field as absent and write NULL. [`Self::close`] is how every
+/// paused-field read takes that in, and how a field build adds the fields
+/// that read the ones it rebuilds.
 #[derive(Debug, Clone, Default)]
 pub struct AliasReaders {
     readers: HashMap<String, Vec<String>>,

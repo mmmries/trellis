@@ -1,56 +1,46 @@
-//! `self_check` as a background job.
+//! `self_check` as a background job (ADR-0013; no public call runs a whole
+//! comparison, ADR-0008 decision 6).
 //!
-//! The comparison of a whole target against a fresh recompute can take far
-//! longer than a public call may (30 seconds, `docs/decisions/0008-public-api-design.md`
-//! decision 6), so no public call runs it. [`start`] registers a row in
-//! `self_check_jobs` and returns it; a process that runs drain workers
-//! (`ClientOptions::application_threads`, any process of the fleet) claims
-//! the row on a task of its own beside them and runs the comparison one
-//! keyset page per pass ([`work_once`]); the caller reads the row back by its
-//! id ([`get`]). Not on a drain worker: a page waits for the target to
-//! converge, which is the drain workers' work.
-//! This is the shape of a build, which `apply` registers and a worker
-//! finishes, and like a build it needs a worker somewhere: with none, a job
-//! stays `queued`.
+//! [`start`] registers a row in `self_check_jobs` and returns it; a process
+//! that runs drain workers (`ClientOptions::application_threads`) claims the
+//! row on a task of its own beside them and runs one keyset page per pass
+//! ([`work_once`]); the caller reads the row back by its id ([`get`]). Not on
+//! a drain worker: a page waits for the target to converge, which is the
+//! drain workers' work. With no such process, a job stays `queued`.
 //!
 //! # Pages
 //!
 //! A page is [`super::self_check::audit`] over [`WorkerOptions::page_keys`]
-//! keys, exactly the comparison the old synchronous call made, including any
-//! re-check behind a fresh wait ([`SelfCheckMode::Standard`]). After each
-//! page the worker saves the cursor, the count and the divergences so far in
-//! the row, so a page is the unit of progress, of a poll's view, and of
-//! resumption. [`fold_page`] decides, from a page, whether the walk goes on.
-//! A page that finds the target not live, not caught up, or its capture
-//! broken ends the job: those are not verdicts on the rows.
+//! keys, including any re-check behind a fresh wait
+//! ([`SelfCheckMode::Standard`]). After each page the worker saves the
+//! cursor, the count and the divergences so far in the row, so a page is the
+//! unit of progress, of a poll's view, and of resumption. [`fold_page`]
+//! decides, from a page, whether the walk goes on.
 //!
 //! # Bounded work, no held locks
 //!
-//! A page runs under a deadline ([`page_budget`]) as a public call does
-//! (`crate::deadline::within`): the server stops any statement of it at the
-//! budget, and the job fails with [`SelfCheckError::PageTimedOut`] rather
-//! than sit on a connection. A page is read-only and holds nothing between
-//! its statements; its comparison is one statement under one snapshot. The
-//! claim and the saves are single indexed statements.
+//! A page runs under a deadline ([`page_budget`], `crate::deadline::within`):
+//! the server stops any statement of it at the budget, and the job fails with
+//! [`SelfCheckError::PageTimedOut`] rather than sit on a connection. A page
+//! is read-only and holds nothing between its statements. The claim and the
+//! saves are single indexed statements.
 //!
 //! # Who owns a job
 //!
 //! `claimed_by` names the worker task running a job, and every save is
 //! conditional on it still being the claimant. A job whose claimant stopped
-//! saving (a crash) is taken over by the next worker once
-//! `reclaim_ttl` and a page's budget have passed, and resumes at its saved cursor; the old
-//! claimant's late save, if it ever comes, changes nothing.
+//! saving is taken over by the next worker once `reclaim_ttl` and a page's
+//! budget have passed, and resumes at its saved cursor; the old claimant's
+//! late save changes nothing.
 //!
-//! * **Shutdown.** A worker that is told to stop drops its page in flight
-//!   and calls [`cancel_claimed`], which marks its jobs `cancelled`. A caller
-//!   polling sees that, and starts a new check.
+//! * **Shutdown.** A worker told to stop drops its page in flight and calls
+//!   [`cancel_claimed`], which marks its jobs `cancelled`.
 //! * **`DROP TRANSFORM`.** The job's row goes with the definition (a
 //!   cascading delete), so the worker's next save finds no row and its walk
-//!   ends there. A poll for the job finds nothing.
+//!   ends there.
 //! * **A second `self_check`** of a target whose job is `queued` or
-//!   `running` returns that job (same id), whatever mode and timeout it
-//!   passes; one unfinished job per definition. A finished job stays until
-//!   the next `self_check` of the target replaces it.
+//!   `running` returns that job, whatever mode and timeout it passes
+//!   ([`start`]). A finished job stays until the next one replaces it.
 
 use std::fmt;
 use std::time::Duration;
@@ -302,9 +292,9 @@ fn millis(timeout: Duration) -> i64 {
 /// unfinished job the target already has (see the module doc). Refuses what
 /// the check could never run on: no such transform, an aggregate target the
 /// group basis doesn't keep, a `JOIN` field the comparison can't render.
-/// `timeout` bounds each convergence wait
-/// the job's pages make, up to [`MAX_AWAIT_TIMEOUT`]; see
-/// [`crate::Trellis::await_converged`] for how to size it.
+/// `timeout` bounds each convergence wait the job's pages make, up to
+/// [`MAX_AWAIT_TIMEOUT`]; see [`crate::Trellis::await_converged`] for how to
+/// size it.
 pub async fn start(
     pool: &Pool,
     target_table: &str,
@@ -811,10 +801,9 @@ pub async fn cancel_claimed(pool: &Pool, claimed_by: &str) -> Result<u64, SelfCh
 /// [`crate::Trellis::self_check`] run to its end by hand, for tests: starts
 /// the job through the facade, runs the pages a worker would
 /// ([`work_once`], with `options`) until the job is finished, and returns the
-/// job as a poll reads it. With no worker running, there is no wait in it:
-/// each pass is the next page. A test that also runs a live client's workers
-/// can lose the job to one of them; it then waits, bounded, for that worker
-/// to finish it.
+/// job as a poll reads it. A test that also runs a live client's workers can
+/// lose the job to one of them; it then waits, bounded, for that worker to
+/// finish it.
 #[cfg(any(test, feature = "internals"))]
 pub async fn run_to_end(
     trellis: &crate::Trellis,

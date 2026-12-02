@@ -1,34 +1,25 @@
 //! Applies Trellis's ordered SQL migrations via `refinery`.
 //!
 //! Migration files live in `trellis/migrations/` and are embedded into the
-//! binary at compile time by [`refinery::embed_migrations!`] — nothing is
-//! read from disk at runtime, so a deployed binary carries its own
-//! migrations. Applied versions are tracked in refinery's own
-//! `refinery_schema_history` table, created (like everything else Trellis
-//! owns) in the schema configured on [`Config`] via `search_path`
-//! (see [`crate::pool`]).
+//! binary by [`refinery::embed_migrations!`]. Applied versions are tracked in
+//! refinery's `refinery_schema_history` table, in the schema configured on
+//! [`Config`]. Each migration runs in its own transaction, so the ledger
+//! never reflects a partial migration.
 //!
-//! Each migration runs in its own transaction (refinery's behavior, not
-//! something built here): a failing migration rolls back cleanly and is
-//! not recorded as applied, so the ledger never reflects a partial
-//! migration.
-//!
-//! Before the runner ever touches the schema, [`crate::identity`] decides
-//! whether attaching to it is safe at all — see that module for what
-//! "safe" means — and [`crate::catalog_floor`] whether this binary can read
-//! the catalog: its version meets the catalog floor, and the applied history
-//! fits its migrations. Applied migrations newer than any this binary carries
-//! are a newer release's, which the floor says this one can read, so the
-//! runner runs with refinery's `abort_missing` off, and only after that check
-//! has classified the history.
+//! Start at [`migrate`]. Before the runner touches the schema,
+//! [`crate::identity`] decides whether attaching to it is safe, and
+//! [`crate::catalog_floor`] whether this binary can read the catalog: its
+//! version meets the catalog floor, and the applied history fits its
+//! migrations. Applied migrations newer than any this binary carries are a
+//! newer release's, which the floor says this one can read, so the runner
+//! runs with refinery's `abort_missing` off, and only after that check has
+//! classified the history.
 //!
 //! # Numbering and editing
 //!
 //! Versions are contiguous from 1 (a test checks the ledger against the files).
 //! A migration that has shipped is never edited; a schema change is a new file
-//! at the next version. Before the first release the files were compacted into
-//! topic migrations, so a catalog schema created earlier is recreated rather
-//! than migrated.
+//! at the next version.
 //!
 //! # Raising the catalog floor
 //!
@@ -239,13 +230,10 @@ async fn has_history(
 /// `identity::AttachLock`), and a catalog schema that belongs to another
 /// instance sharing the database is refused.
 ///
-/// Deliberately public — a tier-2 composable primitive under ADR-0012, not a
-/// leaked internal. [`crate::Trellis::migrate`] and
-/// [`crate::BlockingTrellis::migrate`] do the same on their own pool, and an
-/// embedder (or a shared test bootstrap such as `testkit`'s) may call it
-/// directly to bring a schema up to date without standing up a facade. It
-/// opens the one connection it needs from `config` and closes it before
-/// returning.
+/// [`crate::Trellis::migrate`] and [`crate::BlockingTrellis::migrate`] do
+/// the same on their own pool; an embedder may call this directly to bring a
+/// schema up to date without standing up a facade (ADR-0012). It opens the
+/// one connection it needs from `config` and closes it before returning.
 pub async fn migrate(config: &Config) -> Result<(), Error> {
     migrate_with_pool(&Pool::new(config)?, config).await
 }
@@ -674,14 +662,12 @@ async fn refresh_capture(
     }
 }
 
-/// Runs the pending migrations. Inside a public call (issue #599) it runs
-/// them one `run_async` per migration, so that each migration's transaction
-/// can be given the budget remaining when it starts rather than what was left
-/// when the connection was opened: a migration that doesn't fit is stopped by
-/// the server and rolled back, and the ones before it stay applied, which is
-/// refinery's migration-at-a-time model anyway. Outside a call it is one
-/// `run_async`, as before. Returns the migrations it ran, by name, oldest
-/// first.
+/// Runs the pending migrations. Inside a public call it runs them one
+/// `run_async` per migration, so that each migration's transaction gets the
+/// budget remaining when it starts: a migration that doesn't fit is stopped
+/// by the server and rolled back, and the ones before it stay applied.
+/// Outside a call it is one `run_async`. Returns the migrations it ran, by
+/// name, oldest first.
 async fn run_migrations(
     pg_client: &mut tokio_postgres::Client,
     migrations: &Migrations,

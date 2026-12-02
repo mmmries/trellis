@@ -1,35 +1,27 @@
 //! The drain's halt: what a [`FailureClass::Halting`] failure parks.
 //!
-//! A halting failure is structural, not one row's fault: a key the drain
-//! can't use (`NoPrimaryKey`, `UnsupportedPrimaryKeyType`), a propagation
-//! wave past the hop bound (`HopBoundExceeded`), an aggregate target the
-//! group basis can't apply (`GroupBasisUnsupported`), a truncate with no ring `lsn`
-//! (`TruncateWithoutLsn`), Postgres refusing the drain's role a read or
-//! write (`42501`, see below). Every
-//! key it touches reproduces it, so
+//! A halting failure is structural, not one row's fault (`seed` lists the
+//! errors; a `42501` is below). Every key it touches reproduces it, so
 //! retrying the page re-fails it forever, and quarantining a key blames one
 //! for nobody's fault. Instead [`halt_closure`] pauses the definitions the
 //! failure reaches, and the drain retries the page without them:
 //!
 //! - every definition that reads the halting table, as its source or its
-//!   `JOIN` table (`capture::columns::readers_of`). For a hop
-//!   bound, the halting tables are those the wave ran away through, so their
-//!   readers are the cycle's definitions. For a truncate with no `lsn`, it
-//!   is the truncated table. For an aggregate the group basis can't apply,
-//!   it's the definition that writes that target;
+//!   `JOIN` table (`capture::columns::readers_of`). For a hop bound, the
+//!   halting tables are those the wave ran away through. For an aggregate the
+//!   group basis can't apply, it's the definition that writes that target;
 //! - and everything downstream of them, so no hop target goes quietly stale.
 //!
-//! Each is paused like a capture failure (`capture_failures`, with `kind`
-//! `halt`). Its rows then drain with the page: a paused definition's share is
-//! dropped, and a table with no reader that isn't frozen is skipped
-//! (`apply::source_key_for_apply`), so the page commits, its claims
-//! are marked drained and its segments retire. Resuming a definition is the
-//! rebuild it is for any pause (`quarantine::resume_transform`).
+//! Each is paused like a capture failure (`capture_failures`, kind `halt`).
+//! Its rows then drain with the page: a paused definition's share is dropped,
+//! and a table with no unfrozen reader is skipped
+//! (`apply::source_key_for_apply`), so the page commits and its segments
+//! retire. Resuming is the rebuild it is for any pause.
 //!
 //! One halt is one episode: the pauses and the halting-stop record commit in
 //! one transaction, and only a call that newly paused something records the
-//! stop. A peer that met the same failure, or a retry that meets it again,
-//! finds the closure already frozen and records nothing.
+//! stop. A peer or a retry that meets the same failure finds the closure
+//! already frozen and records nothing.
 //!
 //! # A refused read or write
 //!
@@ -39,20 +31,13 @@
 //! lacks a privilege for. Neither names a key, and Postgres's message names
 //! the table bare (and in the server's `lc_messages`), so the seed is read
 //! from the catalog instead, on the drain's own pooled connection and so as
-//! its login role ([`refusals`]): each table an unfrozen definition reads
-//! whose policies apply to that role ([`row_security::Readers::Session`]),
-//! or that it can't read at all, seeds that table's readers, and each
-//! target the role can't write, or whose policies apply to it
-//! ([`row_security::Readers::Target`]), seeds its writer. Each definition's
-//! record carries the reason it found and Postgres's own message. A `42501`
-//! the catalog pins on no table (one about Trellis's own objects, say)
+//! its login role ([`refusals`]). A `42501` the catalog pins on no table
 //! pauses nothing: [`super::apply`]'s halt then retries the page once and
-//! surfaces the error, charging no key either way, as a drain holdup
-//! ([`super::holdup`]).
+//! surfaces the error, charging no key, as a drain holdup ([`super::holdup`]).
 //!
-//! A Re-derive build's start that fails in a way no retry gets past halts
-//! from the definition writing its target ([`halt_failed_start`]), as for
-//! an aggregate the group basis can't apply.
+//! Other entry points: [`halt_refused_captures`] (a refused capture re-read),
+//! [`halt_failed_start`] (a Re-derive build that can't start) and
+//! [`halt_unusable_schemas`] (a schema the role lacks `USAGE` on).
 //!
 //! [`FailureClass::Halting`]: super::quarantine::FailureClass::Halting
 

@@ -1,5 +1,5 @@
 //! The drain's check for a `NULL` in a key column the table's recorded key
-//! renders raw (#2217).
+//! renders raw.
 //!
 //! A raw key part is the column's text, so a `NULL` in it renders as an
 //! empty part: the key of a real `''`, or no key at all. Postgres admits one
@@ -110,9 +110,8 @@ fn observed(
 }
 
 /// Pauses every reader of each table a record of `folded` holds a `NULL`
-/// in a raw key column of (see the module doc), before the page computes
-/// anything. A no-op, with no query, when no record's key can hold an empty
-/// part.
+/// in a raw key column of, before the page computes anything. A no-op, with
+/// no query, when no record's key can hold an empty part.
 pub(crate) async fn pause_readers_of_null_keys(
     pool: &Pool,
     folded: &[FoldedChange],

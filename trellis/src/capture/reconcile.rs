@@ -2,122 +2,43 @@
 //!
 //! Every reconcile pass of the maintenance loop brings each table's capture
 //! triggers to what the catalog needs, one table at a time, before the builds
-//! it readies start:
+//! it readies start
+//! (`docs/staging-and-claiming/01-capture-by-triggers.md#installing-widening-narrowing-and-uninstalling`).
 //!
-//! - a table some definition reads ([`crate::defs::tables_to_capture`]) is
-//!   installed, widened or narrowed to its [`super::columns::capture_spec`]
-//!   ([`super::install::reconcile`]);
-//! - a table this instance captures that nothing reads any more is
-//!   uninstalled.
+//! # Entry points
 //!
-//! First, the pass pauses every definition that reads a table in a
-//! partition or inheritance hierarchy, which it can't capture
-//! ([`crate::staging::schema_change::pause_readers_in_hierarchy`]), and leaves
-//! that table's capture as it is. Define refuses such a table, but it can
-//! join a hierarchy later, or be dropped and recreated as one.
-//!
-//! A partitioned root is not "in a hierarchy": the pass fingerprints its
-//! tree, pauses the readers it stopped complying for, and records the tree
-//! and the corrections for its partition maintenance once capture covers
-//! every node ([`super::partitions`]; ADR-0017, "The reconcile pass detects
-//! tree changes by two persisted fingerprints"). Then it sweeps the source
-//! for groups that route to no current leaf and queues their correction
-//! ([`super::complement`]; ADR-0017, "Every pass sweeps rows that route to no
-//! current leaf, by the bounds' complement").
-//!
-//! Before it regenerates a table's functions, the pass pauses every
-//! definition that reads a column the table no longer has
-//! ([`crate::staging::schema_change::pause_readers_of_missing`]), or reads a
-//! table whose row-level security now applies to Trellis's role, or
-//! that a logical-replication subscription now replicates into
-//! ([`crate::staging::schema_change::pause_readers_of_unsupported`]), and
-//! leaves the table for the next pass. It does the same for a definition
-//! that reads a column capture can't image: a virtual generated column
-//! ([`crate::staging::schema_change::pause_readers_of_uncapturable`]), and
-//! for a 1-1 `JOIN` whose joined table no longer has a unique key within its
-//! `ON` columns, by define's rule
-//! ([`crate::staging::schema_change::pause_joins_without_unique_key`]), and
-//! for every reader of a table whose declared `KEY (...)` no unique index
-//! backs any more
-//! ([`crate::staging::schema_change::pause_readers_of_unbacked_key`]). The
-//! row-level security and subscription checks also run on
-//! each table another definition targets, which the pass doesn't capture
-//! (the target-mutation seam feeds it) but its readers still read. There the
-//! pass also pauses the definition that writes the target when its
-//! row-level security now applies to the worker's role, which would filter
-//! the writes.
-//!
-//! It also pauses every definition one of whose key columns on the table
-//! (its source key, a `GROUP BY` key, a `JOIN`'s join column) now has a type
-//! or collation define would refuse, or changed type in a way that renders
-//! the keys already stored differently, or that created a column, typed from one the table widened, that can't hold
-//! the type define would give it now
-//! ([`crate::staging::schema_change::pause_readers_of_retyped`]). Only an
-//! integer or float width outgrows such a column: Trellis creates it with
-//! no type modifier (ADR-0020). That check runs on the seam-fed tables too. It compares a
-//! definition's typed copies with the live schema only when something it
-//! reads has changed since the last comparison found them all current: the
-//! pass fingerprints those tables' columns once, before any check
-//! ([`crate::staging::drift_memo`]).
-//!
-//! Last, it compares the table's read columns with the baseline the last
-//! install, widen, narrow or pass recorded (`capture::baseline`): a
-//! column dropped and re-added, retyped other than by a pure widening, or
-//! whose values a same-type `ALTER ... TYPE ... USING` rewrote. It rebuilds
-//! the table's applying readers as `Trellis::request_backfill` would, or
-//! pauses a definition the change may have left invalid.
-//!
-//! Before any of that, the pass resumes each definition an upstream's resume
-//! paused, once that upstream is `live`
-//! ([`crate::staging::quarantine::resume_caused_definitions`]), and finishes
-//! every resume left waiting on it to re-type Trellis's copies
-//! ([`crate::staging::quarantine::finish_requested_resumes`]), so a re-type
-//! the first step requests is done in the same pass.
+//! - [`reconcile`] is one pass. In order, it: answers a logical restore
+//!   ([`super::restore`]); follows renamed types and relabelled enum values;
+//!   finishes pending resumes; then, per table some definition reads
+//!   ([`crate::defs::tables_to_capture`]), runs the checks that pause its
+//!   readers (`pause_changed_readers`, which lists them in order) and, if
+//!   none paused, installs, widens or narrows its capture to its
+//!   [`super::columns::capture_spec`] ([`super::install::reconcile`]); last,
+//!   it uninstalls capture from every table nothing reads any more. A table
+//!   whose check pauses a reader is left for the next pass, whose catalog no
+//!   longer counts that reader. What each check responds to is
+//!   `docs/staging-and-claiming/capture-drift.md`.
+//! - A partitioned root is not "in a hierarchy": the pass fingerprints its
+//!   tree and records it once capture covers every node
+//!   ([`super::partitions`]), then sweeps it for groups that route to no
+//!   current leaf ([`super::complement`]); ADR-0017.
+//! - [`PassOutcome::ready`] lists the waiting definitions whose build may
+//!   start (`ready_definitions`):
+//!   `docs/staging-and-claiming/01-capture-by-triggers.md#which-definitions-may-start-a-build`.
+//!   The staging worker starts only those
+//!   (`staging::build::start_ready_builds`).
+//! - [`refresh_stale`] is `migrate`'s refresh of out-of-date functions
+//!   (ADR-0023).
 //!
 //! # Never waiting on `apply`'s path
 //!
-//! Defining a transform only registers it. Installing and widening take a
-//! lock on the application's table, which waits out every holder (an
-//! autovacuum included; nothing here cancels a backend), so
-//! they only run here, in the background. A pass spends at most its
-//! `deadline` retrying locked tables. The first attempt on each table always
-//! runs, so a table whose lock is held doesn't stop another's join: it only
-//! makes that table [`Progress::Waiting`], and the next pass tries it again.
-//! Its [`LockWait`] is recorded in `capture_holdups`, where
-//! [`crate::Trellis::status`], in any process, reports it on each definition
-//! it keeps waiting. So is the error of a table whose capture fails for
-//! another reason (no primary key, a failed statement). Each pass
-//! rewrites that table: a table it brings current, or no longer captures,
-//! loses its row.
-//!
-//! # Which definitions a build may start
-//!
-//! A `waiting_to_backfill` definition starts applying ring rows as soon as
-//! its build starts, so it must not start while any table it reads lacks a
-//! column it needs in its images. The pass works out, from the same catalog
-//! snapshot it built the specs from, which waiting definitions are
-//! [`PassOutcome::ready`]:
-//!
-//! 1. its source is captured and current after this pass, or is another
-//!    definition's target (the target-mutation seam feeds it, not a trigger);
-//!    a source whose functions capture every column its readers need counts
-//!    as captured even when the worker's role is refused their refresh
-//!    ([`PassOutcome::refused_refreshes`]);
-//! 2. so is a `JOIN`'s joined table;
-//! 3. and the joined table (other than the source itself) has no capture gate
-//!    its install or widen recorded ([`super::gate`]) that a pending change
-//!    still holds.
-//!
-//! Rule 3 closes the installer's documented gap, "the gate only holds definitions
-//! sourced from the gated table". A `JOIN` sourced from `U` that reads a
-//! new column of its joined table `T` waits on `T`'s own gate, which holds
-//! until every change to `T` staged before the widen has drained
-//! ([`crate::staging::converge::table_changes_pending_through`]).
-//!
-//! The staging worker only starts the builds of ready definitions
-//! (`staging::build::start_ready_builds`). A definition that registered
-//! after the pass read the catalog is not in the list, so it waits for the
-//! next pass.
+//! Defining a transform only registers it; installing and widening lock the
+//! application's table, so they run only here. A pass spends at most its
+//! `deadline` retrying locked tables, and the first attempt on each table
+//! always runs, so a held table only makes itself [`Progress::Waiting`]. Its
+//! [`LockWait`], or the error of a table whose capture fails for another
+//! reason, is recorded in `capture_holdups`, which [`crate::Trellis::status`]
+//! reports in any process. Each pass rewrites that table.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -139,8 +60,8 @@ pub struct PassOutcome {
     /// Every table whose capture is installed and current for the catalog
     /// this pass read.
     pub captured: BTreeSet<String>,
-    /// The `waiting_to_backfill` definitions whose build may start (see the
-    /// module doc), in id order.
+    /// The `waiting_to_backfill` definitions whose build may start
+    /// (`ready_definitions`), in id order.
     pub ready: Vec<i64>,
     /// Each table an install, widen or uninstall is still waiting on.
     pub waiting: Vec<LockWait>,
@@ -151,9 +72,8 @@ pub struct PassOutcome {
     /// Each table whose capture functions are out of date but capture what
     /// its readers need, and which the worker's role can't re-create (as the
     /// catalog shows, before any lock, or as `42501`), with the message to
-    /// report (T0255). It counts as captured:
-    /// its readers start, and nothing is paused, on the functions as they
-    /// are (#2291).
+    /// report (T0255). It counts as captured: its readers start, and nothing
+    /// is paused, on the functions as they are.
     pub refused_refreshes: Vec<(String, String)>,
     /// Each partitioned source whose tree the pass read in full because a
     /// fingerprint changed, none was stored, the process had not yet checked
@@ -280,8 +200,7 @@ pub(crate) async fn reconcile_with_floors(
                 continue;
             }
         }
-        // ADR-0017, "The reconcile pass detects tree changes by two persisted
-        // fingerprints": a partitioned root that is no partition and in no
+        // ADR-0017: a partitioned root that is no partition and in no
         // inheritance hierarchy is not "in a hierarchy". The pass fingerprints
         // its tree instead, pauses the readers it stopped complying for, and
         // records what it found once capture covers every node.
@@ -339,8 +258,8 @@ pub(crate) async fn reconcile_with_floors(
             }
         };
         // A refresh the role can't do is reported without taking the table
-        // lock it would wait for (#2296); a refusal the catalog doesn't show
-        // is caught as the DDL's `42501` below.
+        // lock it would wait for; a refusal the catalog doesn't show is
+        // caught as the DDL's `42501` below.
         let missing = if install::is_refresh(&installed_now, &spec) {
             install::missing_refresh_privilege(&*client, schema, table).await
         } else {
@@ -394,8 +313,7 @@ pub(crate) async fn reconcile_with_floors(
                             continue;
                         }
                     }
-                    // ADR-0017, "Every pass sweeps rows that route to no current
-                    // leaf": groups that route to no current leaf, which
+                    // ADR-0017: groups that route to no current leaf, which
                     // a leaf created and dropped between two passes leaves.
                     match super::complement::sweep(client, schema, &snapshot.catalog, table).await {
                         Ok(sweep) => {
@@ -878,7 +796,20 @@ async fn read_snapshot(
     })
 }
 
-/// The module doc's three rules.
+/// The waiting definitions whose build may start: a definition starts
+/// applying ring rows as soon as its build starts, so no table it reads may
+/// lack a column it needs in its images.
+///
+/// 1. Its source is captured and current after this pass, or is another
+///    definition's target (the target-mutation seam feeds it); a source whose
+///    functions capture every column its readers need counts as captured
+///    even when the worker's role is refused their refresh
+///    ([`PassOutcome::refused_refreshes`]).
+/// 2. So is a `JOIN`'s joined table.
+/// 3. The joined table (other than the source itself) has no capture gate
+///    ([`super::gate`]) that a pending change still holds: a `JOIN` sourced
+///    from `U` that reads a new column of its joined table `T` isn't held by
+///    `U`'s gate, so it waits on `T`'s own.
 fn ready_definitions(
     snapshot: &Snapshot,
     desired: &[String],
@@ -1113,8 +1044,8 @@ fn report(instance: &str, table: &str, what: &str, log: impl FnOnce()) {
 
 /// Forgets every report of the instance with schema `schema` in database
 /// `database`: its staging worker in this process stopped, so a worker that
-/// takes over logs afresh. Its `capture_holdups` rows stay: they are what its last pass found,
-/// and the next worker's first pass rewrites them.
+/// takes over logs afresh. Its `capture_holdups` rows stay: they are what
+/// its last pass found, and the next worker's first pass rewrites them.
 pub fn forget_instance(database: &str, schema: &str) {
     let instance = instance_key(database, schema);
     with_reports(|reports| reports.retain(|(i, _), _| *i != instance));

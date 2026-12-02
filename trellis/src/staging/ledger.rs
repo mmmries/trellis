@@ -50,22 +50,20 @@ pub(super) fn apply_predicate_without(no_visibility: bool, no_position: bool) ->
 /// apply's pre-locks and single-column delete (`super::keyset`), which a
 /// table's lagging statistics price the same way.
 ///
-/// Left to itself, the planner read the whole ledger for a page's few
-/// thousand keys whenever it priced that cheaper, which it does while a
+/// Left to itself, the planner reads the whole ledger for a page's few
+/// thousand keys whenever it prices that cheaper, which it does while a
 /// fast-growing ledger has no statistics yet, or ones from when it was
 /// small: the lock as a sequential scan and a sort, and the entry update as
 /// a hash join of the page's records to a sequential scan of the ledger.
-/// The paged benchmark spent 200–345 ms a page on that scan, at up to
-/// 1.15M entries, until `autoanalyze` caught up.
 ///
-/// The setting alone isn't enough for a join. With sequential scans off,
-/// the planner hashed a scan of the ledger's whole key index instead. So
+/// The setting alone isn't enough for a join: with sequential scans off,
+/// the planner hashes a scan of the ledger's whole key index instead. So
 /// each statement that joins the ledger to its keys also restricts the
 /// ledger to them (`l.key = any(<keys>)`), which bounds the ledger's side of
 /// whatever join the planner picks. Hash and merge joins stay on: the
 /// statements also join their CTEs to each other, where a nested loop would
-/// be quadratic in the page.
-/// A bitmap scan of the key's index is fine: it reads only the keys too.
+/// be quadratic in the page. A bitmap scan of the key's index is fine: it
+/// reads only the keys too.
 pub(super) const ENTRY_PLAN_SETTINGS: &str = "set local enable_seqscan = off";
 
 /// Undoes [`ENTRY_PLAN_SETTINGS`] for the rest of the transaction.

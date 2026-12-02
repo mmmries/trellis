@@ -1,57 +1,32 @@
 //! A 1-1 `JOIN`'s fan-out in chunks (ADR-0021): the target rows of `a` a
 //! joined table's change recomputes, past what one transaction should hold.
-//!
-//! A change of the table at position `i` recomputes every `a` row on its
-//! join key there while it holds the key's `J` row and the rows' `R`
-//! entries, and an `a` change on the key waits for that `J` row. So no
-//! transaction recomputes more than one chunk of rows ([`chunk_rows`]):
+//! The rule, why a chunk is exact whatever ran before it, and what a marker
+//! holds back are
+//! docs/decisions/0021-one-to-one-join-transforms.md#a-b-changes-fan-out-runs-in-chunks-under-a-pending-marker.
 //!
 //! - **The page** ([`budget`], then [`split`] per position) recomputes the
-//!   keys whose rows fit one chunk between them, one budget for the page
-//!   summed over its positions, and writes a pending marker in
-//!   `join1_fan_out` for each other key: `(position, key, gen, cursor)`,
-//!   with the cursor at the key's start and the origin of the page's joined
-//!   changes. A key it recomputes whole has its marker deleted. A later page
-//!   on a pending key sets its cursor back to the start, since every row of
-//!   the key now joins the newer row, and merges the origins, earliest
-//!   first.
-//! - **A chunk** ([`step`]), one transaction run by a drain worker as build
-//!   work, takes the key's `J` row and its marker, walks the next chunk of
-//!   live `R` entries after the cursor in key order (a range of `R`'s index
-//!   on the position's join key), locks those entries, recomputes their
-//!   rows and advances the cursor, or deletes the marker after the key's
-//!   last entry. A chunk that dies changes nothing, and the next one starts
-//!   where the last commit left the cursor.
+//!   keys whose rows fit one chunk ([`chunk_rows`]) between them, and writes
+//!   a pending marker in `join1_fan_out` for each other key, after its `J`
+//!   lock, in key order.
+//! - **A chunk** ([`step`]) is one transaction, run by a drain worker as
+//!   build work: it recomputes the next chunk of live `R` entries after the
+//!   marker's cursor and advances it, or deletes the marker after the key's
+//!   last entry.
+//! - **A `TRUNCATE`** of any of the definition's tables deletes its markers
+//!   at every position ([`clear_all`]).
 //!
-//! Each recompute reads `R` and the newest live `M` entry at every position
-//! under the key's `J` lock and the batch's `R` entries, so it is exact
-//! whatever ran between two chunks: an `a` change writes its own row from
-//! the same state, a row that leaves the key, or joins it behind the
-//! cursor, has been written by its own page, and a writer at another
-//! position on one of the batch's rows holds that row's `R` entry from its
-//! `J` lock to its commit, so the chunk reads its `M` change or the writer
-//! reads the chunk's row. A row behind the cursor was recomputed with `M`
-//! as it is, since a newer change of the key's row would have reset the
-//! cursor.
+//! A chunk's lock order is the page's: the version fences of every table,
+//! the definition's row `FOR KEY SHARE` (a chunk may hold a row in
+//! quarantine, as a page's fan-out may), the pair's lock row `FOR SHARE`,
+//! the key's `J` row, its marker, the batch's `R` entries (`FOR UPDATE`,
+//! sorted, [`lock_batch`]), and only then any `M` and the target rows. So a
+//! `TRUNCATE`'s page, which holds the lock row `FOR UPDATE`, orders against
+//! a chunk as against a page.
 //!
-//! The lock order is the page's: the version fences of every table, the
-//! definition's row `FOR KEY SHARE` (a chunk may hold a row in quarantine,
-//! as a page's fan-out may), the pair's lock row `FOR SHARE`, the key's `J`
-//! row, its marker, the batch's `R` entries (`FOR UPDATE`, sorted), and only
-//! then any `M` and the target rows. A page writes its markers after its
-//! `J` lock, in key order. So a `TRUNCATE`'s page, which holds the lock row
-//! `FOR UPDATE`, orders against a chunk as against a page, and deletes the
-//! definition's markers at every position ([`clear_all`]): a `TRUNCATE` of
-//! a joined table starts a rebuild, which recomputes every row, and one of
-//! `a` leaves no row to recompute.
-//!
-//! A marker holds back every watermark token at or past its origin, as a
-//! parked row does (`super::super::converge`'s fifth condition), so a read
-//! after `await_converged` sees the fan-out done. A row a chunk holds in
-//! quarantine parks with the marker's origin and segment, and the rows it
-//! writes reach the target's readers with that origin, staged in the chunk's
-//! transaction (`super::super::target_mutations`): a chunk that dies stages
-//! nothing.
+//! A row a chunk holds in quarantine parks with the marker's origin and
+//! segment, and the rows it writes reach the target's readers with that
+//! origin, staged in the chunk's transaction
+//! (`super::super::target_mutations`): a chunk that dies stages nothing.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -73,8 +48,8 @@ use super::super::target_mutations::TargetMutations;
 use super::{JoinOneToOnePlan, JoinShape, JoinedPosition, KeyText, cast_to, held};
 
 /// The most `R` entries one transaction of a fan-out recomputes when
-/// nothing has set [`set_chunk_rows`]: the model's chunk (#1375 Y5), and one
-/// batch of the target write.
+/// nothing has set [`set_chunk_rows`]: the chunk ADR-0021's model ran, and
+/// one batch of the target write.
 pub const DEFAULT_CHUNK_ROWS: usize = super::WRITE_BATCH;
 
 /// 0: the default; otherwise the chunk.
@@ -175,13 +150,13 @@ fn key_match_sql(at: &JoinedPosition, alias: &str, j: bool, first_param: usize) 
     )
 }
 
-/// A page's fan-out budget (the module doc): of `candidates`, the keys at
-/// each position (index 0 is position 1) the page may fan out on, the ones
-/// whose `R` entries fit [`chunk_rows`] between them, in position order and
-/// then key order. The budget is one per page, summed over positions
-/// (#1464 Q3). The count is of every entry on the key, tombstones and held
-/// rows included, so it never undercounts what the page writes. The page
-/// holds `J` for each key, so the count is the key's until it commits.
+/// A page's fan-out budget: of `candidates`, the keys at each position
+/// (index 0 is position 1) the page may fan out on, the ones whose `R`
+/// entries fit [`chunk_rows`] between them, in position order and then key
+/// order. The budget is one per page, summed over positions. The count is of
+/// every entry on the key, tombstones and held rows included, so it never
+/// undercounts what the page writes. The page holds `J` for each key, so the
+/// count is the key's until it commits.
 pub(super) async fn budget(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -207,10 +182,9 @@ pub(super) async fn budget(
     Ok(inline)
 }
 
-/// A page's split of its fan-out `keys` at `at` (the module doc): returns
-/// those within `inline` ([`budget`]), which it recomputes itself, and
-/// deletes their markers; writes a marker for every other key, or resets the
-/// one it has.
+/// A page's split of its fan-out `keys` at `at`: returns those within
+/// `inline` ([`budget`]), which it recomputes itself, and deletes their
+/// markers; writes a marker for every other key, or resets the one it has.
 pub(super) async fn split(
     txn: &Transaction<'_>,
     plan: &JoinOneToOnePlan,
@@ -377,11 +351,11 @@ async fn mark(
 }
 
 /// Deletes every marker of `shape`'s definition, at every position: a
-/// `TRUNCATE` of any of its tables (the module doc), in its page, under the
-/// lock row held `FOR UPDATE`. `truncated` names the joined positions the
-/// page truncates (none for a `TRUNCATE` of the root alone); a truncate of
-/// one position drops the markers of every other one too, since its rebuild
-/// recomputes every row whatever position a marker named.
+/// `TRUNCATE` of any of its tables, in its page, under the lock row held
+/// `FOR UPDATE`. `truncated` names the joined positions the page truncates
+/// (none for a `TRUNCATE` of the root alone); a truncate of one position
+/// drops the markers of every other one too, since its rebuild recomputes
+/// every row whatever position a marker named.
 pub(super) async fn clear_all(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -480,14 +454,14 @@ async fn load(pool: &Pool, id: i64) -> Result<Option<Loaded>, ApplyError> {
     }))
 }
 
-/// One step of the pending fan-outs (the module doc): a chunk of the first
-/// marker, in key order among the first few, whose `J` row is free. It never
-/// queues for a `J` row: a key another worker's chunk holds is that worker's
-/// next chunk too, and a worker queued behind it would put every `a` writer
-/// on the key behind one more chunk, and drain no segment while it waited.
-/// So when every candidate's row is held it does nothing, and the worker
-/// looks again at its poll floor. Run by a drain worker as build work, after
-/// its segments.
+/// One step of the pending fan-outs: a chunk of the first marker, in key
+/// order among the first few, whose `J` row is free. It never queues for a
+/// `J` row: a key another worker's chunk holds is that worker's next chunk
+/// too, and a worker queued behind it would put every `a` writer on the key
+/// behind one more chunk, and drain no segment while it waited. So when
+/// every candidate's row is held it does nothing, and the worker looks again
+/// at its poll floor. Run by a drain worker as build work, after its
+/// segments.
 pub async fn step(pool: &Pool) -> Result<FanOutStep, ApplyError> {
     let candidates: Vec<(i64, i16, Vec<String>)> = {
         let client = pool.get().await?;
@@ -548,8 +522,8 @@ enum Chunk {
 }
 
 /// One chunk of the marker of `key` (its columns' texts) at `at` for
-/// `loaded`'s definition, in its own transaction (the module doc). A held `J`
-/// row is skipped, not waited for.
+/// `loaded`'s definition, in its own transaction. A held `J` row is skipped,
+/// not waited for.
 async fn run_chunk(
     pool: &Pool,
     loaded: &Loaded,
@@ -755,7 +729,7 @@ async fn chunk_in(
         }
     }
     // The rows the chunk changed reach the target's readers in its own
-    // transaction, with the marker's origin (the module doc).
+    // transaction, with the marker's origin.
     mutations.flush(txn).await?;
     // Test-only pause point. See `super::super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
@@ -775,12 +749,12 @@ async fn chunk_in(
 }
 
 /// Locks the `R` entries of a chunk's `batch` (sorted entry keys) `FOR
-/// UPDATE`, in key order, in one statement: the R-entry rule (#1459
-/// Decision item 1). The chunk holds `J` for its own key only, so a writer at
-/// another position on one of the batch's rows, which holds that row's `R`
-/// entry from its own `J` lock to its commit, would otherwise commit its `M`
-/// change between the chunk's read of that `M` and its write of the row,
-/// and the chunk would write the row from the older entry. The batch's
+/// UPDATE`, in key order, in one statement: the R-entry rule (ADR-0021).
+/// The chunk holds `J` for its own key only, so a writer at another position
+/// on one of the batch's rows, which holds that row's `R` entry from its own
+/// `J` lock to its commit, would otherwise commit its `M` change between the
+/// chunk's read of that `M` and its write of the row, and the chunk would
+/// write the row from the older entry. The batch's
 /// entries can't leave the key or change while the chunk holds its `J` row,
 /// so the walk's read of them stands. Returns the batch less its rows held in
 /// quarantine: such a writer may have held a row of the batch after the

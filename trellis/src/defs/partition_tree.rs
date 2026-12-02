@@ -9,10 +9,6 @@
 //! [`PartitionTree::refusal`] is the pure decision over what it read, so the
 //! rules are testable without a database.
 //!
-//! The reader is shared: capture installation, the reconcile pass and the
-//! corrections read the same [`PartitionTree`], so every consumer agrees on
-//! what a node, a level and a key column are.
-//!
 //! # Interface
 //!
 //! - [`read_partition_tree`] returns `Some` for a partitioned root that is not

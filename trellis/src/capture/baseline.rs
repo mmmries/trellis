@@ -1,156 +1,43 @@
 //! What a captured table's read columns looked like when Trellis last
 //! looked, and the capture pass's response to a change no capture trigger
-//! saw.
+//! saw: a column dropped and re-added, retyped, rewritten in place under the
+//! same type, or a stored generated column's expression replaced. The rules,
+//! and which response each change gets, are
+//! `docs/staging-and-claiming/capture-drift.md#a-column-changed-or-rewritten-without-a-trigger`.
 //!
-//! Capture knows a column by its name, and three kinds of DDL change what a
-//! column holds without firing a DML trigger or changing its name:
+//! # Entry points
 //!
-//! - **The column's identity or type.** A column dropped and re-added under
-//!   the same name has a new `attnum`, and every row holds its new default. A
-//!   retype (`ALTER COLUMN ... TYPE`) can change every value's text: a
-//!   `numeric` scale change re-renders `1.50` as `1.5000` or rounds it, a
-//!   narrower `varchar` drops trailing spaces, `integer` to `double
-//!   precision` changes what a definition can do with it. A pure widening
-//!   ([`key_types::pure_widening`]: a wider integer, a longer string bound,
-//!   more `numeric` precision at the same scale or none, a wider temporal or
-//!   `interval` precision) keeps every value's text, so it rebuilds nothing,
-//!   but its readers are re-validated like any other retype's: the new type
-//!   can make define refuse one (`date + c` after `integer` to `bigint`), and
-//!   changes which type rules admit the rest, so their floors are stamped
-//!   again (ADR-0024).
-//!   A copy Trellis made that it outgrows is `pause_readers_of_retyped`'s.
-//! - **A same-type value rewrite.** `ALTER COLUMN b TYPE integer USING
-//!   b * 10` on an `integer` column rewrites the table with no DML trigger,
-//!   and leaves the column's name, `attnum`, type and modifier as they were.
-//!   It does move two things: the `xmin` of the column's `pg_attribute`
-//!   row, and the table's file node. Each moves alone in routine work
-//!   (`SET DEFAULT`, `SET NOT NULL` and `SET STATISTICS` move the row;
-//!   `VACUUM FULL`, `CLUSTER`, pg_repack and a volatile `ADD COLUMN` move the
-//!   file node), and both together when a metadata `ALTER` and a rewrite
-//!   land in the same pass window, as framework migrations often do. So the
-//!   rewrite check also requires the rest of the row, with the column's default
-//!   expression, to be unchanged ([`Column::hash`]): a rewrite that changed
-//!   nothing else about the column. The row's attribute version, which
-//!   PostgreSQL 15.20, 16.16, 17.12 and 18.7 move on every `ALTER COLUMN ...
-//!   TYPE` (`pg_attver` in `attoptions`), is left out of the hash. A catalog
-//!   freeze doesn't change the `xmin` a query reads.
-//! - **A stored generated column's expression replaced.** `ALTER COLUMN g
-//!   SET EXPRESSION AS (...)` (PostgreSQL 17 and later) rewrites the table
-//!   with every value of `g` computed by the new expression, with no DML
-//!   trigger, and changes the column's `pg_attrdef` expression, so its row's
-//!   hash changed and the rewrite check doesn't see it. It is acted on when the column is
-//!   stored generated before and after, the file node moved, and the
-//!   expression's own hash ([`Column::expr_hash`]) changed. The hash leaves
-//!   out the expression's `:location` fields, and the expression refers to the
-//!   columns it reads by number, so a rename of one of them or a restatement
-//!   that parses the same changes nothing. A major-version `pg_upgrade`
-//!   stores every expression anew (PostgreSQL 18 adds a field to every column
-//!   reference) but keeps every file node. A `SET EXPRESSION` that restates
-//!   the column's expression leaves the hash as it was, and is the rewrite check's.
+//! - [`record`]: an install, widen or narrow records `capture_baselines` in
+//!   its own transaction, one row per column each node images (the table, or
+//!   each leaf of a partitioned root, which has no storage of its own).
+//! - [`check`]: the pass compares the live catalog with the baseline before
+//!   it regenerates a table's functions (`compare` has the tests), and
+//!   rebuilds, re-stamps or pauses each reader (`respond`). It writes what
+//!   it read back in the transaction of its response, so a row or a file
+//!   node that moved alone becomes the next pass's baseline, and a response
+//!   that fails is tried again.
+//! - [`follow_renamed_types`]: a type renamed or moved to another schema
+//!   keeps its oid and its values, so it is none of the above; its name is
+//!   re-recorded once per pass, before any table is checked.
 //!
-//! # The baseline
-//!
-//! `capture_baselines` keeps one row per column each node images: the table
-//! itself, or each leaf of a partitioned root, which has no storage of its
-//! own (a `USING` on the root rewrites every leaf). An install, widen or
-//! narrow records it in its own transaction ([`record`]): rows for the
-//! columns and leaves its spec newly covers, and none for the columns it no
-//! longer images. A column it already covered keeps its row, so a change
-//! made before the install landed is still compared by the next pass. A
-//! table captured with no baseline at all (its capture restored from a
-//! dump; the baseline is runtime state a dump leaves out) gets one from the
-//! next pass.
-//!
-//! # The pass's check
-//!
-//! Before it regenerates a table's functions, the capture pass compares the
-//! live catalog with the baseline ([`check`]), and writes what it read back,
-//! in the transaction of its response, for every row that differs: so a row
-//! or a file node that moved alone becomes the next pass's baseline, and a
-//! response that fails is tried again. A node or a column gone since is
-//! forgotten (a column renamed or dropped is
-//! `staging::schema_change::pause_readers_of_missing`'s), except a row of a
-//! node still in the table whose column a reader still reads (a key column
-//! counts as read by every reader), or any row of a table gone from its
-//! name while a reader still reads the table. The
-//! earlier checks read the catalog before it changed, so nothing has acted
-//! on it: the row is kept and the table held for the next pass, which
-//! pauses the readers or compares the column again. A row recorded
-//! before the baseline kept a column's expression is written back without
-//! acting on it, as a newly recorded row is.
-//!
-//! The response follows the definition's validity:
-//!
-//! - **A same-type rewrite, a stored generated column's expression replaced, and
-//!   an identity or type change where every definition reading the column is
-//!   still valid as written:** only data was missed. The pass rebuilds every
-//!   applying reader of the table, exactly what `Trellis::request_backfill(table)`
-//!   does (`intake::catch_up::park_table_catch_ups`), and pauses nobody. It
-//!   logs a `WARN` naming the table, the cause and the readers it rebuilt,
-//!   and counts `capture_auto_rebuilds_total{source_table, cause}`
-//!   ([`CaptureRebuildCause`]).
-//! - **An identity or type change where a definition reading the column may no
-//!   longer be valid:**
-//!   define would now refuse it (`defs::catalog::revalidate`: `date + c`
-//!   over a `bigint`, a narrowing `CAST`), a column Trellis created for
-//!   it from the column was outgrown by an integer or float width (a copy
-//!   has no type modifier, ADR-0020, so no modifier change outgrows one), or
-//!   the value type it evaluates the column as changed (`integer` to
-//!   `double precision`). The pass pauses that definition with a
-//!   `capture_failure` naming the change and, for a refusal, the validator's
-//!   reason and the remedies (change the column back, then `RESUME`, or
-//!   `DROP TRANSFORM` and define it again); `RESUME`
-//!   re-validates, re-types and rebuilds. A pure widening that left every
-//!   reader valid changed no value: nothing rebuilds.
-//!
-//! Every reader of a retyped column that stays valid has its floor stamped
-//! again over the new types, in the transaction that writes the baseline
-//! back ([`crate::defs::floor::stamp`]). The floor can go up or down. The
-//! trigger is the column's `(atttypid, atttypmod)` against the baseline, and
-//! the pass runs it after the logical-restore check, so a restored
-//! database's OIDs are never compared with the original's.
-//!
-//! A definition that uses the column as a key (its row key, a `GROUP BY` or
-//! `JOIN` column) is `pause_readers_of_retyped`'s to pause, which runs first.
-//! One it leaves unpaused rebuilds unless the change is a pure widening: a
-//! `USING` can change the key's values, and a narrowing that kept them looks
-//! the same. A key column dropped and re-added is the identity check's.
-//!
-//! # A type renamed
-//!
-//! A type renamed or moved to another schema keeps its oid and its values,
-//! so it is none of the above: [`follow_renamed_types`] finds it by the OID
-//! each definition recorded beside the type's name, re-records the name once
-//! per pass before any table is checked, and nothing pauses or rebuilds.
+//! A definition that uses the column as a key is
+//! `staging::schema_change::pause_readers_of_retyped`'s to pause, which runs
+//! first, as is a copy Trellis made that the column outgrows; a column
+//! renamed or dropped is `pause_readers_of_missing`'s.
 //!
 //! # What it misses, and what it rebuilds for nothing
 //!
-//! A metadata `ALTER` (`SET DEFAULT`, `SET STATISTICS`) on the same column,
-//! in the same pass window as a `USING` rewrite of it, changes the row the
-//! hash covers, so the rewrite check misses the rewrite. So does the first rewrite of a
-//! column added with a constant default: its row keeps that default for the
-//! rows that predate it (`atthasmissing`) until the table is rewritten, and
-//! any rewrite clears it, `VACUUM FULL` included, which is why the hash
-//! can't leave it out. An identity rewrite (`USING b + 0`), or an identical
-//! `SET DEFAULT` re-applied in the same window as a rewrite, rebuilds the
-//! readers for nothing, as does a column retyped and back between two passes
-//! (two rewrites that leave the row as it was). So does a `SET EXPRESSION`
-//! to an expression that parses differently and computes the same values
-//! (`2 * img` for `img * 2`), or to the expression the column already has,
-//! and a rewrite of the table (`VACUUM FULL`) between a major-version
-//! `pg_upgrade` and the first pass after it, which finds every read stored
-//! generated column's expression stored anew under a moved file node. On a
-//! server that keeps attribute versions, so does an `ALTER COLUMN ... TYPE`
-//! that rebuilds nothing itself (of an unread column, a pure widening, or
-//! one that pauses every reader of the column) with a rewrite of the table,
-//! its own or another in the same window: it moves the row of every column
-//! after it.
-//!
-//! A pure widening with a `USING` that changes values (`integer` to `bigint
-//! USING b * 10`) is never an identity or type change, and its row
-//! changed, so it isn't a same-type rewrite either: only a column Trellis
-//! created that it outgrows pauses its readers. These are in
-//! `docs/known-correctness-gaps.md`.
+//! What the rewrite check misses is
+//! `docs/known-correctness-gaps.md#a-columns-values-rewritten-in-place-by-alter-column-type`.
+//! It rebuilds the readers for nothing after an identity rewrite (`USING b +
+//! 0`), an identical `SET DEFAULT` re-applied in a rewrite's window, a column
+//! retyped and back between two passes, a `SET EXPRESSION` that parses
+//! differently and computes the same values, a table rewrite between a
+//! major-version `pg_upgrade` and the first pass after it (every stored
+//! generated expression is stored anew), and, on a server that keeps
+//! attribute versions, an `ALTER COLUMN ... TYPE` that rebuilds nothing
+//! itself beside a rewrite in the same window: it moves the row of every
+//! column after it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -184,7 +71,9 @@ struct Column {
     /// store a column's default again on every `ALTER COLUMN ... TYPE`, with
     /// each location reset to -1, so the same expression would otherwise
     /// read as a changed one and a same-type rewrite of a column with a
-    /// default would never be acted on.
+    /// default would never be acted on. `atthasmissing` stays in: any
+    /// rewrite clears it, `VACUUM FULL` included, so leaving it out would
+    /// read a routine rewrite as a value rewrite.
     hash: String,
     /// Whether the column is a stored generated column (`attgenerated =
     /// 's'`). `None` in a row recorded before the baseline kept it.
@@ -208,10 +97,10 @@ type Columns = BTreeMap<(u32, String), Column>;
 /// version, with `$opts` standing in for its `attoptions`. The version is
 /// the `pg_attver=<LSN in decimal>` entry PostgreSQL's 2026-11 minors
 /// (15.20, 16.16, 17.12, 18.7) keep in `attoptions`, or the `attversion`
-/// field PostgreSQL 20 gives the row. It moves on every `ALTER COLUMN ... TYPE` of the
-/// column or one before it, so a row hashed with it would never read as
-/// unchanged after a rewrite. A row with no version renders exactly as
-/// `to_jsonb(a)` does.
+/// field PostgreSQL 20 gives the row. It moves on every `ALTER COLUMN ...
+/// TYPE` of the column or one before it, so a row hashed with it would never
+/// read as unchanged after a rewrite. A row with no version renders exactly
+/// as `to_jsonb(a)` does.
 macro_rules! attribute_row {
     ($opts:literal) => {
         concat!(
@@ -249,9 +138,8 @@ macro_rules! tree {
 }
 
 /// The live state of `columns` on every node of the captured table `$1`
-/// (an unquoted `schema.table`): the table itself, or every leaf under a
-/// partitioned root, walked through `pg_inherits` (not `pg_partition_tree`,
-/// which locks every node).
+/// that has storage: the table itself, or every leaf under a partitioned
+/// root (`tree!`).
 const LIVE_COLUMNS: &str = concat!(
     tree!(),
     " select t.relid, pg_catalog.pg_relation_filenode(t.relid), a.attname::text, a.attnum, \
@@ -442,10 +330,10 @@ async fn delete(
 }
 
 /// Records `table`'s baseline for the `columns` its capture images, in the
-/// transaction of the install, widen or narrow that installs them (see "The
-/// baseline"): a row for each node and column it has none for, and none for
-/// a column it no longer images or a node gone. A row it already has is
-/// kept, for the next pass to compare.
+/// transaction of the install, widen or narrow that installs them: a row for
+/// each node and column it has none for, and none for a column it no longer
+/// images or a node gone. A row it already has is kept, so a change made
+/// before the install landed is still compared by the next pass.
 pub(crate) async fn record(
     client: &impl GenericClient,
     table: &str,
@@ -689,16 +577,17 @@ enum Change {
     /// A stored generated column's values were rewritten under a new
     /// expression (`SET EXPRESSION`).
     ExpressionChanged,
-    /// Identity or type: a pure widening ([`key_types::pure_widening`]): every value keeps
-    /// its text, so nothing rebuilds, but a reader may no longer be valid (a
-    /// `date + c` over an integer widened to `bigint`), and the type rules
-    /// that admit it may
-    /// have changed, which only its re-validation tells.
+    /// Identity or type: a pure widening ([`key_types::pure_widening`]):
+    /// every value keeps its text, so nothing rebuilds, but a reader may no
+    /// longer be valid (a `date + c` over an integer widened to `bigint`),
+    /// and the type rules that admit it may have changed, which only its
+    /// re-validation tells.
     Widened { from: String, to: String },
-    /// Identity or type: its type or modifier changed, not by a pure widening, from the
-    /// first rendering to the second.
+    /// Identity or type: its type or modifier changed, not by a pure
+    /// widening, from the first rendering to the second.
     Retyped { from: String, to: String },
-    /// Identity or type: it was dropped and re-added, with its type before and now.
+    /// Identity or type: it was dropped and re-added (a new `attnum`), with
+    /// its type before and now.
     Readded { from: String, to: String },
 }
 
@@ -724,8 +613,12 @@ impl Change {
     }
 }
 
-/// How a baseline row compares with the live column, by the module doc's
-/// rules: `None` when nothing a reader depends on changed.
+/// How a baseline row compares with the live column: `None` when nothing a
+/// reader depends on changed. A same-type rewrite is the row's `xmin` and the
+/// node's file node both moved with the rest of the row unchanged: each
+/// moves alone in routine work (`SET DEFAULT` moves the row, `VACUUM FULL`
+/// the file node), and both when a metadata `ALTER` and a rewrite share a
+/// pass window.
 fn compare(was: &Column, now: &Column) -> Option<Change> {
     if was.attnum != now.attnum {
         return Some(Change::Readded {
@@ -795,7 +688,7 @@ fn compare_all(baseline: &Columns, live: &Columns) -> Found {
     found
 }
 
-/// What one reader of a changed column needs (see the module doc).
+/// What one reader of a changed column needs.
 enum Response {
     Rebuild,
     /// Still valid after a pure widening, which changed no value: only its
@@ -805,11 +698,10 @@ enum Response {
 }
 
 /// The capture pass's check of `table`'s read columns against their
-/// baseline (see the module doc). Returns whether it paused any definition
-/// or kept a gone row, in which case the caller leaves the table
-/// for the next pass, whose catalog no longer counts a paused one. A
-/// rebuild alone doesn't: the pass goes on to
-/// bring the table's capture current.
+/// baseline. Returns whether it paused any definition or kept a gone row, in
+/// which case the caller leaves the table for the next pass, whose catalog
+/// no longer counts a paused one. A rebuild alone doesn't: the pass goes on
+/// to bring the table's capture current.
 ///
 /// Costs two catalog reads for a table whose columns didn't change.
 pub(crate) async fn check(
@@ -1042,9 +934,12 @@ fn gone_but_read(
         .collect()
 }
 
-/// What `reader` needs for `change` to `column` of `table` (an identity or type change), by the
-/// validity rule: `None` when its key use of the column leaves a pure
-/// widening to `pause_readers_of_retyped`.
+/// What `reader` needs for `change` to `column` of `table` (an identity or
+/// type change): a pause where the definition may no longer be valid as
+/// written (define would refuse it, the value type it evaluates the column
+/// as changed, or a copy was outgrown), otherwise a rebuild, or for a pure
+/// widening only a re-stamp. `None` when its key use of the column leaves a
+/// pure widening to `pause_readers_of_retyped`.
 #[allow(clippy::too_many_arguments)]
 async fn respond(
     txn: &tokio_postgres::Transaction<'_>,

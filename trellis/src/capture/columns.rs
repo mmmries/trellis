@@ -4,8 +4,7 @@
 //! table's ring rows reads. Imaging less poisons rows that lack a column
 //! a reader needs (a 1-1 field fails on it,
 //! `staging::one_to_one_render`), or worse, silently reads a missing value
-//! as `NULL`. Imaging more costs the writer (every column of a table
-//! with a 100 KB column cost 40x a narrow image). The set, for table `T`:
+//! as `NULL`. Imaging more costs the writer. The set, for table `T`:
 //!
 //! 1. **`T`'s primary key.**
 //! 2. **Columns `T`'s own definitions read.** For every definition whose
@@ -23,7 +22,7 @@
 //!    `GROUP BY` value would silently put the row in the `NULL` group.
 //!
 //! A chained definition's source is another definition's target. That table
-//! isn't captured by triggers in C (the target-mutation seam feeds it), so
+//! isn't captured by triggers (the target-mutation seam feeds it), so
 //! nothing here needs it.
 
 use std::collections::{BTreeSet, HashMap};
@@ -315,7 +314,7 @@ pub async fn capture_spec(
     // `NULLS NOT DISTINCT` index, ADR-0026) take the build's `NULL` encoding
     // in the ring key. The record, never the live catalog, says which, so a
     // `SET NOT NULL` or `DROP NOT NULL` leaves the encoding the drain decodes
-    // by (#2147). A key the record doesn't hold (its readers pause) takes
+    // by. A key the record doesn't hold (its readers pause) takes
     // the encoding a record of it would.
     let nullable: Vec<String> =
         match crate::defs::recorded_keys::recorded_encoding(client, table).await? {

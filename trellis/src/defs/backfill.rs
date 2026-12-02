@@ -50,14 +50,9 @@ pub enum BackfillError {
 
 impl BackfillError {
     /// This error's stable, coarse [`ErrorCode`] category (`docs/decisions/0008-public-api-design.md`,
-    /// decision 3). Delegates to [`DdlError::code`] for
-    /// [`BackfillError::Ddl`] and [`error_code::classify_pg_error`] for a raw
-    /// Postgres error, so the mapping composes through nesting rather than
-    /// re-deriving a category. [`BackfillError::Unsupported`] doesn't fit
-    /// any of the more specific categories — it's a build declining a
-    /// definition shape it doesn't render, which define already refuses
-    /// (`ValidationError::FieldExpansionTooLarge`) — so it reports
-    /// [`ErrorCode::Internal`].
+    /// decision 3). A wrapped error reports its own category.
+    /// [`BackfillError::Unsupported`] reports [`ErrorCode::Internal`]: define
+    /// already refuses the shape (`ValidationError::FieldExpansionTooLarge`).
     pub fn code(&self) -> ErrorCode {
         match self {
             BackfillError::Db(err) => error_code::classify_pg_error(err),
@@ -152,60 +147,33 @@ impl From<ddl::DdlError> for BackfillError {
     }
 }
 
-/// Recursively substitutes every cross-field-alias reference in `expr` — a
-/// `Column(name)` that names a *different* calculated field of the same
-/// definition — with a deep copy of that field's own (also-substituted)
-/// expression tree, so the returned expression is self-contained: it
-/// references only real source columns, literals, and
-/// composition. Substitution repeats transitively (a substituted-in field may
-/// itself reference yet another field) until no field-alias references remain.
+/// Substitutes every cross-field-alias reference in `expr` (a `Column(name)`
+/// naming a different calculated field of the same definition) with that
+/// field's own substituted expression, transitively, so the result references
+/// only real source columns and literals and the renderers
+/// (`render_expr_sql`) need no awareness of field aliases. A qualified
+/// [`Expr::SourceColumn`] is lowered to a plain `Column`.
 ///
-/// `self_name` is the name of the field `expr` belongs to. A
-/// `Column(self_name)` is the validator's "self-passthrough" (`price AS price`
-/// — a real source column that happens to share the field's name, which
-/// `validate::infer_expr` explicitly carves out as a source reference, not a
-/// self-dependency), so it is left untouched and never treated as an alias.
+/// `self_name` is the field `expr` belongs to. A `Column(self_name)` is the
+/// validator's self-passthrough (`price AS price`, a source column sharing
+/// the field's name; `validate::infer_expr`), so it is left untouched.
 ///
-/// After this pass the existing renderers (`render_expr_sql`) need no
-/// awareness of field aliases: every
-/// `Column` leaf is a real source column, which is exactly what they render.
-/// A qualified [`Expr::SourceColumn`] names a source column by
-/// construction, so it is lowered to a plain `Column` here and never reaches
-/// them.
+/// `visiting` is the set of fields being expanded on this recursion path; a
+/// field met again is a cyclic alias chain and yields
+/// [`BackfillError::Unsupported`]. Defensive: the validator rejects a cycle
+/// first (`ValidationError::Cycle`), but a definition that reached a build
+/// some other way must not overflow the stack here.
 ///
-/// `fields_by_name` maps every field name to its expression. `visiting` is the
-/// set of field names currently being expanded on this recursion path; a field
-/// re-encountered while already being expanded is a cyclic alias chain
-/// (`a = b + 1, b = a + 1`) and yields [`BackfillError::Unsupported`] rather
-/// than recursing forever. Registration's validator rejects a cyclic
-/// definition first (`validate::infer_field_types` / `ValidationError::Cycle`),
-/// so this guard is defensive: transform-definition text is user-supplied
-/// DSL, and a definition that reached a build some other way (a test
-/// fixture's catalog row, say) must fall back to the ring rather than
-/// overflow the stack here.
+/// `memo` caches each field's substituted expression. It depends only on the
+/// field, never on the reference site, so a diamond DAG pays for a shared
+/// deep chain once, not once per referrer.
 ///
-/// `memo` caches each field's fully-substituted expression by field name. A
-/// field's substituted form depends only on the field (its own name scopes the
-/// self-passthrough carve-out) and `fields_by_name`, never on the reference
-/// site, so a field expanded once is reused (not re-expanded from its own
-/// definition) everywhere it is referenced. Without this, a field referenced
-/// from several places re-runs the full transitive expansion each time — a
-/// diamond DAG (`out_a = shared`, `out_b = shared`, `shared = <deep chain>`)
-/// pays for the deep chain once per referrer instead of once.
-///
-/// `budget` caps the number of expression nodes the substituted output may
-/// contain, across the whole definition, and is charged as nodes are produced
-/// (including the nodes a `memo` clone materializes). Memoization removes
-/// *redundant* work but cannot shrink an output that is inherently large: a
-/// pure doubling chain (`f0 = f1 + f1`, `f1 = f2 + f2`, … `fn = price + price`)
-/// expands to 2^n copies of `price`, and each memo hit still clones its whole
-/// cached subtree, so the substituted tree — and thus the work to build it — is
-/// genuinely exponential in `n`. Because `install_definition` runs this direct
-/// build *before* the validator, such a definition (which is valid DSL: no
-/// cycle, no unknown reference) would otherwise OOM/hang the install. Exceeding
-/// the budget yields [`BackfillError::Unsupported`], falling back to the ring —
-/// the same safe outcome the pre-inlining code gave by never attempting these
-/// shapes directly.
+/// `budget` caps the nodes the substituted output may hold across the whole
+/// definition, charged as nodes are produced (a `memo` clone's included).
+/// Memoization cannot shrink an inherently large output: a doubling chain
+/// (`f0 = f1 + f1`, … `fn = price + price`) is valid DSL and expands to 2^n
+/// copies of `price`. Exceeding the budget yields
+/// [`BackfillError::Unsupported`] instead of exhausting memory.
 fn substitute_field_aliases(
     expr: &Expr,
     self_name: &str,
@@ -271,10 +239,9 @@ fn substitute_field_aliases(
 }
 
 /// Node budget for one definition's alias substitution — see
-/// [`substitute_field_aliases`]. Any realistic transform inlines a handful of
-/// nodes; this cap is orders of magnitude above that, so it only ever trips on
-/// a pathologically self-referential definition whose inlined form would
-/// explode (which then falls back to the ring rather than OOMing the build).
+/// [`substitute_field_aliases`]. Orders of magnitude above any realistic
+/// transform, so it trips only on a definition whose inlined form would
+/// explode.
 const MAX_SUBSTITUTED_NODES: usize = 100_000;
 
 /// Charges `cost` nodes against the remaining `budget`, or returns
@@ -301,9 +268,7 @@ fn node_count(expr: &Expr) -> usize {
 /// Substitutes cross-field-alias references in every field of `def`, returning
 /// each field's self-contained expression in definition order. See
 /// [`substitute_field_aliases`]; a cyclic alias chain yields
-/// [`BackfillError::Unsupported`] (safe fallback to the ring). A field that
-/// only ever references real source columns and literals is returned as a
-/// verbatim deep copy.
+/// [`BackfillError::Unsupported`].
 pub(crate) fn substitute_all_fields(def: &TransformDef) -> Result<Vec<Expr>, BackfillError> {
     let fields_by_name: HashMap<&str, &Expr> = def
         .fields
@@ -333,16 +298,11 @@ pub(crate) fn substitute_all_fields(def: &TransformDef) -> Result<Vec<Expr>, Bac
         .collect()
 }
 
-/// [`substitute_all_fields`], reshaped into a by-field-name map. The Aggregate
-/// key-space's SQL-rendering call sites (`staging::group_basis`'s routing,
-/// and the test oracle's `oracle::render_aggregate_select_sql`) all
-/// need to look a field's self-contained expression up by name rather than
-/// walk `def.fields` positionally — this is the one substitution pass each of
-/// them shares (a `GROUP BY` field like `total + total AS
-/// double_total` referencing another calculated field `total = SUM(amount)`
-/// would otherwise render the raw, un-substituted `Expr::Column("total")` as a
-/// bare SQL identifier, which Postgres rejects since `total` is neither a
-/// source column nor a same-SELECT-list-visible name).
+/// [`substitute_all_fields`], reshaped into a by-field-name map for the
+/// aggregate SQL renderers. Without the substitution, `total + total AS
+/// double_total` over `total = SUM(amount)` would render `total` as a bare
+/// identifier, which Postgres rejects: a select-list alias is not visible to
+/// its sibling expressions.
 pub(crate) fn substituted_field_exprs(
     def: &TransformDef,
 ) -> Result<HashMap<String, Expr>, BackfillError> {
@@ -587,23 +547,12 @@ async fn walk_pk_ranges(
         .map(|(c, col)| col.ordered(c))
         .collect::<Vec<_>>()
         .join(", ");
-    // Qualified with the inner subquery's own alias (`s.`), not bare column
-    // names: the outer `select` below casts each column to `::text`, and an
-    // unaliased `<col>::text` output column is named after `<col>` itself
-    // (confirmed live: `select id::text from t` reports its own output
-    // column as `id`, not `text`) — so a *bare* `order by <col>` out here
-    // would resolve to that same-named *output* column instead of the
-    // subquery's input column (Postgres prefers an output-list name over an
-    // input one when both match), silently sorting by the text cast's
-    // lexicographic order instead of the column's own native order
-    // (`'9999' > '50000'` as text, `9999 < 50000` as bigint) — reproduced
-    // live: without this qualification, a 100k-row `bigint`-keyed backfill's
-    // first chunk boundary was wrongly discovered as `9999` instead of
-    // `50000`, silently reprocessing (not skipping — the overwrite upsert
-    // this build uses is idempotent, so this never lost or corrupted a row,
-    // only over-chunked) rows 10000..50000 in both chunks. Qualifying with
-    // `s.` pins the sort to the input column unambiguously, regardless of
-    // what the output side happens to be named.
+    // Qualified with the subquery's alias (`s.`), not bare: the outer
+    // `select` casts each column to `::text`, and Postgres names an unaliased
+    // `<col>::text` output column `<col>`. A bare `order by <col>` would
+    // resolve to that output column (an output-list name wins over an input
+    // one) and sort by the text's order, not the column's own (`'9999' >
+    // '50000'` as text), putting the range boundary at the wrong key.
     let order_desc = pk_idents
         .iter()
         .zip(pk)
@@ -615,21 +564,12 @@ async fn walk_pk_ranges(
         .map(|c| format!("{c}::text"))
         .collect::<Vec<_>>()
         .join(", ");
-    // A genuine `PRIMARY KEY` column is always `NOT NULL` (Postgres enforces
-    // it), so this is a no-op filter there — it only ever excludes anything
-    // when `pk` is the nullable fallback key `source_primary_key_in_txn`
-    // resolves for a chained aggregate's `GROUP BY` (`UNIQUE NULLS NOT
-    // DISTINCT`). `hi_select` reads each column as a bare
-    // `col::text`, which panics on a genuine SQL `NULL` (`Row::get::<_,
-    // String>` isn't `Option`-aware) — and a row-value comparison alone
-    // doesn't reliably keep such a row out of the window: `(a, b) > (lo_a,
-    // lo_b)` is `true` (not `null`/excluded) whenever `a` alone already
-    // decides it, even if `b` is `NULL` (Postgres's row-comparison semantics
-    // short-circuit on the first deciding member). Filtering every column
-    // to `is not null` up front keeps any such row out of both the paging
-    // window and the boundary itself. The ranges cover exactly the keys
-    // without a `NULL` part, and every build writes the others apart from
-    // its ranges (see [`key_not_null`]).
+    // Excludes something only when `pk` is the nullable key of a chained
+    // aggregate's `GROUP BY` (`UNIQUE NULLS NOT DISTINCT`). `hi_select` reads
+    // each column as a `String`, which panics on a SQL `NULL`, and the
+    // row-value comparison alone doesn't keep such a row out of the window
+    // (see [`key_not_null`]). Filtering up front keeps it out of both the
+    // paging window and the boundary.
     let not_null_filter = pk_idents
         .iter()
         .map(|c| format!("{c} is not null"))
@@ -683,12 +623,9 @@ async fn walk_pk_ranges(
 
 /// One row-value comparison (`(c0, c1, ...) {op} ($n::text::t0, ...)`) against
 /// `pk`'s own columns, `param_offset` binds ahead of the first one this call
-/// renders — the shared building block [`pk_range_where`] composes into a
-/// full `(lo, hi]` predicate, and the range walk's lower-bound-only
-/// probe uses directly. Degenerates to a bare scalar comparison at arity 1
-/// (Postgres parses a single parenthesized expression as that expression, not
-/// a one-element row constructor), so this is byte-identical SQL to a
-/// single-column comparison there.
+/// renders. A bare scalar comparison at arity 1: Postgres parses a single
+/// parenthesized expression as that expression, not a one-element row
+/// constructor.
 pub(crate) fn pk_row_cmp(
     pk_idents: &[String],
     pk: &[PrimaryKeyColumn],
@@ -710,11 +647,10 @@ pub(crate) fn pk_row_cmp(
     format!("({cols}) {op} ({binds})")
 }
 
-/// The `where` predicate restricting a PK-range chunk to `(lo, hi]` (issue
-/// Row-value comparison over `pk`'s full column list, not a single
-/// scalar), binding the bounds as `$1..$n` (and `$n+1..$2n` when `lo` is
-/// present, `n = pk.len()`). Paired with [`next_pk_ranges`]; the caller
-/// binds `hi` (first chunk) or `lo, hi`.
+/// The `where` predicate restricting a PK-range chunk to `(lo, hi]`: a
+/// row-value comparison over `pk`'s full column list, binding the bounds as
+/// `$1..$n` (and `$n+1..$2n` when `lo` is present, `n = pk.len()`). The
+/// caller binds `hi` (first chunk) or `lo, hi`.
 pub(crate) fn pk_range_where(
     pk_idents: &[String],
     pk: &[PrimaryKeyColumn],
@@ -889,9 +825,8 @@ mod tests {
         assert_eq!(render_expr_sql(&out[1]), r#"sum(("a" + 1::integer))"#);
     }
 
-    /// A cyclic alias chain (`a = b + 1, b = a + 1`) must fall back to the ring
-    /// (`Unsupported`) rather than recurse forever — the validator's own cycle
-    /// check runs only *after* the direct backfill.
+    /// A cyclic alias chain (`a = b + 1, b = a + 1`) yields `Unsupported`
+    /// rather than recursing forever.
     #[test]
     fn substitute_detects_a_cycle() {
         let def = def_with(vec![

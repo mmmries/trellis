@@ -1,86 +1,14 @@
 //! The staging ring and what drains it (stages 02 to 07 of
 //! docs/staging-and-claiming/README.md): the append-only substrate every
 //! producer writes into, and the sealing, claiming, apply, build and failure
-//! machinery that reads it out. docs/architecture.md maps each module to its
-//! concept and catalog tables; the groups below follow the stages.
+//! machinery that reads it out. Capture (stage 01) is [`crate::capture`].
 //!
-//! The ring (stages 02 and 03):
-//! - [`append`] is the blind append path plus the `RingFull` predicate.
-//! - [`session`] is the producer singleton the staging worker must hold.
-//! - [`state`] is the segment lifecycle's one legal-transition graph.
-//! - [`seal`] is the seal fence, the two-phase seal, the guards,
-//!   seal-on-demand and age-gated crash recovery.
-//!
-//! Claiming (stage 04):
-//! - [`mod@claim`] is bucket partitioning and the one-statement claim: the bucket
-//!   count decided at seal, the drainer registry as the share denominator.
-//! - [`liveness`] keeps a claim alive: the heartbeat daemon, release-on-error,
-//!   reclaim-on-TTL and the consecutive-fence-miss backoff.
-//! - [`fold`] is the claim-time fold: a sealed batch's fenced window collapsed
-//!   to one record per key.
-//! - `page` is where an oversized share's pages come from: the page-source
-//!   interface and the `drain_cursor` read-back. `keyset` matches a batch of
-//!   keys through the key's index for the statements that need it.
-//!
-//! Apply (stage 05):
-//! - [`apply`] is the drain: claim, then fold, compute, and apply ∪
-//!   mark-drained per page, with the version fence and downstream propagation.
-//!   It settles a page's 1-1 targets on `one_to_one_ledger` (with `ledger`,
-//!   the statements the writers share, and `one_to_one_render`, a definition's
-//!   fields as SQL), its aggregates on `group_basis`, and its `JOIN` and 1-1
-//!   `JOIN` targets on `join` and `join_one_to_one`.
-//! - `target_mutations` is the one seam every write to a target goes through,
-//!   which stages it for the target's readers.
-//!
-//! Builds:
-//! - [`build`] is the scheduled build: the plan job, a 1-1 target's chunks,
-//!   an aggregate's or a `JOIN`'s structure writes, and the build fence. A 1-1
-//!   `JOIN`'s build, `b`-change fan-out and held rows are in
-//!   `join_one_to_one`.
-//! - [`partition_correction`] is the correction engine for aggregates and
-//!   `JOIN` targets over a partitioned source.
-//!
-//! Cleanup, failures and convergence (stages 06 and 07):
-//! - [`retire`] frees a `drained` segment's ring slot once nobody can still
-//!   need it, and collects tombstones and zero groups.
-//! - [`quarantine`] is isolate, evict, park, release: failure classification,
-//!   per-key isolation and eviction, parked work as the source of truth for an
-//!   excluded key's later healthy changes, operator-driven release, and the
-//!   one sanctioned exception to immutability (a dropped source table's
-//!   purge).
-//! - `halt` is what a halting failure parks: every definition it reaches, so
-//!   the rest of the drain's page commits. `holdup` records a page the drain
-//!   keeps failing on while charging no key and pausing nothing.
-//! - `schema_change` is the drain's barrier for a capture function's
-//!   `schema_changed` marker, and the pauses of readers of a changed table;
-//!   `drift_memo` is the pass's memo of which typed copies it found current,
-//!   and `pause_message` the message of a paused definition.
-//! - [`converge`] is the read-your-writes predicate (`await_converged`).
-//! - [`worker_registry`] is the worker-level liveness registry: one row per
-//!   live process, independent of whether it holds a claim, behind
-//!   [`crate::app::Trellis::has_live_drain_workers`] and the version handover.
-//!
-//! `self_check` and status:
-//! - [`self_check`] is the production recompute audit (ADR-0013): a read-only,
-//!   keyset-bounded comparison of a target against an independently-rendered
-//!   Postgres recompute, with `self_check_groups`, `self_check_joins` and
-//!   `self_check_join_one_to_one` for each target shape, and `self_check_keyset`
-//!   and `self_check_ring` for its paging and its unapplied ring rows.
-//!   [`self_check_job`] is the background job around it that
-//!   [`crate::app::Trellis::self_check`] starts. [`capture_audit`] is the
-//!   check of every captured table's triggers, functions and privileges it
-//!   runs first.
-//! - `status_gauges`, `ring_gauges`, `join_status` and `join_one_to_one_status`
-//!   are the gauges and status fields read on the staging worker's pass.
-//! - [`error`] is this module's error type; `golden_sql`, `keyset_golden` and
-//!   `interleave` are test support.
-//!
-//! What this module does *not* do: capture (stage 01, [`crate::capture`]); see
-//! docs/staging-and-claiming/02-the-staging-ring.md,
-//! docs/staging-and-claiming/03-sealing-and-the-fence.md,
-//! docs/staging-and-claiming/04-claiming-and-the-fold.md, and
-//! docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md for exactly
-//! where each stage's boundary sits.
+//! docs/architecture.md#staging maps each module to its stage, concept and
+//! catalog tables; each module's own header has the rest. Start from
+//! [`append`] and [`seal`] for the ring, [`mod@claim`] and [`fold`] for a
+//! claim, [`apply`] for the drain, [`build`] for a scheduled build,
+//! [`retire`] and [`quarantine`] for cleanup and failures, and
+//! [`self_check`] for the production recompute audit (ADR-0013).
 
 pub mod append;
 pub mod apply;
@@ -214,12 +142,11 @@ impl ImageColumns {
     }
 }
 
-// This module is tier 3 (`pub(crate)`, ADR-0012), so these flattened
-// re-exports are a convenience for the engine itself and for the two gated
-// doors onto it — see `crate::dev` and `Cargo.toml`'s `internals` feature.
-// Names the engine does not use are split out below and compiled only behind
-// those gates, which is what keeps a plain `cargo build` free of
-// `unused_imports` rather than an `allow`.
+// This module is tier 3 (`pub(crate)`, ADR-0012): these flattened re-exports
+// serve the engine and the two gated doors onto it, `crate::dev` and the
+// `internals` feature. Names the engine does not use are compiled only behind
+// those gates, which keeps a plain build free of `unused_imports` without an
+// `allow`.
 #[cfg(any(test, feature = "internals"))]
 pub use append::{CdcOp, StagedChange, append};
 #[cfg(any(test, feature = "internals"))]
@@ -248,16 +175,9 @@ pub use one_to_one_ledger::explain_page as explain_one_to_one_ledger_page;
 pub use pause_message::refreshes as pause_message_refreshes;
 pub use retire::{collect_tombstones, retire_drained_segments};
 pub use seal::{SealConfig, recover_stuck_seals, seal_if_active_nonempty};
-// `self_check`'s non-error types are reached through `lib.rs`'s own
-// crate-root re-export (`Divergence`/`SelfCheckMode`/etc. traffic in
-// `Trellis::self_check`'s public signature, tier 2 per ADR-0012), which
-// hops through this flat name — so, unlike most of this tier, this one has
-// an always-on external consumer even though the engine itself only ever
-// reaches these through the qualified `self_check::` path (see `app.rs`).
-// `SelfCheckError` (the `TrellisError::SelfCheck` payload) is deliberately
-// left out here: `lib.rs` reaches it via the qualified
-// `staging::self_check::SelfCheckError`, matching `ApplyError`/
-// `StagingError`'s own error-type precedent, so this flat re-export would
+// `lib.rs` re-exports `self_check`'s non-error types (tier 2, ADR-0012)
+// through these flat names, so they are always on. `SelfCheckError` is left
+// out: `lib.rs` reaches it by its qualified path, so a flat re-export would
 // be unused.
 pub use capture_audit::CaptureFault;
 pub use holdup::DrainFailure;

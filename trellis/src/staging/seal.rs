@@ -1,14 +1,13 @@
-//! Sealing: turning the append stream into immutable batches (stage 03).
-//! See docs/staging-and-claiming/03-sealing-and-the-fence.md —
-//! this module implements the fence, the two-phase seal, the two guards
-//! plus `Raced`, seal-on-demand, and age-gated crash recovery, in that
-//! order below.
+//! Sealing: turning the append stream into immutable batches
+//! (docs/staging-and-claiming/03-sealing-and-the-fence.md). In file order:
+//! the two-phase seal ([`seal_phase1`], [`seal_phase2`]) with its guards,
+//! seal-on-demand ([`seal_if_active_nonempty`]), age-gated crash recovery
+//! ([`recover_stuck_seals`]), and the fence window ([`fenced_window`]).
 //!
-//! Transaction-id family: the modern `pg_snapshot`/`xid8` family throughout
+//! Transaction ids are the `pg_snapshot`/`xid8` family throughout
 //! (`pg_current_xact_id()`, `pg_current_snapshot()`,
 //! `pg_visible_in_snapshot`), matching `row_txid`'s and `fence_snapshot`'s
-//! column types (see the staging-ring migration) — not the legacy `txid_*`
-//! family the design doc's SQL literally shows. tokio-postgres has no
+//! column types, not the legacy `txid_*` family. tokio-postgres has no
 //! `FromSql`/`ToSql` for `xid8`/`pg_snapshot`, so every value crosses the
 //! wire as text (`::text` out, `::text::xid8`/`::text::pg_snapshot` back
 //! in).
@@ -24,11 +23,11 @@ use super::error::StagingError;
 use super::state::SegmentState;
 use crate::capture::partitions;
 
-/// The age gate on crash recovery (docs/staging-and-claiming/
-/// 03-sealing-and-the-fence.md, "Crash recovery"): a `sealed` segment with
-/// `seal_step1` set and no `fence_snapshot` is only recovered once it's been
-/// stuck for at least this long, so recovery can never stomp a healthy
-/// in-flight seal's sub-millisecond phase gap.
+/// The age gate on crash recovery
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#crash-recovery-the-one-window-that-wedges):
+/// a `sealed` segment with `seal_step1` set and no `fence_snapshot` is only
+/// recovered once it's been stuck for at least this long, so recovery can
+/// never stomp a healthy in-flight seal's sub-millisecond phase gap.
 #[derive(Debug, Clone)]
 pub struct SealConfig {
     pub age_gate: Duration,
@@ -48,9 +47,8 @@ impl Default for SealConfig {
 pub struct SealOutcome {
     pub sealed_seg_seq: i64,
     pub sealed_ring_slot: i16,
-    /// Which ring slot the newly-active segment took. Read only by
-    /// `tests/staging/sealing.rs`/`tests/staging/retire.rs`, so it rides the `internals`
-    /// feature (ADR-0012) rather than sitting in production builds unread.
+    /// Which ring slot the newly-active segment took. Read only by tests, so
+    /// it rides the `internals` feature (ADR-0012).
     #[cfg(any(test, feature = "internals"))]
     pub next_ring_slot: i16,
 }
@@ -73,12 +71,11 @@ async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), Stagi
 
 /// [`active_pointer`] and whether the active ring slot holds a row, as one
 /// statement: this is what the staging worker asks every tick, and two
-/// autocommit statements cost two transactions on an idle database (#273).
+/// autocommit statements cost two transactions on an idle database.
 /// The `case` evaluates only the active slot's `exists` (each arm is an
 /// initplan, run on first use), though planning takes `AccessShareLock` on
 /// every ring table for the statement's duration. A slot outside the ring
-/// fails as [`ring_table_name`] does, as the two-statement read did, rather
-/// than reading as empty.
+/// fails as [`ring_table_name`] does, rather than reading as empty.
 async fn active_pointer_and_nonempty(
     client: &impl GenericClient,
 ) -> Result<(i64, bool), StagingError> {
@@ -93,16 +90,16 @@ async fn active_pointer_and_nonempty(
     Ok((row.get(0), row.get(2)))
 }
 
-/// The seal gate (docs/staging-and-claiming/03-sealing-and-the-fence.md):
+/// The seal gate
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-two-guards--both-are-backpressure-never-overwrite):
 /// `xmin(now) < xmax(predecessor's fence)` means a writer that targeted the
-/// predecessor's slot hasn't settled yet. Three cases, not two: no
-/// predecessor row at all (genesis, or already retired) does **not** hold
-/// the gate — there's no `S_k` to wait on. A predecessor row that *exists*
-/// but has no captured fence yet (mid-seal, or crashed between its own
-/// phase 1 and phase 2) **holds** the gate — you can't prove settlement
-/// against a snapshot you can't read, and letting the successor seal here
-/// would let an in-flight writer land in neither batch. Recovery (age-gated,
-/// not this check) is what eventually clears that wedge by publishing `S_k`.
+/// predecessor's slot hasn't settled yet. No predecessor row (genesis, or
+/// already retired) does **not** hold the gate: there's no `S_k` to wait on.
+/// A predecessor row with no captured fence yet (mid-seal, or crashed
+/// between its phases) **holds** it: settlement can't be proved against a
+/// snapshot that can't be read, and sealing here would let an in-flight
+/// writer land in neither batch. Age-gated recovery, not this check, clears
+/// that wedge by publishing `S_k`.
 async fn seal_gate_blocked(
     txn: &Transaction<'_>,
     predecessor_seg_seq: i64,
@@ -217,18 +214,17 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 }
 
 /// Phase 2 of the two-phase seal, and also crash recovery's reconstruction
-/// step (docs/staging-and-claiming/03-sealing-and-the-fence.md — recovery
-/// "reconstructs `S_k` at the flip boundary from `seal_step1`" by simply
-/// running this now, long after the flip committed): the ring-slot mirror
-/// set, then the `xmax`-trap fix (`SELECT pg_current_xact_id()`, in
+/// step (recovery runs this long after the flip committed): the ring-slot
+/// mirror set, then the `xmax`-trap fix (`SELECT pg_current_xact_id()`, in
 /// **autocommit**, immediately before the snapshot), then capturing and
 /// publishing `fence_snapshot`.
 ///
-/// **The publishing statement also sizes the batch**. It counts
-/// the fenced window, both halves ([`fenced_window`]'s own-slot rows visible
-/// in `S_k` plus the predecessor-slot rows visible in `S_k` and not in
-/// `S_{k-1}`), and writes `row_count`, `has_truncate` and `bucket_count`
-/// alongside `fence_snapshot`:
+/// **The publishing statement also sizes the batch**
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-batch-is-sized-when-its-fence-is-published).
+/// It counts the fenced window, both halves ([`fenced_window`]'s own-slot
+/// rows visible in `S_k` plus the predecessor-slot rows visible in `S_k` and
+/// not in `S_{k-1}`), and writes `row_count`, `has_truncate` and
+/// `bucket_count` alongside `fence_snapshot`:
 ///
 /// - Every row in that window committed before `S_k` was taken, so the count
 ///   is final. Counting the slot at the flip would miss a straddler that
@@ -250,21 +246,21 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 ///   fence sees the final sizing. A raced call publishes nothing, so the
 ///   winner's fence and sizing always agree.
 ///
-/// **The mirror set comes first**. Ring writers resolve their
-/// slot from `ring_slot_mirror` ([`append::active_ring_slot`]), not from
-/// `segment_pointer`, so they keep targeting the sealed slot until this
-/// statement moves the mirror to the slot phase 1 activated. The fence
-/// argument, restated for the mirror: a writer takes its xid before it reads
-/// the mirror, so every writer that read the old slot did so before this
-/// set, hence before the bump below assigned its xid, hence with an xid
-/// below `xmax(S_k)`. It is either visible in `S_k` (batch *k* claims it) or
-/// in `S_k`'s in-progress list (the seal gate blocks `S_{k+1}` until it
-/// settles, and batch *k+1*'s predecessor half claims it). No writer holding
-/// an old-slot read has an xid at or above `xmax(S_k)`.
+/// **The mirror set comes first**
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror).
+/// Ring writers resolve their slot from `ring_slot_mirror`
+/// ([`append::active_ring_slot`]), not from `segment_pointer`, so they keep
+/// targeting the sealed slot until this statement moves the mirror to the
+/// slot phase 1 activated. A writer takes its xid before it reads the
+/// mirror, so every writer that read the old slot did so before this set,
+/// hence before the bump below assigned its xid, hence with an xid below
+/// `xmax(S_k)`. It is either visible in `S_k` (batch *k* claims it) or in
+/// `S_k`'s in-progress list (the seal gate blocks `S_{k+1}` until it
+/// settles, and batch *k+1*'s predecessor half claims it).
 ///
 /// The same placement covers crash recovery: a sealer that died between
 /// phase 1's commit and this set leaves the mirror on the sealed slot, and
-/// writers keep landing there until recovery runs this function — every one
+/// writers keep landing there until recovery runs this function, every one
 /// of them still before the recovery's own bump.
 ///
 /// The set is guarded to the pointer still naming this seal's successor
@@ -279,41 +275,27 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 /// A raced call that does match (a recoverer and a normal completion) sets
 /// the same value twice, which is harmless.
 ///
-/// Takes `&Client`, never a `Transaction`, so the xmax fix can't
-/// accidentally run inside an open transaction — there, the `SELECT`
-/// wouldn't commit and `latestCompletedXid` wouldn't move, silently
-/// reintroducing the trap. The mirror set must also commit before the bump.
-/// The mirror set and the publishing statement are writes, so a background
-/// process sends each as a fenced transaction of its own
-/// (`crate::fence::execute`), committed before the next statement; the bump
-/// and the snapshot capture stay autocommit.
+/// Takes `&Client`, never a `Transaction`, so the xmax fix can't run inside
+/// an open transaction: there the `SELECT` wouldn't commit and
+/// `latestCompletedXid` wouldn't move, silently reintroducing the trap. The
+/// mirror set must also commit before the bump. The mirror set and the
+/// publishing statement are writes, so a background process sends each as a
+/// fenced transaction of its own (`crate::fence::execute`), committed before
+/// the next statement; the bump and the snapshot capture stay autocommit.
 ///
 /// The write is scoped `state = 'sealed' and fence_snapshot is null`, so a
 /// raced call (a concurrent recoverer, or a normal completion that beat it)
-/// matches zero rows — a benign no-op, not an error.
+/// matches zero rows: a benign no-op, not an error.
 ///
-/// `wake_channel` is `pg_notify`'d the instant this call is the one that
-/// actually publishes the fence — this is the one transition
-/// that makes the segment claimable, so it is the edge a drain worker
-/// parked on `wake_channel` actually wants to hear about, not the "rows
-/// landed in the active segment" edge `apply::drain_once`'s
-/// downstream-propagation notify already covers.
-///
-/// The `update` and the `pg_notify` are one statement (a `with` clause feeding
-/// the updated row, if any, into `pg_notify`), not two, so the notify can't
-/// precede the fact it announces. Two statements in one explicit transaction
-/// would do the same, but this function can't open one: its first two
-/// statements (the `xmax` fix and the snapshot capture, above) must each be
-/// *their own* committed, autocommit statement — running them inside a
-/// transaction would silently reintroduce the trap this function's own doc
-/// comment describes. So instead this folds the mutation and the notify into a
-/// single statement, which Postgres itself wraps in one implicit transaction:
-/// `pg_notify` only evaluates for a row the `update` actually touched, and a
-/// NOTIFY queued during a statement/transaction is only delivered to another
-/// backend once that statement's implicit transaction commits — so a listener
-/// can never observe this notify before the fence it announces is durably
-/// visible, and a raced no-op call (the `with` clause returns zero rows) never
-/// notifies at all.
+/// `wake_channel` is `pg_notify`'d only when this call publishes the fence,
+/// the one transition that makes the segment claimable. The `update` and the
+/// `pg_notify` are one statement (a `with` clause feeding the updated row,
+/// if any, into `pg_notify`), so the notify can't precede the fact it
+/// announces: a NOTIFY reaches another backend only once the statement's
+/// implicit transaction commits, and a raced no-op call notifies nobody. An
+/// explicit transaction around two statements is not an option, since the
+/// bump and the snapshot capture must each commit as their own autocommit
+/// statement.
 ///
 /// The same statement queues a `truncated` partition correction
 /// (`capture::partitions::Kind::Truncated`) for each node a
@@ -423,21 +405,19 @@ pub async fn seal_phase2(
 /// Whether an **empty** active segment must seal anyway, because of what its
 /// immediate predecessor (`predecessor_seg_seq`) leaves in its ring slot.
 /// Two cases, both answered by asking the slot itself, never by trusting the
-/// fence invariant (docs/staging-and-claiming/07-convergence-and-await.md):
+/// fence invariant
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#who-seals-and-when):
 ///
 /// - **The idle seal.** The predecessor is `drained` and its slot still holds
 ///   any row (`exists (select 1 from seg_N)`, which stops at the first row).
 ///   A drained segment retires only once its successor has sealed and drained
 ///   ([`super::retire`]'s conditions 1 and 3), so without this seal an idle
-///   ring keeps its last batch resident, and every reader that asks the slot
-///   (this check's straggler scan each tick, `converge`'s condition 3) reads
-///   it whole, indefinitely. Sealing the empty active segment lets it drain
-///   and the predecessor retire, freeing the slot. A straggler in the slot
-///   needs no separate scan here: the seal's successor read
-///   ([`fenced_window`]'s predecessor half) folds it exactly as the straggler
-///   seal does. Self-limiting: the next active segment's predecessor is the
-///   empty segment just sealed, whose slot holds a row only if a write landed
-///   in it, so a quiet ring seals one empty segment and then stops.
+///   ring keeps its last batch resident and every reader that asks the slot
+///   reads it whole. A straggler in the slot needs no separate scan here: the
+///   seal's successor read ([`fenced_window`]'s predecessor half) folds it
+///   exactly as the straggler seal does. Self-limiting: the next active
+///   segment's predecessor is the empty segment just sealed, whose slot holds
+///   a row only if a write landed in it.
 /// - **The straggler seal** ([`predecessor_has_unfenced_row`]), for a
 ///   predecessor that isn't drained yet.
 ///
@@ -476,18 +456,16 @@ async fn empty_active_segment_needs_seal(
 }
 
 /// Whether a not-yet-drained predecessor's ring table (`table`) still holds
-/// a row that was never visible in its own already-published fence — a
-/// genuine **phase-gap straggler** (docs/staging-and-claiming/03-sealing-and-the-fence.md,
-/// "The phase-gap straggler"/"The `xmax` trap"): a writer that resolved the
-/// pointer as the predecessor but committed into its slot only *after* that
-/// segment's own fence (`S_k`) was captured. By construction such a row can
-/// never become visible in `S_k` — that fence is immutable once published
-/// (`seal_phase2`'s doc comment) — so the *only* thing that can ever fold it
-/// in is the immediate successor's own fenced read, via [`fenced_window`]'s
-/// predecessor-half union clause. That read only ever runs once the
-/// successor itself gets sealed. Returns `false` for a predecessor still
-/// mid-crash-window (no fence published yet — a separate, already-tracked
-/// stall `recover_stuck_seals` owns).
+/// a row that was never visible in its own published fence, a **phase-gap
+/// straggler**
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-phase-gap-straggler):
+/// a writer that resolved the pointer as the predecessor but committed into
+/// its slot only *after* that segment's fence (`S_k`) was captured. `S_k` is
+/// immutable once published, so only the immediate successor's fenced read
+/// ([`fenced_window`]'s predecessor half) can fold the row in, and that read
+/// runs only once the successor itself is sealed. Returns `false` for a
+/// predecessor with no fence published yet (a stall `recover_stuck_seals`
+/// owns).
 async fn predecessor_has_unfenced_row(
     client: &impl GenericClient,
     table: &str,
@@ -509,39 +487,21 @@ async fn predecessor_has_unfenced_row(
     Ok(exists)
 }
 
-/// Seal-on-demand (docs/staging-and-claiming/03-sealing-and-the-fence.md,
-/// "Who seals, and when"): seals the active segment if it's non-empty — the
-/// busy-loop guard — **or** if it's empty but its immediate predecessor's
-/// slot needs a successor read ([`empty_active_segment_needs_seal`]): a
-/// drained predecessor whose slot still holds rows (the idle seal, which
-/// lets an idle ring retire its last batch), or a not-yet-drained one
-/// stranding an unfenced phase-gap straggler (which only the successor's
-/// fenced read can ever fold; without it, a straggler that lands right as
-/// the ring goes quiet is never applied — found via the generative suite's
-/// client-restart/scale-out lifecycle properties, see
-/// `generative/tests/client_lifecycle.rs`). This seals **at most one**
-/// segment per call, and both empty-segment cases are self-limiting: after
-/// the seal, the new active segment's predecessor is the empty segment just
-/// sealed, so a quiet ring seals once and stops rather than resealing empty
-/// segments forever.
+/// Seal-on-demand
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#who-seals-and-when):
+/// seals the active segment if it's non-empty (the busy-loop guard), **or**
+/// if it's empty but its immediate predecessor's slot needs a successor read
+/// ([`empty_active_segment_needs_seal`]). At most one segment per call.
 ///
 /// A `RingFull` guard is answered with exactly one retirement pass
-/// ([`super::retire::retire_drained_segments`], stage 06) plus one retry, per
-/// the design doc — this is also the liveness unblock for a saturated ring:
-/// without it, a ring full of drained-but-not-yet-retired slots wedges every
-/// subsequent seal forever. A `SealGateBlocked` guard is treated
-/// as this call simply having nothing to do yet (`Ok(None)`), never an
-/// error — the design doc calls both guards "backpressure, never overwrite,"
-/// and a refused seal here is always a correct, retryable outcome, not a
-/// reason to tear down and reconnect the maintenance loop's connection.
+/// ([`super::retire::retire_drained_segments`]) plus one retry: without it,
+/// a ring full of drained-but-not-yet-retired slots wedges every later seal.
+/// A `SealGateBlocked` guard is this call having nothing to do yet
+/// (`Ok(None)`), never an error: a refused seal is a correct, retryable
+/// outcome, not a reason to reconnect the maintenance loop's connection.
 ///
-/// `wake_channel` is threaded straight through to [`seal_phase2`]:
-/// a seal that actually completes here is the one transition that
-/// makes a segment claimable, so it is exactly the edge a drain worker
-/// parked on `wake_channel` wants to wake to. A refused seal (`Ok(None)`,
-/// either guard, or a genuinely empty ring) never reaches `seal_phase2` at
-/// all, so it never notifies — there is nothing new for a listener to wake
-/// to.
+/// `wake_channel` goes to [`seal_phase2`]; a refused seal never reaches it,
+/// so it never notifies.
 pub async fn seal_if_active_nonempty(
     client: &mut Client,
     wake_channel: &str,
@@ -574,19 +534,16 @@ pub async fn seal_if_active_nonempty(
 }
 
 /// Best-effort, single-column `ANALYZE (origin_lsn)` on a slot that just
-/// stopped growing (docs/staging-and-claiming/07-convergence-and-await.md,
-/// "Making the honest question cheap"): ring tables carry
-/// `autovacuum_enabled = off` (set by the staging-ring migration), which also disables
+/// stopped growing
+/// (docs/staging-and-claiming/07-convergence-and-await.md#making-the-honest-question-cheap):
+/// ring tables carry `autovacuum_enabled = off`, which also disables
 /// autoANALYZE, so condition 3 of the convergence predicate
 /// (`trellis::staging::converge::converged_through`) would otherwise pick a
-/// sequential scan at every table size, forever, with no threshold it ever
-/// crosses. Single-column so nothing else in the table's plan shape moves.
+/// sequential scan at every table size. Single-column so no other plan
+/// moves.
 ///
 /// Best-effort: a failed `ANALYZE` costs plan quality on this one slot, not
-/// correctness, so it must never fail the seal that's already committed by
-/// the time this runs. Errors are swallowed after `seal_if_active_nonempty`
-/// has already returned its outcome — logging is left to the caller's own
-/// tracing setup rather than this crate taking a logging dependency.
+/// correctness, so it must never fail the seal that has already committed.
 async fn analyze_sealed_slot_best_effort(client: &Client, ring_slot: i16) {
     let Ok(table) = ring_table_name(ring_slot) else {
         return;
@@ -605,11 +562,8 @@ async fn analyze_sealed_slot_best_effort(client: &Client, ring_slot: i16) {
 /// it, recovery would be a second, unsynchronized writer to the
 /// soon-to-be-published fence.
 ///
-/// `wake_channel` is threaded straight through to [`seal_phase2`],
-/// same as [`seal_if_active_nonempty`]: a recovered segment becomes
-/// claimable at exactly the moment its fence is (re)published here, which is
-/// the same edge a normal seal's completion wakes a listener to — recovery
-/// finishing what a crashed seal started is not a different transition.
+/// `wake_channel` goes to [`seal_phase2`]: a recovered segment becomes
+/// claimable when its fence is published here, as with a normal seal.
 pub async fn recover_stuck_seals(
     client: &Client,
     config: &SealConfig,
@@ -630,29 +584,25 @@ pub async fn recover_stuck_seals(
 
     for &(seg_seq, ring_slot) in &stuck {
         seal_phase2(client, seg_seq, wake_channel).await?;
-        // Mirror the normal seal path: a crash-recovered slot has just
-        // stopped growing too, so give condition 3 of the convergence
-        // predicate its `origin_lsn` statistics rather than leaving it a
-        // permanent sequential scan (`autovacuum_enabled = off` ⇒ no
-        // autoANALYZE). Best-effort — plan quality only, never fails recovery.
+        // As the normal seal path does: a recovered slot has just stopped
+        // growing too. Best-effort, never fails recovery.
         analyze_sealed_slot_best_effort(client, ring_slot).await;
     }
     Ok(stuck.into_iter().map(|(seg_seq, _)| seg_seq).collect())
 }
 
-/// The both-slots fence window, factored into the **one** place this
-/// predicate lives (docs/staging-and-claiming/04-claiming-and-the-fold.md,
-/// "Practical notes on the fold"): batch `seg_seq` = rows of its own slot
-/// visible in its fence, `UNION ALL` rows of the predecessor's slot visible
-/// in this fence and **not** visible in the predecessor's own fence. The
-/// `NOT visible` clause is scoped to the predecessor half only — see
-/// [03](03-sealing-and-the-fence.md)'s "scoping bug" section for why applying
-/// it uniformly silently loses phase-gap writers.
+/// The both-slots fence window, the **one** place this predicate lives
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-fence): batch
+/// `seg_seq` = rows of its own slot visible in its fence, `UNION ALL` rows of
+/// the predecessor's slot visible in this fence and **not** visible in the
+/// predecessor's own fence. The `NOT visible` clause is scoped to the
+/// predecessor half only: applied uniformly it silently loses phase-gap
+/// writers
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about).
 ///
-/// `columns` is the caller's projection — `fenced_rows` below projects a
-/// physical row identity, [`super::fold::fold`] projects full columns for
-/// aggregation. Both consume this one function rather than each embedding
-/// the fence predicate, so there is exactly one definition to get right.
+/// `columns` is the caller's projection: `fenced_rows` below projects a
+/// physical row identity, [`super::fold::fold`] full columns for
+/// aggregation.
 ///
 /// Returns the window as raw SQL text plus its fence parameters in
 /// placeholder order (`$1` = this segment's fence, `$2` = the predecessor's,

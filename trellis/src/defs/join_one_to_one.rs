@@ -4,7 +4,7 @@
 //! `GROUP BY`, [`super::ast::KeySpace::JoinOneToOne`]) reads the same two
 //! tables an aggregate `JOIN` does, so [`super::join::spec`] and the helpers
 //! built on it (`side_columns`, `join_key`, `side_of_table`) serve both. What
-//! differs is the state kept. Each definition owns four tables in the
+//! differs is the state kept. Each definition owns these tables in the
 //! instance's catalog schema, named `join1_{id}_{r|m|j|l}` by its definition
 //! id:
 //!
@@ -14,8 +14,9 @@
 //!   read. Indexed on the join key and then the entry key (how a `b` change
 //!   finds its rows, and a fan-out chunk walks them from a cursor), and by
 //!   the partial `where __tombstone` index the tombstone collection walks;
-//! - `M` ([`HiddenTable::JoinedEntries`]): the same, one entry per `b` row;
-//! - `J` ([`HiddenTable::Keys`]): one lock row per join key;
+//! - `M` ([`HiddenTable::JoinedEntries`]): the same, one entry per `b` row,
+//!   one table per joined position;
+//! - `J` ([`HiddenTable::Keys`]): one lock row per `(position, join key)`;
 //! - the lock row ([`HiddenTable::TruncateLock`]): the pair's truncate lock.
 //!
 //! The target is keyed by `a`'s primary key and holds only the declared
@@ -23,10 +24,7 @@
 //!
 //! They're fully derived: define creates them empty, `DROP TRANSFORM` drops
 //! them, and a resume drops and recreates them.
-//!
-//! Pages of either side's changes, Re-derives and `TRUNCATE`s, the chunks of
-//! a pending fan-out, and the chunked build, run in
-//! `crate::staging::join_one_to_one`.
+//! `crate::staging::join_one_to_one` writes them.
 
 use super::floor::Floors;
 use std::collections::HashMap;
@@ -255,8 +253,8 @@ pub(crate) fn hidden_tables_ddl(
     sql
 }
 
-/// The statements creating `J`, `name` (quoted and qualified), the #1765
-/// layout (ADR-0021): a `position` column, checked to lie between 1 and the
+/// The statements creating `J`, `name` (quoted and qualified), in ADR-0021's
+/// layout: a `position` column, checked to lie between 1 and the
 /// number of `positions`, and per position a group of `a`'s join key columns
 /// at it ([`j_column`]), typed from `from` with no modifiers (ADR-0020), so
 /// keys equal by value share a row. A group is `NULL` on every other

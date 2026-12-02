@@ -1,5 +1,5 @@
 //! Golden SQL of a `JOIN`'s own statements ([`JoinTargetPlan`]), for a
-//! matrix of `JOIN` shapes (#1870); see [`crate::staging::golden_sql`]. The
+//! matrix of `JOIN` shapes; see [`crate::staging::golden_sql`]. The
 //! statements of its structures' [`GroupTargetPlan`]s are pinned by
 //! `group_basis::golden`; this pins the plan [`JoinTargetPlan::new`] builds
 //! from a definition, which those structures' statements are rendered from

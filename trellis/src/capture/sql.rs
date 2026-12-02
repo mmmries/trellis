@@ -3,67 +3,48 @@
 //! Each captured table gets one function per event (insert, update, delete,
 //! truncate) and one `AFTER … FOR EACH STATEMENT` trigger per function, plus
 //! a `BEFORE INSERT OR UPDATE OR DELETE … FOR EACH STATEMENT` begin trigger
-//! and function that only mark where a statement's span starts. The
-//! statement shape is one `INSERT …
-//! SELECT` from the transition table into the active ring slot, chosen by a
-//! `CASE` over the four static `seg_N` inserts so every arm keeps a cached
-//! plan.
+//! and function that only mark where a statement's span starts. What a ring
+//! row holds is `docs/staging-and-claiming/01-capture-by-triggers.md#the-capture-function`.
 //!
-//! # What every function does
+//! # Entry points
+//!
+//! - [`CaptureSpec`]: what one table's functions image.
+//! - [`install_statements`], [`function_statements`], [`uninstall_statements`]:
+//!   the DDL the installer runs ([`super::install`]).
+//! - [`function_body`]: the PL/pgSQL, with the argument for each guard.
+//!   [`ring_select`] is the one `INSERT … SELECT` from the transition tables
+//!   into the active ring slot, chosen by a `CASE` over the four static
+//!   `seg_N` inserts so every arm keeps a cached plan.
+//! - [`comment_text`]: the spec a function records in `COMMENT ON FUNCTION`,
+//!   which the installer reads back and `pg_dump` carries.
+//! - [`function_name`], [`trigger_name`]: a function's name hashes the
+//!   table's qualified name, so no two tables collide; a trigger is named
+//!   after the instance schema, so two instances can capture one table.
+//!
+//! # What keeps a function safe in the writer's session
 //!
 //! - **It runs as its owner.** Each function is `SECURITY DEFINER`, so the
 //!   application's role needs no privilege on Trellis's schema. Its owner is
-//!   the one Trellis role, which owns the ring and does every other Trellis
-//!   operation too (see [`super::install`]'s "The Trellis
-//!   role").
+//!   the ring's (`docs/recommendations.md#one-trellis-role`).
 //! - **It doesn't trust the writer's session.** `search_path` is pinned to
 //!   `pg_catalog, pg_temp`, and every ring and mirror reference is
 //!   schema-qualified. The five output settings Trellis pins everywhere
 //!   ([`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`]) are `SET` clauses on
-//!   the function, parsed from that constant so there is one list. Without
-//!   them an image would depend on the application session's `DateStyle`,
-//!   `TimeZone`, `bytea_output`, `IntervalStyle` and `extra_float_digits`.
-//!   Literals in the body never contain a backslash, so
-//!   `standard_conforming_strings` can't change their meaning either.
-//! - **It renders a value with the type's output function.** That is what
-//!   `format('%s', col)` calls, and what the rest of Trellis compares a
-//!   value's text against; `tests/capture/capture_parity.rs` pins it against a golden
-//!   fixture. `::text` is not the same: for example,
-//!   it strips `char(n)` padding. A `NULL` stays a JSON `null`, because
-//!   `format('%s', NULL)` is an empty string.
+//!   the function, parsed from that constant so there is one list: an image
+//!   never depends on the application session's settings. Literals in the
+//!   body never contain a backslash, so `standard_conforming_strings` can't
+//!   change their meaning either.
+//! - **It renders a value with the type's output function**, which is what
+//!   `format('%s', col)` calls and what the rest of Trellis compares a
+//!   value's text against (`tests/capture/capture_parity.rs`). `::text` is
+//!   not the same: it strips `char(n)` padding, for one. A `NULL` stays a
+//!   JSON `null`, because `format('%s', NULL)` is an empty string.
 //! - **It reads the active slot the way every ring writer must**: from
 //!   `ring_slot_mirror` with `pg_sequence_last_value`, in the same expression
-//!   that assigns the writer's xid. See `staging::append::active_ring_slot`
-//!   for why both halves matter at every isolation level.
-//! - **It images the live row**: when another write to the table
-//!   ran in the statement's span, every row the statement wrote is re-read
-//!   by primary key, so a nested write to the same key leaves the later ring
-//!   row carrying the final values (see [`ring_select`]). Otherwise the
-//!   transition row is the live row, and it reads no relation, so a
-//!   `SERIALIZABLE` writer takes no predicate lock on the table (see
-//!   [`function_body`]). An update row whose imaged columns didn't change is
-//!   dropped either way.
+//!   that assigns the writer's xid (`staging::append::active_ring_slot`).
 //! - **It skips a statement that changed nothing.** An `UPDATE … WHERE false`
-//!   still fires a statement trigger. Returning early keeps it from
+//!   still fires a statement trigger; returning early keeps it from
 //!   assigning an xid it doesn't need.
-//! - **It never fails the statement over a renamed or dropped column.** The
-//!   same guard query counts the columns the function images; on a miss it
-//!   writes a [`SCHEMA_CHANGED_OP`] marker and images what's left (see
-//!   [`function_body`]).
-//! - **It stamps `lsn = origin_lsn = pg_current_wal_insert_lsn()`** and
-//!   `src_changed = clock_timestamp()`, both read once per statement.
-//!
-//! The function records its column set in `COMMENT ON FUNCTION`, as JSON
-//! ([`comment_text`]). The installer reads the installed state back from the catalog
-//! that way, and `pg_dump` carries it.
-//!
-//! # Names
-//!
-//! A function lives in the instance's schema, and its name is derived from
-//! the captured table plus a hash of the table's qualified name, so no two
-//! tables collide ([`function_name`]). A trigger is named after the instance
-//! schema ([`trigger_name`]), so two instances can capture one table
-//! without replacing each other's triggers.
 
 use std::collections::BTreeSet;
 
@@ -87,13 +68,11 @@ pub const SCHEMA_CHANGED_OP: &str = "schema_changed";
 
 /// The ring `op` of the marker a partitioned source's truncate function
 /// writes when the table truncated is a leaf or middle of the tree rather
-/// than the root (ADR-0017, "A leaf or middle `TRUNCATE` queues that node's
-/// correction"), keyed by [`NODE_TRUNCATE_SENTINEL_KEY`]
-/// under the root's `src_table`. Its `new_image` names the node: `{"node":
-/// "<schema>.<table>", "oid": <oid>}`, unquoted as `src_table` is. It has no
-/// `old_image`. It is no `truncate`: it raises no truncate
-/// floor and is no barrier, and the fold leaves it out. The seal queues the
-/// node's correction from it (`staging::seal`).
+/// than the root, keyed by [`NODE_TRUNCATE_SENTINEL_KEY`] under the root's
+/// `src_table`
+/// (`docs/staging-and-claiming/01-capture-by-triggers.md#a-partitioned-sources-truncate`).
+/// Its `new_image` names the node: `{"node": "<schema>.<table>", "oid":
+/// <oid>}`, unquoted as `src_table` is. It has no `old_image`.
 pub const NODE_TRUNCATE_OP: &str = "node_truncate";
 
 /// The transition-table names the insert, update and delete triggers
@@ -136,14 +115,14 @@ pub struct CaptureSpec {
     /// Whether `key` is a `KEY (...)` its readers declare (ADR-0026), not
     /// the table's primary key: a primary key other than `key` is then no
     /// key change (`staging::schema_change`). Recorded in the comment only
-    /// when set, so a primary-key capture's comment is what it always was.
+    /// when set, so a primary-key capture's comment doesn't change.
     declared: bool,
     /// The key columns that can hold `NULL` (`not attnotnull`: a `KEY`
     /// column on a `NULLS NOT DISTINCT` index, ADR-0026), in key order. Each
     /// one's ring key part takes the build's `NULL` encoding
     /// ([`crate::defs::ddl::null_key_escape_sql`]); see [`key_expr`].
     /// Recorded in the comment only when non-empty, so a `NOT NULL` key's
-    /// comment is what it always was.
+    /// comment doesn't change.
     nullable: Vec<String>,
 }
 
@@ -318,10 +297,9 @@ pub fn pinned_output_settings() -> Vec<&'static str> {
 /// write to a table that is still empty or that a `VACUUM` last saw empty.
 /// Costed against an empty table, a sequential scan beats the primary-key
 /// index for the live re-read, and the cached plan would then scan the whole
-/// table for every captured row once it has grown. With sequential scans
-/// off, the probe is an index scan from the first plan on. The function's
-/// other reads are transition tables (not sequential scans) and catalog
-/// probes that use their indexes anyway.
+/// table for every captured row once it has grown. The function's other
+/// reads are transition tables (not sequential scans) and catalog probes
+/// that use their indexes anyway.
 ///
 /// `row_security` is off as on every session Trellis opens
 /// ([`crate::pool::ROW_SECURITY_OFF`]), so a policy that applies to the
@@ -408,8 +386,7 @@ pub fn trigger_name(schema: &str, event: CaptureEvent) -> String {
 /// (which keeps capture on for a session in `session_replication_role =
 /// replica`).
 ///
-/// The installer runs these in one retried transaction under `locks::DdlRetry`, with the
-/// install's gate. `CREATE OR REPLACE TRIGGER` needs PostgreSQL 14.
+/// `CREATE OR REPLACE TRIGGER` needs PostgreSQL 14.
 pub fn install_statements(schema: &str, spec: &CaptureSpec) -> Result<Vec<String>, CaptureError> {
     let mut statements = Vec::with_capacity(CaptureEvent::ALL.len() * 5);
     for event in CaptureEvent::ALL {
@@ -704,10 +681,10 @@ pub(crate) fn function_source(schema: &str, spec: &CaptureSpec, event: CaptureEv
 /// statement. So the insert, update and delete functions first count, in
 /// one `pg_attribute` probe, how many of their imaged columns the table
 /// still has. The probe rides in the empty-statement guard's query, which
-/// the function runs anyway (measured at +3.4–5 µs per single-row
-/// statement). On a miss the function takes [`schema_changed_branch`]
-/// instead of the static inserts. PL/pgSQL plans a statement only when it
-/// first runs it, so the stale inserts are never planned.
+/// the function runs anyway. On a miss the function takes
+/// [`schema_changed_branch`] instead of the static inserts. PL/pgSQL plans a
+/// statement only when it first runs it, so the stale inserts are never
+/// planned.
 ///
 /// The check is sound per statement because `ALTER TABLE … RENAME` and `DROP
 /// COLUMN` take `ACCESS EXCLUSIVE`: no captured statement runs across one,
@@ -720,12 +697,12 @@ pub(crate) fn function_source(schema: &str, spec: &CaptureSpec, event: CaptureEv
 ///
 /// For a partitioned source, each function first compares
 /// `pg_partition_root(tg_relid)` with the source root and returns unless
-/// they are equal (a NULL on either side is a mismatch: a detached plain
-/// table has no root, and a dropped root has no name). A table detached from the tree keeps its triggers until the
-/// reconcile pass drops them, and a write to it in that interval must never
-/// count. The lookup reads the catalog snapshot, so it is right for a
-/// `REPEATABLE READ` or `SERIALIZABLE` writer whose snapshot predates the
-/// `DETACH` too: a `pg_inherits` probe there is stale and stages the write.
+/// they are equal ([`root_guard`]). A table detached from the tree keeps its
+/// triggers until the reconcile pass drops them, and a write to it in that
+/// interval must never count. The lookup reads the catalog snapshot, so it
+/// is right for a `REPEATABLE READ` or `SERIALIZABLE` writer whose snapshot
+/// predates the `DETACH` too: a `pg_inherits` probe there is stale and
+/// stages the write.
 /// It returns NULL after a plain `DETACH` and the leaf itself while a
 /// `DETACH CONCURRENTLY` is pending, takes no lock and does not wait behind
 /// uncommitted DDL. While the source root is attached under another table it
@@ -734,14 +711,12 @@ pub(crate) fn function_source(schema: &str, spec: &CaptureSpec, event: CaptureEv
 ///
 /// # The live re-read is conditional
 ///
-/// The live re-read ([`ring_select`]) is an index probe of the source table
-/// inside the application's write, and under `SERIALIZABLE` every probe takes
-/// a SIREAD lock on the key's btree leaf page. Concurrent serializable
-/// writers on neighbouring keys (every insert of an auto-increment id lands
-/// on the rightmost leaf) then form the rw-conflict chains SSI cancels with
-/// `40001`, writes that would commit without capture. So a function re-reads
-/// only when the live row can differ from the transition row, and otherwise
-/// images the transition tables, reading no relation at all.
+/// Under `SERIALIZABLE` the live re-read ([`ring_select`]) takes a SIREAD
+/// lock per probe, which cancels writers that would commit without capture
+/// (`docs/staging-and-claiming/01-capture-by-triggers.md#when-capture-re-reads`).
+/// So a function re-reads only when the live row can differ from the
+/// transition row, and otherwise images the transition tables, reading no
+/// relation at all.
 ///
 /// The live version of a key this statement wrote can differ from its
 /// transition row only if some other write to the same table changed it
@@ -772,10 +747,9 @@ pub(crate) fn function_source(schema: &str, spec: &CaptureSpec, event: CaptureEv
 /// call), or no `start` at all (`-1`: the begin trigger was disabled or
 /// missing, which the capture audit (`staging::capture_audit`) reports). A
 /// subtransaction that rolls back restores the setting with the writes it
-/// undid. The setting is the
-/// application's to overwrite, as it could disable the triggers; doing so
-/// can only cost it its own derived data, and the re-read itself never reads
-/// another transaction's row either way.
+/// undid. The setting is the application's to overwrite, as it could disable
+/// the triggers; doing so can only cost it its own derived data, and the
+/// re-read itself never reads another transaction's row either way.
 ///
 /// One write reaches the table without a capture call of its own: the
 /// update a foreign key's action makes on it (`ON UPDATE CASCADE`, `SET
@@ -810,10 +784,9 @@ pub(crate) fn function_source(schema: &str, spec: &CaptureSpec, event: CaptureEv
 /// [`PLANNER_SETTINGS`], so a policy refuses rather than filters) makes
 /// Postgres refuse the re-read with `insufficient_privilege` (`42501`),
 /// which would fail the application's statement (ADR-0002 I6). So each
-/// re-read runs in
-/// a block that traps that one condition and, instead of the statement's
-/// rows, stages a [`SCHEMA_CHANGED_OP`] marker recording the refusal
-/// ([`refused_marker`]). The drain then halts every reader of the table
+/// re-read runs in a block that traps that one condition and, instead of the
+/// statement's rows, stages a [`SCHEMA_CHANGED_OP`] marker recording the
+/// refusal ([`refused_marker`]). The drain then halts every reader of the table
 /// (`staging::schema_change`), whose `RESUME` rebuilds it. Every other error
 /// still raises.
 ///
@@ -992,9 +965,9 @@ fn function_body(schema: &str, spec: &CaptureSpec, event: CaptureEvent) -> Strin
 /// what Postgres checks, from the catalog: `SELECT` on the table (on a
 /// partitioned source, its root, which the re-read reads), `USAGE` on its
 /// schema, and whether row-level security applies to the role. A column
-/// grant alone, rather than the table's, counts as exposed. The table is named by the trigger's `tg_relid`, and
-/// the schema by its name as text: a `regclass` lookup of the name would
-/// itself be refused without `USAGE`.
+/// grant alone, rather than the table's, counts as exposed. The table is
+/// named by the trigger's `tg_relid`, and the schema by its name as text: a
+/// `regclass` lookup of the name would itself be refused without `USAGE`.
 ///
 /// It first takes every lock the re-read takes before Postgres checks its
 /// privileges, so that the re-read takes in no catalog change the check
@@ -1086,20 +1059,10 @@ fn root_guard(spec: &CaptureSpec) -> String {
 }
 
 /// The partitioned source's truncate function's second statement, after the
-/// [`root_guard`]: decide what the truncate stages (ADR-0017, "A leaf
-/// or middle `TRUNCATE` queues that node's correction").
-///
-/// # A node's truncate names the node
-///
-/// A `TRUNCATE` names tables, and Postgres fires the truncate trigger of
-/// every table it empties: the one named and every partition under it. All
-/// of them call the root's function. The root's truncate stages the
-/// `truncate` sentinel as a plain table's does: it empties the whole target
-/// once. A leaf's or middle's stages a [`NODE_TRUNCATE_OP`] marker naming
-/// itself instead, so the seal queues that node's correction and the other
-/// nodes' entries and groups are untouched.
-///
-/// # A node under a table already truncated stages nothing
+/// [`root_guard`]: decide what the truncate stages, the root's sentinel, a
+/// node's [`NODE_TRUNCATE_OP`] marker, or nothing for a node under a table
+/// already truncated
+/// (`docs/staging-and-claiming/01-capture-by-triggers.md#a-partitioned-sources-truncate`).
 ///
 /// Each instance keeps, per source, a transaction-local setting
 /// ([`truncate_setting`]) holding `{seq, oid, …}`: the oids of the tables of
@@ -1113,13 +1076,11 @@ fn root_guard(spec: &CaptureSpec) -> String {
 /// the earlier truncate's correction or clearing doesn't already cover.
 ///
 /// Postgres fires each named table's truncate trigger before those of the
-/// partitions it adds under it, a parent before its children, so a root
-/// `TRUNCATE` stages one sentinel and a middle's one marker, not one per
-/// table. A leaf can still fire before its root: when the statement names the
-/// leaf first, or when `CASCADE` reaches the tree through a foreign key the
-/// root's partitions inherit, which adds the tables in oid order. The leaf's
-/// marker is then only a correction too many. A subtransaction that rolls
-/// back restores the list with the truncate it undid.
+/// partitions it adds under it, a parent before its children, so the list
+/// holds an ancestor before its nodes fire. A leaf can still fire before its
+/// root (named first, or reached by a `CASCADE` that adds tables in oid
+/// order): its marker is then only a correction too many. A subtransaction
+/// that rolls back restores the list with the truncate it undid.
 fn node_truncate_prelude(schema: &str, spec: &CaptureSpec, span_state: &str) -> String {
     let setting = text_expr(&truncate_setting(schema, &spec.table));
     let root =
@@ -1393,51 +1354,26 @@ impl Render {
 /// With `live` (see "The live re-read is conditional" on [`function_body`]
 /// for when), every row a statement wrote is re-read from the live table `t`
 /// by primary key, and its `new_image` is that row, not the transition
-/// table's. Without it, [`transition_select`] images the transition tables. An
-/// application `AFTER ROW` trigger that rewrites the row its own statement
-/// wrote runs its nested statement, and that statement's capture, before
-/// this statement's capture; the transition table still holds the outer
-/// statement's version, so imaging it would put the older values at the
-/// higher `lsn`. The live row is the one the transaction ends the
-/// statement with. If it is gone, a nested write deleted or re-keyed it, and
-/// the row staged is a delete of the key, imaging the transition row as its
+/// table's
+/// (`docs/staging-and-claiming/01-capture-by-triggers.md#nested-writes-to-the-same-key`).
+/// Without it, [`transition_select`] images the transition tables. If the
+/// live row is gone, a nested write deleted or re-keyed it, and the row
+/// staged is a delete of the key, imaging the transition row as its
 /// `old_image`. A delete's key is re-read too: a nested write that put the
 /// key back stages it as an update to the live row.
 ///
 /// # Every transition row counts once
 ///
-/// A reader that sums each ring row's `f(new) − f(old)` (the group basis)
-/// needs the images to chain: summed over a transaction, they must
-/// telescope to the final row minus the first. The live `new_image` breaks
-/// that. An `AFTER ROW` trigger that rewrites `a → b` to `c` stages `(b, c)`
-/// from the nested capture and then `(a, c)` from the outer one, which sums
-/// to `2c − a − b`. The live re-read stays, since a 1-1 target needs the
-/// final row at the highest `lsn`, so a re-read row also records the
-/// statement's own transition rows where its images aren't them:
+/// `docs/staging-and-claiming/01-capture-by-triggers.md#every-transition-row-counts-once`:
+/// a re-read row records the statement's own transition rows in
+/// `transition_images` wherever its images aren't them, so a summing reader's
+/// deltas telescope ([`transition_images`]). Each transition row is in
+/// exactly one ring row: an update's re-read pairs its old and new rows one
+/// to one, so a key with two versions on a side (an FK action's rows merged
+/// into the update) pairs each once, and a leftover becomes an unpaired row
+/// of its own.
 ///
-/// - `transition_images` is `{"old": …, "new": …}`, each side the transition
-///   row's image or JSON `null` where the ring row has none. It is set where
-///   the live row is gone (an insert or update whose key a nested write
-///   removed, staged as a `delete` whose `old_image` is the transition new
-///   row if it had no old one), where it differs from the transition new
-///   row, and where a row with no transition new row finds one (a delete
-///   whose key a nested write put back, staged as an `update`). Otherwise
-///   it is `NULL`, and `old_image`/`new_image` are the transition rows; a
-///   capture that doesn't re-read never sets it.
-/// - Each transition row is in exactly one ring row. An update's re-read
-///   pairs its old and new rows one to one, so a key with two versions on a
-///   side (an FK action's rows merged into the update) pairs each once, and
-///   a leftover becomes an unpaired row of its own.
-///
-/// A reader summing `f(new) − f(old)` takes each row's sides from
-/// `transition_images` when it is set and from `old_image`/`new_image`
-/// otherwise. A statement's ring rows then sum to `Σ f(NEW TABLE) −
-/// Σ f(OLD TABLE)`, less the dropped no-op pairs, which cancel; every row
-/// version a transaction writes is in one statement's new rows and, unless
-/// it is the final one, one later statement's old rows, so the sums
-/// telescope. 1-1 readers ignore the column.
-/// `tests/capture/capture_transition_images.rs` checks the sum for each nested-write
-/// shape.
+/// # The re-read stays on this transaction's version
 ///
 /// The re-read never sees another transaction's change. Each row it joins
 /// was written (or deleted) by this statement, so this transaction holds its
@@ -1469,12 +1405,12 @@ impl Render {
 /// # An update that changed nothing read stages nothing
 ///
 /// A paired update row is dropped when every imaged column is the same
-/// before and after, compared by `record_image_ne` over the typed values: a
-/// binary comparison that works for every type, including those with no
-/// equality operator (`json`, `point`, `xml`), and that is never looser than
-/// the images' text, since a value's output text is a function of its
-/// binary form under the pinned settings. A statement trigger can't take a
-/// `WHEN` clause when it has transition tables, so the filter is here.
+/// before and after, compared by `record_image_ne` over the typed values
+/// (`docs/staging-and-claiming/01-capture-by-triggers.md#the-capture-function`).
+/// The binary comparison is never looser than the images' text, since a
+/// value's output text is a function of its binary form under the pinned
+/// settings. A statement trigger can't take a `WHEN` clause when it has
+/// transition tables, so the filter is here.
 fn ring_select(spec: &CaptureSpec, event: CaptureEvent, render: Render, live: bool) -> String {
     let src = text_expr(&spec.table);
     let (l, ts) = (render.lsn(), render.ts());
@@ -1491,7 +1427,8 @@ fn ring_select(spec: &CaptureSpec, event: CaptureEvent, render: Render, live: bo
     // key's source per key column.
     // `key` is the row's own ring key, which the live version's must match
     // as text; `age(t.xmin) <= 0`, nearest first, keeps the probe on a
-    // version this transaction wrote (see "The image is the live row" above).
+    // version this transaction wrote (see "The re-read stays on this
+    // transaction's version" above).
     match event {
         CaptureEvent::Insert => format!(
             "{indent}select {src}, case when {live} then {} else {} end,\n{indent}    \
@@ -1725,15 +1662,16 @@ const NULL_SAFE_BRANCH_COLUMNS: usize = 3;
 
 /// The order [`live_probe`] takes a key's candidate versions in: the one
 /// nearest the writer first, so a frozen version whose `age` has wrapped
-/// negative never wins over the writer's own (see "The image is the live
-/// row" on [`ring_select`]). A top-N sort over the few visible versions of
-/// one key, after the index probe.
+/// negative never wins over the writer's own (see "The re-read stays on this
+/// transaction's version" on [`ring_select`]). A top-N sort over the few
+/// visible versions of one key, after the index probe.
 const NEAREST_FIRST: &str = "order by pg_catalog.age(t.xmin) desc";
 
 /// The live re-read of the row whose key columns `of` renders and whose
 /// ring key is `key`: a lateral probe of the table `t` by the key's typed
 /// equality, kept to a version this transaction wrote whose key renders as
-/// `key` (see "The image is the live row" on [`ring_select`]).
+/// `key` (see "The re-read stays on this transaction's version" on
+/// [`ring_select`]).
 ///
 /// A `NOT NULL` key column matches with a plain `=`. A nullable one must
 /// match `NULL` to `NULL`, which `=` never does and `IS NOT DISTINCT FROM`

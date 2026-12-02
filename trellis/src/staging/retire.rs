@@ -1,22 +1,15 @@
 //! Retirement: freeing a `drained` segment's ring slot for reuse (stage 06's
-//! cleanup half; quarantine is stage 06's other half). See
-//! docs/staging-and-claiming/06-cleanup-and-reclaim.md, "Retiring a batch".
+//! cleanup half; quarantine is stage 06's other half):
+//! docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch.
 //!
 //! **The guarantee: no cleanup step can retire un-applied work.** Every
 //! removal is gated on a proof that nobody can still need it — the four
-//! conditions in [`RETIRE_CANDIDATES_SQL`] below, lifted straight from the
-//! design doc.
+//! conditions in [`RETIRE_CANDIDATES_SQL`] below.
 //!
-//! This is the piece the old `seal::cleanup_stub` never was: that stub only
-//! ever deleted a `sealed` row whose slot was already empty (what stage 03's
-//! own one-retry-on-`RingFull` needed at the time it was written, before
-//! claiming/apply existed to ever produce a `drained` row). A `drained`
-//! segment's row was never removed by anything, so once three widely-spaced
-//! writes each seal into their own segment, the fourth seal's `RingFull`
-//! retry finds nothing to clean up and fails again — forever, since nothing
-//! ever revisits it. This module is the fix: the real retirement pass,
-//! wired into [`crate::client`]'s maintenance loop and (still) run as
-//! `seal_if_active_nonempty`'s one `RingFull` retry.
+//! [`retire_drained_segments`] is the retirement pass, run by
+//! [`crate::client`]'s maintenance loop and as `seal_if_active_nonempty`'s
+//! one `RingFull` retry
+//! (docs/staging-and-claiming/06-cleanup-and-reclaim.md#who-runs-the-sweeps).
 //!
 //! [`collect_tombstones`] is the ledgers' half of the same cleanup:
 //! a tombstone is only needed while an older change to its key can
@@ -34,19 +27,16 @@ use crate::defs::join_one_to_one::HiddenTable;
 use crate::pool::quote_ident;
 
 /// The four eligibility conditions, as one query, ordered oldest-`seg_seq`
-/// first so a single pass retires in the order the design doc's "single-pass
-/// leak" note assumes (skip *s*, retire *s+1* is still safe — it just leaves
-/// *s* for the next pass — but retiring oldest-first means that's the
-/// exception, not the rule).
+/// first: skipping *s* and retiring *s+1* is safe (it leaves *s* for the next
+/// pass), and oldest-first makes that the exception.
 ///
 /// 1. `seal_step2 is not null` — the successor has sealed, closing this
 ///    batch's own fence boundary.
 /// 2. `pg_snapshot_xmin(pg_current_snapshot()) > seal_step2` — every
 ///    transaction that could still be writing into this batch's slot has
 ///    finished. `seal_step2` is a plain `xid8` (the successor's flip
-///    transaction), not a snapshot — compared directly against the current
-///    snapshot's `xmin`, matching [`super::seal`]'s own `xid8`/`pg_snapshot`
-///    family choice (see that module's doc comment).
+///    transaction), not a snapshot, compared directly against the current
+///    snapshot's `xmin` ([`super::seal`]'s `xid8`/`pg_snapshot` family).
 /// 3. The successor (`seg_seq + 1`) is also `drained` — written as *no
 ///    successor row with a state other than `drained`*, so an **absent**
 ///    successor (already retired) qualifies too.
@@ -75,8 +65,7 @@ const RETIRE_CANDIDATES_SQL: &str = "\
 ///
 /// Returns the `seg_seq`s actually retired this pass. A candidate that a
 /// concurrent reclaimer already removed, or a seal already re-seeded under a
-/// new `seg_seq`, is silently skipped — see the per-candidate doc comment
-/// below on why the delete must be the thing that decides.
+/// new `seg_seq`, is silently skipped: the delete decides (`retire_one`).
 pub async fn retire_drained_segments(client: &mut Client) -> Result<Vec<i64>, StagingError> {
     count_late_rows(client).await?;
     let candidates: Vec<(i64, i16)> = client
@@ -144,27 +133,21 @@ async fn count_late_rows(client: &mut Client) -> Result<(), StagingError> {
     Ok(())
 }
 
-/// One candidate's retire attempt, exactly as
-/// docs/staging-and-claiming/06-cleanup-and-reclaim.md spells it:
-///
-/// ```sql
-/// LOCK TABLE seg_<n> IN ACCESS EXCLUSIVE MODE NOWAIT;
-/// DELETE FROM segments WHERE seg_seq = :s AND ring_slot = :n AND state = 'drained';
-/// TRUNCATE seg_<n>;
-/// ```
+/// One candidate's retire attempt: lock the slot, delete the registry row,
+/// truncate (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch).
 ///
 /// **`NOWAIT`.** A held lock (an in-flight claim reader, or another
 /// reclaimer) means skip and retry next tick — a blocking retirement pass
 /// would turn a slow drain into a stalled fleet. Lock contention is the one
-/// expected failure mode here, so it's distinguished by SQLSTATE
-/// (`lock_not_available`) from a genuine error, which propagates.
+/// expected failure, told from a genuine error (which propagates) by
+/// SQLSTATE `lock_not_available`.
 ///
 /// **`DELETE` before `TRUNCATE`.** The registry delete *is* the reclaim
 /// claim, keyed on `(seg_seq, ring_slot, state = 'drained')`. `seg_seq` is
 /// monotonic and never reused, so if another reclaimer already removed the
 /// row, or a seal re-seeded this slot under a *new* `seg_seq`, the delete
-/// matches zero rows and this rolls back **without truncating** — the other
-/// order (truncate first) could destroy a slot a seal had already re-seeded.
+/// matches zero rows and this rolls back **without truncating** — truncating
+/// first could destroy a slot a seal had already re-seeded.
 ///
 /// Returns whether this call actually retired the segment.
 async fn retire_one(
@@ -194,9 +177,8 @@ async fn retire_one(
         )
         .await?;
     if deleted == 0 {
-        // Already retired (or re-seeded under a new seg_seq) by someone
-        // else between the candidate scan and this transaction. Dropping
-        // `txn` here rolls back — no truncate.
+        // Retired or re-seeded since the candidate scan. Dropping `txn`
+        // rolls back — no truncate.
         return Ok(false);
     }
 
@@ -255,7 +237,7 @@ const TOMBSTONE_BATCH: i64 = 5_000;
 /// The most GC transactions one pass runs per ledger, so a backlog is worked
 /// off over several passes rather than holding one up. While a pass may have
 /// left one ([`may_leave_backlog`]), the maintenance loop runs the next pass
-/// on its next tick, not a housekeeping interval later (#273).
+/// on its next tick, not a housekeeping interval later.
 const TOMBSTONE_BATCHES_PER_PASS: usize = 4;
 
 /// Whether a [`collect_tombstones`] pass that collected `collected`
@@ -441,16 +423,15 @@ fn hidden_tables_sql() -> String {
 /// each hidden row whose partials are all zero (`__zero`) and that has no
 /// basis, or whose stamp is at or below the contiguous drained prefix
 /// `through`. `T` has no basis, so each of its zero groups goes. Returns how
-/// many went. See "Zero groups" in `super::group_basis`'s module doc for why
-/// that is sound.
+/// many went. Why that is sound:
+/// docs/staging-and-claiming/group-basis.md#zero-groups-r4-rx7.
 ///
-/// Batched as [`collect_tombstones`]' ledgers are, and for the same
-/// reasons: each batch is a short transaction that takes the hidden table's
-/// `ROW EXCLUSIVE` lock `NOWAIT` (a drop of the definition makes it skip the
-/// table), claims its rows `for update skip locked` in key order, so it
-/// never waits on a page or a recompute, and runs under
-/// [`GC_PLAN_SETTINGS`], so it walks the partial `where __zero` index and
-/// its cost is the zero groups it walks, not the groups there are.
+/// Batched as [`collect_tombstones`]' ledgers are: each batch is a short
+/// transaction that takes the hidden table's `ROW EXCLUSIVE` lock `NOWAIT`
+/// (a drop of the definition makes it skip the table), claims its rows
+/// `for update skip locked` in key order, so it never waits on a page or a
+/// recompute, and runs under [`GC_PLAN_SETTINGS`], so it walks the partial
+/// `where __zero` index and its cost is the zero groups it walks.
 ///
 /// **Against a build.** A plain aggregate under a fresh build or a resume is
 /// skipped ([`FRESH_BUILD_PENDING_SQL`]), as a ledger under a build is: the
@@ -698,20 +679,17 @@ const FRESH_BUILD_PENDING_SQL: &str = "\
 /// partial `where __tombstone` index and stops at its `limit`. Its cost is
 /// then the tombstones it walks, not the ledger's size.
 ///
-/// Left to itself, the planner seq-scanned the ledger. Whenever it expects
-/// many tombstones at or below the prefix, a scan that stops at the batch's
+/// Left to itself, the planner seq-scans the ledger whenever it expects many
+/// tombstones at or below the prefix: a scan that stops at the batch's
 /// `limit` looks cheap. A ledger a build has just filled has no column
 /// statistics until `analyze` reaches it, and the planner's defaults then
 /// put a sixth of the ledger there (a half for `__tombstone`, a third for
-/// `__applied_seg <= $1`): the benches estimated 1.7M tombstones at 10M
-/// entries and 20.7M at 100M, where the 100M run had 115 at most. An
-/// `analyze` right after a burst of deletes misleads it the same way. That
-/// scan reads the whole ledger to find the few tombstones there are: up to
-/// 0.6 s a tick at 10M entries, and, by the same plan, a 33 s transaction
-/// holding `xmin` back for every table on a 28.6 GB ledger at
-/// 100M. Under these settings it was 65 ms at most at 100M (0.4 ms mean). A
-/// bitmap scan would build the bitmap of every collectable tombstone before
-/// the `limit` applies.
+/// `__applied_seg <= $1`). An `analyze` right after a burst of deletes
+/// misleads it the same way. That scan reads the whole ledger to find the
+/// few tombstones there are: measured at 100M entries (28.6 GB), a 33 s
+/// transaction holding `xmin` back for every table, against 65 ms at most
+/// under these settings. A bitmap scan would build the bitmap of every
+/// collectable tombstone before the `limit` applies.
 ///
 /// The index scan keeps the per-row re-check: the inner select locks its
 /// rows, so the planner keeps the index's predicate as a filter for

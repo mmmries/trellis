@@ -3,15 +3,10 @@
 //! `docs/decisions/0008-public-api-design.md`'s decision 1).
 //!
 //! A Re-derive build (`staging::build`) is a plan job, chunks and a sweep job,
-//! each a row of the `backfill_chunks` table.
-//! [`claim_chunks_of`]/[`reclaim_stale_chunks`]/[`fail_chunk`] mirror
-//! `staging::claim`/`staging::liveness`'s claim/reclaim-stale/release-on-error
-//! idiom for sealed ring segments, collapsed onto one table (a chunk, unlike a
-//! segment, is never bucket-split across several workers at once). A running
-//! chunk keeps its claim alive out-of-band for its whole duration via the
-//! internal `ChunkHeartbeat`, the same "keep a claim alive against wall-clock
-//! time, not against how much work is left" idiom
-//! `staging::liveness::HeartbeatDaemon` uses for segment claims.
+//! each a row of the `backfill_chunks` table. Start from [`claim_chunks_of`],
+//! [`reclaim_stale_chunks`] and [`fail_chunk`]; `ClaimFence` fences every
+//! target write a chunk makes, and `ChunkHeartbeat` keeps a running chunk's
+//! claim alive.
 //!
 //! A chunk that fails never retries silently. [`fail_chunk`] records
 //! the failure on the chunk's row, where `Trellis::status` reports it, logs
@@ -33,10 +28,6 @@ use super::catalog::CatalogError;
 use super::model::StoredStatus;
 
 /// Why claiming, executing, or completing a durable backfill chunk failed.
-/// Composes [`BackfillError`] (the actual chunk write) and [`CatalogError`]
-/// (definition lookup/status-flip) rather than reinventing either, matching
-/// this crate's nested-`code()`-delegation convention (`docs/decisions/0008-public-api-design.md`,
-/// decision 3).
 #[derive(Debug)]
 pub enum ChunkQueueError {
     /// A direct Postgres protocol/query error running the queue's own
@@ -50,11 +41,8 @@ pub enum ChunkQueueError {
     /// `live`, failed.
     Catalog(CatalogError),
     /// A claimed chunk named a `definition_id` with no corresponding
-    /// `transform_definitions` row — only reachable if a definition is
-    /// dropped mid-backfill, which no API exposes today (`backfill_chunks`'
-    /// `on delete cascade` would normally have removed the chunk row itself
-    /// in that case, so this is a defensive "should not happen," not an
-    /// expected outcome).
+    /// `transform_definitions` row. Defensive: `backfill_chunks`' `on delete
+    /// cascade` removes a dropped definition's chunk rows.
     DefinitionNotFound { definition_id: i64 },
     /// Quarantining the key a failed chunk narrowed to, or checking the
     /// whole-transform fuse after it, failed.
@@ -409,11 +397,9 @@ pub(crate) fn dispatchable_gate_sql(param: &str) -> String {
 }
 
 /// Claims up to `limit` unclaimed, undone chunks of the given `kinds` for
-/// `claimed_by` in one statement — the backfill-chunk analogue of
-/// `staging::claim`/`staging::next_claimable_segments`, collapsed onto a
-/// single table+statement since a chunk is never bucket-split. The `for
-/// update skip locked` candidate selection means two workers racing this
-/// call never claim the same row twice and never block on each other.
+/// `claimed_by` in one statement. The `for update skip locked` candidate
+/// selection means two workers racing this call never claim the same row
+/// twice and never block on each other.
 pub async fn claim_chunks_of(
     client: &impl GenericClient,
     claimed_by: &str,
@@ -423,35 +409,23 @@ pub async fn claim_chunks_of(
     if limit <= 0 {
         return Ok(Vec::new());
     }
-    // The allowlist, derived from the enum rather than spelled into the SQL
-    // — see [`StoredStatus::dispatchable`].
     let dispatchable = StoredStatus::dispatchable();
     let rows = client
         .query_typed(
-            // The `exists` gate is ADR-0014's: the pause is what
-            // quiesces in-flight work, and a *backfilling* definition's
-            // in-flight work lives here rather than in the claim-time fold.
-            // So this consults the same `transform_definitions.status` the
-            // fold's own applying-status gate reads, and stops handing out
-            // new chunks for a frozen definition. A chunk a worker already
-            // holds is deliberately left alone: per the ADR it is released on
-            // its own heartbeat/TTL ([`reclaim_stale_chunks`]), never
-            // force-cleared out from under a running worker.
+            // The `exists` gate is ADR-0014's: no new chunk is handed out
+            // for a frozen definition. A chunk a worker already holds is left
+            // alone: it is released on its own heartbeat/TTL
+            // ([`reclaim_stale_chunks`]), never force-cleared from under a
+            // running worker.
             //
-            // `= any($3)` binds an **allowlist** of the statuses a definition
-            // may still be handed work in, not a denylist of the one it may
-            // not: this gate used to read `status <> 'paused'`,
-            // which would have silently re-opened dispatch to any
-            // frozen-but-not-`paused` status added later. The allowlist is
-            // computed from [`StoredStatus::ALL`] minus
-            // [`StoredStatus::is_frozen`], the single predicate the
-            // pause/resume/drop preconditions ask too, so a future frozen
-            // state closes this gate by existing.
+            // `= any($3)` binds an allowlist ([`StoredStatus::dispatchable`]),
+            // not a denylist of `paused`, so a frozen status added later
+            // closes this gate by existing.
             //
-            // It sits inside the candidate CTE rather than on the outer
-            // `update` so a frozen definition's chunks never enter the
-            // `for update skip locked` window at all — a frozen definition
-            // can't starve its siblings out of the `limit $2` budget.
+            // The gate sits inside the candidate CTE, not on the outer
+            // `update`, so a frozen definition's chunks never enter the
+            // `for update skip locked` window and can't starve its siblings
+            // out of the `limit $2` budget.
             //
             // A chunk whose last run failed waits out its backoff
             // (`next_attempt_at`) before it is handed out again.
@@ -521,14 +495,8 @@ pub async fn claim_chunks_of(
         .collect()
 }
 
-/// Sweeps every chunk claim whose `claimed_at` is older than `ttl` — the
-/// `backfill_chunks` analogue of `staging::liveness::reclaim_stale` (same
-/// `for update skip locked` "don't wait behind a live claimant's in-flight
-/// write" shape), run periodically by `trellis::client`'s maintenance loop
-/// alongside the ring's own reclaim sweep. Freeing a claim (rather than
-/// deleting a row, since there's no separate claims table to delete from —
-/// see this module's doc comment) makes the chunk claimable again on the very
-/// next [`claim_chunks_of`] call.
+/// Sweeps every chunk claim whose `claimed_at` is older than `ttl`, freeing
+/// the chunk for the next [`claim_chunks_of`].
 ///
 /// A chunk held across its definition's resume ([`STALE`]) is deleted
 /// instead of freed — see [`free_or_discard_claims`].
@@ -564,13 +532,11 @@ pub async fn reclaim_stale_chunks(
     Ok(n)
 }
 
-/// Releases a claim immediately, recording nothing — the `backfill_chunks`
-/// analogue of `staging::liveness::release`. A drain worker gives up a
-/// failed chunk through [`fail_chunk`] instead, which records the failure;
+/// Releases a claim immediately, recording nothing. A drain worker gives up
+/// a failed chunk through [`fail_chunk`] instead, which records the failure;
 /// this is the bare release the tests drive a held chunk with.
-/// Scoped `claimed_by = $2` for the same reason that function is: a claim
-/// already reclaimed out from under this caller (the TTL sweep, or another
-/// worker) is left untouched.
+/// Scoped `claimed_by = $2`: a claim already reclaimed out from under this
+/// caller (the TTL sweep, or another worker) is left untouched.
 ///
 /// A chunk held across its definition's resume ([`STALE`]) is deleted instead
 /// of freed — see [`free_or_discard_claims`]. Returns how many
@@ -699,10 +665,8 @@ pub enum ChunkFailure {
     Paused,
 }
 
-/// Gives up `chunk` after running it failed with `error` — what a drain
-/// worker calls on a failure — and logs at warn what it did, with the
-/// definition, the chunk, its range or key, the attempt and when the next one
-/// is.
+/// Gives up `chunk` after running it failed with `error`, and logs at warn
+/// what it did.
 ///
 /// A Re-derive chunk records the failure on its row (`attempts`,
 /// `last_error`, `next_attempt_at`, which `Trellis::status` reports) and,
@@ -735,22 +699,17 @@ pub async fn fail_chunk(
     let message = error.to_string();
     let sqlstate = crate::staging::quarantine::sqlstate_of(error);
     let (outcome, attempts, location) = match &chunk.work {
-        // A Re-derive chunk narrows a data failure to a key as a 1-1 range
-        // chunk does: its range holds the same keys, and
-        // it leaves a quarantined key out the same way.
-        //
-        // "The same keys" holds for a source that is another aggregate's
-        // target too, keyed by its nullable grouping columns: the
-        // build's chunk leaves a key with a `NULL` part out, as
-        // `narrow_one_to_one_chunk` never counts one (`key_not_null`), and
-        // the plan job stages those keys for a page to re-derive instead
-        // (`staging::build`'s "Seam-fed sources"). Counting one here would
-        // pin a failure on an innocent key beside it.
+        // Narrowing counts the keys the chunk's range holds. That holds for
+        // a source that is another aggregate's target too, keyed by its
+        // nullable grouping columns: the build's chunk leaves a key with a
+        // `NULL` part out, as `narrow_one_to_one_chunk` never counts one
+        // (`key_not_null`), and the plan job stages those keys for a page to
+        // re-derive instead (`staging::build`'s "Seam-fed sources"). Counting
+        // one here would pin a failure on an innocent key beside it.
         //
         // A transient failure (the chunk's short entry-lock timeout, mostly)
-        // backs off for at
-        // most [`REDERIVE_RETRY_CAP`], so a chunk that keeps meeting drain
-        // pages isn't left out for minutes.
+        // backs off for at most [`REDERIVE_RETRY_CAP`], so a chunk that keeps
+        // meeting drain pages isn't left out for minutes.
         ChunkWork::Rederive { lo, hi } => {
             let (outcome, attempts) = fail_range_chunk(
                 pool,
@@ -831,8 +790,7 @@ pub async fn fail_chunk(
     Ok(outcome)
 }
 
-/// [`fail_chunk`]'s log line for one failure. Returns nothing: the line is
-/// the whole point.
+/// [`fail_chunk`]'s log line for one failure.
 fn log_failure(
     chunk: &ClaimedChunk,
     kind: FailureKind,
@@ -992,8 +950,8 @@ async fn fail_range_chunk(
     let outcome = match narrowed {
         Some(backfill::ChunkNarrowing::Split { mid }) => {
             // This row keeps the lower half, and a new one takes the upper
-            // half, of the same kind (a 1-1 range or a Re-derive chunk),
-            // field scope and key collations. Both carry
+            // half, of the same kind, field scope and key collations. Both
+            // carry
             // the failure so far, so `status` keeps reporting it while the
             // build narrows, and the build's `fuse_rearmed_at`, so a resume
             // supersedes both alike.
@@ -1121,14 +1079,10 @@ async fn discard_resumed_chunks(
 }
 
 /// Refreshes `claimed_at` for one in-flight chunk claim on a fresh pooled
-/// connection — the chunk-queue analogue of [`super::backfill`]'s own
-/// per-chunk write, but for the claim row rather than the target. Scoped
-/// `claimed_by = $2 and not done` for the same reason every other
-/// claim-scoped statement in this module is: a claim already reclaimed out
-/// from under this caller (the TTL sweep, or another worker) or already
-/// finished is left untouched rather than resurrected. Best-effort: a failed
-/// refresh costs one heartbeat interval of staleness, not correctness — see
-/// [`ChunkHeartbeat`].
+/// connection. Scoped `claimed_by = $2 and not done`: a claim already
+/// reclaimed out from under this caller or already finished is left
+/// untouched, not resurrected. Best-effort: a failed refresh costs one
+/// heartbeat interval of staleness, not correctness.
 async fn touch_chunk_claim(pool: &Pool, id: i64, claimed_by: &str) {
     if let Ok(mut client) = pool.get().await {
         let _ = crate::fence::write(
@@ -1142,21 +1096,13 @@ async fn touch_chunk_claim(pool: &Pool, id: i64, claimed_by: &str) {
 }
 
 /// Keeps one claimed chunk's `claimed_at` fresh out-of-band for the whole
-/// lifetime of one [`run_claimed_chunk`] call — the chunk-queue counterpart
-/// of `staging::liveness::HeartbeatDaemon`, which does the same job for
-/// `seg_claims` rows so a long-running segment drain isn't falsely reclaimed
-/// mid-write (see doc 04, "Keeping a claim alive").
+/// lifetime of one [`run_claimed_chunk`] call, so a long-running chunk isn't
+/// falsely reclaimed mid-write.
 ///
-/// A sibling rather than a direct reuse of `HeartbeatDaemon`: that daemon's
-/// refresh statement (`DAEMON_REFRESH_SQL`) is hardwired to `seg_claims`, and
-/// its registry/lazy-connect/idle-exit design exists to amortize *many*
-/// concurrently-registered claims sharing one process-wide dedicated
-/// connection across a whole app-worker task's entire lifetime — machinery a
-/// single chunk execution (exactly one claim, one bounded call with a clear
-/// start and end) has no use for. This instead spawns a plain periodic task
-/// scoped to exactly one chunk's execution, refreshing through the caller's
-/// own connection pool rather than a dedicated connection, and stops simply
-/// by being dropped (which aborts the task) once that call returns.
+/// Not `staging::liveness::HeartbeatDaemon`: that daemon amortizes many
+/// claims over one dedicated connection for a worker's lifetime, and a chunk
+/// execution holds exactly one claim for one bounded call. This is a plain
+/// periodic task refreshing through the caller's pool, aborted on drop.
 pub(crate) struct ChunkHeartbeat {
     task: tokio::task::JoinHandle<()>,
 }

@@ -1,25 +1,21 @@
 //! Connection pool management, built on `deadpool-postgres`.
 //!
-//! [`Pool::new`] wires up a `deadpool_postgres::Pool` from a resolved
-//! [`Config`] and attaches a per-connection session bootstrap hook (via
-//! deadpool's `post_create` hook). That hook pins `search_path` to the
-//! configured Trellis schema alone ([`search_path_sql`]), so migrations and
-//! staging objects land in the Trellis schema and Trellis's own objects
-//! resolve unqualified, while every source and target table is
-//! schema-qualified in the SQL that names it (ADR-0011): no user object in
-//! `public` or the target schema is on the path, so none can shadow a
-//! built-in function or operator a rendered expression calls.
+//! [`Pool::new`] builds a `deadpool_postgres::Pool` from a resolved
+//! [`Config`]; [`Pool::get`] checks a connection out. Every connection runs
+//! `session_setup` once, from deadpool's `post_create` hook. It:
 //!
-//! Beyond `search_path`, the hook also pins the output GUCs that make a
-//! value's text rendering depend on the value alone rather than on the
-//! session reading it (see [`DETERMINISTIC_TEXT_OUTPUT_GUCS`]), turns
-//! `row_security` off so a read row-level security would filter raises
-//! instead (see [`ROW_SECURITY_OFF`]), turns JIT compilation
-//! off (see [`JIT_OFF`]), starts every transaction at
-//! `READ COMMITTED` (see [`READ_COMMITTED`]), and turns on
-//! TCP keepalives and a user timeout at both ends so a partitioned
-//! connection's locks don't outlive it by hours (see [`tcp_keepalive_gucs`]). The
-//! dedicated, non-pooled connections get the same through
+//! - pins `search_path` to the Trellis schema alone ([`search_path_sql`]),
+//!   so no user object can shadow a built-in a rendered expression calls;
+//! - pins the settings that make a value's text depend on the value alone
+//!   ([`DETERMINISTIC_TEXT_OUTPUT_GUCS`], [`EXPRESSION_INPUT_GUCS`]);
+//! - turns `row_security` off so a filtered read raises
+//!   ([`ROW_SECURITY_OFF`]), turns JIT off ([`JIT_OFF`]), and starts every
+//!   transaction at `READ COMMITTED` ([`READ_COMMITTED`]);
+//! - turns on TCP keepalives and a user timeout at both ends, so a
+//!   partitioned connection's locks don't outlive it by hours
+//!   ([`tcp_keepalive_gucs`]).
+//!
+//! The dedicated, non-pooled connections get the same through
 //! [`connect_dedicated`] and [`dedicated_session_setup`].
 
 use crate::config::{
@@ -68,7 +64,7 @@ pub(crate) fn background_pool_size(staging: bool, drain_threads: usize) -> Optio
 ///
 /// Derefs to the pooled connection exactly as `deadpool_postgres::Client`
 /// does, and behaves the same, with one difference for a checkout made inside
-/// a public call (issue #599, `crate::deadline`): it was handed out with a
+/// a public call (`crate::deadline`): it was handed out with a
 /// session `statement_timeout` of the call's remaining budget, and
 /// [`PooledClient::transaction`]/[`PooledClient::build_transaction`] set the budget then
 /// remaining for each transaction. When it drops, the setting is reset
@@ -318,15 +314,13 @@ impl Drop for Unreset {
 /// Trellis's connection pool.
 ///
 /// Connections use TLS as the DSN's `sslmode` says (default `prefer`); see
-/// `crate::tls` and the TLS section of `docs/embedding.md`. The connector
+/// `crate::tls` and `docs/embedding.md#tls-to-postgres`. The connector
 /// is built once, in [`Pool::new`], so a rotated client certificate or CA
 /// file takes a new `Pool`.
 ///
 /// `Clone` is cheap: `deadpool_postgres::Pool` is itself `Arc`-backed, so a
 /// clone shares the same underlying pool of physical connections rather than
-/// opening a second one. [`crate::Client`]'s app-worker tasks each get their
-/// own clone rather than a `&Pool` reference, since every worker runs in its
-/// own spawned task with its own lifetime.
+/// opening a second one.
 #[derive(Debug, Clone)]
 pub struct Pool {
     inner: DeadpoolPool,
@@ -500,13 +494,9 @@ impl Pool {
             // unused and the idle sweep can close them (first-in-first-out
             // would rotate through all of them and none would look idle).
             .queue_mode(QueueMode::Lifo)
-            // A `Runtime` is required for `wait_timeout` to take effect at
-            // all — without one, `deadpool`'s `PoolBuilder::build` rejects
-            // the config outright (`BuildError::NoRuntimeSpecified`) rather
-            // than silently ignoring the timeout. `Runtime::Tokio1` matches
-            // deadpool-postgres's own default feature (`rt_tokio_1`) and
-            // every other async runtime this crate already assumes
-            // (tokio_postgres::Client, the post_create hook above).
+            // `wait_timeout` needs a `Runtime`: without one,
+            // `PoolBuilder::build` rejects the config
+            // (`BuildError::NoRuntimeSpecified`).
             .runtime(Runtime::Tokio1)
             .wait_timeout(Some(wait_timeout))
             .build()?;
@@ -571,11 +561,10 @@ impl Pool {
     /// Acquires a connection, waiting up to the pool's wait timeout
     /// (see [`Pool::with_limits`]) for one to become available if the pool is at
     /// capacity. Once that timeout elapses, returns
-    /// `Err(Error::Pool(deadpool_postgres::PoolError::Timeout(_)))` — a
-    /// clear, typed, loggable failure (categorized [`crate::ErrorCode::Connectivity`]
-    /// via [`Error::code`]) instead of hanging indefinitely.
+    /// `Err(Error::Pool(deadpool_postgres::PoolError::Timeout(_)))`
+    /// (categorized [`crate::ErrorCode::Connectivity`] via [`Error::code`]).
     ///
-    /// Inside a public call (issue #599, `crate::deadline`) it waits no
+    /// Inside a public call (`crate::deadline`) it waits no
     /// longer than the call has left, and hands the connection out with its
     /// `statement_timeout` set to that, so the server abandons a statement
     /// the call can no longer wait for.
@@ -661,18 +650,9 @@ impl Pool {
 
     /// The [`Config::target_schema`] this pool was built with (ADR-0011): the
     /// schema a bare source name resolves through after Trellis's own
-    /// ([`crate::defs::catalog::bare_name_schemas`]), and the same value every real caller of
-    /// [`crate::defs::install_definition`] already passes as its own `target_schema`
-    /// argument (that argument and this one are never meant to diverge;
-    /// `install_definition` still takes its own explicit parameter rather than reading
-    /// this one, so its target-table DDL and
-    /// [`crate::defs::catalog::create_definition_inner`]'s persisted qualification are
-    /// threaded from one guaranteed-identical value instead of two that merely happen
-    /// to agree). Exposed so [`crate::defs::catalog::create_definition`]/
-    /// [`crate::defs::catalog::create_definition_without_backfill`] — the test-fixture
-    /// entry points, which take no `target_schema` parameter of their own — can qualify
-    /// a definition's target table the same way, without widening their public
-    /// signature.
+    /// ([`crate::defs::catalog::bare_name_schemas`]). It must equal the
+    /// `target_schema` argument a caller passes
+    /// [`crate::defs::install_definition`].
     pub(crate) fn target_schema(&self) -> &str {
         &self.target_schema
     }
@@ -685,114 +665,51 @@ impl Pool {
 }
 
 /// The GUCs that make a value's **text rendering** a function of the value
-/// alone rather than of the session it's read on.
+/// alone rather than of the session it's read on
+/// (`docs/type-support.md#text-rendering`).
 ///
-/// On the **output** side every one of these is already what a stock server
-/// produces, so this changes nothing an unconfigured Postgres does — it makes
-/// a guarantee Trellis was previously *assuming* into one it actually
-/// enforces. A server, database or role with `ALTER ... SET datestyle`
-/// applied (or `PGDATESTYLE` in the environment) silently breaks that
-/// assumption today.
+/// A value travels through the engine as text and keys are matched by exact
+/// text, so a server, database or role default (`ALTER ... SET datestyle`,
+/// `PGDATESTYLE`) that changes a spelling would turn a converged target
+/// into a reported divergence.
 ///
-/// One caveat, because the claim above is not quite "these are the boot
-/// values": `DateStyle`'s boot value is `ISO, MDY`, and the second field is
-/// an *input* field-order preference that has no effect on output at all.
-/// Pinning `YMD` rather than `MDY` therefore does change one thing on a
-/// stock server — how an *ambiguous* all-numeric date literal typed into a
-/// session is read (`'01/02/2024'::date` is 2024-01-02 under `MDY` and an
-/// out-of-range error under `YMD`). That is deliberate and safe here: every
-/// date text Trellis itself puts into SQL is canonical leading-4-digit ISO
-/// (see the input note below), which parses identically under either field
-/// order, and application SQL runs on the application's own connections,
-/// not on these. `YMD` is chosen so that an ambiguous spelling *fails loudly*
-/// on an engine connection instead of being silently reinterpreted.
-///
-/// Why Trellis needs it, concretely: a computed value travels through the
-/// engine as **text**, and correctness is established by comparing two
-/// independently-authored renderings of it — the target's and the SQL
-/// oracle's (ADR-0013's `self_check` and
-/// `docs/generative-test-suite.md`). For a
-/// [`crate::defs::ValueType::Other`] value that comparison is **byte-exact**
-/// (the generative suite's `Comparison::Exact`), so any GUC that changes how
-/// Postgres spells a value turns a perfectly converged target into a
-/// reported divergence. Under `DateStyle = 'SQL, MDY'`, for instance,
-/// `('2024-01-01'::date)::text` renders `01/01/2024`, and nothing is
-/// actually wrong.
-///
-/// The first four pinned here cover what typed literals can
-/// produce (`date`/`timestamp` under `DateStyle`, `bytea` under
-/// `bytea_output`), what the float split added (`real`/`double
-/// precision` under `extra_float_digits`), and what the temporal
-/// families added (`interval` under `IntervalStyle`). **Every future type
-/// family hits this same wall and should extend this one
-/// constant** rather than pinning a GUC at its own call site. Keeping them
-/// in a single list is also what lets the non-pooled connect sites below,
+/// A new type family that depends on a GUC extends this one constant
+/// rather than pinning at its own call site: the non-pooled connect sites
 /// and every capture function's `SET` clauses
-/// ([`crate::capture::sql::pinned_output_settings`]), stay in step with the
-/// pooled connection: every one of them derives from or interpolates this
-/// same text, so a GUC added here is pinned everywhere else too, with
-/// nothing to remember to update in a second place.
+/// ([`crate::capture::sql::pinned_output_settings`]) derive from this text.
 ///
-/// # `TimeZone`
+/// - `DateStyle = 'ISO, YMD'`: the second field is an *input* field-order
+///   preference with no effect on output (the boot value is `MDY`). Every
+///   date text Trellis puts into SQL is leading-4-digit ISO, which parses
+///   the same under either; `YMD` makes an ambiguous all-numeric spelling
+///   (`'01/02/2024'`) fail on an engine connection instead of being
+///   reinterpreted.
+/// - `extra_float_digits = 1`: the default since Postgres 12, but settable
+///   per database and role. Under `0` output rounds to `FLT_DIG`/`DBL_DIG`
+///   digits (`0.1::float8 + 0.2::float8` renders `0.3`, not
+///   `0.30000000000000004`), which cannot round-trip through the text
+///   ring. [`crate::float::render`] reproduces the `>= 1` spelling.
+/// - `IntervalStyle = 'postgres'`: `interval_out` renders one value four
+///   ways under the four styles (`1 year 2 mons 3 days 04:05:06`,
+///   `+1-2 +3 +4:05:06`, `@ 1 year 2 mons ...`, `P1Y2M3DT4H5M6S`).
+/// - `TimeZone = 'UTC'`: `timestamptz_out` renders in the session's
+///   `TimeZone`. Trellis renders on its own connections and in a capture
+///   function inside the application's session; both pin this constant.
+/// - `lc_monetary = 'C'`: `cash_out` spells a `money` value in the
+///   session's monetary locale (`$1,234.56` under `C`, `£1,234.56` under
+///   `en_GB.UTF-8`), and `cash_in` reads under it. `'C'` exists in every
+///   libc. `money` is scaled by the locale's `frac_digits` at *input*, so
+///   under a database whose `lc_monetary` has `frac_digits` other than 2
+///   (`ja_JP`: 0) the staged text (`$12.35` for `¥1,235`) is not what the
+///   application reads back. It is still a function of the stored value
+///   alone, which is all this constant promises.
 ///
-/// `timestamptz_out` renders in the session's `TimeZone`, so pinning it to
-/// `'UTC'` gives `timestamptz` the same text-stability `DateStyle` gives
-/// `date`/`timestamp`. Trellis renders a value in two places: on its own
-/// connections, and in a capture function running inside the application's
-/// session. Both pin this constant, so they agree whatever the server,
-/// database or role default is.
-/// [`crate::temporal::is_bijective_under_text`]/
-/// [`crate::temporal::is_render_consistent`] pick the story up from here.
-///
-/// `extra_float_digits` deserves a word, because `1` is already Postgres
-/// 12+'s default and pinning a default can look like a no-op. It isn't: the
-/// GUC is settable per-database and per-role, and the *old* default (`0`,
-/// pre-12) means "round to `FLT_DIG`/`DBL_DIG` significant digits", which
-/// loses information — `0.1::float8 + 0.2::float8` renders as `0.3` under
-/// `0` and `0.30000000000000004` under `1`. A value that renders lossily on
-/// one connection and exactly on another cannot round-trip through the
-/// text-carried staging ring, and [`crate::float::render`] reproduces the
-/// `>= 1` spelling specifically.
-///
-/// Note these are *output*-side settings. Input is a separate question and
-/// is handled separately: `crate::defs::typed_literal` requires a literal's
-/// text to be in a spelling that parses to the same value under **any**
-/// `DateStyle` (leading-4-digit-year ISO is unambiguous), so a definition
-/// installed against one server stays correct if read on another.
-/// `IntervalStyle` joins them and is the clearest case of
-/// all: `interval_out` renders the *same* value as `1 year 2 mons 3 days
-/// 04:05:06` under `postgres`, `+1-2 +3 +4:05:06` under `sql_standard`,
-/// `@ 1 year 2 mons 3 days 4 hours 5 mins 6 secs` under `postgres_verbose`
-/// and `P1Y2M3DT4H5M6S` under `iso_8601` (all four read off a live server).
-/// Trellis pins the `postgres` spelling, Postgres's default, so every
-/// connection renders an interval's text the same way.
-///
-/// `TimeZone` joined the other four (see the "`TimeZone`"
-/// section above): `timestamptz_out` renders in `'UTC'` everywhere Trellis
-/// renders a value, making it a bijection on the instant exactly the way
-/// `DateStyle` makes `date_out` a bijection on the day number.
-///
-/// `lc_monetary` joined too. `cash_out` spells a `money` value
-/// in the session's monetary locale: `1234.56::money` is `$1,234.56` under
-/// `C`, `£1,234.56` under `en_GB.UTF-8` and `kr.1.234,56` under
-/// `en_DK.UTF-8`, and `cash_in` reads input under the same locale. A
-/// `money` column is a passthrough value (`docs/type-support.md`), so an
-/// operator's `ALTER DATABASE ... SET lc_monetary` used to change its
-/// staged text. `'C'` is the value every libc has, and it renders the same
-/// `$1,234.56` a server initialized with `C.UTF-8` (the test clusters)
-/// or `en_US.UTF-8` defaults to.
-///
-/// `money` stores an integer count of the monetary locale's smallest unit,
-/// scaled by its `frac_digits` at *input* time, so under a database whose
-/// `lc_monetary` has `frac_digits` other than 2 (`ja_JP`'s is 0) the text
-/// Trellis stages (`$12.35` for a value the application wrote as `¥1,235`)
-/// is not what the application reads back. It is still a function of the
-/// stored value alone, which is all this constant promises.
+/// Literal *input* is handled separately: `crate::defs::typed_literal`
+/// requires a spelling that parses to the same value under any `DateStyle`.
 ///
 /// # `standard_conforming_strings`, the one *input* setting pinned here
 ///
-/// Everything else here pins how a value is *rendered*. This one pins how
-/// SQL text Trellis writes is *parsed*: [`quote_literal`],
+/// This pins how SQL text Trellis writes is *parsed*: [`quote_literal`],
 /// [`crate::defs::typed_literal::render_sql`] and every `Expr::StringLiteral`
 /// renderer escape a literal by doubling `'` and nothing else, which is
 /// correct only when `standard_conforming_strings` is `on`. Under `off` a
@@ -800,12 +717,10 @@ impl Pool {
 /// named `a\b` quotes as the `jsonb_build_object` key `a<backspace>`, one
 /// ending in `\` swallows the closing quote, and the canonical `bytea`
 /// literal `'\x0102'` reads as a control character followed by `02`. `on`
-/// has been the server default since Postgres 9.1, but an operator's
-/// `ALTER DATABASE ... SET standard_conforming_strings = off` still reaches
-/// every session that doesn't set it. It sits in this constant
-/// because this is the one list every Trellis session applies. A capture
-/// function pins it too, where it is harmless: its body's literals never
-/// contain a backslash.
+/// is the server default, but an operator's
+/// `ALTER DATABASE ... SET standard_conforming_strings = off` reaches
+/// every session that doesn't set it. A capture function pins it too,
+/// where it is harmless: its body's literals never contain a backslash.
 ///
 /// # `xmloption`, an input setting a stored value's text depends on
 ///
@@ -814,16 +729,15 @@ impl Pool {
 /// text). An application can store a fragment under its own `content`
 /// session, and the group basis casts that value's text back into an `xml`
 /// value through `jsonb_to_record` ([`crate::staging::ImageColumns`]),
-/// so an operator's `ALTER DATABASE ... SET xmloption = document` used to
-/// fail every page carrying one. `content` accepts everything `document`
-/// does, so it is pinned. A capture function
-/// pins it too, where it is harmless: `xml_out` ignores it.
+/// which fails under `document`. `content` accepts everything `document`
+/// does, so it is pinned. A capture function pins it too, where it is
+/// harmless: `xml_out` ignores it.
 ///
 /// # Output settings deliberately *not* pinned
 ///
-/// The rest of Postgres's locale and formatting settings were audited.
-/// None of them changes what a type's output function (the
-/// `::text` cast, capture's `format('%s', col)`, `to_jsonb`) prints:
+/// None of Postgres's other locale and formatting settings changes what a
+/// type's output function (the `::text` cast, capture's `format('%s',
+/// col)`) prints:
 ///
 /// * `lc_numeric` and `lc_time` only feed `to_char`'s locale patterns (`D`,
 ///   `G`, `L`, the `TM` prefix). `numeric_out`, `float8out` and the
@@ -859,51 +773,40 @@ pub(crate) const DETERMINISTIC_TEXT_OUTPUT_GUCS: &str = "set datestyle to 'ISO, 
 /// changes how an expression reads its input, not how a value prints, and
 /// that list is also pinned on every capture function, which evaluates no
 /// calculated field.
-///
-/// It is applied by [`session_bootstrap`] and [`dedicated_session_setup`],
-/// so every connection Trellis opens itself carries it.
 pub(crate) const EXPRESSION_INPUT_GUCS: &str = "set timezone_abbreviations to 'Default'";
 
 /// Makes a read or write that row-level security would filter **raise**
 /// instead.
 ///
-/// Under `row_security = off`, Postgres doesn't apply a table's policies to
-/// the session at all. When they would apply (the table has RLS enabled and
-/// the session's role is neither a superuser, nor has `BYPASSRLS`, nor owns
-/// the table without `FORCE ROW LEVEL SECURITY`), the statement fails with
-/// `42501` ("query would be affected by row-level security policy for
-/// table ...") rather than silently seeing only the rows the policies allow.
-/// A role that is exempt sees no difference: the setting only matters to a
-/// role the policies apply to.
+/// Under `row_security = off`, where a table's policies would apply to the
+/// session's role (RLS enabled; the role is not a superuser, has no
+/// `BYPASSRLS`, and does not own the table without `FORCE ROW LEVEL
+/// SECURITY`), the statement fails with `42501` rather than silently seeing
+/// only the rows the policies allow. An exempt role sees no difference.
 ///
 /// Trellis doesn't support policies that apply to the roles it reads or
-/// writes as (`docs/transforms.md`, "Supported sources and targets"), and
+/// writes as (`docs/transforms.md#supported-sources-and-targets`), and
 /// checks the catalog for them at define, on every capture pass, and in
 /// `self_check` ([`crate::defs::row_security`]). Those checks only
 /// see the ring's owner and the role of the session running them, so a drain
 /// or build logged in as any other role would otherwise read past them and
-/// write a silently wrong target. This setting is the defense in depth behind them:
-/// whichever role a Trellis connection logs in as, a filtered read fails
-/// loudly, and the drain pauses the definitions it reaches
-/// ([`crate::staging::halt`]) instead of charging keys for it.
+/// write a silently wrong target. This setting is the defense in depth
+/// behind them: a filtered read fails, and the drain pauses the definitions
+/// it reaches ([`crate::staging::halt`]) instead of charging keys for it.
 ///
-/// It is applied by [`session_bootstrap`] and [`dedicated_session_setup`],
-/// so every connection Trellis opens itself carries it. Every capture
-/// function pins it too ([`crate::capture::sql::PLANNER_SETTINGS`]), where
-/// a refused re-read halts the table's readers rather than failing the
-/// application's write.
+/// Every capture function pins it too
+/// ([`crate::capture::sql::PLANNER_SETTINGS`]), where a refused re-read
+/// halts the table's readers rather than failing the application's write.
 pub(crate) const ROW_SECURITY_OFF: &str = "set row_security to off";
 
 /// Turns JIT compilation off.
 ///
-/// Postgres JIT-compiles a statement whose estimated cost is above
-/// `jit_above_cost`, and inlines and optimizes it above
-/// `jit_inline_above_cost` and `jit_optimize_above_cost`, whenever the server
-/// is built with LLVM (as the PGDG and most distribution packages are) and
-/// `jit` is on, its default. Inlining and optimizing one of Trellis's
-/// statements costs 100–200 ms, and most of them are bounded by a page, a
-/// chunk or a `limit`, so they never earn that back. Their cost estimates
-/// are what cross the thresholds, not their work:
+/// Postgres JIT-compiles a statement whose *estimated cost* crosses the
+/// `jit_*_above_cost` thresholds (LLVM builds, `jit` on by default).
+/// Inlining and optimizing one of Trellis's statements costs 100–200 ms,
+/// and most of them are bounded by a page, a chunk or a `limit`, so they
+/// never earn that back. Their cost estimates are what cross the
+/// thresholds, not their work:
 ///
 /// * A statement run with a node type turned off (the build's merge,
 ///   `staging::build::merge_deltas`, and the other plan pins) carries the
@@ -923,10 +826,6 @@ pub(crate) const ROW_SECURITY_OFF: &str = "set row_security to off";
 /// on or off, since its time goes to writing, sorting and hashing rows, not
 /// to evaluating expressions. Whether wider or expression-heavy shapes gain
 /// is open research (#1651).
-///
-/// It is applied by [`session_bootstrap`] and [`dedicated_session_setup`],
-/// so every connection Trellis opens itself carries it, whatever the
-/// server's, database's or role's default.
 pub(crate) const JIT_OFF: &str = "set jit to off";
 
 /// Starts every transaction at `READ COMMITTED`.
@@ -941,11 +840,8 @@ pub(crate) const JIT_OFF: &str = "set jit to off";
 /// touched a row the page locks or writes, the page fails with `40001`
 /// instead and is retried; where it didn't, nothing would notice.
 ///
-/// It is applied by [`session_bootstrap`] and [`dedicated_session_setup`],
-/// so every connection Trellis opens itself carries it, whatever the
-/// server's, database's or role's default. A transaction that asks for a
-/// level of its own still gets it: the capture pass reads its catalog in
-/// one `REPEATABLE READ` snapshot.
+/// A transaction that asks for a level of its own still gets it: the
+/// capture pass reads its catalog in one `REPEATABLE READ` snapshot.
 pub(crate) const READ_COMMITTED: &str = "set default_transaction_isolation to 'read committed'";
 
 /// Runs once per physical connection, right after it's established and
@@ -975,24 +871,24 @@ fn session_setup(schema: &str) -> String {
     )
 }
 
-/// `set search_path` to Trellis's own schema alone.
+/// `set search_path` to Trellis's own schema alone
+/// (`docs/instance-identity.md#default-and-configuration`, ADR-0022).
 ///
-/// Every statement Trellis runs either names a relation in its own schema
-/// unqualified (its catalog, the ring, the hidden tables) or schema-qualifies
-/// it (a source, a target: ADR-0011), so nothing it runs needs another schema
-/// on the path. Keeping `public` and the target schema off it is what keeps a
-/// user's objects out of Trellis's SQL: Postgres searches `pg_catalog` first
-/// when the path doesn't list it, but an argument-type match beats schema
-/// order, so a `public.strpos(varchar, text)` or `public.+(numeric, integer)`
-/// on the path would win over the built-in a rendered expression means (and
-/// `IS DISTINCT FROM` looks up `=` through the path and can't be qualified).
-/// With only Trellis's schema listed, only objects in it can compete, and
-/// Trellis creates no operators there and no functions but its own
-/// argument-less trigger and wake-channel functions and its write fence
-/// (`trellis_fence`), none named like a built-in.
+/// Trellis names its own relations unqualified and schema-qualifies every
+/// source and target (ADR-0011), so it needs no other schema on the path.
+/// Keeping `public` and the target schema off it keeps a user's objects out
+/// of Trellis's SQL: Postgres searches `pg_catalog` first when the path
+/// doesn't list it, but an argument-type match beats schema order, so a
+/// `public.strpos(varchar, text)` or `public.+(numeric, integer)` on the
+/// path would win over the built-in a rendered expression means (and
+/// `IS DISTINCT FROM` looks up `=` through the path and can't be
+/// qualified). With only Trellis's schema listed, only objects in it can
+/// compete: Trellis creates no operators there, and its only functions are
+/// its argument-less trigger and wake-channel functions and its write
+/// fence, `trellis_fence(bigint, text)`, none named like a built-in.
 ///
 /// A bare source name in a definition resolves through
-/// [`crate::defs::catalog::bare_name_schemas`]'s explicit list instead, never
+/// [`crate::defs::catalog::bare_name_schemas`]'s explicit list, never
 /// through this path.
 pub(crate) fn search_path_sql(schema: &str) -> String {
     format!("set search_path to {}", quote_ident(schema))
@@ -1015,13 +911,13 @@ pub(crate) fn search_path_sql(schema: &str) -> String {
 /// up on it, which with Linux defaults (`tcp_keepalive_time` 7200s, then 9
 /// probes 75s apart) is about 2h11m.
 ///
-/// The producer session is where this hurt: its backend holds the
+/// The producer session is the worst case: its backend holds the
 /// instance's producer-singleton advisory lock
 /// ([`crate::staging::session::producer_singleton_lock_key`]), so a partitioned
-/// producer kept every restart standing by, unable to take the lock, for the
-/// whole two hours. But any connection partitioned mid-transaction pins its row
-/// and advisory locks the same way, so the pool and every dedicated connection
-/// get the keepalives, and [`TCP_USER_TIMEOUT`] with them.
+/// producer keeps every restart standing by for the whole two hours. Any
+/// connection partitioned mid-transaction pins its row and advisory locks
+/// the same way, so the pool and every dedicated connection get the
+/// keepalives, and [`TCP_USER_TIMEOUT`] with them.
 ///
 /// Idle 10s, then up to 3 probes 5s apart, is a dead peer declared about 25s
 /// after it last answered ([`TCP_USER_TIMEOUT`] matches that). The cost is one
@@ -1189,29 +1085,20 @@ pub(crate) fn dedicated_session_setup(schema: &str) -> String {
 
 /// Quotes a Postgres identifier for safe interpolation into SQL text.
 ///
-/// `config.schema` is operator-supplied (an environment variable), not
-/// end-user input, but it still flows into SQL as text rather than a bind
-/// parameter (identifiers can't be bound), so it's quoted defensively.
+/// `config.schema` is operator-supplied, not end-user input, but it flows
+/// into SQL as text (identifiers can't be bound), so it's quoted.
 pub(crate) fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
 /// Quotes a plain string as a Postgres string *literal* for safe
-/// interpolation into SQL text — [`quote_ident`]'s counterpart for a value
-/// rather than an identifier (doubling embedded `'` characters, the
-/// `standard_conforming_strings = on` escaping that
-/// [`DETERMINISTIC_TEXT_OUTPUT_GUCS`] pins on every connection this crate
-/// opens, so a backslash needs no escaping).
+/// interpolation into SQL text, by doubling embedded `'` characters. A
+/// backslash needs no escaping only because
+/// [`DETERMINISTIC_TEXT_OUTPUT_GUCS`] pins `standard_conforming_strings =
+/// on` on every connection this crate opens.
 ///
-/// A column name can't be bound as an ordinary query parameter
-/// (it isn't a value), but it still needs to appear as a `jsonb_build_object`
-/// *key* — a text literal, not a bare identifier — when
-/// `staging::apply`/`staging::quarantine` build an explicit per-column
-/// `jsonb_build_object('<col>', <col>::text, ...)` in place of `to_jsonb(t.*)`
-/// (see `staging::apply::row_as_text_jsonb_sql`). The column names it quotes
-/// there come from live `pg_catalog` introspection, not end-user input, but
-/// they're quoted defensively anyway, matching [`quote_ident`]'s own stance
-/// on `config.schema`.
+/// Used where a name must appear as a text literal, such as a column name
+/// as a `jsonb_build_object` key (`staging::apply::row_as_text_jsonb_sql`).
 pub(crate) fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }

@@ -1,68 +1,48 @@
-//! `self_check` of an aggregate target on the group basis (ADR-0013
-//! "Scope", `super::group_basis`).
+//! `self_check` of an aggregate target on the group basis
+//! (`super::group_basis`; ADR-0013 for what is compared and why).
 //!
 //! One page is a keyset page of groups, by the `GROUP BY` columns
 //! ([`super::self_check_keyset`]); the group key text
 //! (`ddl::pk_key_sql_expr` over them) names a group in a report and is the
-//! walk's cursor.
-//! One statement ([`page_sql`]) reads, under one snapshot, four sides of the
-//! page:
+//! walk's cursor. [`compare`] runs one statement ([`page_sql`]) that reads the
+//! page's sides under one snapshot, after the convergence wait
+//! `super::self_check::audit` makes, and [`diff_groups`] diffs them:
 //!
 //! 1. the source's partials as the target has applied them: a `GROUP BY` of
-//!    the source minus the ring rows not applied yet, a group's row count,
-//!    each argument's non-null count and, for a summed argument, its sum;
-//! 2. the hidden table's partials, the same values;
+//!    the source minus the ring rows not applied yet
+//!    ([`super::self_check_ring`]), so a group a page is still applying
+//!    compares equal;
+//! 2. the hidden table's partials, then its extremes;
 //! 3. the visible row each hidden group's partials imply (a row exactly
-//!    while `__n > 0`, each field the function of the partials the
-//!    definition names);
+//!    while `__n > 0`);
 //! 4. the visible target's rows;
+//! 5. each group an unapplied change with no usable image may touch, and
+//!    (6) a row saying every group may ([`Uncertain`]): a divergence there is
+//!    reported only if it reproduces after a second wait;
+//! 7. for a definition with `MIN`/`MAX`, each group's extremes over the
+//!    source, under the extremes' own basis ([`extremes_side`]).
 //!
-//! and, for a definition with `MIN`/`MAX`, a seventh (5 and 6 name the
-//! groups the ring leaves uncertain, below): each group's extremes over the
-//! source as the target has applied them to its extremes, under the
-//! extremes' own basis ([`extremes_side`]), which side 2 lists after its
-//! partials.
+//! 1 and 7 are compared against 2, and 3 against 4; a group 1 has and 4
+//! lacks, or the reverse, is a missing or extra row.
 //!
-//! [`diff_groups`] compares 1 and 7 against 2 and 3 against 4, and reports a group
-//! 1 has and 4 lacks, or the reverse, as a missing or extra row. It reports, never
-//! repairs: the remedy is a `request_backfill` of the source or a
-//! `PAUSE`/`RESUME` (ADR-0013).
+//! Everything compares as values (ADR-0020): groups are matched by the
+//! `GROUP BY` columns' equality, not their text
+//! ([`Keyset::ranked_by_value`]); a partial sum drops its trailing zeros; a
+//! visible field or a hidden extreme whose text differs is compared by its
+//! type's `=` ([`drop_equal_values`]).
 //!
-//! Everything compares as values (ADR-0020: an aggregate target holds an
-//! equal value): the sides' groups are matched by the `GROUP BY` columns'
-//! equality, not their text ([`Keyset::ranked_by_value`]), so a group row
-//! keyed `1.25` is the source's `1.2500`; a partial sum drops its trailing
-//! zeros; and a visible field or a hidden extreme whose text differs is
-//! compared by its type's `=` ([`drop_equal_values`]): a `MIN` of `1.0` and
-//! `1.00`, `-0` and `0`, or `'1 day'` and `'24 hours'` is either of them.
-//!
-//! Like the 1-1 comparison, the page is read only after the convergence wait
-//! `super::self_check::audit` makes. Side 1 is read from the source's rows
-//! weighted by the ring rows the target hasn't applied yet
-//! ([`super::self_check_ring`]): what the target has applied, so a group a
-//! page is still applying compares equal, and a divergence is reported from
-//! one pass. A group an unapplied change with no usable image may touch is
-//! named as uncertain ([`Uncertain`]), and a divergence on it is reported only
-//! if it reproduces after a second wait. The hidden basis decides which
-//! unapplied changes a group has counted already: the basis's absolute write
-//! did, and its page will refuse them.
+//! The hidden basis decides which unapplied changes a group has counted
+//! already: the basis's absolute write did, and its page will refuse them.
 //!
 //! The SQL here is rendered from the definition separately from the apply
 //! path's (`group_basis::GroupTargetPlan`), so a rendering bug there
 //! disagrees with this oracle instead of agreeing with itself.
 //!
-//! Cost: the source side is a range scan of an index on the source that
-//! leads with the group columns, if there is one: the page reads about a page
-//! of groups, and a walk of N source rows reads about N, as a 1-1 walk does.
-//! Without one the source side is a scan of the source per page, which
-//! aggregates only the groups up to the hidden side's last key, so a walk of
-//! G groups of N rows, L groups a page, reads about G / L times N source rows.
-//! When an index leads, the statement runs without hash aggregation
-//! ([`Keyset::run`]), since the planner can't estimate the groups of the
-//! weighted union of the source and its ring rows and would otherwise
-//! aggregate the whole source for a page of groups, and it leaves out the
-//! bound to the hidden side's last key ([`bound`]), which the ordered
-//! aggregate would read past to the end of the index.
+//! Cost: with a source index that leads with the group columns, a page reads
+//! about a page of groups; without one it scans the source, aggregating only
+//! the groups up to the hidden side's last key ([`bound`]). When an index
+//! leads, the statement runs without hash aggregation ([`Keyset::run`]) and
+//! without that bound.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -370,10 +350,14 @@ fn agg_sql(agg: &Agg, shape: &GroupShape) -> String {
 /// index-ordered (`bounded` is false).
 ///
 /// The bound keeps an unindexed source's `GROUP BY` to about a page of
-/// groups. An index-ordered `GroupAggregate` stops after a page of groups by
-/// itself, and the bound would make it read on: the last group of the page
-/// is finished by reading the next row, which the bound refuses, and so does
-/// every row after it, to the end of the index.
+/// groups: the page ends at the hidden side's last key or earlier, so a group
+/// past it would be trimmed anyway. An index-ordered `GroupAggregate` stops
+/// after a page of groups by itself, and the bound would make it read on: the
+/// last group of the page is finished by reading the next row, which the
+/// bound refuses, and so does every row after it, to the end of the index.
+/// The planner can't estimate the groups of the weighted union of the source
+/// and its ring rows, so an index-ordered page also runs without hash
+/// aggregation ([`Keyset::run`]).
 pub(super) fn bound(keyset: &Keyset, refs: &[String], end: &[String], bounded: bool) -> String {
     if !bounded {
         return "true".to_string();
@@ -385,12 +369,10 @@ pub(super) fn bound(keyset: &Keyset, refs: &[String], end: &[String], bounded: b
 }
 
 /// The statement of one page ([`compare`]). `$1` is the limit, and the
-/// cursor is in the statement ([`Keyset::set_cursor`]); each row is `(side, page_end, key, values)` for the sides in the
-/// module doc, numbered from 1, and `page_end` is the page's bound, the
-/// lowest last key of the sides that filled the limit (as the 1-1 page's).
-/// Side 5 names each group an unapplied ring row may touch but can't be
-/// subtracted from, and a row of side 6 (with no key) says every group may
-/// ([`super::self_check_ring`]).
+/// cursor is in the statement ([`Keyset::set_cursor`]); each row is
+/// `(side, page_end, key, values)` for the sides in the module doc, and
+/// `page_end` is the page's bound, the lowest last key of the sides that
+/// filled the limit. A row of side 6 has no key.
 #[allow(clippy::too_many_arguments)]
 fn page_sql(
     shape: &GroupShape,
@@ -458,10 +440,6 @@ fn page_sql(
         filter: String::new(),
         late_probe: true,
     };
-    // Only the groups up to the hidden side's last key, when it filled the
-    // limit: the page ends there or earlier, so a group past it would be
-    // trimmed anyway, and this way the `GROUP BY` holds a page of groups
-    // rather than every group past the cursor.
     let weighted = ring.weighted_sql(&lands);
     let ext = extremes_side(shape, keyset, ring, hidden, floor_key, &within_hid);
     let src = keyset.side(&refs, |cond| {
@@ -581,7 +559,7 @@ fn page_sql(
 
 /// A field over the hidden row's partials and keys, each key read as the
 /// type the field reads it as (`GroupShape::key_reads`): a `char(n)` key,
-/// kept as `text`, compares as a `char(n)` (#2053).
+/// kept as `text`, compares as a `char(n)`.
 fn render_field(shape: &GroupShape, expr: &Expr) -> String {
     struct Field<'s>(&'s GroupShape);
     impl AuditRender<'_> for Field<'_> {
@@ -625,21 +603,19 @@ fn extremes(shape: &GroupShape) -> Vec<group_basis::Extreme> {
 /// its extremes, as text, in [`extremes`]' order.
 ///
 /// A group's extremes have a basis of their own, `__xbasis`, apart from its
-/// partials' (`group_basis`'s "Extremes"): a probe that saw a change the
-/// drain hasn't applied yet already counts it in the extremes, but not in
-/// the partials. So this side reads the weighted rows again, an unapplied
-/// change subtracted where `__xbasis` didn't see it, and its groups are the
-/// extremes' own: a group whose partials are all zero can still have an
-/// extreme a probe read.
+/// partials': a probe that saw a change the drain hasn't applied yet already
+/// counts it in the extremes, but not in the partials. So this side reads
+/// the weighted rows again, an unapplied change subtracted where `__xbasis`
+/// didn't see it, and its groups are the extremes' own: a group whose
+/// partials are all zero can still have an extreme a probe read.
 ///
 /// `MIN`/`MAX` have no inverse, so a subtracted image can't be taken off a
 /// running extreme: the rows are first summed per (group, arguments), and
 /// only the arguments still present (a positive weight) are aggregated. The
 /// `GROUP BY` of an argument merges its equal values (`1.0` and `1.00`), and
-/// the extreme is one of them, as Postgres's own `min()` gives; the
-/// comparison with the hidden extreme is by the type's `=`
-/// ([`drop_equal_values`], ADR-0020). A group whose arguments are all
-/// `NULL` has `NULL` extremes, and a group the target has no row for has
+/// the extreme is one of them, so the comparison with the hidden extreme is
+/// by the type's `=` ([`drop_equal_values`]). A group whose arguments are
+/// all `NULL` has `NULL` extremes, and a group the target has no row for has
 /// none.
 fn extremes_side(
     shape: &GroupShape,
@@ -946,16 +922,13 @@ pub(super) async fn compare(
 }
 
 /// Drops each [`Divergence::Cell`] of a visible field whose two texts are
-/// equal values of the field's type (`types`, by field name): an aggregate
-/// result is correct when it equals the recomputed one under its type's `=`,
-/// and its rendering may be any of the equal values' (ADR-0020), as a
-/// `numeric` sum's scale is the scale of the values it summed. A cell of a
-/// type with no `=`, or whose text the type doesn't read back, stays: its
-/// texts differ, and text is all it can be compared by.
+/// equal values of the field's type (`types`, by field name; ADR-0020). A
+/// cell of a type with no `=`, or whose text the type doesn't read back,
+/// stays: text is all it can be compared by.
 ///
-/// Only a cell whose texts differ is a diverged cell, so this reads nothing
-/// but the cells already reported: one statement per type, linear in the
-/// cells (a page of a target whose every result re-rendered has thousands).
+/// It reads only the cells already reported: one statement per type, linear
+/// in the cells (a page of a target whose every result re-rendered has
+/// thousands).
 pub(super) async fn drop_equal_values(
     client: &tokio_postgres::Client,
     types: &HashMap<&str, &str>,
@@ -1138,9 +1111,8 @@ fn diff_groups(
         }
     }
 
-    // The visible rows against the source's groups (ADR-0013: a group the
-    // source has and the target lacks, or the reverse, is a missing or extra
-    // row), where the partials agree with the target and so didn't say it.
+    // The visible rows against the source's groups, where the partials agree
+    // with the target and so didn't say it.
     // A group has a row while its `__n` (the first partial) is positive: a
     // retraction drained before its insertion leaves a source group whose
     // `__n` is negative, which the target rightly has no row for.

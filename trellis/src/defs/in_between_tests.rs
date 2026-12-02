@@ -1,4 +1,4 @@
-//! `[NOT] IN (...)` and `[NOT] BETWEEN ... AND ...` (#2172): how they parse,
+//! `[NOT] IN (...)` and `[NOT] BETWEEN ... AND ...`: how they parse,
 //! how they type, and what define refuses. Every reading pinned here was
 //! checked against a scratch Postgres 17 (`EXPLAIN (VERBOSE)` of the same
 //! text); the conformance harness (`generative/tests/expr_conformance.rs`)
@@ -241,11 +241,9 @@ fn the_named_refusals_have_their_codes() {
     }
 }
 
-/// `between` is a keyword Postgres lets a column take, and Trellis read an
-/// unquoted `between` as a column before the operator existed. Every such
-/// text reads as it did (the stop condition of #2172): the operator is a
-/// keyword only after a complete operand, where the word was a syntax
-/// error before.
+/// `between` is a keyword Postgres lets a column take. The operator is a
+/// keyword only after a complete operand, where the word is otherwise a
+/// syntax error, so an unquoted `between` anywhere else reads as a column.
 #[test]
 fn a_column_named_between_reads_as_before() {
     for (text, tree) in [
@@ -306,7 +304,7 @@ fn rendered_text_reparses_to_the_same_tree() {
 }
 
 /// The write path renders the operator as written; an `IN`'s elements and
-/// operand are typed from their neighbour as `=`'s are (#2000), a
+/// operand are typed from their neighbour as `=`'s are, a
 /// `BETWEEN`'s bounds as the ordering operators' are.
 #[test]
 fn sql_renders_the_operator_as_written() {

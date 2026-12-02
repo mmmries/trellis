@@ -2,8 +2,9 @@
 //! I2 and I5).
 //!
 //! A 1-1 target's ledger (`<target>__ledger`, [`crate::defs::ledger`]) holds
-//! one entry per source key with only the ordering state: `applied_lsn`,
-//! `applied_seg`, `basis` and `tombstone`. The target row holds the values.
+//! one entry per source key with only the ordering state; the target row
+//! holds the values
+//! (`docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#the-ledger`).
 //! A page settles each 1-1 target's records in four steps
 //! (`super::apply::apply_page`, step 3):
 //!
@@ -14,36 +15,24 @@
 //!    the GC collects between the two fails the page transiently.
 //! 2. **Re-derive read** ([`read_rows`], I1): the Re-derived keys' source
 //!    rows, `pg_current_snapshot()` and the newest segment in one statement,
-//!    after the lock, each row as a text-valued jsonb object, the shape of
-//!    an Apply's image.
+//!    after the lock.
 //! 3. **The entries** ([`update_entries`], I2): a Re-derive sets `basis` to
-//!    the read's snapshot and leaves `applied_lsn` alone;
-//!    an Apply sets `applied_lsn`, but only if its transaction is not visible
-//!    in `basis`, its `lsn` is above `applied_lsn` and it is above the
-//!    target's truncate floor. Either makes a tombstone when the key has no
-//!    row, and only a tombstone has its `applied_seg` raised: to the page's
-//!    latest segment, or to the read's segment when that is newer (see
-//!    [`read_rows`]), so an Apply to a live entry can be HOT
-//!    ([`schema::tombstone_seg_sql`]). Returns the keys it changed.
-//!    Step 1's settled Applies skip it. A placeholder step 1 inserted that
-//!    neither step wrote (an Apply at or below the floor, or a Re-derive the
-//!    page skipped) is deleted ([`drop_placeholders`]): the tombstone
-//!    GC collects only tombstones.
+//!    the read's snapshot; an Apply sets `applied_lsn` if I2 holds. Only a
+//!    tombstone has its `applied_seg` raised, so an Apply to a live entry can
+//!    be HOT ([`schema::tombstone_seg_sql`]). Returns the keys it changed.
+//!    A placeholder step 1 inserted that nothing wrote is deleted
+//!    ([`drop_placeholders`]): the tombstone GC collects only tombstones.
 //! 4. The target rows of exactly those keys are upserted or deleted
 //!    (`super::apply::apply_target`), the upsert evaluating the fields over
 //!    each key's image or read row (`super::one_to_one_render`).
 //!
-//! An Apply the predicate refuses was already reflected by a Re-derive whose
-//! snapshot saw it, or overtaken by a later change: writing it would put an
-//! older state over a newer one. The entry lock is what makes
-//! the check and the write one step: every writer of a key's target row
-//! holds its entry.
-//!
-//! The Re-derive build's 1-1 chunks (`super::build::one_to_one`) write target
-//! rows outside a page; each locks the entries of the keys it writes the
-//! same way. A whole build's chunk stamps them as a Re-derive does; a field
-//! build's chunk (`ALTER TRANSFORM`, a column resume) rewrites
-//! some columns only and leaves them as they are.
+//! The entry lock is what makes I2's check and the write one step: every
+//! writer of a key's target row holds its entry. The Re-derive build's 1-1
+//! chunks (`super::build::one_to_one`) write target rows outside a page and
+//! lock the entries of the keys they write the same way. A whole build's
+//! chunk stamps them as a Re-derive does; a field build's chunk (`ALTER
+//! TRANSFORM`, a column resume) rewrites some columns only and leaves them
+//! as they are.
 
 use std::collections::{HashMap, HashSet};
 
@@ -147,12 +136,10 @@ pub(crate) struct Inserted {
 /// change (`seg_seq` and the tombstone as [`update_entries`] sets them), and
 /// a Re-derive's, or that of an Apply below the truncate floor, is a
 /// placeholder, and a Re-derive's `present` is ignored. That spares a new
-/// key's entry a second version and a lock.
-/// Only the keys that had an entry are then locked `for update`.
-/// `predicate` is as for
-/// [`update_entries`]. `skip_lock` is the `chunk_without_entry_lock`
-/// plant's (a build chunk's only): the existing entries are read
-/// without the lock.
+/// key's entry a second version and a lock. Only the keys that had an entry
+/// are then locked `for update`. `predicate` is as for [`update_entries`].
+/// `skip_lock` is the `chunk_without_entry_lock` plant's (a build chunk's
+/// only): the existing entries are read without the lock.
 ///
 /// `also` adds more entries to the same sorted lock statement: those its
 /// query lists (a 1-1 `JOIN` page's fan-out rows, the R-entry rule,
@@ -294,9 +281,10 @@ pub(crate) struct ReadRows {
 }
 
 /// The Re-derive read: the current source rows of `keys` (each a jsonb
-/// object of its `columns` as text, as text, keyed by the row's key text), `pg_current_snapshot()` and the
-/// newest segment (`max(seg_seq)`), in one statement. A key with no row is
-/// absent from the map. `keys` must not be empty.
+/// object of its `columns` as text, the shape of an Apply's image, keyed by
+/// the row's key text), `pg_current_snapshot()` and the newest segment
+/// (`max(seg_seq)`), in one statement. A key with no row is absent from the
+/// map. `keys` must not be empty.
 ///
 /// **The segment.** The read is live, so its snapshot sees changes
 /// in batches newer than the page's own, and the entries it writes must be
@@ -307,7 +295,7 @@ pub(crate) struct ReadRows {
 /// (the snapshot saw it), and the pending batch's older change then applies
 /// to a fresh entry and brings the key back. Every change the snapshot sees
 /// is in the newest segment it sees or an earlier one, as for a build
-/// chunk's stamp (`super::ledger::chunk_statement`).
+/// chunk's stamp (`super::build::one_to_one`).
 pub(crate) async fn read_rows(
     txn: &Transaction<'_>,
     // Only the pause point below reads it.
@@ -367,12 +355,16 @@ pub(crate) struct EntryChange<'a> {
     pub present: bool,
 }
 
-/// Updates the locked entries of `changes` on `ledger`, an Apply
-/// only if ADR-0002's I2 holds for it; see the module doc. `snapshot` is the
-/// Re-derive read's, and `seg_seq` the page's latest segment, which a
-/// tombstone's `applied_seg` is raised to. Returns the keys it changed. `predicate`
-/// false is the `stale_one_to_one_write` plant's: every Apply changes its
-/// entry.
+/// Updates the locked entries of `changes` on `ledger`, an Apply only if
+/// I2 holds for it (`super::ledger::apply_predicate`): its transaction is
+/// not visible in `basis`, its `lsn` is above `applied_lsn` and above the
+/// truncate floor. A refused Apply was already reflected by a Re-derive whose
+/// snapshot saw it, or overtaken by a later change. Either kind of change
+/// makes a tombstone when the key has no row. `snapshot` is the Re-derive
+/// read's, and `seg_seq` the page's latest segment, which a tombstone's
+/// `applied_seg` is raised to (or to the read's segment when that is newer,
+/// see [`read_rows`]). Returns the keys it changed. `predicate` false is the
+/// `stale_one_to_one_write` plant's: every Apply changes its entry.
 pub(crate) async fn update_entries(
     txn: &Transaction<'_>,
     ledger: &LedgerRef,
@@ -671,9 +663,9 @@ mod tests {
     use super::*;
     use crate::defs::join_one_to_one::HiddenTable;
 
-    /// A target's ledger keys everything by the target, as before the split;
-    /// a hidden ledger keys its floor by its own quoted ident and keeps the
-    /// definition's target for the build lookup.
+    /// A target's ledger keys everything by the target; a hidden ledger keys
+    /// its floor by its own quoted ident and keeps the definition's target
+    /// for the build lookup.
     #[test]
     fn a_ledger_ref_separates_ident_floor_label_and_owner() {
         let target = LedgerRef::of_target("public.t");

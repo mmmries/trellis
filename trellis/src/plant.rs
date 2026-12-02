@@ -1,36 +1,20 @@
-//! Planted ordering bugs: known-wrong engine behavior the
-//! generative concurrent tier must catch, switched on one at a time by an
-//! environment variable. **Test-only.** This module, and every hook that
-//! consults it, compiles only under `cfg(any(test, feature = "test-util"))`,
-//! the same gate as `dev` and `staging::apply`'s pre-commit pause hook, so no
-//! production build carries any of it (see `Cargo.toml`'s `test-util`
-//! comment for the feature-unification rule that keeps it that way).
+//! Planted ordering bugs: known-wrong engine behavior the generative tiers
+//! must catch, switched on one at a time by an environment variable.
+//! **Test-only.** This module, and every hook that consults it, compiles
+//! only under `cfg(any(test, feature = "test-util"))`, so no production
+//! build carries any of it.
 //!
-//! # Why an environment variable
-//!
-//! A plant is chosen per *process*: [`PLANT_ENV`] is read once, the first
-//! time a hook asks, and never changes after. That is deliberate:
-//!
-//! - `cargo test --workspace` never sets it, so the default suite runs with
-//!   no plant armed. A build flag couldn't promise that: `test-util` is on in
-//!   every workspace test build (the `generative` crate's self
-//!   dev-dependency turns it on), so a hook that only needed the feature
-//!   would be live in the default suite.
-//! - A programmatic "arm this plant" call would leak into every other test
-//!   running on another thread of the same test binary, because the engine
-//!   runs in-process and a plant is process-wide. An environment variable
-//!   can only be set for a whole process, so a planted run is always a
-//!   process of its own (the concurrent tier's sweep spawns one per plant).
-//! - The subprocess backend's engine inherits it, with no extra plumbing.
-//!
-//! An unknown name panics on first use rather than running unplanted, so a
-//! typo can't pass itself off as "the tier caught nothing".
+//! A plant is chosen per *process*: [`PLANT_ENV`] is read once ([`armed`]).
+//! The default suite never sets it; an in-process "arm" call would leak
+//! into every other test thread, so a planted run is always a process of
+//! its own, and a subprocess engine inherits the variable. An unknown name
+//! panics on first use rather than running unplanted. Hooks call [`fires`];
+//! sweeps read [`fired`] and [`reached`].
 //!
 //! # Adding a plant
 //!
 //! 1. Add a variant to [`Plant`], with a doc comment naming the invariant it
-//!    breaks and the issue that fixed (or will fix) the real bug, and add it
-//!    to [`Plant::ALL`] and [`Plant::name`].
+//!    breaks, and add it to [`Plant::ALL`] and [`Plant::name`].
 //! 2. At the engine site, add one clearly marked hook, gated like this:
 //!
 //!    ```ignore
@@ -52,20 +36,16 @@
 //! 3. Pin it: name the deterministic interleaving test that fails with it
 //!    armed (`TRELLIS_TEST_PLANT=<name> cargo test -p trellis --test <file>
 //!    <test>`) in its doc comment.
-//! 4. Run the sweep of a tier that reaches it (`generative::plant_sweep`:
-//!    the concurrent tier's `planted_bugs_are_caught`, the `JOIN` tier's
-//!    `join_planted_bugs_are_caught`, the 1-1 `JOIN` tier's
-//!    `one_to_one_join_planted_bugs_are_caught`, the chained-reader tier's
-//!    `chained_join_planted_bugs_are_caught`, the `MIN`/`MAX` tampering
-//!    tier's `extremes_tamper_planted_bugs_are_caught`), list it in the
-//!    `not_gated` of the tiers that don't, and record its catch rate. The
-//!    sweep's reachability floor then holds each tier's baseline to
-//!    reaching the site (`generative::reach_floor`).
+//! 4. Run the sweep of a tier that reaches it (`generative::plant_sweep`),
+//!    list it in the `not_gated` of the tiers that don't, and record its
+//!    catch rate. The reachability floor holds each tier's baseline to
+//!    reaching the site
+//!    (`docs/generative-test-suite.md#the-reachability-floor`).
 //!
 //! A plant is never "fixed": it is the regression the tier exists to catch.
-//! If the engine code it hooks is rewritten,
-//! move the hook to the site that now carries the same invariant, or delete
-//! the plant if the invariant is gone.
+//! If the engine code it hooks is rewritten, move the hook to the site that
+//! now carries the same invariant, or delete the plant if the invariant is
+//! gone.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,22 +74,17 @@ pub enum Plant {
     /// taking their entry locks (`staging::build::one_to_one`), so it reads
     /// an entry a page is between reading and writing.
     ChunkWithoutEntryLock,
-    /// ADR-0002 R1 on the group basis: a page on a group-basis
-    /// aggregate takes no lock on the groups it already has hidden rows for
-    /// (`staging::group_basis::lock_groups` only inserts the missing ones),
-    /// so its apply statement can read a group's row while another page is
-    /// between its own apply and its commit. Its update by `ctid` then finds
-    /// the row moved and adds nothing: the page's change is lost.
+    /// ADR-0002 R1 on the group basis: a page takes no lock on the groups it
+    /// already has hidden rows for (`staging::group_basis::lock_groups` only
+    /// inserts the missing ones), so two pages on one group lose a change.
     ///
     /// Pinned by `group_basis_interleavings`'s
     /// `r1_a_page_waits_for_a_page_that_applied_to_its_group`.
     GbSkipGroupLock,
-    /// ADR-0002 R2 on the group basis: a page refuses a change by
-    /// its position against the group's basis (its transaction id below the
-    /// basis snapshot's `xmax`), not by the basis's visibility test
-    /// (`staging::group_basis`'s apply statement). A change whose
-    /// transaction was in flight when the basis was taken, which the basis
-    /// didn't see, is refused, and its group loses it.
+    /// ADR-0002 R2 on the group basis: a page refuses a change by its
+    /// transaction id against the basis snapshot's `xmax`, not by the
+    /// basis's visibility test (`staging::group_basis`'s apply statement),
+    /// so a change in flight when the basis was taken is lost.
     ///
     /// Pinned by `group_basis_interleavings`'s
     /// `r2_a_change_in_flight_at_the_basis_applies`.
@@ -125,52 +100,42 @@ pub enum Plant {
     GbFoldSidesPerKey,
     /// ADR-0002 R4: the zero-group GC (`staging::retire`'s
     /// `collect_zero_groups`) collects every zero group, ignoring its basis
-    /// and its stamp against the contiguous drained prefix. A change the
-    /// basis saw but no page has drained yet then lands on a fresh row with
-    /// no basis and applies a second time. It covers a `JOIN`'s `P` and `M`
-    /// cells too, which the same statement collects.
+    /// and its stamp against the contiguous drained prefix, so a change the
+    /// basis saw applies a second time. Covers a `JOIN`'s `P` and `M` cells.
     ///
     /// Pinned by `group_basis_interleavings`'s
     /// `r4_a_zero_group_with_a_basis_stays_until_the_prefix_passes_its_stamp`
     /// and `join_interleavings`'s `family13_…`.
     GbEarlyZeroGc,
     /// ADR-0002, "An aggregate's build is one absolute write per
-    /// structure": a group-basis rebuild reads the source's `GROUP BY` and
-    /// takes its basis from a snapshot taken before it locks its groups
-    /// (`staging::group_basis::rebuild`). A page that applies a change the
-    /// snapshot didn't see and commits before the locks has its change
-    /// overwritten by the absolute write, which never had it.
+    /// structure": a group-basis rebuild (`staging::group_basis::rebuild`)
+    /// takes its snapshot before it locks its groups, so a page that commits
+    /// in between is overwritten by the absolute write.
     ///
     /// Pinned by `group_basis_rebuild`'s
     /// `a_page_that_commits_between_the_enumeration_and_the_locks`.
     GbBuildSnapshotBeforeLocks,
     /// ADR-0002, "An aggregate's build is one absolute write per structure":
     /// the zero-group GC (`staging::retire`'s `collect_zero_groups`)
-    /// collects a plain aggregate's zero groups under a fresh build. A zero
-    /// row pages made from a change the build's snapshot saw and one it
-    /// didn't is collected before the build's insert reaches its group: the
-    /// insert counts the first again and loses the second.
+    /// collects a plain aggregate's zero groups under a fresh build, before
+    /// the build's insert reaches them.
     ///
     /// Pinned by `group_basis_build`'s
     /// `a_zero_group_made_inside_the_first_statement_needs_the_gc_skip` and
     /// `the_zero_group_gc_skips_a_definition_under_a_fresh_build`.
     ///
-    /// No generative tier reaches it: 0 of 48 cases each in the steady-load and
-    /// mid-burst sweeps (logbook `20261113T071500-c-sweep`): it needs the GC
-    /// to run inside the first statement.
+    /// No generative tier reaches it: it needs the GC to run inside the
+    /// first statement.
     GbGcIgnoresBuild,
     /// ADR-0028 W1: a write-once build's first statement
-    /// (`staging::group_basis`'s `write_once_sql`) enumerates no hidden row.
-    /// A group a page made before the build's snapshot, whose source rows
-    /// are gone by it, is neither written nor locked, and keeps its stale
-    /// partials.
+    /// (`staging::group_basis`'s `write_once_sql`) enumerates no hidden row,
+    /// so a group only the hidden table names keeps its stale partials.
     ///
     /// Pinned by `group_basis_build`'s
     /// `a_group_only_the_hidden_table_names_goes_to_zero`.
     ///
-    /// No generative tier reaches it: 0 of 48 cases each in the steady-load and
-    /// mid-burst sweeps (logbook `20261113T071500-c-sweep`): it needs the
-    /// group's last change drained and its segment retired before the snapshot.
+    /// No generative tier reaches it: it needs the group's last change
+    /// drained and its segment retired before the snapshot.
     GbBuildNoHiddenBranch,
     /// ADR-0028 W1: a write-once build's first statement enumerates no
     /// visible target row, so a resume leaves a target row whose group no
@@ -181,10 +146,8 @@ pub enum Plant {
     /// `hand_edited_partials_and_target_rows_are_repaired`.
     GbBuildNoTargetBranch,
     /// ADR-0028 W1: a write-once build's first statement enumerates no old
-    /// image of an undrained change. A group whose last source row was
-    /// deleted before the snapshot, its change undrained, is not written:
-    /// the delete's page later lands on a fresh row with no basis and drives
-    /// it below zero.
+    /// image of an undrained change, so a group only such an image names is
+    /// not written, and its delete's page later drives it below zero.
     ///
     /// Pinned by `group_basis_build`'s `a_group_only_an_old_image_names`.
     GbBuildNoRingBranch,
@@ -203,16 +166,13 @@ pub enum Plant {
     /// Pinned by `group_basis_build`'s
     /// `a_page_waits_on_a_straggler_the_first_statement_locked`.
     ///
-    /// No generative tier reaches it: 0 of 48 cases each in the steady-load and
-    /// mid-burst sweeps (logbook `20261113T071500-c-sweep`): it needs a page
-    /// to commit between the second statement's snapshot and its update.
+    /// No generative tier reaches it: it needs a page to commit between the
+    /// second statement's snapshot and its update.
     GbBuildStragglerUnlocked,
     /// ADR-0002, "An aggregate's build is one absolute write per structure":
-    /// a leaf's write-once first statement enumerates the hidden rows,
-    /// visible rows and old images of every group, not only those the leaf's
-    /// scope routes to it. Another leaf's group that has a hidden row is
-    /// locked as a straggler and rewritten from this leaf's rows, which hold
-    /// none of it, so between the leaves' transactions it reads zero.
+    /// a leaf's write-once first statement enumerates every group, not only
+    /// those the leaf's scope routes to it, so it rewrites another leaf's
+    /// group from rows that hold none of it.
     ///
     /// Pinned by `partition_group_basis_build`'s
     /// `a_leaf_build_leaves_another_leafs_groups_alone`.
@@ -221,20 +181,17 @@ pub enum Plant {
     /// source.
     GbBuildLeafUnrouted,
     /// ADR-0019 JR1: a `JOIN` page takes no `J` lock on its keys
-    /// (`staging::join`'s `write_locked` inserts only the missing `J` rows).
-    /// Two pages that change one key from opposite sides without sharing a
-    /// `P` or `M` cell then each compute their product against the other
-    /// side's partials without the other's change, and the cross term
-    /// `ΔP ⊗ ΔM` is lost.
+    /// (`staging::join`'s `write_locked` inserts only the missing `J` rows),
+    /// so two pages changing one key from opposite sides lose the cross term
+    /// `ΔP ⊗ ΔM`.
     ///
     /// Pinned by `join_interleavings`'s
     /// `jr1_the_j_lock_orders_two_sides_with_no_shared_cell`.
     JoinNoJLock,
-    /// ADR-0019 JR2: a `JOIN` page computes its product from each
-    /// side's partials as they were before it took its `J` locks, plus its
-    /// own changes (`staging::join`'s `write_locked`), not as they are under
-    /// the locks. A page of the other side that commits in between is
-    /// missing from the product, and the cross term `ΔP ⊗ ΔM` is lost.
+    /// ADR-0019 JR2: a `JOIN` page computes its product from each side's
+    /// partials as they were before it took its `J` locks (`staging::join`'s
+    /// `write_locked`), so a page of the other side that commits in between
+    /// is missing from the product.
     ///
     /// Pinned by `join_interleavings`'s `family1_…` (a page frozen before
     /// its `J` lock).
@@ -247,41 +204,29 @@ pub enum Plant {
     ///
     /// Pinned by `join_interleavings`'s `family2_flips_left`.
     JoinDropFlip,
-    /// `staging::group_basis`'s "Zero groups": a `JOIN` page takes
-    /// no lock on the `T` groups it already has hidden rows for, only
-    /// inserting the missing ones. The zero-group GC then collects a zero
-    /// `T` group between the page's lock statement and its write, which
-    /// finds no row and drops the delta; and two pages adding to one `T`
-    /// group lose one's delta as `gb_skip_group_lock`'s pages do.
+    /// `staging::group_basis`'s "Zero groups": a `JOIN` page takes no lock on
+    /// the `T` groups it already has hidden rows for, so the zero-group GC
+    /// collects one between the page's lock statement and its write, or two
+    /// pages on one `T` group lose a delta.
     ///
     /// Pinned by `join_interleavings`'s
     /// `a_collection_never_takes_a_t_group_from_under_its_page`.
     JoinTSkipLock,
-    /// ADR-0021 (#1375 `join1_no_j_lock`): a 1-1 `JOIN` page inserts its `J`
-    /// rows but doesn't lock them (`staging::join_one_to_one`), so a writer of
-    /// the other table's copy, or of the same key, runs between the page's
-    /// read of `M` and its target write.
+    /// ADR-0021: a 1-1 `JOIN` page inserts its `J` rows but doesn't lock them
+    /// (`staging::join_one_to_one`), so another writer of the key runs
+    /// between the page's read of `M` and its target write.
     ///
     /// Pinned by `join_star_families`'s
     /// `an_a_page_holds_its_j_row_until_it_commits` and
-    /// `f3_an_a_move_races_a_b_update_of_its_new_key`. The R-entry lock
-    /// (#1774) orders two mixed pages on one row without `J`, so
-    /// `join_star_families`'s
-    /// `m_two_crossing_mixed_pages_queue_on_j_without_deadlock` passes it.
+    /// `f3_an_a_move_races_a_b_update_of_its_new_key`.
     Join1NoJLock,
-    /// ADR-0021 (#1375 `join1_no_recheck`): a 1-1 `JOIN` page doesn't check
-    /// that the key an `R` entry holds, read again after the entry lock, is
-    /// in the key set it locked. A row that moved keys since the unlocked
-    /// read is then written under a `J` lock it doesn't hold.
-    ///
-    /// A build chunk runs the same check on the entries it re-derives.
+    /// ADR-0021: a 1-1 `JOIN` page, or a build chunk, doesn't check that the
+    /// key an `R` entry holds, read again after the entry lock, is in the key
+    /// set it locked, so a row that moved keys is written under a `J` lock it
+    /// doesn't hold.
     ///
     /// Pinned by `join_star_families`'s
     /// `a_key_that_moved_under_the_page_rolls_it_back_and_the_retry_locks_both`.
-    /// In a chunk, `join_one_to_one_build`'s
-    /// `c10_a_chunk_whose_entry_moved_off_its_key_set_retries` passes it: the
-    /// `b` page's R-entry lock (#1774) queues on the chunk's entry and reads
-    /// it moved.
     Join1NoRecheck,
     /// ADR-0002's I2 on a 1-1 `JOIN`'s hidden ledger keeps only its
     /// applied-position check (`staging::one_to_one_ledger::update_entries`):
@@ -302,10 +247,9 @@ pub enum Plant {
     /// `join_star_joined_families`'s
     /// `an_older_joined_apply_after_a_newer_one_is_refused` (`M`).
     Join1VisOnly,
-    /// ADR-0021 (#1375 `join1_no_entry_lock`): a 1-1 `JOIN` page reads its
-    /// `R` entries without locking them. The entry lock is the only thing
-    /// ordering two writers of a row with a NULL join key, which has no `J`
-    /// row.
+    /// ADR-0021: a 1-1 `JOIN` page reads its `R` entries without locking
+    /// them. The entry lock is the only thing ordering two writers of a row
+    /// with a NULL join key, which has no `J` row.
     ///
     /// Pinned by `join_star_families`'s
     /// `n_two_pages_on_a_row_null_keyed_at_the_position_queue_on_its_entry`
@@ -315,11 +259,9 @@ pub enum Plant {
     /// `n_a_joined_rederive_and_an_apply_of_a_row_null_keyed_queue_on_its_entry`
     /// (`M`).
     Join1NoEntryLock,
-    /// ADR-0021 (#1371 F4/F5, #1375 `join1_old_key_unlocked`): a 1-1 `JOIN`
-    /// page locks only its changes' new keys: it leaves the key its `R` or
-    /// `M` entry holds, and a `b` change's old key from its image, out of the
-    /// key set it locks, so a row moving off a key does so under no lock on
-    /// it.
+    /// ADR-0021 (#1371 F4/F5): a 1-1 `JOIN` page locks only its changes' new
+    /// keys, not the key its `R` or `M` entry holds nor a `b` change's old
+    /// key, so a row moving off a key does so under no lock on it.
     ///
     /// Pinned by `join_star_families`'s
     /// `a_row_moving_off_a_key_locks_the_key_it_leaves` (the `a` side) and
@@ -327,10 +269,9 @@ pub enum Plant {
     /// `f4_a_joined_row_moving_off_a_key_locks_the_key_it_leaves` (the `b`
     /// side).
     Join1OldKeyUnlocked,
-    /// ADR-0021 (#1375 `join1_snapshot_after_read`, `rd_latesnap`): a 1-1
-    /// `JOIN` Re-derive takes the entry's basis one statement after its read
-    /// of the live row instead of in it, so a change committed between the
-    /// two is in the basis without being in the row, and its Apply is
+    /// ADR-0021: a 1-1 `JOIN` Re-derive takes the entry's basis one statement
+    /// after its read of the live row instead of in it, so a change committed
+    /// between the two is in the basis but not the row, and its Apply is
     /// refused.
     ///
     /// Pinned by `join_star_families`'s
@@ -339,62 +280,50 @@ pub enum Plant {
     /// `a_joined_change_between_a_joined_rederives_read_and_its_snapshot_is_applied`
     /// (`M`).
     Join1SnapshotAfterRead,
-    /// ADR-0021 (#1375 R19, `rd_nokey`): a 1-1 `JOIN` page doesn't check that
-    /// the join key its Re-derive read of an `a` row found is in the key set
-    /// it locked. A row that moved onto a key after the page's unlocked read
-    /// of it is then written under no `J` lock on that key, so a `b` page on
-    /// the key reads around it.
-    ///
-    /// A build chunk runs the same check on the rows it re-derives.
+    /// ADR-0021 (#1375 R19): a 1-1 `JOIN` page, or a build chunk, doesn't
+    /// check that the join key its Re-derive read of an `a` row found is in
+    /// the key set it locked, so a row that moved onto a key is written under
+    /// no `J` lock on it.
     ///
     /// Pinned by `join_star_families`'s
     /// `r19_a_root_rederive_whose_row_moved_onto_a_held_key_retries`, and in a
     /// chunk by `join_one_to_one_build`'s
     /// `c10_a_chunk_whose_rederived_row_moved_onto_a_key_it_did_not_lock_retries`.
     Join1RdNoKey,
-    /// ADR-0021 (#1375 R18, `brd_nokey`): the same for a Re-derive of a `b`
+    /// ADR-0021 (#1375 R18): [`Plant::Join1RdNoKey`] for a Re-derive of a `b`
     /// row: its `M` entry is written, and its new key fanned out to, under no
-    /// `J` lock on that key, so an `a` page on the key reads around it.
+    /// `J` lock on that key.
     ///
     /// Pinned by `join_star_joined_families`'s
     /// `r18_a_joined_rederive_whose_row_moved_onto_a_held_key_retries`.
     Join1BrdNoKey,
-    /// ADR-0021 (#1371 F14/F15, #1375 `join1_no_placeholder`): a 1-1 `JOIN`
-    /// page inserts no placeholder for an `R` or `M` entry it doesn't find,
-    /// so a page that finds none locks nothing and its change is lost, and
-    /// two pages on a new row don't queue on its insert.
+    /// ADR-0021 (#1371 F14/F15): a 1-1 `JOIN` page inserts no placeholder for
+    /// an `R` or `M` entry it doesn't find, so it locks nothing and its change
+    /// is lost, and two pages on a new row don't queue on its insert.
     ///
     /// Pinned by `join_star_families`'s
     /// `two_root_pages_on_a_new_row_queue_on_the_placeholder` (`R`) and
     /// `join_star_joined_families`'s
     /// `f15_a_new_joined_rows_insert_and_update_applied_out_of_order` (`M`).
     Join1NoPlaceholder,
-    /// ADR-0021 (#1371 and #1375 `join1_m_before_j`, `rd_mearly`): a 1-1
-    /// `JOIN` page reads `M` (and `R`, for its fan-out) before it locks `J`:
-    /// it takes its `J` locks only after its recompute and target write. A
-    /// `b` page holding `J[k]` with its `M` write uncommitted is then read
-    /// around, and a row the `b` page's fan-out couldn't see keeps the old
-    /// `b` value.
+    /// ADR-0021: a 1-1 `JOIN` page reads `M` (and `R`, for its fan-out) before
+    /// it locks `J`, so it reads around a `b` page holding `J[k]` with its `M`
+    /// write uncommitted.
     ///
     /// Pinned by `join_star_families`'s
-    /// `f1_an_a_page_on_a_key_reads_m_only_after_the_b_page_on_it_commits`
-    /// (`m_two_crossing_mixed_pages_queue_on_j_without_deadlock` passes it
-    /// since the R-entry lock, #1774).
+    /// `f1_an_a_page_on_a_key_reads_m_only_after_the_b_page_on_it_commits`.
     Join1MBeforeJ,
-    /// ADR-0021 (#1375 C10, `chunk_nokey`): a 1-1 `JOIN` build chunk doesn't
-    /// check that the join keys its insert-from-read found are in the key set
-    /// it locked. A row that moved onto a key after the chunk's unlocked read
-    /// gets its `R` entry and target row under no `J` lock on that key, so a
-    /// `b` page on the key fans out around the uncommitted entry, and the
-    /// chunk's target row keeps the `b` row it read before.
+    /// ADR-0021 (#1375 C10): a 1-1 `JOIN` build chunk doesn't check that the
+    /// join keys its insert-from-read found are in the key set it locked, so
+    /// a row that moved onto a key gets its `R` entry and target row under no
+    /// `J` lock on that key.
     ///
     /// Pinned by `join_one_to_one_build`'s
     /// `c10_a_chunk_whose_row_moved_onto_a_key_it_did_not_lock_retries`.
     Join1ChunkNoKey,
     /// ADR-0021 (#1481 H1): a 1-1 `JOIN`'s rebuild sweep skips its orphan
-    /// pass. A `RESUME` recreates `R` empty and keeps the target, so the
-    /// target row of an `a` row deleted while the transform was paused is
-    /// backed by no entry, and nothing removes it.
+    /// pass, so the target row of an `a` row deleted while the transform was
+    /// paused is never removed.
     ///
     /// Pinned by `join_one_to_one_build`'s
     /// `h1_a_resume_removes_the_rows_of_a_rows_deleted_while_paused`.
@@ -407,157 +336,136 @@ pub enum Plant {
     /// Pinned by `join_one_to_one_build`'s
     /// `h3_a_row_reinserted_after_the_orphan_read_is_kept`.
     Join1OrphanDelete,
-    /// ADR-0021 (#1400, #1503, the `M` pass over `b` ∪ `M`): a 1-1 `JOIN`
-    /// build's `M` pass walks only the rows `b` has, not `M`'s live entries
-    /// whose `b` row is gone. A `b` row deleted while the definition didn't
-    /// apply (past capture, before a rebuild in place) keeps its live `M`
-    /// entry, so the chunks join `a` rows to the gone row, and nothing later
-    /// in the build re-derives it.
+    /// ADR-0021: a 1-1 `JOIN` build's `M` pass walks only the rows `b` has,
+    /// not `M`'s live entries whose `b` row is gone, so the chunks join `a`
+    /// rows to a `b` row deleted while the definition didn't apply.
     ///
     /// Pinned by `join_one_to_one_build`'s
     /// `the_m_pass_tombstones_the_m_entries_of_b_rows_gone_before_a_rebuild`.
     Join1MPassBOnly,
-    /// ADR-0021 (#2027, the sweep re-derives what the chunks did not): a 1-1
-    /// `JOIN` build's plan job leaves its sweep's bound at the build's start
-    /// instead of moving it past the `M` pass. An `R` entry a page
-    /// re-derived between the two, against the `M` the pass then replaced
-    /// without a fan-out, reads as fresh, and when its `a` row is gone at its
-    /// chunk's read, the build goes `live` with its target row joined to the
-    /// replaced `M`.
+    /// ADR-0021: a 1-1 `JOIN` build's plan job leaves its sweep's bound at
+    /// the build's start instead of moving it past the `M` pass, so an `R`
+    /// entry a page re-derived between the two, against the `M` the pass
+    /// then replaced, reads as fresh and is not swept.
     ///
     /// Pinned by `join_one_to_one_build`'s
     /// `s1_an_entry_a_page_rederived_before_the_m_pass_is_swept`,
     /// `s2_an_entry_an_earlier_build_wrote_before_the_m_pass_is_swept` and
     /// `s3_a_fresh_build_sweeps_an_entry_its_chunks_did_not_visit`.
     Join1SweepStartBound,
-    /// ADR-0021 (#1375 T8, #1399): a 1-1 `JOIN`'s `TRUNCATE` empties the
-    /// side's ledger (`R` or `M`) but doesn't raise its truncate floor, so a
-    /// change of that side from before the truncate, which reaches a page
-    /// after the truncate's, applies over it.
+    /// ADR-0021 (#1375 T8): a 1-1 `JOIN`'s `TRUNCATE` empties the side's
+    /// ledger (`R` or `M`) but doesn't raise its truncate floor, so a change
+    /// of that side from before the truncate applies over it.
     ///
     /// Pinned by `join_star_truncate`'s
     /// `pp_t8_a_stale_page_after_the_truncate_is_refused`, at the two-table
     /// shape and on a star.
     Join1TruncateNoFloor,
-    /// ADR-0021 (#1375 T1 to T7, #1399): a 1-1 `JOIN`'s truncate page takes
-    /// the pair's lock row `FOR SHARE`, as every other page does, instead of
-    /// `FOR UPDATE`, so a page of the pair runs beside the truncate's, which
-    /// the barrier alone doesn't order against a page in flight.
+    /// ADR-0021 (#1375 T1 to T7): a 1-1 `JOIN`'s truncate page takes the
+    /// pair's lock row `FOR SHARE`, as every other page does, instead of
+    /// `FOR UPDATE`, so a page of the pair runs beside the truncate's.
     ///
     /// Pinned by `join_star_truncate`'s
     /// `pp_t1_to_t7_a_truncate_races_a_page_of_either_table`, at the two-table
-    /// shape and on a star. A truncate of a joined table masks it: the
-    /// definition row and the rebuild's start, which takes the lock row `FOR
-    /// UPDATE`, order its page anyway, so it fails only on a `TRUNCATE a`.
+    /// shape and on a star. It fails only on a `TRUNCATE a`: the rebuild's
+    /// start orders a joined table's truncate page anyway.
     Join1TruncateShareLock,
-    /// ADR-0021 (#1399): a `TRUNCATE a` of a 1-1 `JOIN` raises `R`'s floor but
-    /// leaves its entries. The target is empty, and a later change of `b`
-    /// fans out to those entries and writes the rows of `a` rows that are
-    /// gone.
+    /// ADR-0021: a `TRUNCATE a` of a 1-1 `JOIN` raises `R`'s floor but leaves
+    /// its entries, so a later change of `b` fans out to them and writes the
+    /// rows of `a` rows that are gone.
     ///
     /// Pinned by `join_star_truncate`'s
     /// `px4_a_truncate_of_a_empties_r_and_the_target_and_later_changes_apply`,
     /// at the two-table shape and on a star.
     Join1TruncateKeepsR,
-    /// ADR-0021 (#1399): a `TRUNCATE b` of a 1-1 `JOIN`, at any position,
-    /// raises that position's `M` floor but leaves its entries, so an `a`
-    /// change before the rebuild reaches its key joins the `b` row that is
-    /// gone.
+    /// ADR-0021: a `TRUNCATE b` of a 1-1 `JOIN`, at any position, raises that
+    /// position's `M` floor but leaves its entries, so an `a` change before
+    /// the rebuild reaches its key joins the `b` row that is gone.
     ///
     /// Pinned by `join_star_truncate`'s
     /// `px5_a_truncate_of_a_joined_table_empties_its_m_before_the_rebuild_runs`,
     /// at the two-table shape and on a star, and
     /// `xt1_a_page_truncating_both_joined_tables_empties_both_ms_and_starts_one_rebuild`.
     Join1TruncateKeepsM,
-    /// ADR-0021 (#1399): a `TRUNCATE b` of a 1-1 `JOIN` starts no rebuild of
-    /// the target, so the rows of `a` keep the `b` side they held, and
-    /// nothing rewrites them.
+    /// ADR-0021: a `TRUNCATE b` of a 1-1 `JOIN` starts no rebuild of the
+    /// target, so the rows of `a` keep the `b` side they held.
     ///
     /// Pinned by `join_star_truncate`'s
     /// `px6_a_truncate_of_a_joined_table_rebuilds_the_target`, at the
     /// two-table shape and on a star, and
     /// `xt1_a_page_truncating_both_joined_tables_empties_both_ms_and_starts_one_rebuild`.
     Join1TruncateNoRebuild,
-    /// ADR-0021 (#1399): a `TRUNCATE b` page of a 1-1 `JOIN` takes its
-    /// definition's row after the pair's lock row, not before it. A rebuild's
-    /// start holds the definition's row and waits for the lock row, so the
-    /// two deadlock.
+    /// ADR-0021: a `TRUNCATE b` page of a 1-1 `JOIN` takes its definition's
+    /// row after the pair's lock row, not before it, and deadlocks with a
+    /// rebuild's start, which takes them in the other order.
     ///
     /// Pinned by `join_star_truncate`'s
     /// `px7_a_truncate_of_a_joined_table_and_a_rebuild_start_take_the_definition_row_first`,
     /// at the two-table shape and on a star, and
     /// `xt1_a_page_truncating_both_joined_tables_takes_the_definition_row_first`.
     Join1TruncateDefAfterLock,
-    /// ADR-0021 (#1513): a 1-1 `JOIN`'s fan-out writes the target rows of the
-    /// `a` rows the definition holds in quarantine, so a `b` change rewrites
-    /// a row the release has yet to re-derive, and a field that still fails
-    /// on it is charged again.
+    /// ADR-0021: a 1-1 `JOIN`'s fan-out writes the target rows of the `a`
+    /// rows the definition holds in quarantine, so a `b` change rewrites a
+    /// row the release has yet to re-derive.
     ///
     /// Pinned by `join_one_to_one_quarantine`'s
     /// `a_fan_out_leaves_a_held_row_as_it_was`.
     Join1FanOutHeldRow,
-    /// ADR-0021 (#1513): a release of a held row of a 1-1 `JOIN`'s `a`
-    /// leaves its Re-derive to the `Recompute` it stages, so a `b` change on
-    /// its key that drains first fans out over the `R` entry the hold left
-    /// and holds the row again.
+    /// ADR-0021: a release of a held row of a 1-1 `JOIN`'s `a` leaves its
+    /// Re-derive to the `Recompute` it stages, so a `b` change on its key
+    /// that drains first fans out over the stale `R` entry and holds the row
+    /// again.
     ///
     /// Pinned by `join_one_to_one_quarantine`'s
     /// `a_release_before_a_pending_fan_out_of_its_key_stays_released`.
     Join1ReleaseNoRederive,
-    /// #1991 rule 18, #2040 (`join1_where_fan_out_no_delete`): a `LEFT`-only
-    /// 1-1 `JOIN` with a `WHERE` skips its fan-out's delete
-    /// (`staging::join_one_to_one::Entries::may_delete`), as one without a
-    /// `WHERE` may, so a `b` change that makes rows stop qualifying leaves
-    /// them in the target. Fires only on a `LEFT`-only definition with a
-    /// `WHERE`, at a fan-out.
+    /// #1991 rule 18: a `LEFT`-only 1-1 `JOIN` with a `WHERE` skips its
+    /// fan-out's delete (`staging::join_one_to_one::Entries::may_delete`), so
+    /// a `b` change that makes rows stop qualifying leaves them in the
+    /// target. Fires only on a `LEFT`-only definition with a `WHERE`, at a
+    /// fan-out.
     ///
     /// Pinned by `join_star_where`'s
     /// `a_left_only_fan_out_deletes_the_rows_that_stop_qualifying` and
     /// `a_b_change_of_no_key_races_an_a_change_of_its_row`.
     Join1WhereFanOutNoDelete,
-    /// ADR-0021 (`join1_where_delete_presence_only`): a 1-1 `JOIN` with a
-    /// `WHERE` deletes by the presence test alone, not by the membership the
-    /// upsert reads (`staging::join_one_to_one::write_target`), so a row that
-    /// stops qualifying stays as it was. Fires only on a definition with a
-    /// `WHERE`.
+    /// ADR-0021: a 1-1 `JOIN` with a `WHERE` deletes by the presence test
+    /// alone, not by the membership the upsert reads
+    /// (`staging::join_one_to_one::write_target`), so a row that stops
+    /// qualifying stays. Fires only on a definition with a `WHERE`.
     ///
     /// Pinned by `join_star_where`'s
     /// `an_a_change_of_no_key_races_a_b_change_of_its_row` and
     /// `a_left_only_fan_out_deletes_the_rows_that_stop_qualifying`.
     Join1WhereDeletePresenceOnly,
-    /// #1991 rule 3 (`join1_where_null_as_true`): a 1-1 `JOIN`'s membership
-    /// reads `(<p>) is not false` (`staging::join_one_to_one`'s shape), so a
-    /// row whose `WHERE` is `NULL` gets a target row. Fires only on a
-    /// definition with a `WHERE`.
+    /// #1991 rule 3: a 1-1 `JOIN`'s membership reads `(<p>) is not false`
+    /// (`staging::join_one_to_one`'s shape), so a row whose `WHERE` is `NULL`
+    /// gets a target row. Fires only on a definition with a `WHERE`.
     ///
     /// Pinned by `join_star_where`'s
     /// `a_guarded_field_and_predicate_only_columns` and
     /// `a_truncate_of_b_rebuilds_membership`.
     Join1WhereNullAsTrue,
-    /// #1991 rule 12 (`join1_where_build_unfiltered`): a 1-1 `JOIN`'s build
-    /// chunk writes its target rows with no `WHERE`
-    /// (`staging::join_one_to_one::build`'s chunk), so a build leaves every
-    /// row of the join until its next change. Fires only on a definition
-    /// with a `WHERE`.
+    /// #1991 rule 12: a 1-1 `JOIN`'s build chunk writes its target rows with
+    /// no `WHERE` (`staging::join_one_to_one::build`'s chunk). Fires only on
+    /// a definition with a `WHERE`.
     ///
     /// Pinned by `join_star_where`'s `a_truncate_of_b_rebuilds_membership`
     /// and `a_resume_rebuilds_the_rows_whose_membership_changed_while_paused`.
     Join1WhereBuildUnfiltered,
-    /// #1464 U1 (`star_j_unsorted`): a 1-1 `JOIN` page's `J` statements,
-    /// the insert of its keys and their lock
-    /// (`staging::join_one_to_one::j_statements`), run unsorted, so two
-    /// pages that share keys at one position or across positions take their
-    /// `J` rows in different orders and deadlock.
+    /// #1464 U1: a 1-1 `JOIN` page's `J` statements, the insert of its keys
+    /// and their lock (`staging::join_one_to_one::j_statements`), run
+    /// unsorted, so two pages that share keys take their `J` rows in
+    /// different orders and deadlock.
     ///
     /// Pinned by `staging::join_one_to_one`'s unit test
     /// `u1_the_j_statements_are_one_insert_and_one_lock_sorted_by_position_and_key`.
     StarJUnsorted,
-    /// #1464 (`star_root_skip_j_last`): a root writer of a star 1-1 `JOIN`
-    /// (an `a` page, Re-derive or build chunk's page) leaves its keys at the
-    /// last position out of `J` (but those a joined change of the page holds
-    /// too), so a writer of that position's joined table on the new key, or
-    /// the key `R` holds, runs beside it and one of them recomputes the row
-    /// from a stale `M`. Fires only on a star.
+    /// A root writer of a star 1-1 `JOIN` (an `a` page, Re-derive or build
+    /// chunk's page) leaves its keys at the last position out of `J` (but
+    /// those a joined change of the page holds too), so a writer of that
+    /// position's joined table on the key runs beside it and one of them
+    /// recomputes the row from a stale `M`. Fires only on a star.
     ///
     /// Pinned by `join_star_root`'s
     /// `ps1a_a_root_moving_both_keys_races_a_change_of_its_new_key_at_the_last_position`,
@@ -565,8 +473,8 @@ pub enum Plant {
     /// `ps3_a_root_insert_races_a_change_of_its_key_after_a_truncate_at_the_other_position`
     /// and `cx_f5d_…` (as written).
     StarRootSkipJLast,
-    /// #1464 (`star_root_skip_j_first`): [`Plant::StarRootSkipJLast`] at the
-    /// first position. Fires only on a star.
+    /// [`Plant::StarRootSkipJLast`] at the first position. Fires only on a
+    /// star.
     ///
     /// Pinned by `join_star_root`'s
     /// `ps1b_a_root_moving_both_keys_races_a_change_of_its_new_key_at_the_first_position`,
@@ -574,38 +482,32 @@ pub enum Plant {
     /// `cx_f5d_a_root_insert_races_a_change_of_its_key_while_the_truncates_rebuild_is_pending`
     /// (swapped).
     StarRootSkipJFirst,
-    /// #1464 (`star_root_skip_j_middle`): [`Plant::StarRootSkipJLast`] at a
-    /// middle position, of a star of three or more joined tables. Fires only
-    /// there.
+    /// [`Plant::StarRootSkipJLast`] at a middle position, of a star of three
+    /// or more joined tables. Fires only there.
     ///
     /// Pinned by `join_star_root`'s
     /// `a_root_moving_every_key_races_a_change_of_its_new_key_at_the_middle_position`
     /// and `join_star_n4`'s `f14a_a_root_moving_every_key_races_a_change_of_its_new_key_at_each_position`
     /// and `a_root_rederive_whose_key_moved_at_the_middle_position_retries`.
     StarRootSkipJMiddle,
-    /// #1464 (`star_late_skip_last`): a root writer of a star 1-1 `JOIN`
-    /// leaves the last position out of its late-key retry: an `R` entry's
-    /// held key, or a Re-derive's live key, there that isn't in the page's
-    /// `J` set doesn't roll the page back, so the page reads that position's
-    /// `M` on a key it holds no `J` row for. Fires only on a star, when that
-    /// key is the only one that moved.
+    /// A root writer of a star 1-1 `JOIN` leaves the last position out of its
+    /// late-key retry: an `R` entry's held key, or a Re-derive's live key,
+    /// there that isn't in the page's `J` set doesn't roll the page back.
+    /// Fires only on a star, when that key is the only one that moved.
     ///
     /// Pinned by `join_star_root`'s
     /// `ps4a_a_root_rederive_whose_key_moved_at_the_last_position_retries`.
     StarLateSkipLast,
-    /// #1464 (`star_late_skip_first`): [`Plant::StarLateSkipLast`] at the
-    /// first position.
+    /// [`Plant::StarLateSkipLast`] at the first position.
     ///
     /// Pinned by `join_star_root`'s
     /// `ps4b_a_root_rederive_whose_key_moved_at_the_first_position_retries`.
     StarLateSkipFirst,
-    /// #1459 Decision item 1, #1464 (`star_own_j_only`): a joined-table
-    /// writer of a star 1-1 `JOIN` locks its own `J` but not the `R` entries
-    /// of the rows it fans out to (the R-entry rule), so a writer at another
-    /// position on one of those rows reads its `M` beside it and one of them
-    /// recomputes the row from the other's stale entry. Fires only on a star,
-    /// when the page fans out (the two-table page takes the lock too,
-    /// redundantly, #1464 Q5).
+    /// #1459 Decision item 1: a joined-table writer of a star 1-1 `JOIN`
+    /// locks its own `J` but not the `R` entries of the rows it fans out to
+    /// (the R-entry rule), so a writer at another position on one of those
+    /// rows recomputes it from a stale entry. Fires only on a star, when the
+    /// page fans out.
     ///
     /// Pinned by `join_star_joined`'s `cx_f1a_…` to `cx_f1f_…` and
     /// `cx_f6e_…`, and by `join_star_crossing`'s
@@ -614,42 +516,37 @@ pub enum Plant {
     /// `f14a_joined_writers_on_the_new_key_at_two_positions_queue_on_the_rows_they_share`,
     /// `f15a_…` and `f13a_…`.
     StarOwnJOnly,
-    /// #1459 Decision item 1, #1464 (`star_r_after_m`): a star's
-    /// joined-table writer locks its fan-out rows' `R` entries only after
-    /// it has read `M` and written the target. Fires only on a star, when
-    /// the page fans out.
+    /// #1459 Decision item 1: a star's joined-table writer locks its fan-out
+    /// rows' `R` entries only after it has read `M` and written the target.
+    /// Fires only on a star, when the page fans out.
     ///
     /// Pinned by `join_star_joined`'s `cx_f1a_…`, `cx_f1b_…` and `cx_f1e_…`.
     StarRAfterM,
-    /// #1459's n = 4 ablation, #1464 (`star_last_no_r`): the R-entry rule
-    /// skipped for the fan-out rows of a star's last position; the others
-    /// keep it. Fires only on a star, when the page fans out at the last
-    /// position.
+    /// The R-entry rule skipped for the fan-out rows of a star's last
+    /// position; the others keep it. Fires only on a star, when the page fans
+    /// out at the last position.
     ///
     /// Pinned by `join_star_joined`'s `cx_f1a_…` and `cx_f1c_…`.
     StarLastNoR,
-    /// #1459 Decision item 1, #1464 (`star_r_split`): a star page locks its
-    /// `R` entries in one statement per position (the root's with the
-    /// first), or at three or more joined positions in two (positions 1
-    /// and 2, then the rest), not one. Two pages fanning out at crossing
-    /// positions then lock one row each and queue on the other's: a
-    /// deadlock, which the engine retries, never a wrong row. Fires only on
-    /// a star, when the page would take more than one statement.
+    /// #1459 Decision item 1: a star page locks its `R` entries in one
+    /// statement per position (the root's with the first), or at three or
+    /// more joined positions in two (positions 1 and 2, then the rest), not
+    /// one, so two pages fanning out at crossing positions deadlock (retried,
+    /// never a wrong row). Fires only on a star, when the page would take
+    /// more than one statement.
     ///
     /// Pinned by `join_star_crossing`'s `cx_f3b_…` (`deadlocks_logged()` is
     /// empty), and at n = 4, where it splits positions 1 and 2 from 3, by
     /// `join_star_n4`'s `f13a_a_cycle_of_mixed_pages_across_three_positions_queues_without_deadlock`.
     StarRSplit,
-    /// #1459's F11, #1464 (`star_recheck_j`): a star's joined-table entry's
-    /// held key, or a joined Re-derive's live key, is re-checked against the
-    /// page's whole `J` set, not its fan-out keys at that position. A key
-    /// the page holds only for a root item passes, and the page recomputes
-    /// the rows on it without their `R` entries. Fires only on a star, when
-    /// the key is in `J` but not among the fan-out keys.
+    /// #1459's F11: a star's joined-table entry's held key, or a joined
+    /// Re-derive's live key, is re-checked against the page's whole `J` set,
+    /// not its fan-out keys at that position, so a key the page holds only
+    /// for a root item passes. Fires only on a star, when the key is in `J`
+    /// but not among the fan-out keys.
     ///
     /// Pinned by `join_star_joined`'s `cx_f11a_…` and `ps7_…`.
     StarRecheckJ,
-    /// #1459's n = 4 F11 follow-up, #1464 (`star_recheck_skip_last`):
     /// [`Plant::StarRecheckJ`] at a star's last position only.
     ///
     /// Pinned by `join_star_joined`'s `cx_f11a_…` and `ps7_…`, in their
@@ -657,412 +554,360 @@ pub enum Plant {
     /// `join_star_n4`'s `f15a_a_late_m_key_at_the_last_position_…` and
     /// `a_joined_entry_whose_key_moved_onto_a_root_key_retries_at_each_position`.
     StarRecheckSkipLast,
-    /// #1459 Decision item 1, #1464 (`star_chunk_no_r`): a star's fan-out
-    /// chunk recomputes its batch without re-taking the batch's `R` entries,
-    /// holding `J` for its own key only. A writer at another position on one
-    /// of the batch's rows commits its `M` change between the chunk's read
-    /// of that `M` and its write of the row, and the chunk writes the row
-    /// from the older entry. Fires only on a star, when the chunk has a
-    /// batch.
+    /// #1459 Decision item 1: a star's fan-out chunk recomputes its batch
+    /// without re-taking the batch's `R` entries, holding `J` for its own key
+    /// only, so it writes a row from an `M` entry a writer at another
+    /// position has since changed. Fires only on a star, when the chunk has
+    /// a batch.
     ///
     /// Pinned by `join_star_fan_out`'s `cx_f10a_…` (a lost update) and
     /// `cx_f10c_…` (a chunk at the other position doesn't queue).
     StarChunkNoR,
-    /// #1464's XT2 (`star_truncate_keeps_other_markers`): a star's
-    /// `TRUNCATE` deletes the pending fan-out markers of the positions it
-    /// truncates only, not those of every position. Fires only on a star.
+    /// #1464's XT2: a star's `TRUNCATE` deletes the pending fan-out markers
+    /// of the positions it truncates only, not those of every position.
+    /// Fires only on a star.
     ///
     /// Pinned by `join_star_fan_out`'s `xt2_…` pins.
     StarTruncateKeepsOtherMarkers,
-    /// #1464 (`star_chunk_skip_j_last`): a build chunk of a star 1-1 `JOIN`
-    /// leaves its range's keys at the last position out of `J`, and its
-    /// insert-from-read's late-key check skips that position: a row that
-    /// moved there after the chunk's unlocked read gets its `R` entry and
-    /// target row under no `J` lock on its new key. A page of that
-    /// position's joined table on the key then fans out around the
-    /// uncommitted entry, and the chunk's target row keeps the `M` it read
-    /// before. Fires only on a star, when the chunk holds a key there or its
+    /// A build chunk of a star 1-1 `JOIN` leaves its range's keys at the last
+    /// position out of `J`, and its insert-from-read's late-key check skips
+    /// that position, so a row that moved there after the chunk's unlocked
+    /// read gets its `R` entry and target row under no `J` lock on its new
+    /// key. Fires only on a star, when the chunk holds a key there or its
     /// insert finds a key there outside its set.
     ///
     /// Pinned by `join_star_build`'s
     /// `ps6a_a_chunk_whose_row_moved_onto_a_key_it_did_not_lock_at_the_last_position_retries`.
     StarChunkSkipJLast,
-    /// #1464 (`star_chunk_skip_j_first`): [`Plant::StarChunkSkipJLast`] at
-    /// the first position. Fires only on a star.
+    /// [`Plant::StarChunkSkipJLast`] at the first position. Fires only on a
+    /// star.
     ///
     /// Pinned by `join_star_build`'s
     /// `ps6b_a_chunk_whose_row_moved_onto_a_key_it_did_not_lock_at_the_first_position_retries`.
     StarChunkSkipJFirst,
-    /// ADR-0002 "Multi-hop" (#1482's `token_early`): a drain page reads the
-    /// target-mutation seam's write token when it begins
-    /// (`staging::target_mutations`), before its row locks, rather than after
-    /// its last write. A page that began first but locked a key after
-    /// another page committed it stages the newer image under the older
-    /// token, so a reader of the target (a 1-1 `JOIN` side) keeps the older
+    /// ADR-0002 "Multi-hop": a drain page reads the target-mutation seam's
+    /// write token when it begins (`staging::target_mutations`), before its
+    /// row locks, rather than after its last write, so it can stage a newer
+    /// image under an older token and a reader of the target keeps the older
     /// state.
     ///
     /// Pinned by `join_one_to_one_over_targets`'s
     /// `s2_seam_rows_of_one_key_order_by_their_writers_commits`.
     SeamTokenEarly,
-    /// ADR-0002 "Multi-hop" (#1488): the target-mutation seam stages each
-    /// changed key of a target on the image feed (one a `JOIN` or a
-    /// group-basis aggregate reads) as a `Recompute` with neither image,
-    /// rather than a CDC-shaped row with its old and new images. A reader
-    /// can then recompute only the cell the row is in now, so a row that
-    /// moves keys or groups in the target leaves its old cell as it was. A
-    /// 1-1 `JOIN` takes such a row as a Re-derive request, which its `R` and
-    /// `M` entries answer, so only an aggregate `JOIN` or a group-basis
-    /// reader goes wrong.
+    /// ADR-0002 "Multi-hop": the target-mutation seam stages each changed key
+    /// of a target on the image feed as a `Recompute` with neither image,
+    /// rather than a CDC-shaped row with its old and new images, so a row
+    /// that moves keys or groups in the target leaves its old cell as it was.
+    /// Only an aggregate `JOIN` or a group-basis reader goes wrong: a 1-1
+    /// `JOIN` takes such a row as a Re-derive request.
     ///
     /// Pinned by `join_over_targets`'s `writes_to_both_upstreams_reach_the_join`
     /// and `group_basis_chained`'s
     /// `an_upstream_row_that_moves_group_leaves_its_old_group`.
     SeamImagelessRow,
-    /// #1117 Rx5 (`NOBASIS`): a group-basis aggregate's extremes probe
+    /// #1117 Rx5: a group-basis aggregate's extremes probe
     /// (`staging::group_basis`'s probe statement) writes the extremes and
-    /// their stamp but not their basis `__xbasis`. A change the probe already
-    /// read then applies to the extremes again when its page drains: an
-    /// insertion of a row since deleted brings the deleted value back.
+    /// their stamp but not their basis `__xbasis`, so a change the probe
+    /// already read applies to the extremes again when its page drains.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `f2_every_sequence_drained_out_of_order` and
     /// `f5_an_all_null_group_gains_and_loses_a_value_in_reverse`.
     GbxProbeNoXbasis,
-    /// #1117 rule 1 (`SHARED`): the extremes share the partials' basis. The
-    /// probe stamps `__basis`/`__stamp` instead of `__xbasis`/`__xstamp`, and
-    /// the apply filters the extremes by `__basis`. A change the probe saw
-    /// but whose page hasn't drained is then refused for the partials too,
-    /// and its counts are lost.
+    /// #1117 rule 1: the extremes share the partials' basis. The probe stamps
+    /// `__basis`/`__stamp` instead of `__xbasis`/`__xstamp`, and the apply
+    /// filters the extremes by `__basis`, so a change the probe saw but whose
+    /// page hasn't drained is refused for the partials too.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `f4_an_insert_below_the_next_value_racing_the_probe` and
     /// `f2_every_sequence_drained_out_of_order`.
     GbxSharedBasis,
-    /// #1117 Rx5 (`PRELOCK`): a page probes its groups' extremes before its
-    /// lock statement, and not after its apply. A page of the same group
-    /// that commits in between has its change overwritten by the probe's
-    /// older read, or the probe misses the group's moved row and the
-    /// page's retraction of an extreme is never re-read.
+    /// #1117 Rx5: a page probes its groups' extremes before its lock
+    /// statement, and not after its apply, so a page of the same group that
+    /// commits in between is overwritten by the probe's older read.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `f4p_the_next_value_deleted_and_drained_before_the_lock`.
     GbxProbeBeforeLock,
-    /// #1117 Rx4 (`NULL`): a retraction never probes a group whose extreme
-    /// is `NULL`. A deletion that drains before its insertion, onto a group
-    /// whose arguments were all `NULL`, then leaves the insertion's value
-    /// as the extreme when it drains.
+    /// #1117 Rx4: a retraction never probes a group whose extreme is `NULL`,
+    /// so a deletion that drains before its insertion, onto a group whose
+    /// arguments were all `NULL`, leaves the insertion's value as the
+    /// extreme.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `f5_an_all_null_group_gains_and_loses_a_value_in_reverse`.
     GbxNullExtremeNoProbe,
-    /// #1117 (`NULLKEY`): the extremes probe matches a `NULL` group key by
-    /// `=`, so it finds no row of a group with a `NULL` key part and reads
-    /// its extremes as `NULL`.
+    /// The extremes probe matches a `NULL` group key by `=`, so it finds no
+    /// row of a group with a `NULL` key part and reads its extremes as
+    /// `NULL`.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `f5_the_null_group_probes_its_own_rows` and
     /// `f5_every_pattern_of_null_group_columns_probes_its_own_rows`.
     GbxNullKeyByEquality,
-    /// #1117 Rx7 (`GCX`): the zero-group GC (`staging::retire`'s
+    /// #1117 Rx7: the zero-group GC (`staging::retire`'s
     /// `collect_zero_groups`) ignores the extremes' stamp `__xstamp`, so it
-    /// collects a zero group whose probe saw an insertion not yet drained.
-    /// The insertion's page then lands on a fresh row with no extremes'
-    /// basis, and the extremes lose what the probe read.
+    /// collects a zero group whose probe saw an insertion not yet drained,
+    /// and the extremes lose what the probe read.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `f6_a_zero_group_a_probe_stamped_stays_until_the_prefix_passes_it`.
     GbxGcIgnoresXstamp,
-    /// #1117 Rx6 (`NORX6`): an absolute write of a group-basis aggregate (a
-    /// recompute, a release, a partition correction, a build or a rebuild)
-    /// writes the partials and their basis but leaves each extreme, and its
-    /// basis and stamp, as they were.
+    /// #1117 Rx6: an absolute write of a group-basis aggregate (a recompute,
+    /// a release, a partition correction, a build or a rebuild) writes the
+    /// partials and their basis but leaves each extreme, and its basis and
+    /// stamp, as they were.
     ///
     /// Pinned by `partition_group_basis`'s
     /// `min_and_max_through_a_leaf_truncate_are_recomputed` and
     /// `group_basis_min_max`'s `a_build_writes_the_extremes_and_their_basis`.
     GbxAbsoluteWriteKeepsExtremes,
-    /// #1117 / ADR-0013: `self_check` reads the source's extremes under the
-    /// partials' basis `__basis` instead of their own `__xbasis`
-    /// (`staging::self_check_groups`'s side 7). A probe that saw a change
-    /// the drain hasn't applied yet then reads as a divergence.
+    /// ADR-0013: `self_check` reads the source's extremes under the partials'
+    /// basis `__basis` instead of their own `__xbasis`
+    /// (`staging::self_check_groups`'s side 7), so a probe that saw a change
+    /// the drain hasn't applied yet reads as a divergence.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `self_check_reads_the_extremes_under_their_own_basis` and
     /// `self_check_agrees_at_every_step_of_f2`.
     ScExtremesUnderBasis,
-    /// #1117 / ADR-0013: `self_check` never compares a hidden extreme with
-    /// the source's (side 7's values are not checked), so a wrong extreme
-    /// goes unreported.
+    /// ADR-0013: `self_check` never compares a hidden extreme with the
+    /// source's (side 7's values are not checked), so a wrong extreme goes
+    /// unreported.
     ///
     /// Gated by the generative tampering tier
     /// (`extremes_tamper_planted_bugs_are_caught`), and pinned by
     /// `group_basis_min_max`'s
     /// `self_check_compares_each_extreme_with_the_sources`.
     ScExtremesUncompared,
-    /// #1117 / ADR-0013: `self_check` compares only the groups the source's
-    /// partials or the hidden table list, not those only side 7 (the
-    /// source's extremes) has, so a hidden row lost from a group whose
-    /// partials are zero goes unreported.
+    /// ADR-0013: `self_check` compares only the groups the source's partials
+    /// or the hidden table list, not those only side 7 (the source's
+    /// extremes) has, so a hidden row lost from a group whose partials are
+    /// zero goes unreported.
     ///
     /// Pinned by `group_basis_min_max`'s
     /// `self_check_compares_the_groups_only_the_extremes_have`.
     ScExtremeGroupsUncompared,
-    /// #1780 (`star_fence_first_only`): a column pause or resume of a star
-    /// 1-1 `JOIN` (`staging::quarantine::pause_fence`), and a `RESUME` of the
-    /// whole star (`staging::quarantine::lock_frozen`), bump the version
-    /// fences of the `FROM` table and the first joined table only, not the
-    /// joined table at every position. A page of a later position's table
-    /// that planned the column as live then commits a write of it after the
-    /// pause returns, and one that judged the star frozen commits after the
-    /// resume. Fires only on a star.
+    /// A column pause or resume of a star 1-1 `JOIN`
+    /// (`staging::quarantine::pause_fence`), and a `RESUME` of the whole star
+    /// (`staging::quarantine::lock_frozen`), bump the version fences of the
+    /// `FROM` table and the first joined table only, so a page of a later
+    /// position's table commits a write after the pause or resume returns.
+    /// Fires only on a star.
     ///
     /// Pinned by `join_star_quarantine`'s
     /// `a_column_pause_waits_for_a_page_of_the_middle_joined_table` and
     /// `a_resume_waits_for_a_page_of_the_middle_joined_table`.
     StarFenceFirstOnly,
-    /// #1780 (`star_held_origin_first_only`): a star page's held rows park
-    /// with the origin of its first position's changes only
-    /// (`staging::join_one_to_one`'s `held_origin`), so a row a later
-    /// position's fan-out holds parks with an unknown origin and holds back
-    /// no watermark token that change does. Fires only on a star, for a
-    /// change of a later position.
+    /// A star page's held rows park with the origin of its first position's
+    /// changes only (`staging::join_one_to_one`'s `held_origin`), so a row a
+    /// later position's fan-out holds parks with an unknown origin and holds
+    /// back no watermark token. Fires only on a star, for a change of a later
+    /// position.
     ///
     /// Pinned by `join_star_quarantine`'s
     /// `a_row_a_middle_fan_out_holds_is_parked_with_the_changes_origin`.
     StarHeldOriginFirstOnly,
-    /// #1780 (`star_def_lock_first_only`): a star page judges whether its
-    /// fan-out may hold a row (`staging::join_one_to_one::definition_locks`)
-    /// from its first position's records only, so a page fanning out at a
-    /// later position takes the definition's row `FOR KEY SHARE` only when it
-    /// holds a row, after its lock row, and closes a cycle with a rebuild's
-    /// start: a deadlock. Fires only on a star page with records past the
-    /// first position.
+    /// A star page judges whether its fan-out may hold a row
+    /// (`staging::join_one_to_one::definition_locks`) from its first
+    /// position's records only, so a page fanning out at a later position
+    /// takes the definition's row after its lock row and deadlocks with a
+    /// rebuild's start. Fires only on a star page with records past the first
+    /// position.
     ///
     /// Pinned by `join_star_quarantine`'s
     /// `a_middle_fan_out_that_holds_a_row_and_a_rebuild_start_never_deadlock`.
     StarDefLockFirstOnly,
-    /// #1780 (`star_reads_first_only`): the target-mutation seam
-    /// (`staging::target_mutations`) counts a definition as a reader of a
-    /// target only when it reads it as its source or its first joined
-    /// table, so a star joining the target at a later position is no reader
-    /// and the seam stages nothing for it. Fires only when that changes
+    /// The target-mutation seam (`staging::target_mutations`) counts a
+    /// definition as a reader of a target only when it reads it as its source
+    /// or its first joined table, so the seam stages nothing for a star
+    /// joining the target at a later position. Fires only when that changes
     /// whether the target has readers.
     ///
     /// Pinned by `join_star_quarantine`'s
     /// `a_star_with_a_one_to_one_target_at_the_middle_position_converges`.
     StarReadsFirstOnly,
-    /// #1662 (`held_key_unlisted`): `Trellis::sample_quarantined` of a whole
-    /// definition leaves out the first key it holds, so a held key goes
-    /// unlisted while `held_keys.count` still counts it.
+    /// `Trellis::sample_quarantined` of a whole definition leaves out the
+    /// first key it holds, while `held_keys.count` still counts it.
     ///
     /// Gated by the held-key tier (`generative`'s `held_keys.rs`,
-    /// `held_key_planted_bugs_are_caught`), the one tier that draws
-    /// erroring rows, and pinned by its
+    /// `held_key_planted_bugs_are_caught`) and pinned by its
     /// `erroring_inserts_and_updates_follow_the_held_key_model`.
     HeldKeyUnlisted,
-    /// #1662 (`held_key_delete_applies`): a delete of a key a definition
-    /// holds in quarantine applies to that definition
-    /// (`staging::apply::key_exclusions`) instead of being parked, so its
-    /// target row, which should stay as it was until the key is released,
-    /// goes.
+    /// A delete of a key a definition holds in quarantine applies to that
+    /// definition (`staging::apply::key_exclusions`) instead of being parked,
+    /// so its target row goes before the key is released.
     ///
-    /// Gated by the held-key tier (`held_key_planted_bugs_are_caught`),
-    /// whose programs hold a key that had a target row and then delete it,
-    /// and pinned by its
-    /// `erroring_inserts_and_updates_follow_the_held_key_model`.
+    /// Gated by the held-key tier (`held_key_planted_bugs_are_caught`) and
+    /// pinned by its `erroring_inserts_and_updates_follow_the_held_key_model`.
     HeldKeyDeleteApplies,
-    /// #2130 (`isolation_pauses_every_reader`): when a page fails and one
-    /// definition's share of it fails alone
+    /// When a page fails and one definition's share of it fails alone
     /// (`staging::quarantine::pause_definitions_failing_alone`), every
     /// definition reading the page's tables is paused (T0247), not just the
-    /// one that fails: an innocent reader of the same table stops with it.
-    /// Fires only when such a page has a reader whose share applies.
+    /// one that fails. Fires only when such a page has a reader whose share
+    /// applies.
     ///
     /// Gated by the held-key tier's isolation draw
-    /// (`held_key_planted_bugs_are_caught`), whose failing definition has a
-    /// sibling reader of its table, and pinned by its
+    /// (`held_key_planted_bugs_are_caught`) and pinned by its
     /// `a_sum_overflowing_in_one_page_pauses_only_its_definition`.
     IsolationPausesEveryReader,
-    /// ADR-0002, #1991 (`gb_where_old_image`): a plain aggregate's page
-    /// stages an update's old image whatever its `WHERE` gives
-    /// (`staging::group_basis`'s stage statement), so a row that was no
-    /// member retracts a contribution it never made. Fires only on a
-    /// definition with a `WHERE`.
+    /// ADR-0002: a plain aggregate's page stages an update's old image
+    /// whatever its `WHERE` gives (`staging::group_basis`'s stage statement),
+    /// so a row that was no member retracts a contribution it never made.
+    /// Fires only on a definition with a `WHERE`.
     ///
     /// Pinned by `group_basis_where`'s
     /// `membership_flips_in_two_pages_in_both_orders` and
     /// `every_transition_matches_the_filtered_query`.
     GbWhereOldImage,
-    /// #1991 rule 3 (`gb_where_null_as_true`): a plain aggregate's membership
-    /// reads `(<p>) is not false` (`staging::group_basis::route`), so a row
-    /// whose `WHERE` is `NULL` counts. Fires only on a definition with a
-    /// `WHERE`.
+    /// #1991 rule 3: a plain aggregate's membership reads `(<p>) is not
+    /// false` (`staging::group_basis::route`), so a row whose `WHERE` is
+    /// `NULL` counts. Fires only on a definition with a `WHERE`.
     ///
     /// Pinned by `group_basis_where`'s
     /// `every_transition_matches_the_filtered_query`.
     GbWhereNullAsTrue,
-    /// #1991 rule 12 (`gb_where_build_unfiltered`): a plain aggregate's
-    /// build reads the source with no `WHERE` (`staging::group_basis`'s
-    /// write-once statement), so every row counts until it next changes.
-    /// Fires only on a definition with a `WHERE`.
+    /// #1991 rule 12: a plain aggregate's build reads the source with no
+    /// `WHERE` (`staging::group_basis`'s write-once statement). Fires only on
+    /// a definition with a `WHERE`.
     ///
     /// Pinned by `group_basis_where`'s `build_and_apply_agree` and
     /// `every_transition_matches_the_filtered_query`.
     GbWhereBuildUnfiltered,
-    /// #1991 rule 17 (`gb_where_filtered_naming`): a plain aggregate names
-    /// the groups it recomputes only from images its `WHERE` passes
-    /// (`staging::group_basis`'s naming statement), so an image holding only
-    /// the group columns (a parked change's, a partition correction's) names
-    /// nothing and its group keeps a stale contribution. Fires only on a
+    /// #1991 rule 17: a plain aggregate names the groups it recomputes only
+    /// from images its `WHERE` passes (`staging::group_basis`'s naming
+    /// statement), so an image holding only the group columns (a parked
+    /// change's, a partition correction's) names nothing. Fires only on a
     /// definition with a `WHERE`.
     ///
     /// Pinned by `group_basis_where`'s
     /// `a_release_names_groups_from_group_only_images` and
     /// `a_crossing_update_around_a_group_recompute`.
     GbWhereFilteredNaming,
-    /// ADR-0002, #1991 (`o2o_where_apply_unfiltered`): a plain 1-1 page
-    /// writes every Apply's image whatever its `WHERE` gives
-    /// (`staging::apply`'s `failing_apply_keys`), so a change that leaves a
-    /// row failing keeps a target row. Fires only on a definition with a
-    /// `WHERE`.
+    /// ADR-0002: a plain 1-1 page writes every Apply's image whatever its
+    /// `WHERE` gives (`staging::apply`'s `failing_apply_keys`), so a change
+    /// that leaves a row failing keeps a target row. Fires only on a
+    /// definition with a `WHERE`.
     ///
     /// Pinned by `one_to_one_where`'s
     /// `every_transition_matches_the_filtered_query`.
     O2oWhereApplyUnfiltered,
-    /// #1991 rule 3 (`o2o_where_null_as_true`): a plain 1-1's membership
-    /// reads `(<p>) is not false` (`staging::one_to_one_render`), so a row
-    /// whose `WHERE` is `NULL` gets a target row. Fires only on a definition
-    /// with a `WHERE`.
+    /// #1991 rule 3: a plain 1-1's membership reads `(<p>) is not false`
+    /// (`staging::one_to_one_render`), so a row whose `WHERE` is `NULL` gets
+    /// a target row. Fires only on a definition with a `WHERE`.
     ///
     /// Pinned by `one_to_one_where`'s
     /// `every_transition_matches_the_filtered_query`.
     O2oWhereNullAsTrue,
-    /// #1991 rule 12 (`o2o_where_build_unfiltered`): a plain 1-1's build
-    /// writes every source row, its `WHERE` ignored
-    /// (`staging::build::one_to_one`'s plan), so a build leaves each failing
-    /// row in the target until its next change. Fires only on a definition
-    /// with a `WHERE`.
+    /// #1991 rule 12: a plain 1-1's build writes every source row, its
+    /// `WHERE` ignored (`staging::build::one_to_one`'s plan). Fires only on a
+    /// definition with a `WHERE`.
     ///
     /// Pinned by `one_to_one_where`'s `request_backfill_repairs_membership`.
     O2oWhereBuildUnfiltered,
-    /// #1991 rule 16 (`o2o_where_no_tombstone`): a change that leaves a
-    /// plain 1-1 row failing deletes its target row but records a live
-    /// entry, not a tombstone (`staging::apply`), so the ledger outgrows the
-    /// target. Fires only on a page with such a change.
+    /// #1991 rule 16: a change that leaves a plain 1-1 row failing deletes
+    /// its target row but records a live entry, not a tombstone
+    /// (`staging::apply`), so the ledger outgrows the target. Fires only on a
+    /// page with such a change.
     ///
     /// Pinned by `one_to_one_where`'s
     /// `a_failing_apply_with_no_entry_leaves_a_tombstone`.
     O2oWhereNoTombstone,
-    /// ADR-0019, #2042 (`join_where_m_unfiltered`): a join aggregate's
-    /// `WHERE` filters the `FROM` side's rows (`P`) but not the joined
-    /// side's (`M`) (`staging::join`'s side plans), so a joined row the
-    /// `WHERE` excludes still matches. Fires only on a definition with a
-    /// conjunct over the joined table.
+    /// ADR-0019: a join aggregate's `WHERE` filters the `FROM` side's rows
+    /// (`P`) but not the joined side's (`M`) (`staging::join`'s side plans).
+    /// Fires only on a definition with a conjunct over the joined table.
     ///
     /// Pinned by `join_where`'s
     /// `each_side_filters_its_own_rows_through_build_and_every_crossing` and
     /// `truncate_and_resume_keep_the_filter`.
     JoinWhereMUnfiltered,
-    /// #1991 rule 11 (`o2o_where_column_not_imaged`): a plain 1-1 page reads
-    /// a column its image lacks (staged before a capture widen) as `NULL`
-    /// rather than failing the page (`staging::one_to_one_render`'s
-    /// `row_sql`), so a member row whose `WHERE` reads it drops silently.
-    /// Fires only on a definition with a `WHERE`.
+    /// #1991 rule 11: a plain 1-1 page reads a column its image lacks (staged
+    /// before a capture widen) as `NULL` rather than failing the page
+    /// (`staging::one_to_one_render`'s `row_sql`), so a member row whose
+    /// `WHERE` reads it drops silently. Fires only on a definition with a
+    /// `WHERE`.
     ///
     /// Pinned by `one_to_one_where`'s
     /// `an_image_without_the_predicate_column_fails_the_page`.
     O2oWhereColumnNotImaged,
-    /// #1991 rule 11 (`gb_where_column_not_imaged`): a plain aggregate's
-    /// page reads a predicate column its image lacks as `NULL` rather than
-    /// failing the page (`staging::group_basis`'s `contributes`), so a
-    /// member row drops out of its group silently. Fires only on a
-    /// definition with a `WHERE`.
+    /// #1991 rule 11: a plain aggregate's page reads a predicate column its
+    /// image lacks as `NULL` rather than failing the page
+    /// (`staging::group_basis`'s `contributes`). Fires only on a definition
+    /// with a `WHERE`.
     ///
     /// Pinned by `group_basis_where`'s
     /// `an_image_without_the_predicate_column_fails_the_page`.
     GbWhereColumnNotImaged,
-    /// The capture functions read the active ring slot from
-    /// `segment_pointer` (`capture::sql`'s `function_body`), not from the
-    /// `ring_slot_mirror` sequence. At `REPEATABLE READ` or `SERIALIZABLE`
-    /// the table answers from the transaction's snapshot: a transaction that
-    /// read before a seal and writes after it stages its rows in a slot
-    /// already sealed, above the batch's fence, where no batch claims them.
-    /// The generative tier reaches it through its drawn transactions (#2181).
+    /// The capture functions read the active ring slot from `segment_pointer`
+    /// (`capture::sql`'s `function_body`), not from the `ring_slot_mirror`
+    /// sequence. At `REPEATABLE READ` or `SERIALIZABLE` the table answers
+    /// from the transaction's snapshot, so a transaction that read before a
+    /// seal and writes after it stages its rows in a slot already sealed,
+    /// where no batch claims them.
     ///
     /// Pinned by `capture_install`'s
     /// `a_repeatable_read_writer_is_captured_into_a_batch_that_claims_it`.
     CaptureSlotFromSnapshot,
     /// A capture re-reads only when its table's begin trigger is missing,
     /// never because another capture of the table staged rows inside the
-    /// statement's span (`capture::sql`'s `function_body`). A nested
-    /// statement that rewrites a row the outer statement wrote (an
-    /// application `AFTER ROW` trigger) is captured first, and the outer
-    /// capture then stages its transition image, older than the row, last.
-    /// The generative tier reaches it through its drawn application
-    /// triggers (#2181).
+    /// statement's span (`capture::sql`'s `function_body`), so a nested
+    /// statement's rewrite of a row (an application `AFTER ROW` trigger) is
+    /// staged before the outer statement's older transition image.
     ///
     /// Pinned by `capture_reread`'s
     /// `a_nested_write_in_a_subtransaction_is_the_live_row`.
     CaptureSkipNestedReread,
-    /// #2183 (`field_release_before_widen`): a field build releases a field
-    /// an `ALTER TRANSFORM … ADD` or `ALTER` holds out of Apply until its
-    /// source's capture images the column it reads, without waiting for the
-    /// capture widen to land or for its gate to clear (`staging::build`'s
-    /// `capture_release`). A row staged without the column, by the old
-    /// capture body, then reaches the field, and its key is quarantined.
-    /// Fires on every release check of a field that awaits its capture.
+    /// A field build releases a field an `ALTER TRANSFORM … ADD` or `ALTER`
+    /// holds out of Apply without waiting for the capture widen to land or
+    /// for its gate to clear (`staging::build`'s `capture_release`), so a row
+    /// staged without the column reaches the field and its key is
+    /// quarantined. Fires on every release check of a field that awaits its
+    /// capture.
     ///
     /// Pinned by `capture_join`'s
     /// `a_widened_field_waits_for_the_rows_staged_before_the_widen` and
     /// `an_alter_adding_a_field_on_a_new_source_column_waits_for_the_widen`.
     FieldReleaseBeforeWiden,
-    /// The drain compares transaction ids truncated to 32 bits: a batch's
-    /// fenced read (`staging::seal`'s `window_over_fence`) takes its fences
-    /// with each id cut to its low 32 bits, while the ring's `row_txid`s stay
-    /// full `xid8`s. Past the first 32-bit epoch a fence then sees none of
-    /// the rows it fenced, and their changes never apply.
+    /// A batch's fenced read (`staging::seal`'s `window_over_fence`) takes
+    /// its fences with each transaction id cut to its low 32 bits, while the
+    /// ring's `row_txid`s stay full `xid8`s, so past the first 32-bit epoch a
+    /// fence sees none of the rows it fenced.
     ///
     /// Pinned by `staging`'s `sealing::a_batch_fenced_past_the_epoch_boundary_reads_its_rows`.
-    /// Only the `db_admin` property's xid-aging action crosses the
-    /// boundary, so no planted-bug sweep tier gates it
-    /// (`generative::plant_sweep`'s `PlantPath::DbAdmin`).
+    /// No sweep tier gates it: only the `db_admin` property's xid-aging
+    /// action crosses the boundary (`generative::plant_sweep`'s
+    /// `PlantPath::DbAdmin`).
     FenceXid32,
-    /// #2126 (`null_key_as_empty`): capture renders a nullable `KEY (...)`
-    /// column's part of the ring key as its bare text
-    /// (`capture::sql`'s `key_expr`), so a `NULL` part reads as `''` rather
-    /// than taking the build's `NULL` encoding. The `NULL`-keyed row's
-    /// changes then stage under the `''` row's key. Fires only on a source
-    /// read through a `KEY (...)` with a nullable column.
+    /// Capture renders a nullable `KEY (...)` column's part of the ring key
+    /// as its bare text (`capture::sql`'s `key_expr`), so a `NULL` part reads
+    /// as `''` and the row's changes stage under the `''` row's key. Fires
+    /// only on a source read through a `KEY (...)` with a nullable column.
     ///
-    /// Pinned by `source_keys`'s `nullable_key_capture` tests (every one
-    /// fails with it armed, e.g.
+    /// Pinned by `source_keys`'s `nullable_key_capture` tests (e.g.
     /// `a_null_key_is_a_row_of_its_own_through_every_write`), and gated by
-    /// the concurrent tier's `source_key` sweep (#2171).
+    /// the concurrent tier's `source_key` sweep.
     NullKeyAsEmpty,
-    /// #2262 (`heartbeat_on_engine_clock`): the heartbeat daemon
-    /// (`staging::liveness`'s `run_daemon`) paces its ticks on the engine's
-    /// clock instead of its real-time ticker, skipping a tick that comes
-    /// less than half an interval after the last one it let through by that
-    /// clock. A clock stepped back then stops refreshes until it catches up,
-    /// and the stale-claim sweep reclaims a live worker's claim. Fires on
-    /// each skipped tick with a claim registered.
+    /// The heartbeat daemon (`staging::liveness`'s `run_daemon`) paces its
+    /// ticks on the engine's clock instead of its real-time ticker, so a
+    /// clock stepped back stops refreshes until it catches up, and the
+    /// stale-claim sweep reclaims a live worker's claim. Fires on each
+    /// skipped tick with a claim registered.
     ///
     /// Pinned by `generative`'s `db_admin.rs`
     /// `a_live_claim_outlives_an_engine_clock_step_back`. Only the `db_admin`
     /// property steps the engine clock (`PlantPath::DbAdmin`).
     HeartbeatOnEngineClock,
-    /// #2184 (`capture_skip_trigger_state`): the capture audit
-    /// (`capture::triggers`'s `findings`) doesn't read a trigger's state: a
-    /// trigger that is disabled, or whose row changed under its recorded oid
-    /// (a disable and an enable again), is no finding. Writes made while it
-    /// was off never reach the ring, and no definition pauses.
+    /// The capture audit (`capture::triggers`'s `findings`) doesn't read a
+    /// trigger's state: a trigger that is disabled, or whose row changed
+    /// under its recorded oid, is no finding, so writes made while it was off
+    /// never reach the ring and no definition pauses.
     ///
     /// Pinned by `generative`'s `source_ddl` tests
     /// `capture_disabled_across_a_pass_pauses_its_readers` and
     /// `capture_disabled_and_restored_inside_one_interval_pauses_its_readers`.
-    /// Only the source-DDL property draws a disabled trigger, and it is no
-    /// planted-bug sweep tier, so no tier gates it
-    /// (`generative::plant_sweep`'s `PlantPath::SourceDdl`).
+    /// No sweep tier gates it: only the source-DDL property draws a disabled
+    /// trigger (`generative::plant_sweep`'s `PlantPath::SourceDdl`).
     CaptureSkipTriggerState,
 }
 

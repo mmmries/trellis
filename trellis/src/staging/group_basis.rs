@@ -1,298 +1,54 @@
-//! Aggregate targets on the group basis (ADR-0002 "Aggregates: a
-//! basis per group, kept by deltas").
+//! Aggregate targets on the group basis: each group's partials, basis and
+//! stamp in a hidden table, kept exact from signed deltas (ADR-0002,
+//! `docs/decisions/0002-async-data-flow.md#aggregates-a-basis-per-group-kept-by-deltas`;
+//! mechanism in `docs/staging-and-claiming/group-basis.md`). [`route`] takes
+//! every aggregate define accepts. A `JOIN`'s `P`, `M` and `T` are groups of
+//! this kind, written by the same statements ([`Writer`], `super::join`).
 //!
-//! # Which definitions take it
+//! # Entry points
 //!
-//! The group basis keeps every aggregate definition: define refuses an
-//! aggregate outside the admitted set by family
-//! (`defs::validate::validate_aggregate_admitted`), so [`route`] takes every
-//! aggregate define accepts. A definition [`route`] takes:
+//! - **Shape and tables:** [`route`] gives a definition's [`GroupShape`];
+//!   [`hidden_table_ddl`] and [`target_table_ddl`] create its tables
+//!   (`docs/staging-and-claiming/group-basis.md#where-a-groups-state-lives`).
+//! - **A page:** [`apply_group_target`] runs [`lock_groups`] (which stages
+//!   first, [`stage_sides`]), [`apply_locked_groups`], [`probe_locked_groups`]
+//!   and [`recompute_locked_groups`]
+//!   (`docs/staging-and-claiming/group-basis.md#a-page`). A `JOIN` calls the
+//!   steps itself, with its `J` locks between them. The SQL of each step is
+//!   on [`GroupTargetPlan`]'s methods.
+//! - **Absolute writes:** [`rebuild`] (a build or rebuild, and [`write_once`]
+//!   for a fresh build or resume), [`release`] (a held key),
+//!   [`recompute_routed`] (a partition correction)
+//!   (`docs/staging-and-claiming/group-basis.md#absolute-writes`,
+//!   `docs/staging-and-claiming/builds.md#an-aggregates-or-a-joins-build`).
+//! - **Truncate:** [`truncate_groups`].
 //!
-//! - is built, fresh or on a resume, by the plan job's one absolute write of
-//!   every group ([`rebuild`]), over a partitioned source one transaction per
-//!   leaf of its recorded tree and one for the groups that route to no leaf
-//!   (an unrecorded tree only builds over an empty source); a resume drops
-//!   and recreates the hidden table and keeps the visible target;
-//! - is rebuilt in place once `live` ([`rebuild`]: `request_backfill`, a
-//!   capture re-install, an automatic rebuild, or an upstream's rebuild),
-//!   over a partitioned source one transaction per leaf of its recorded tree
-//!   and one for the groups that route to no leaf (`super::build`'s
-//!   `run_group_rebuild`).
+//! # Where each rule lives
 //!
-//! Over a partitioned source, its partition maintenance is corrected by
-//! recomputing the groups that route to the node
-//! ([`recompute_routed`], `super::partition_correction`'s "On the group
-//! basis").
+//! - **Numeric sums:** [`SumPart`], [`NUMERIC_PARTS`], [`sum_value`]; the
+//!   reference scale is [`Arg::scale`], stored by [`scale_comment`]
+//!   (`docs/staging-and-claiming/group-basis.md#numeric-sums`). Float and
+//!   `interval` sums are in [`exact_sums`].
+//! - **Extremes** (`MIN`/`MAX`, Rx1 to Rx8): [`Extreme`], and the apply's and
+//!   the probe's statements
+//!   (`docs/decisions/0002-async-data-flow.md#min-and-max-recompute-on-retract`).
+//! - **Zero groups** (R4, Rx7): [`collect_zero_groups_sql`]
+//!   (`docs/staging-and-claiming/group-basis.md#zero-groups-r4-rx7`).
+//! - **A `WHERE`:** [`Membership`]
+//!   (`docs/staging-and-claiming/group-basis.md#a-where`).
 //!
 //! # A source that is another definition's target
 //!
-//! A target is never captured. Its writers stage its changes through the
-//! target-mutation seam, and a target with a group-basis reader is on the
-//! seam's image feed (`super::target_mutations`, "The image feed"): each
-//! changed key arrives as a CDC-shaped ring row with its exact old and new
-//! images, ordered by the writer's write token, with the writer's
-//! transaction as its `row_txid`. A page consumes those rows exactly as it
-//! consumes captured ones. An upstream group with no visible row is absent
-//! from the images, so a rollup's sums telescope as the group empties and
-//! refills.
-//!
-//! An upstream build or rebuild that writes the target outside the seam
-//! parks a catch-up for its readers, and a group-basis reader is rebuilt
-//! instead (`crate::intake::catch_up::park_target_catchup_if_read`): an
-//! image-less catch-up names keys, not the deltas a group needs. A group-basis
-//! build that is a fresh build or a resume parks it too, though it writes
-//! through the seam: a resume empties the partials and keeps the target, so
-//! the prior images of the seam rows it and its pages stage match no row the
-//! readers hold, and the readers' rebuilds overwrite what they did.
-//!
-//! # Which definitions
-//!
-//! A plain aggregate (every `GROUP BY` key a source column) whose every value field
-//! composes the admitted aggregates (`COUNT(*)`, `COUNT(x)`, `SUM`/`AVG` over
-//! a number or `interval` argument, and `MIN`/`MAX` over a plain source
-//! column of an ordered type with no collation, "Extremes" below) with
-//! literals, operators, functions and its `GROUP BY` keys. A `SUM`/`AVG`
-//! argument may be an expression over the row (`SUM(a + b)`). Define refuses
-//! any other aggregate by family.
-//!
-//! # Where its state lives
-//!
-//! The visible target is a plain table holding exactly the declared columns
-//! and the `UNIQUE NULLS NOT DISTINCT` group identity. The
-//! group's partials, its basis and its stamp live in a hidden table in the
-//! instance's catalog schema, named by definition id ([`hidden_table_name`],
-//! `agg_<id>`, beside a `JOIN`'s `join_<id>_*` tables): the row count
-//! `__n`, and per distinct aggregate argument `i` (1-based, in
-//! [`distinct_arguments`]' order) its non-null count `__count_<i>` and,
-//! when a `SUM` or `AVG` reads it, its sum `__sum_<i>` as `numeric`, with a
-//! `numeric` argument's map of exceptions beside it ("Numeric sums" below).
-//! A group row is visible in the target only while `__n > 0`; a zero group
-//! stays in the hidden table until the GC collects it (below).
-//!
-//! # Numeric sums
-//!
-//! Postgres shows `sum(numeric)` at the largest display scale among the
-//! group's current finite values (`sum({1.5, 2.000})` is `3.500`, and `1.5`
-//! once `2.000` leaves), which a running sum can't follow: it keeps every
-//! scale it ever held. `avg(numeric)` takes its result scale from the sum's,
-//! so a leftover scale changes its value too. And no running sum can take a
-//! special value back out: `NaN − NaN` is `NaN`, `Infinity − Infinity` is
-//! `NaN`, and so is `NaN × 0` in a `JOIN` product. So a `numeric` argument
-//! keeps [`NUMERIC_PARTS`] ([`SumPart`]): `__sum_<i>`, the sum of its finite
-//! values only, and `__scales_<i>`, a `jsonb` object counting its values
-//! *other than* the finite ones at its reference scale: a key per display
-//! scale (`scale(x)`, 0 to 16383) and `NaN`, `Infinity` and `-Infinity`,
-//! each to its count, with no zero entry, and `NULL` when there are none.
-//!
-//! The reference scale is the one the argument's column declared when the
-//! hidden table was created (`numeric(p,s)`'s `s`), recorded as the map
-//! column's comment ([`scale_comment`]) and read back by every plan
-//! ([`stored_scales`]), so a later change of the column's type changes no
-//! stored map's meaning. Every finite value of a `numeric(p,s)` column has
-//! scale `s`, so its map stays `NULL`: no statement builds, merges or
-//! writes one. The count of finite values at the reference scale is the
-//! non-null count less the map's counts. An unconstrained `numeric`
-//! argument has no reference scale, and its map counts every value.
-//!
-//! Every partial is a sum or a count, so every partial operation keeps it
-//! as it keeps a sum: a page's sides carry each value's scale and class
-//! ([`SumPart::of_rows`]), an absolute write counts them from the source, a
-//! `JOIN` product multiplies each by the match count ([`SumPart::times`]),
-//! and a group is zero only when they are all zero. The visible `SUM`
-//! ([`sum_value`]) is `NaN` while it counts a `NaN` or both infinities, the
-//! infinity while it counts one, and otherwise the finite sum rounded to
-//! the largest scale it counts a value of, which is exactly Postgres's; the
-//! `AVG` divides that by the count. An integer argument keeps its sum alone
-//! ([`INTEGER_PARTS`]). The maps are merged in SQL with no function of
-//! Trellis's own, so the catalog needs none.
-//!
-//! # Float and interval sums
-//!
-//! A float or `interval` argument keeps [`NUMERIC_PARTS`] too, each value
-//! converted exactly to one `numeric` by its [`SumKind`] ([`exact_sums`]),
-//! under a reference scale no finite value leaves, so its map counts only
-//! the special values. Its `SUM` and `AVG` are read from the exact sum.
-//!
-//! # Zero groups
-//!
-//! A group whose partials are all zero (`__zero`, a stored generated
-//! column) has no visible row, but its hidden row can still matter (ADR-0002
-//! R4): an absolute write (a build's or a recompute's) sets
-//! its basis, and a change that basis saw but a page hasn't drained yet must
-//! still be refused. A fresh row has no basis and would apply it twice. So
-//! the absolute write also sets the stamp, the newest segment holding a
-//! change its snapshot saw (R5), and a zero group with a basis stays until
-//! the contiguous drained prefix reaches its stamp: then every change the
-//! basis saw has been applied or refused. A zero group with no basis
-//! protects nothing, and a group with any non-zero partial is never
-//! collected, whatever its `__n`. A basis with no stamp keeps its group.
-//!
-//! The maintenance loop's tombstone pass collects them
-//! (`super::retire::collect_tombstones`), in batches that claim rows `for
-//! update skip locked` in key order through the partial `where __zero`
-//! index ([`collect_zero_groups_sql`]). It never waits on a page: a page
-//! holds the locks of every group it applies to from its lock statement to
-//! its commit. A page whose lock statement meets a group the GC is deleting
-//! waits for the GC's commit and inserts the group afresh. It collects
-//! nothing of a plain aggregate under a fresh build or a resume, from the
-//! build's start to its commit: the build inserts a group with no hidden
-//! row from its own snapshot (see "A build or rebuild"). Pages only make
-//! `__zero` change when a group empties or refills, so an update that keeps
-//! a group non-zero changes no indexed column and stays HOT.
-//!
-//! A `JOIN`'s `P` and `M` cells are groups of this kind, written by the
-//! same writer, and their zero cells are collected by the same rule and
-//! statement (`crate::defs::join`'s hidden tables). The pass takes no `J`
-//! lock: a zero cell adds nothing to the product, so a page that reads the
-//! key's cells under `J` gets the same `T` delta with it or without it. Its
-//! `J` rows are never collected (ADR-0019).
-//!
-//! Its `T` groups are collected too, whatever the drained prefix: `T` has no
-//! basis, since it changes only by the product's deltas, which no basis
-//! filters, so a zero `T` group protects nothing, and adding a delta to it or
-//! to a fresh group gives the same row. Every writer of `T` (a page, a
-//! release, a partition correction, each build step) creates and locks the
-//! groups it writes in one sorted `insert … on conflict` before it adds to
-//! them, so a group the pass removed is inserted afresh and no delta lands on
-//! a group the writer hasn't locked. A build's enumeration of `T`'s groups
-//! reads without a lock, and its lock statement re-inserts a group collected
-//! since, at zero. Nothing reads `T` to compute a delta, and `self_check`
-//! counts a group `T` lacks as zeros.
-//!
-//! Zero groups left in place aren't free: a JOIN model measured 16x slower
-//! with thousands of them on a few hot keys, and a definition whose groups
-//! churn (a `GROUP BY` over a session id, say) would grow its hidden table
-//! without bound.
-//!
-//! # One page, one target ([`apply_group_target`])
-//!
-//! 1. **Stage** (in [`lock_groups`]): one statement splits each ring row
-//!    into sides (its old image negated and its new image, or its
-//!    transition images), evaluates the group and each argument on
-//!    each, and sums them per (group, `row_txid`, statement) into a session
-//!    temporary table. It reads no basis, so this work, most of a page's,
-//!    happens before any group is locked.
-//! 2. **Lock** ([`lock_groups`], R1, R7): one statement inserts every group
-//!    the staged sides name, sorted, and locks the ones that exist
-//!    (`on conflict … do update … where false` locks without writing).
-//! 3. A caller may do its own work here, holding the groups' locks: a
-//!    `JOIN` (`super::join`) calls the steps itself, on its `P`, `M` and
-//!    `T` ([`Writer`]), with its `J` locks between them.
-//! 4. **Apply** ([`apply_locked_groups`], R2; sides are never folded per
-//!    key): one later statement, so under `READ COMMITTED` its snapshot
-//!    sees every committed basis. It
-//!    sums the staged sides per (group, `row_txid`), keeps a sum only when
-//!    its transaction isn't visible in the group's basis (a `NULL` basis
-//!    sees nothing) and its `lsn` is above the target's truncate floor, adds
-//!    what is kept to the hidden row, and writes the visible row when a
-//!    visible value changed: an upsert while `__n > 0`, a delete when it
-//!    falls to 0. It returns, per group, the change it applied. It runs with
-//!    nested loops off, since its joins are between the page's own rows,
-//!    whose sizes the planner can't see, and sequential scans off: it reaches
-//!    the hidden table and the target only through their group identity
-//!    index, one probe per group, and the hidden rows it updates by `ctid`,
-//!    so its cost under the groups' locks is the page's groups, not the
-//!    definition's.
-//!
-//! # Extremes (`MIN`/`MAX`)
-//!
-//! `MIN` and `MAX` have no inverse: removing a group's current extreme
-//! leaves a next one no partial records. So the group keeps each extreme
-//! as a value (`__min_<i>`/`__max_<i>`, at the argument's type, one per
-//! distinct call) with a basis of its own, `__xbasis`, and its stamp,
-//! `__xstamp`, and re-reads the extremes from the source when a retraction
-//! reaches one (#1117's rules Rx1–Rx8). A definition with no `MIN`/`MAX`
-//! has none of these columns, and its statements are as they were.
-//!
-//! - **The filter (Rx2).** A (group, transaction) sum applies to the
-//!   extremes only when its transaction isn't visible in `__xbasis` (a
-//!   `NULL` basis sees nothing), and to the partials only when it isn't
-//!   visible in `__basis`; both above the truncate floor. The two bases
-//!   differ: a probe stamps only `__xbasis`, so a change it saw still
-//!   applies to the partials. Stamping `__basis` instead (one basis per
-//!   group) would refuse that change's counts.
-//! - **Insertions (Rx3).** Staging keeps the extreme of a (group,
-//!   transaction, statement)'s insertion sides apart from its retraction
-//!   sides' ([`staged_columns`]), and the apply moves each extreme by
-//!   `least`/`greatest` to its insertions'. An insertion must be filtered:
-//!   `least` is idempotent, but an insertion of a row since deleted, applied
-//!   after the deletion's probe, would bring the deleted value back.
-//! - **The trigger (Rx4).** After that, a group whose retraction sides
-//!   reach an extreme (at or below a minimum, at or above a maximum), or
-//!   whose extreme is `NULL` while it has a non-`NULL` retraction, is probed.
-//!   A retraction below the stored minimum can arrive before its insertion,
-//!   and one onto a `NULL` extreme before the insertion that would set it.
-//! - **The probe (Rx5, [`probe_locked_groups`]).** In the page's own
-//!   transaction, after its lock statement and its apply: one statement
-//!   takes the snapshot and the newest segment, re-reads every extreme of
-//!   each probed group from the source (one index endpoint each, with an
-//!   index on the `GROUP BY` columns then the argument), and writes them
-//!   with the snapshot as `__xbasis` and the segment as `__xstamp`. A probe
-//!   read before the lock could miss a change another page applied in
-//!   between. It takes the source's `ACCESS SHARE` lock while the page holds
-//!   its groups, under the session's `lock_timeout` (I7): a timeout rolls the
-//!   page back and the drain retries it.
-//! - **Absolute writes (Rx6).** A build, rebuild, recompute, release and
-//!   partition correction write the extremes, `__xbasis` and `__xstamp` from
-//!   the snapshot they write the partials from.
-//! - **The GC (Rx7).** A zero group is collected only when both its stamps
-//!   are at or below the drained prefix (or the basis is missing): a probe's
-//!   basis can have seen an insertion whose page hasn't drained.
-//! - **Truncate (Rx8).** The truncate's wipe of the hidden table removes the
-//!   extremes with the partials.
-//!
-//! The visible row is written from the partials and the extremes. The apply
-//! and the probe each read an extreme's prior value with the group's
-//! hidden row, for the visible row's prior image, since an extreme has no
-//! change to subtract.
-//!
-//! # Image-less changes, releases and truncates
-//!
-//! An image-less change (a `Recompute`: a release of a key, or a marker's
-//! re-read) has no sides. The
-//! page recomputes the groups it names instead: its key's current row's
-//! group and its prior-image hint's. The page's lock statement locks those
-//! groups with its sides' groups, and after the page's sides apply,
-//! [`recompute_locked_groups`] rewrites each of them from a `GROUP BY` of its
-//! source rows, the statement's snapshot as its basis (R1, R5, R6).
-//!
-//! A held key's changes are skipped and parked: its held row keeps the
-//! groups of every parked image (`poison_held.agg_groups`, the evicting
-//! change's among them), not the images. A release or the automatic retry
-//! recomputes those groups and the key's current row's ([`release`]), so
-//! every group the key could owe is rewritten (R8) whatever absolute writes
-//! reached them during the hold.
-//!
-//! A source `TRUNCATE` empties the hidden table and raises the target's
-//! truncate floor on the truncate's own page ([`truncate_groups`]); the
-//! drain barrier orders that page after every page of earlier segments and
-//! before every page of later ones (R9).
-//!
-//! # A build or rebuild ([`rebuild`])
-//!
-//! A build or rebuild recomputes every group in place, as one absolute write
-//! per source (a fresh build starts from an empty hidden table, and its
-//! enumeration finds the groups in the source and the ring): lock the groups of the
-//! enumeration union (the target's, the source's, and those the ring's
-//! images name; R8) in key order, then one statement runs the source's
-//! `GROUP BY` from its snapshot and replaces each group's partials, basis,
-//! stamp and visible row. Pages keep applying, against the new bases once it
-//! commits; readers see the old values until then. A plain aggregate's
-//! fresh build or resume over an unpartitioned source writes each group once
-//! instead ([`write_once`]). It runs as the rebuild's
-//! one job (`super::build`'s sweep job, which a group-basis definition's
-//! rebuild is alone), and a fresh build's is its plan job, after the plan's
-//! fence for a source that is another definition's target.
-//!
-//! Sides are never folded per key: the fold's first old and last
-//! new image are wrong when a group's basis falls between two of a key's
-//! changes. So each folded change carries its key's ring rows
-//! (`super::fold::FoldedChange::group_sides`).
-//!
-//! A composed field (`SUM(a) + COUNT(b)`) is computed from the partials
-//! whenever the visible row is written. Each changed visible row reaches the
-//! target-mutation seam with its prior image, computed from the partials
-//! before the page's change.
+//! Its changes arrive on the seam's image feed as CDC-shaped ring rows, which
+//! a page consumes as captured ones
+//! (`docs/decisions/0002-async-data-flow.md#multi-hop-a-targets-writes-reach-its-readers-through-the-mutation-seam`).
+//! An upstream build or rebuild that writes the target outside the seam parks
+//! a catch-up, and a group-basis reader is rebuilt instead
+//! (`crate::intake::catch_up::park_target_catchup_if_read`): an image-less
+//! catch-up names keys, not the deltas a group needs. A group-basis fresh
+//! build or resume parks it too, though it writes through the seam: a resume
+//! empties the partials and keeps the target, so the prior images it stages
+//! match no row its readers hold.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -453,7 +209,7 @@ pub(crate) struct Arg {
     pub(super) scale: Option<i32>,
     /// How its values enter its partials ([`SumKind`]): exactly, or a
     /// float or `interval` converted to one exact `numeric` each
-    /// ("Float and interval sums" in the module doc).
+    /// ([`exact_sums`]).
     pub(super) kind: SumKind,
     /// Whether [`Self::scale`] was set ([`GroupShape::set_scales`]): a plan
     /// over a `numeric` sum whose reference scale nobody read would misread
@@ -472,7 +228,7 @@ pub(crate) struct GroupShape {
     /// columns ([`Writer`]).
     pub(super) group_types: Vec<String>,
     /// The type a field reads each `GROUP BY` column as, where it isn't
-    /// [`Self::group_types`]' (#2053), aligned with them: a `char(n)` or
+    /// [`Self::group_types`]', aligned with them: a `char(n)` or
     /// `name` key is kept as `text`, its value family, and read as its
     /// source type, as Postgres's own `GROUP BY` reads it, so a field's
     /// `ch = 'ab  '` ignores trailing blanks. Read from the type
@@ -601,8 +357,7 @@ impl GroupShape {
     }
 
     /// The hidden extremes, one per distinct `MIN`/`MAX` call, in
-    /// [`Self::aggs`]' order. Empty for every definition with no `MIN` or
-    /// `MAX`, whose hidden table and statements are as they were.
+    /// [`Self::aggs`]' order. Empty for a definition with no `MIN` or `MAX`.
     pub(super) fn extremes(&self) -> Vec<Extreme> {
         self.aggs
             .iter()
@@ -697,7 +452,7 @@ pub(crate) fn route(
                 .collect(),
         }
     });
-    // An argument is never evaluated on a row that is no member (#1991):
+    // An argument is never evaluated on a row that is no member:
     // each statement filters by the predicate already, and the guard keeps
     // a raising argument (`amount / qty` under `WHERE qty <> 0`) safe from
     // whatever order the planner evaluates its quals in.
@@ -853,8 +608,8 @@ fn distinct_arguments(
     out
 }
 
-/// The hidden table's bare name in the catalog schema, for definition `id`
-/// (see the module doc).
+/// The hidden table's bare name in the catalog schema, for definition `id`:
+/// `agg_<id>`, beside a `JOIN`'s `join_<id>_*` tables.
 pub(crate) fn hidden_table_name(id: i64) -> String {
     format!("agg_{id}")
 }
@@ -867,8 +622,6 @@ pub(crate) fn hidden_table_name_sql(id: &str) -> String {
     format!("('agg_' || {id})")
 }
 
-/// The hidden table of definition `id`, quoted and qualified by the catalog
-/// schema `schema`.
 /// The hidden table of definition `id` in the catalog schema `schema`,
 /// qualified and unquoted, as a catalog lookup takes it
 /// (`ddl::regclass_arg`).
@@ -896,6 +649,8 @@ pub(crate) enum SumPart {
     /// value that isn't finite at the argument's reference scale, keyed by
     /// its display scale's text or by `NaN`, `Infinity` or `-Infinity`, with
     /// no zero entry, and `NULL` when it counts none: `{"5": 1, "NaN": 2}`.
+    /// Maps are merged in plain SQL, so the catalog needs no function of
+    /// Trellis's own.
     Scales,
 }
 
@@ -1506,7 +1261,9 @@ fn hidden_table_columns(shape: &GroupShape) -> Vec<String> {
 }
 
 /// The zero flag's column definition of the hidden table of `shape`, over
-/// every partial (see "Zero groups" in the module doc).
+/// every partial. A page changes `__zero` only when a group empties or
+/// refills, so an update that keeps a group non-zero changes no indexed
+/// column and stays HOT.
 pub(crate) fn hidden_zero_column(shape: &GroupShape) -> String {
     hidden_table_columns(shape)
         .pop()
@@ -1524,9 +1281,9 @@ pub(crate) fn target_table_width(shape: &GroupShape) -> usize {
 }
 
 /// The statements creating definition `id`'s hidden table in the catalog
-/// schema `schema` (see the module doc) and its zero-group index (see "Zero
-/// groups" there). Created empty with the definition's row, and dropped with
-/// it ([`drop_hidden_table_sql`]).
+/// schema `schema` and its zero-group index, the partial `where __zero` one
+/// [`collect_zero_groups_sql`] claims through. Created empty with the
+/// definition's row, and dropped with it ([`drop_hidden_table_sql`]).
 pub(crate) fn hidden_table_ddl(schema: &str, id: i64, shape: &GroupShape) -> String {
     let mut columns = hidden_table_columns(shape);
     let group_cols = quoted(&shape.group_cols).join(", ");
@@ -1560,8 +1317,22 @@ impl GroupShape {
 /// below `$2`, the contiguous drained prefix; without (a `JOIN`'s `T`),
 /// every zero group. With `xbasis` too (the table keeps extremes), only
 /// those whose extremes' basis is missing or whose `__xstamp` is at or below
-/// `$2` as well (Rx7). See "Zero groups" in the module doc;
-/// `super::retire::collect_tombstones` runs it.
+/// `$2` as well (Rx7). A basis with no stamp keeps its group.
+/// `super::retire::collect_tombstones` runs it
+/// (`docs/staging-and-claiming/group-basis.md#zero-groups-r4-rx7`).
+///
+/// `skip locked` keeps it from waiting on a page, which holds its groups'
+/// locks from its lock statement to its commit. On a `JOIN`'s `P` and `M`
+/// it takes no `J` lock: a zero cell adds nothing to the product, so a page
+/// reading the key's cells under `J` gets the same `T` delta with or without
+/// it.
+///
+/// `T` has no basis (it changes only by the product's deltas, which no basis
+/// filters), so a zero `T` group protects nothing. Every writer of `T`
+/// creates and locks its groups in one sorted `insert … on conflict` before
+/// it adds to them, so a group collected here is inserted afresh and no
+/// delta lands on an unlocked group. Nothing reads `T` to compute a delta,
+/// and `self_check` counts a group `T` lacks as zeros.
 pub(crate) fn collect_zero_groups_sql(
     hidden: &str,
     group_cols: &str,
@@ -1609,8 +1380,8 @@ fn target_table_columns(shape: &GroupShape) -> Vec<String> {
 }
 
 /// The visible target's `create table` statement for `shape`: the `GROUP BY`
-/// columns, each value field, and the group identity, nothing else (see the
-/// module doc). `target` is the target, quoted and qualified.
+/// columns, each value field, and the group identity, nothing else. `target`
+/// is the target, quoted and qualified.
 pub(crate) fn target_table_ddl(target: &str, shape: &GroupShape) -> String {
     let mut columns = target_table_columns(shape);
     columns.push(format!(
@@ -1628,7 +1399,7 @@ fn quoted(columns: &[String]) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub(super) enum Writer {
     /// A plain aggregate's target: the hidden table `agg_<id>` and the
-    /// visible target (see the module doc).
+    /// visible target.
     Aggregate,
     /// One side's partials of a `JOIN` (`P` or `M`, `super::join`): the
     /// hidden table only, with no visible row. The apply adds the change it
@@ -2258,8 +2029,12 @@ impl GroupTargetPlan {
 
     /// Adds one folded change's ring rows. An image-less change (a
     /// `Recompute`) has no sides: the page recomputes the groups it names
-    /// instead (see the module doc); a `JOIN` side recomputes the cells it
-    /// names (`super::join`).
+    /// instead ([`recompute_locked_groups`]); a `JOIN` side recomputes the
+    /// cells it names (`super::join`).
+    ///
+    /// The rows are kept apart, never folded per key (R2): the fold's first
+    /// old and last new image are wrong when a group's basis falls between
+    /// two of a key's changes.
     pub(crate) fn push(&mut self, change: &FoldedChange) -> Result<(), ApplyError> {
         if change.has_recompute {
             if matches!(self.writer, Writer::JoinTarget) {
@@ -2851,8 +2626,9 @@ impl GroupTargetPlan {
 
     /// Step 1's statement ([`lock_groups`]): inserts every group the staged
     /// sides or [`Self::recomputed`] name that has no hidden row, and locks
-    /// the rest, sorted, in one statement (R1, R7). A `JOIN`'s `T` has only
-    /// its staged rows.
+    /// the rest, sorted, in one statement (R1, R7): `on conflict … do update
+    /// … where false` locks without writing. A `JOIN`'s `T` has only its
+    /// staged rows.
     pub(super) fn lock_sql(&self) -> String {
         self.lock_sql_where("")
     }
@@ -3066,9 +2842,7 @@ impl GroupTargetPlan {
     /// which inserts a row for each staged group, so a group missing here is
     /// a gap in the lock set, and the statement would drop its delta (a
     /// build locks and writes in one statement instead,
-    /// [`Self::upsert_hidden_build_sql`]). Empty
-    /// off a `JOIN`'s `T`: the aggregate path locks the groups it recomputes
-    /// too and keeps its statement as it was.
+    /// [`Self::upsert_hidden_build_sql`]). Empty off a `JOIN`'s `T`.
     fn lost_cte_sql(&self) -> &'static str {
         if matches!(self.writer, Writer::JoinTarget) {
             ", lost as (select (select count(*) from pg) - (select count(*) from b) as n)"
@@ -3192,10 +2966,9 @@ impl GroupTargetPlan {
         )
     }
 
-    /// [`Self::apply_sql_with`] for a definition with extremes (see
-    /// "Extremes" in the module doc). Each (group, transaction) sum is
-    /// checked against both bases: the partials' (`__ok`, R2) and the
-    /// extremes' (`__xok`, Rx2). The partials add what `__ok` keeps, as
+    /// [`Self::apply_sql_with`] for a definition with extremes. Each
+    /// (group, transaction) sum is checked against both bases: the
+    /// partials' (`__ok`, R2) and the extremes' (`__xok`, Rx2). The partials add what `__ok` keeps, as
     /// without extremes; each extreme moves by `least`/`greatest` to the
     /// extreme of the insertion sides `__xok` keeps (Rx3), and the group is
     /// marked to probe (`__probe`) when a retraction `__xok` keeps reaches
@@ -4407,7 +4180,7 @@ impl GroupTargetPlan {
     /// What a visible row's change test compares of its fields, `values`
     /// (one per field, in order): each value, and beside a `numeric` field's
     /// its display scale, since `=` holds between `1.5` and `1.500` but
-    /// Postgres's `sum()` shows the scale ("Numeric sums" in the module doc).
+    /// Postgres's `sum()` shows the scale.
     /// A field that reads a `MIN` or `MAX` is one of the equal values, as
     /// Postgres's own is, so its scale is not compared.
     fn shown(&self, values: &[String]) -> Vec<String> {
@@ -4808,10 +4581,10 @@ pub(crate) struct AppliedGroup {
     pub probe: bool,
 }
 
-/// Step 1 of a page on a group-basis target (see the module doc): locks, in
-/// one sorted statement, every group a side of the page names and every
-/// group its image-less changes name, creating the hidden rows of those
-/// that have none.
+/// Step 1 of a page on a group-basis target ([`apply_group_target`]):
+/// locks, in one sorted statement, every group a side of the page names and
+/// every group its image-less changes name, creating the hidden rows of
+/// those that have none.
 pub(crate) async fn lock_groups(
     txn: &Transaction<'_>,
     plan: &GroupTargetPlan,
@@ -4927,9 +4700,9 @@ pub(super) async fn name_groups(
     Ok(())
 }
 
-/// Step 3 of a page on a group-basis target (see the module doc): applies
-/// the page's sides to the groups [`lock_groups`] locked, in a later
-/// statement, and writes their visible rows. Each changed visible row is
+/// Step 3 of a page on a group-basis target ([`apply_group_target`]):
+/// applies the page's sides to the groups [`lock_groups`] locked, in a
+/// later statement, and writes their visible rows. Each changed visible row is
 /// recorded into `mutations`. Returns what it applied per group, and how
 /// many visible rows it wrote and deleted.
 pub(crate) async fn apply_locked_groups(
@@ -5301,9 +5074,10 @@ pub(super) async fn recompute_locked_groups_from(
 /// (Rx5), which the page's lock statement locked and its apply named: one
 /// statement takes the snapshot, re-reads each group's extremes from the
 /// source with an index probe, and writes them with the snapshot as the
-/// extremes' basis ([`GroupTargetPlan::probe_sql`]). It reads the source, so
-/// it takes the source's `ACCESS SHARE` lock, under the session's
-/// `lock_timeout` (I7): a timeout rolls the page back, and the drain retries
+/// extremes' basis ([`GroupTargetPlan::probe_sql`]). A probe read before
+/// the lock could miss a change another page applied in between. It reads
+/// the source, so it takes the source's `ACCESS SHARE` lock, under the
+/// session's `lock_timeout` (I7): a timeout rolls the page back, and the drain retries
 /// it. Each changed visible row is recorded into `mutations`. Returns how
 /// many visible rows it wrote and deleted.
 pub(crate) async fn probe_locked_groups(

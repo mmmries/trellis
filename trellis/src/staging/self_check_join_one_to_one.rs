@@ -1,85 +1,55 @@
-//! `self_check` of a 1-1 `JOIN` target (ADR-0013 "Scope", ADR-0021).
+//! `self_check` of a 1-1 `JOIN` target (ADR-0013, ADR-0021).
 //!
-//! The root `a` is joined to one table per position, `b` at position 1 (the
-//! only one a two-table `JOIN` has) and `b<p>` at each position `p` after it
-//! (a star). A 1-1 `JOIN` target is audited in parts, walked in this order,
-//! each a keyset walk of its own keys:
+//! The root `a` is joined to one table per position, `b` at position 1 and
+//! `b<p>` at each position `p` after it (a star). [`compare`] audits one page
+//! of one part, each a keyset walk of its own keys, in this order:
 //!
-//! 1. **The target** (`t`), a page of `a`'s primary key (the target's), against
-//!    the live multi-join: each field as the definition writes it over the `a`
-//!    row and, at each position, the row of that position's table on its key,
-//!    and the target's row. A key one side has and the other lacks is a
-//!    missing or extra row, a field that differs a cell.
-//! 2. **`R` against `a`** (`r`), a page of `a`'s primary key: `a`'s rows and
-//!    their join key at every position and read columns, against `R`'s live
-//!    entries. A row with no live entry, or an entry with other values, is a
-//!    cell of `R`.
-//! 3. **`R`'s entries with no `a` row** (`ro`), a page of `R`'s live entries by
-//!    their key text: an entry whose `a` row is gone.
-//!
-//! Then, at each position in order, three parts over that position's `M` and
-//! table, tagged with the position's number from position 2 on (`m2`, `mo2`,
-//! `d2`):
-//!
-//! 4. **`M` against `b`** (`m`) and 5. **`M`'s entries with no `b` row**
-//!    (`mo`), the same for the joined side.
-//! 6. **Duplicates** (`d`), a page of `M`'s live entries in join-key order,
-//!    each key among them counted over all of `M`: a key that holds more than
-//!    one live entry. `b`'s `ON` columns are unique, and the target reads the
-//!    newest live entry of a key, which masks a duplicate: this is where
-//!    `b` losing its uniqueness shows, before a revalidation pauses the
-//!    transform.
+//! 1. **The target** (`t`, [`Audit::target_sql`]), a page of `a`'s primary
+//!    key: the target's rows against the multi-join.
+//! 2. **`R` against `a`** (`r`, [`Audit::ledger_sql`]), a page of `a`'s
+//!    primary key: `a`'s read columns against `R`'s live entries.
+//! 3. **`R`'s entries with no `a` row** (`ro`, [`Audit::orphans_sql`]), a
+//!    page of `R`'s live entries by their key text.
+//! 4. Then per position, tagged with its number from position 2 on (`m2`,
+//!    `mo2`, `d2`): **`M` against `b`** (`m`) and **`M`'s entries with no
+//!    `b` row** (`mo`), the same for the joined side.
+//! 5. **Duplicates** (`d`, [`duplicate_page`]): a join key that holds more
+//!    than one live entry in `M`. `b`'s `ON` columns are unique, and the
+//!    target reads the newest live entry of a key, which masks a duplicate:
+//!    this is where `b` losing its uniqueness shows, before a revalidation
+//!    pauses the transform.
 //!
 //! A divergence of a hidden table is a [`Divergence::Cell`] whose column is
-//! `join1_<id>_<r|m|m<p>>.<column>`, and whose key is the entry's: the primary
-//! key text of its row. An entry on one side only is a cell whose column is
-//! `__entry` (`live` against nothing), so a row whose every value is `NULL` is
-//! reported as well. A key with duplicates is a cell `join1_<id>_m.live_entries`
-//! (`_m<p>` at position `p`) with the count of live entries against `1`, keyed
-//! by the join key's text.
+//! `join1_<id>_<r|m|m<p>>.<column>`, keyed by its row's primary key text. An
+//! entry on one side only is a cell whose column is `__entry` (`live` against
+//! nothing), so a row whose every value is `NULL` is reported as well. A key
+//! with duplicates is a cell `live_entries` of `M`, the count against `1`,
+//! keyed by the join key's text.
 //!
 //! The walk's cursor ([`super::self_check::SelfCheckScope::after`]) carries the
-//! part: `t:<key>`, `r:<key>`, `ro:<key>`, `m:<key>`, `mo:<key>`, `d:<key>`,
-//! `m2:<key>` and so on continues a part after a key, and a bare tag starts
-//! one. The first page of a walk (no cursor) starts the target's part, and the
-//! last position's duplicates part's end ends the walk.
+//! part: `<tag>:<key>` continues a part after a key, and a bare tag starts
+//! one. No cursor starts the target's part.
 //!
-//! **What each part compares against.** The target is a function of `R` and
-//! every position's `M`: every writer of a row holds its join key's `J` row at
-//! every position it reads and recomputes the rows it affects (ADR-0021). `R`
-//! and each `M` are the 1-1 ledger's copies of `a` and of the position's
-//! table. So each part reads a source as its copy has applied it
-//! ([`super::self_check_ring`]): a key with an unapplied change is its earliest
-//! such change's old image, any other key its live row. The target part joins
-//! `a` as `R` has applied it to each position's table as its `M` has, one
-//! lateral join per position: each `a` row to the row the newest live entry of
-//! its key at that position names (the apply's rule: the latest applied
-//! position, then the highest key), so a target that follows `R` and the `M`s
-//! agrees while changes are in flight, in one pass.
+//! Each part reads a source as its copy (`R`, or a position's `M`) has
+//! applied it ([`Side::applied`]). The target part joins `a` as `R` has
+//! applied it to each position's table as its `M` has: each `a` row to the
+//! row the newest live entry of its key names (the apply's rule: the latest
+//! applied position, then the highest key), so a target that follows `R` and
+//! the `M`s agrees while changes are in flight.
 //!
-//! A divergence on a key the ring can't vouch for exactly (an unapplied row
-//! with no usable image, an op that touches every key) is re-checked after a
-//! fresh wait in `Standard` mode, like every comparison that reads a ring. So
-//! is every divergence of the target part while the definition has a pending
-//! fan-out at any position (`super::join_one_to_one::fan_out`): the rows of
-//! its key past the cursor still join the row that position's `M` held
-//! before, and the fresh wait waits for the fan-out to finish. The
-//! duplicate part can't subtract: a hand-off of a join key between two `b` rows
-//! holds two live entries for as long as the two changes are applied out of
-//! order, so it re-checks whenever `b`'s ring holds an unapplied row.
+//! In `Standard` mode a divergence is re-checked after a fresh wait on a key
+//! the ring can't vouch for; on every key of the target part while the
+//! definition has a pending fan-out (`super::join_one_to_one::fan_out`),
+//! whose rows past its cursor still join the row `M` held before; and on the
+//! duplicates part whenever `b`'s ring holds an unapplied row.
 //!
-//! The SQL is rendered from the definition separately from the apply path's
-//! (`super::join_one_to_one`): the fields by [`super::self_check_joins`]'s
-//! renderer, which shares nothing with it, so a rendering bug in the apply
-//! disagrees with the audit instead of agreeing with itself.
+//! The fields are rendered by [`super::self_check_joins`]'s renderer, which
+//! shares nothing with the apply path's (`super::join_one_to_one`).
 //!
-//! Cost: `a`'s and `b`'s parts are range scans of the source's primary key
-//! index, probing `R` or `M` by their primary key; a page of the target part
-//! probes each position's table by its join key, its `M` by its primary key. A part driven by the
-//! hidden table (`ro`, `mo`) reads a page of its keys, then looks each up in the
-//! source by primary key, from the key's decoded columns. The duplicates part
-//! reads a page of `M`'s entries by its join-key index, and counts each key's
-//! entries over the same index.
+//! Cost: `t`, `r` and `m` range-scan the source's primary key index and
+//! probe the ledger by its primary key (`t` also each position's table by
+//! its join key); `ro` and `mo` look a page of ledger keys up in the source
+//! by primary key; `d` reads and counts `M`'s entries by its join-key index.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -1009,11 +979,10 @@ async fn orphan_page(
 }
 
 /// A page of the join keys that hold more than one live entry in `side`'s
-/// `M` (a joined table's): the next
-/// `limit` live entries with a key in the key's order, and each key among
-/// them counted over all of `M`, so a key whose entries straddle the page's
-/// end is counted whole on the page it starts on. A page reads `limit`
-/// entries whether or not any key is duplicated.
+/// `M` (a joined table's): the next `limit` live entries with a key in the
+/// key's order, and each key among them counted over all of `M`, so a key
+/// whose entries straddle the page's end is counted whole on the page it
+/// starts on.
 async fn duplicate_page(
     pool: &Pool,
     audit: &Audit<'_>,

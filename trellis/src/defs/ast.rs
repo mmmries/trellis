@@ -1,11 +1,9 @@
 //! The typed AST a transform definition parses into.
 //!
 //! Shapes mirror the logical model in `docs/transforms.md`: a definition
-//! picks a key-space, a set of calculated fields, and a partial-data
-//! predicate. This slice only populates the 1-1 key-space and
-//! the `+`-only expression language; [`KeySpace`] and [`Predicate`] have
-//! room to grow (aggregate/cross-join variants, general predicates) without
-//! changing the shape callers already match on.
+//! ([`TransformDef`]) picks a key-space ([`KeySpace`]), a set of calculated
+//! fields ([`FieldDef`], [`Expr`]) and a partial-data predicate
+//! ([`Predicate`]). [`Statement`] is one whole statement of any form.
 //!
 //! The value model is [`ValueType`]; see `docs/expressions.md` and ADR-0004's
 //! growth policy.
@@ -19,34 +17,22 @@ use crate::integer::IntWidth;
 /// A parsed transform definition, ready for the validator and
 /// the SQL renderer.
 ///
-/// **`target`/`source` are always bare table names, never a dotted
-/// `schema.table` spelling — even when the definition explicitly qualified
-/// one (ADR-0011).** That's a deliberate split,
-/// not an oversight: a huge number of call sites (`backfill.rs`, `oracle.rs`,
-/// `ddl.rs`, `apply.rs`, `ledger.rs`, `quarantine.rs`) pass
-/// `&def.source`/`&def.target` straight into `quote_ident`, which quotes its
-/// argument as a *single* identifier — handing it `"schema.table"` would
-/// quote the dot right along with it, producing an invalid, never-resolving
-/// identifier instead of a schema-qualified one. `intake::qualify`
-/// enforces the same assumption from the other direction: it hard-rejects a
-/// `.`-containing component rather than silently double-qualifying. So the
-/// dotted spelling a definition writes never survives into these fields —
-/// [`Self::explicit_source_schema`]/[`Self::explicit_target_schema`] carry the
-/// schema half separately, as a side-channel [`super::catalog::create_definition_inner`]
-/// consults only to decide *how* to resolve each bare name (trust the named
-/// schema outright vs. walk `search_path`), not as part of the name itself.
+/// `target`/`source` are always bare table names, never a dotted
+/// `schema.table` spelling, even when the definition qualified one
+/// (ADR-0011): callers pass them straight to `quote_ident`, which quotes its
+/// argument as a single identifier, and `intake::qualify` rejects a component
+/// containing a `.`. [`Self::explicit_source_schema`] and
+/// [`Self::explicit_target_schema`] carry the schema separately; they only
+/// decide how each bare name is resolved (the named schema, or
+/// `search_path`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransformDef {
     pub target: String,
-    /// `Some(schema)` when this definition's `TRANSFORM <target>` clause
-    /// explicitly spelled `<schema>.<target>` rather than a bare
-    /// table name. When present, [`super::catalog::create_definition_inner`]
-    /// validates that *exact* relation (schema and table both, via
-    /// `information_schema.tables`) and persists it qualified, skipping
-    /// `Config::target_schema` resolution entirely — a qualified spelling
-    /// names its own schema, it doesn't inherit the configured default.
-    /// `None` (the bare, far more common case) resolves
-    /// through `Config::target_schema`.
+    /// `Some(schema)` when the `TRANSFORM <target>` clause spelled
+    /// `<schema>.<target>`. [`super::catalog::create_definition_inner`] then
+    /// validates that exact relation and persists it qualified, skipping
+    /// `Config::target_schema` resolution. `None` resolves through
+    /// `Config::target_schema`.
     pub explicit_target_schema: Option<String>,
     pub source: String,
     /// The source-side twin of [`Self::explicit_target_schema`]: `Some(schema)`
@@ -80,10 +66,8 @@ pub struct TransformDef {
 }
 
 /// One whole statement in Trellis's grammar, as
-/// [`super::parser::parse_statement`] returns it — the single shape
-/// [`crate::Trellis::apply`] dispatches on (ADR-0012: "parsing
-/// the statement is where the operation is decided; the facade signature does
-/// not change as operations are added").
+/// [`super::parser::parse_statement`] returns it: the single shape
+/// [`crate::Trellis::apply`] dispatches on (ADR-0012).
 ///
 /// Every variant's leading keyword is what distinguishes it, so the parser
 /// needs no lookahead past the first token to choose: `TRANSFORM` defines,
@@ -383,11 +367,9 @@ pub struct JoinedTable {
     pub on: Vec<JoinOn>,
 }
 
-/// Whether `name` is one of `group_by`'s keys' target column names — the
-/// common "is this field a `GROUP BY` passthrough" check every layer that
-/// touches an [`super::ast::KeySpace::Aggregate`] definition's fields needs
-/// (DDL's column dedup, `staging::group_basis`'s field shape, …), pulled out once here
-/// rather than re-implemented at each call site.
+/// Whether `name` is one of `group_by`'s keys' target column names: whether
+/// a field of an [`super::ast::KeySpace::Aggregate`] definition is a
+/// `GROUP BY` passthrough.
 pub fn group_by_contains(group_by: &[String], name: &str) -> bool {
     group_by.iter().any(|key| key == name)
 }
@@ -418,9 +400,8 @@ pub enum Expr {
     /// `'2024-01-01'::date` twice.
     ///
     /// This is the one way a calculated field can *produce* a
-    /// [`ValueType::Other`] or [`ValueType::Float`] value rather than merely
-    /// pass one through, which is what promotes those types from "ingest
-    /// only" to `docs/type-support.md`'s **computed 1-1 target** role.
+    /// [`ValueType::Other`] or [`ValueType::Float`] value rather than pass one
+    /// through: `docs/type-support.md`'s **computed 1-1 target** role.
     ///
     /// `value_type` is restricted to [`super::typed_literal::TYPED_LITERALS`]'s
     /// allowlist — not every type the OID registry recognizes — and `text`
@@ -472,24 +453,20 @@ pub enum Expr {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
-    /// A `name(args)` function call — the first function-call
-    /// syntax the grammar accepts. `name` is the uppercased canonical form
+    /// A `name(args)` function call. `name` is the uppercased canonical form
     /// looked up in [`super::registry::FUNCTIONS`]; arity and argument types
-    /// are checked against that same registry entry, not hardcoded here.
+    /// are checked against that registry entry.
     ///
     /// In an [`KeySpace::Aggregate`] definition, `name` may instead be one of
     /// `SUM`/`MIN`/`MAX`/`AVG` (looked up in
-    /// [`super::registry::AGGREGATE_FUNCTION_SPECS`]) with a single orderable
-    /// argument (`MIN`/`MAX` accept any
-    /// type with a real Postgres ordering — see
+    /// [`super::registry::AGGREGATE_FUNCTION_SPECS`]) with a single argument
+    /// (`MIN`/`MAX` accept any type with a real Postgres ordering, see
     /// [`super::registry::aggregate_result_type`]), or `COUNT` with either an
-    /// empty `args` (`COUNT(*)` row-counting — `*` is not itself
-    /// an expression, so this is the one arity-0 shape) or a single argument
-    /// of any type (`COUNT(<expr>)` — counts non-null
-    /// occurrences of `<expr>`, a different semantic from `COUNT(*)`).
-    /// There's no separate AST node for aggregate calls, since they're
-    /// syntactically identical `name(args)` calls, just resolved against a
-    /// different registry depending on key-space.
+    /// empty `args` (`COUNT(*)`: `*` is not an expression, so this is the one
+    /// arity-0 shape) or a single argument of any type (`COUNT(<expr>)` counts
+    /// non-null occurrences of `<expr>`). Aggregate calls have no AST node of
+    /// their own: they are `name(args)` calls resolved against a different
+    /// registry depending on key-space.
     FunctionCall { name: String, args: Vec<Expr> },
     /// Prefix `-<operand>` over anything but a number literal (`-5` is one
     /// negative [`Expr::NumberLiteral`], as Postgres reads it). The result
@@ -706,47 +683,31 @@ impl Expr {
     }
 }
 
-/// The value type a column or expression carries. `Text` and
-/// `Boolean` are plumbed through so columns of those types can be declared
-/// and passed through a calculated field; `Text`-argument
-/// functions exist, and the `>` comparison operator is the first
-/// operator whose result type differs from its operands' (`Numeric,
-/// Numeric -> Boolean`). `Uuid` is narrower still: it's
-/// representable, comparable, and passthrough-able (including as an
-/// aggregate `GROUP BY` key), but has no arithmetic/regex operations the way
-/// `Numeric`/`Text` do — there's no real-world use for `uuid + uuid`, so
-/// [`super::registry`] never grants it an operator or function.
+/// The value type a column or expression carries.
 ///
-/// [`ValueType::Other`] widens this from a 4-bucket lattice to
-/// an open one: any Postgres type the [`super::pg_type`] OID registry
-/// recognizes as a distinct family, but that hasn't yet earned its own
-/// first-class variant here, carries its [`PgType`] tag instead of silently
-/// collapsing into `Text` the way it used to. Per `docs/type-support.md`,
-/// it's passthrough-only — [`super::registry`] grants it no operator or
+/// `Uuid` is representable, comparable and passthrough-able (including as
+/// an aggregate `GROUP BY` key), but [`super::registry`] grants it no
+/// operator or function.
+///
+/// [`ValueType::Other`] is any Postgres type the [`super::pg_type`] OID
+/// registry recognizes as a distinct family but that has no variant of its
+/// own here; it carries its [`PgType`] tag. Per `docs/type-support.md`,
+/// it's passthrough-only: [`super::registry`] grants it no operator or
 /// function, [`super::validate`] rejects it as a key/predicate/computed
-/// target — until the type family is promoted to a real variant with real semantics.
-/// `Other` only says truthfully what the column is; it adds no semantics.
+/// target. `Other` only says truthfully what the column is; it adds no
+/// semantics.
 ///
-/// [`ValueType::Integer`] is the first such promotion, and the
-/// first variant whose payload means something other than "this family is
-/// still opaque": `smallint`/`integer`/`bigint` used to *share*
-/// [`ValueType::Numeric`] with `numeric`/`real`/`double precision`, which
-/// made every exact-integer computation arbitrary-precision (so it never
-/// overflowed where Postgres does) and every derived integer column
-/// `numeric`. See [`crate::integer`] for the full rationale, including why
-/// the width rides along as an [`IntWidth`] payload on one variant — the
-/// `Other(PgType)` shape — rather than becoming three sibling variants, and
-/// why `oid` deliberately stays an `Other(PgType::Oid)` instead of joining
-/// this family.
+/// [`ValueType::Integer`] carries its width as an [`IntWidth`] payload, so
+/// exact-integer arithmetic overflows where Postgres's does and a derived
+/// integer column keeps an integer type. `oid` deliberately stays an
+/// `Other(PgType::Oid)`. See [`crate::integer`] for the rationale.
 ///
-/// [`ValueType::Float`] is the second promotion and finishes
-/// the job: `real`/`double precision` were the last two types still sharing
-/// [`ValueType::Numeric`] with `numeric` itself, despite being fixed-width
-/// *binary* floats with their own arithmetic (inexact, non-associative,
+/// [`ValueType::Float`] is `real`/`double precision`: fixed-width *binary*
+/// floats with their own arithmetic (inexact, non-associative,
 /// overflowing), their own special values (`NaN`/`±Infinity`) and their own
-/// deliberately-non-IEEE comparison order. See [`crate::float`] for the full
+/// deliberately-non-IEEE comparison order. See [`crate::float`] for the
 /// rationale, including why `NaN = NaN` is true here and why ±0's text
-/// instability is what keeps floats off the key roles.
+/// instability keeps floats off the key roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Numeric,
@@ -764,35 +725,28 @@ pub enum ValueType {
 }
 
 impl ValueType {
-    /// Whether this is an *exact-numeric-family* type — either
+    /// Whether this is an *exact-numeric-family* type: either
     /// [`ValueType::Numeric`] itself or any [`ValueType::Integer`] width.
     ///
     /// This is the set Postgres's implicit `int -> numeric` coercion makes
-    /// mutually admissible, and it is the single predicate every site that
-    /// used to test `== ValueType::Numeric` for "can this be added /
-    /// compared / summed" should use instead (see
-    /// [`super::registry::operator_result_type`],
-    /// [`super::registry::aggregate_result_type`], and `validate`'s
-    /// `COALESCE` unification). Writing the test this way, rather than
-    /// enumerating widths at each call site, is what keeps a future width
-    /// (or a future decision to admit `oid` here) a one-line change.
+    /// mutually admissible. Ask this rather than enumerating widths (see
+    /// [`super::registry::operator_result_type`] and
+    /// [`super::registry::aggregate_result_type`]).
     pub fn is_exact_numeric_family(self) -> bool {
         matches!(self, ValueType::Numeric | ValueType::Integer(_))
     }
 
-    /// Whether this is *any* numeric type — [`Self::is_exact_numeric_family`]
+    /// Whether this is *any* numeric type: [`Self::is_exact_numeric_family`]
     /// widened with [`ValueType::Float`].
     ///
     /// This is the admissibility set for `+`, `>` and the four aggregates,
     /// because Postgres admits a float operand everywhere it admits an
-    /// exact one. The two predicates are deliberately separate rather than
-    /// one: the *exact* family is the set that is closed under arbitrary
-    /// precision (so `int + numeric` cannot overflow and `sum(int8)` is
-    /// `numeric`), while a float operand pulls the result out of that
-    /// family entirely — `real + numeric` is `double precision`, not
-    /// `numeric`. Anything asking "can these be added" wants this one;
-    /// anything asking "does the arbitrary-precision path apply" wants the
-    /// other.
+    /// exact one. The *exact* family is closed under arbitrary precision
+    /// (`int + numeric` cannot overflow, `sum(int8)` is `numeric`), while a
+    /// float operand pulls the result out of it: `real + numeric` is
+    /// `double precision`. Anything asking "can these be added" wants this
+    /// one; anything asking "does the arbitrary-precision path apply" wants
+    /// the other.
     pub fn is_numeric_family(self) -> bool {
         self.is_exact_numeric_family() || matches!(self, ValueType::Float(_))
     }
@@ -814,9 +768,6 @@ impl fmt::Display for ValueType {
 
 /// An operator accepted by the expression grammar; see [`super::registry`]
 /// for the list the parser validates against and the renderer reuses.
-/// [`Operator::Add`] is `Numeric, Numeric -> Numeric`; [`Operator::GreaterThan`]
-/// is `Numeric, Numeric -> Boolean`, matching Postgres's `>` on
-/// `numeric` exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operator {
     Add,
@@ -841,21 +792,15 @@ pub enum Operator {
     AtTimeZone,
 }
 
-/// Renders `def` back into valid Trellis grammar text — the inverse of
-/// [`super::parser::parse`] — so [`super::catalog::alter_transform`] can
-/// persist an edited field list the same way [`super::catalog`] persists
-/// every definition: as `definition_text`, re-parsed on read (see that
-/// module's doc comment for why), never a serialized AST. Only
-/// `ALTER TRANSFORM`'s caller needs this (a first `TRANSFORM ...` statement
-/// is already source text, verbatim); it lives here, next to the AST it
-/// renders, rather than in `catalog`.
+/// Renders `def` back into valid Trellis grammar text, the inverse of
+/// [`super::parser::parse`], so [`super::catalog::alter_transform`] can
+/// persist an edited field list as `definition_text`, re-parsed on read
+/// like every definition ([`super::catalog`]).
 ///
 /// Always fully parenthesizes a [`Expr::BinaryOp`] rather than reproducing
-/// [`super::registry`]'s precedence table in reverse — verbose, but
-/// unconditionally round-trip-safe: [`super::parser::parse`] accepts a
-/// parenthesized subexpression anywhere `docs/decisions/0004-transform-definition-grammar.md`'s
-/// grammar accepts one, and a fresh render never needs to *look* like the
-/// original text, only to re-parse into the same [`TransformDef`].
+/// [`super::registry`]'s precedence table in reverse: a render need not
+/// look like the original text, only re-parse into the same
+/// [`TransformDef`].
 pub(crate) fn render_definition_text(def: &TransformDef) -> String {
     let mut out = String::from("TRANSFORM ");
     render_table_ref(&mut out, &def.target, def.explicit_target_schema.as_deref());
@@ -1116,11 +1061,8 @@ fn render_expr(expr: &Expr, aliases: &Aliases<'_>) -> String {
             render_operator(*op),
             render_field_expr(rhs)
         ),
-        // `COUNT(*)` is the one call this grammar parses with an empty
-        // argument list (`*` is not itself an expression) — every other
-        // empty-args shape is unreachable (every other function/aggregate
-        // this grammar accepts requires at least one argument), so this
-        // check unambiguously identifies it rather than merely guessing.
+        // `COUNT(*)` is the only call this grammar parses with an empty
+        // argument list (`*` is not an expression).
         Expr::FunctionCall { name, args } if name == "COUNT" && args.is_empty() => {
             "COUNT(*)".to_string()
         }
@@ -1228,12 +1170,10 @@ fn render_operator(op: Operator) -> &'static str {
 }
 
 /// The typed-literal keyword [`super::typed_literal::TYPED_LITERALS`] spells
-/// `value_type` with — the reverse of [`super::typed_literal::lookup_typed_literal`].
-/// Every allowlisted entry's keyword is, by that table's own invariant,
-/// unique per [`ValueType`] it produces (`type_keyword_matches_value_type`
-/// pins the forward half of that bijection), so a [`Expr::TypedLiteral`]
-/// already carrying one of those [`ValueType`]s always finds its keyword
-/// back here.
+/// `value_type` with: the reverse of
+/// [`super::typed_literal::lookup_typed_literal`]. A keyword is unique per
+/// [`ValueType`] (`type_keyword_matches_value_type`), so a
+/// [`Expr::TypedLiteral`] always finds its keyword back here.
 fn typed_literal_keyword(value_type: ValueType) -> &'static str {
     super::typed_literal::TYPED_LITERALS
         .iter()

@@ -1,65 +1,45 @@
-//! The columns Trellis creates with a type that comes from the source.
+//! The columns Trellis creates with a type that comes from the source, and
+//! keeping them current. Which columns those are, and when the capture pass
+//! pauses for one:
+//! `docs/staging-and-claiming/capture-drift.md#a-re-typed-key-column-or-an-outgrown-copy`.
 //!
-//! Some tables Trellis creates hold a source column's values in a column of
-//! that source column's type, as define found it:
-//!
-//! - a 1-1 target's key columns, typed as the source key's
-//!   ([`super::ddl::target_table_ddl`]), and its bare passthrough fields,
-//!   typed as the source column they copy;
-//! - an aggregate target's `GROUP BY` columns, typed as the key's value
-//!   family ([`super::ddl::pg_type_name`]: `integer`, `bigint`, `text`,
-//!   `numeric`), a field reading a `char(n)` or `name` key as its source
-//!   type (`staging::group_basis::GroupShape::key_reads`);
-//! - a `JOIN` target's `GROUP BY` columns, and the same columns of its
-//!   hidden `T` table, typed as the column of the side each comes from, and
-//!   each side's hidden partials table's `GROUP BY` and join-key columns and
-//!   the hidden `J` table's join key, typed as that side's columns
-//!   ([`super::join::hidden_tables_ddl`]), each with its collation;
-//! - a 1-1 `JOIN` target's key columns, typed as `a`'s primary key, and its
-//!   fields that name one column of either table, typed as that column, and
-//!   the columns of its hidden `R`, `M` and `J`, typed as the side's column
-//!   each holds ([`super::join_one_to_one::hidden_tables_ddl`]).
-//!
-//! Others are typed by an expression over source columns, as define's type
-//! inference ([`super::validate::infer_field_types`]) gives it from the
-//! source's column types:
-//!
-//! - a 1-1 target's calculated field (`qty + 1`), and a 1-1 `JOIN` target's
-//!   (`a.r + b.img`), typed from both tables;
-//! - an aggregate or `JOIN` target's field column (`SUM(qty)`, `COUNT(*)`).
+//! [`typed_copies`] lists a definition's ([`CopyKind`]): copies of one
+//! source column (keys, passthroughs, `GROUP BY` columns, a `JOIN`'s
+//! hidden-table columns), and columns typed by an expression, as define's
+//! inference ([`super::validate::infer_field_types`]) gives it
+//! ([`inferred_copies`]). An aggregate target's `GROUP BY` column is typed
+//! as the key's value family ([`super::ddl::pg_type_name`]), a field reading
+//! a `char(n)` or `name` key as its source type
+//! (`staging::group_basis::GroupShape::key_reads`).
 //!
 //! A copy has its source column's type with no type modifier, and the
-//! column's collation (ADR-0020, [`super::copy_type`]): a `numeric(10,2)` is
-//! copied as `numeric`, a `varchar(n)` as `varchar`, a `char(n)` as
-//! `bpchar`. A modifier constrains what the source can hold and plays no
-//! part in a comparison, so the copy holds whatever the source column holds
-//! after any change of its modifier, and a `text` and `varchar(n)` source
-//! column are one family ([`CopyState::drifted`]).
+//! column's collation (ADR-0020, [`super::copy_type`]). So it holds whatever
+//! the source column holds after any change of its modifier, and a `text`
+//! and `varchar(n)` source column are one family ([`CopyState::drifted`]).
 //!
-//! None of them changes type when the source column does. After the source
-//! column widens to a wider type (`integer` to `bigint`, `real` to `double
+//! No copy changes type when its source column does. After the source
+//! widens to a wider type (`integer` to `bigint`, `real` to `double
 //! precision`, `bigint` to `numeric`), the first value the column can't hold
-//! fails its write (`22003`). So the staging worker's capture pass compares
-//! each column with the type define would give it from the live schema
-//! ([`inspect`]), and pauses every definition that owns a column the source
-//! has outgrown ([`super::key_types::widens`],
-//! `staging::schema_change::pause_readers_of_retyped`). A resume brings
-//! every column whose type differs from define's to it
-//! ([`retype_statements`]), keeping its collation, before it rebuilds,
-//! except a `JOIN`'s or a 1-1 `JOIN`'s hidden tables, which it drops and
-//! creates again at the live types ([`CopyKind::recreated_by_resume`]).
+//! fails its write (`22003`). So the capture pass compares each column with
+//! the type define would give it from the live schema ([`inspect`]) and
+//! pauses every definition that owns an outgrown one
+//! ([`super::key_types::widens`],
+//! `staging::schema_change::pause_readers_of_retyped`). A resume re-types
+//! every drifted column ([`retype_statements`]), keeping its collation,
+//! before it rebuilds, except a `JOIN`'s or a 1-1 `JOIN`'s hidden tables,
+//! which it drops and creates again ([`CopyKind::recreated_by_resume`]).
 //!
 //! Trellis never re-types a column on its own. A narrowing, or a change to
 //! another type family, pauses nothing here and is re-typed only by a
 //! resume: every value still fits, or define's own checks own it.
 //!
 //! The comparison costs a few queries per definition, so the capture pass
-//! runs it for a definition only when a table it reads has changed since a
-//! comparison found every column current (`staging::drift_memo`, [`inputs`]).
+//! runs it only when a table the definition reads has changed since a
+//! comparison found every column current (`staging::drift_memo`,
+//! [`inputs`]).
 //!
-//! The 1-1 ledger's `__from_key` is always `text`, and an aggregate's or a
-//! `JOIN`'s hidden partials (`numeric` sums, `bigint` counts) have fixed
-//! types, so none of them is checked.
+//! Not checked, because their types are fixed: the 1-1 ledger's `__from_key`
+//! (`text`) and hidden partials (`numeric` sums, `bigint` counts).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

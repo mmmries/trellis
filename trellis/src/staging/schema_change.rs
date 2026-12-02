@@ -1,51 +1,41 @@
-//! The drain's side of a schema change.
+//! The drain's side of a schema change, and the capture pass's schema checks.
 //!
-//! When a column a capture function images is renamed or dropped, the
-//! function doesn't fail the application's statement. It appends a
-//! `schema_changed` marker for the table, then images the rows over the
-//! columns that are left (`capture::sql`). Those later rows lack a column
-//! some definitions read, so no such definition may apply them.
+//! # The marker barrier
 //!
-//! The marker is a barrier the drain handles before it folds anything:
-//! [`pause_readers`] runs right after a drain's claim commits. For every
-//! claimed segment whose seal found a marker (`segments.has_schema_change`),
-//! it reads the markers from the segment's whole fenced window, not only the
-//! worker's buckets, and pauses every definition that reads a missing column
-//! (`capture::columns::readers_of`), recording why in `capture_failures`.
+//! A capture function that finds a column it images renamed or dropped
+//! appends a `schema_changed` marker and images the rows over the columns
+//! that are left (docs/staging-and-claiming/capture-drift.md#a-renamed-or-dropped-column).
+//! No definition reading a missing column may apply those rows.
+//!
+//! [`pause_readers`] runs right after a drain's claim commits, before it
+//! folds anything. For every claimed segment whose seal found a marker
+//! (`segments.has_schema_change`), it reads the markers from the segment's
+//! whole fenced window, not only the worker's buckets, and pauses every
+//! definition that reads a missing column (`capture::columns::readers_of`).
 //! That commits before the drain's compute reads which definitions apply
 //! (`catalog::dependents_of`, applying statuses only), so no page of these
-//! segments, on this worker or a peer draining another bucket, applies a
-//! later row to a paused definition. The ledger path is planned from the same
-//! definition list, so the barrier covers it too.
+//! segments, on this worker or a peer, applies a later row to a paused
+//! definition. The ledger path is planned from the same definition list.
 //!
 //! A marker and the partial images after it come from the same trigger call,
 //! in the same transaction and ring slot, so every segment holding such a
-//! row holds its marker too, and each drain handles its own. Pausing is
-//! idempotent, so peers and retries repeat it harmlessly.
+//! row holds its marker too. Pausing is idempotent, so peers and retries
+//! repeat it harmlessly.
 //!
 //! The same marker records a capture re-read Postgres refused (`42501`;
 //! `capture::sql`, "A refused re-read"), which staged nothing for its
 //! statement. For those, [`pause_readers`] halts every reader of the table
 //! and everything downstream (`staging::halt`), before the column pauses.
 //!
-//! What pausing drops is only the paused definition's share of these
-//! segments. Resuming it is a rebuild from the source, as for any pause.
+//! # The capture pass
 //!
-//! Once the pause commits, capture no longer counts the paused definition's
-//! columns, so the staging worker's next reconcile pass regenerates the
-//! table's functions over what the remaining readers need, and the markers
-//! stop.
-//!
-//! That pass also pauses readers of a missing column itself, before it
-//! regenerates anything, whether or not a write has marked the change yet
-//! ([`pause_readers_of_missing`]), and readers of a column that is now a
-//! virtual generated column, which no write marks: its image fails an
-//! insert or a delete, and reads as `NULL` in an update
-//! ([`pause_readers_of_uncapturable`]). It pauses a 1-1 `JOIN` whose joined
-//! table no longer has a unique key within the `ON` columns, which no write
-//! marks either ([`pause_joins_without_unique_key`]), and every reader of a
-//! table no unique index backs the declared `KEY (...)` of any more
-//! ([`pause_readers_of_unbacked_key`]).
+//! The staging worker's reconcile pass pauses for what no write marks,
+//! before it regenerates anything: [`pause_readers_of_missing`],
+//! [`pause_readers_of_uncapturable`] (a virtual generated column: its image
+//! fails an insert or a delete, and reads as `NULL` in an update),
+//! [`pause_joins_without_unique_key`], [`pause_readers_of_unbacked_key`],
+//! [`pause_readers_of_missing_probe_index`], [`pause_readers_of_retyped`]
+//! and [`pause_readers_of_relabelled`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -185,9 +175,9 @@ async fn pause_marked_readers(
     Ok(())
 }
 
-/// The drain's side of a redefined primary key: before a page
-/// applies anything, compares the key each of `tables`' installed capture
-/// records with the table's primary key now. On a mismatch it runs the
+/// The drain's side of a redefined primary key: before a page applies
+/// anything, compares the key each of `tables`' installed capture records
+/// with the table's primary key now. On a mismatch it runs the
 /// capture pass's pause for that table ([`pause_readers_of_missing`]), so the
 /// page's compute, which reads only applying definitions, applies none of
 /// the rows the old functions staged keyed by the old key, and nothing is
@@ -348,8 +338,8 @@ async fn pause_all(
     Ok(true)
 }
 
-/// The staging worker's capture pass's side of a schema change: pauses,
-/// before [`crate::capture::columns::capture_spec`] regenerates `table`'s
+/// The capture pass's side of a schema change: pauses, before
+/// [`crate::capture::columns::capture_spec`] regenerates `table`'s
 /// functions, every definition that isn't paused yet and reads a column
 /// `table` no longer has. Returns whether it paused any, in which case the
 /// caller leaves the table for the next pass, whose catalog no longer counts
@@ -454,15 +444,12 @@ pub(crate) async fn pause_readers_of_missing(
     pause_all(client, missing_pauses(catalog, table, &missing, &readers)).await
 }
 
-/// The staging worker's capture pass's check for a column a definition
-/// reads that capture can't image: pauses, before
-/// [`crate::capture::columns::capture_spec`] regenerates `table`'s
-/// functions, every definition that isn't paused for a capture failure yet
-/// and reads a column of `table` that is now a virtual generated column
-/// (PostgreSQL 18), recording why in `capture_failures`. Returns whether it
-/// paused any, in which case the caller leaves the table for the next pass,
-/// whose catalog no longer counts them, so the functions it regenerates no
-/// longer image the column.
+/// The capture pass's check for a column a definition reads that capture
+/// can't image: pauses, before [`crate::capture::columns::capture_spec`]
+/// regenerates `table`'s functions, every definition that isn't paused for
+/// a capture failure yet and reads a column of `table` that is now a
+/// virtual generated column (PostgreSQL 18). Returns whether it paused any,
+/// as [`pause_readers_of_missing`] does.
 ///
 /// Define refuses such a column (`defs::catalog::reject_virtual_generated_reads`,
 /// over the same columns), and no `ALTER` turns a column virtual, but a read
@@ -479,8 +466,6 @@ pub(crate) async fn pause_readers_of_missing(
 /// A definition only frozen keeps its status but gets the record, as for a
 /// missing column; a resume re-validates it as define would, so it is
 /// refused while the column is still virtual.
-///
-/// Costs one catalog query for a table some unpaused definition reads.
 pub(crate) async fn pause_readers_of_uncapturable(
     client: &mut Client,
     catalog: &CaptureCatalog,
@@ -579,17 +564,13 @@ fn virtual_column_error(table: &str, column: &str, expression: &str) -> String {
     )
 }
 
-/// The staging worker's capture pass's re-check of the key every 1-1 `JOIN`
-/// rests on: pauses every 1-1 `JOIN` that joins `table` at some position,
-/// that isn't paused for a capture failure yet, and whose `ON` columns of
-/// `table` at that position no longer contain a unique key of `table` by
-/// define's rule ([`crate::defs::join_one_to_one::joined_key_is_unique_at`]:
-/// the primary key, a unique constraint, or a valid, non-partial unique
-/// index on plain columns), recording why in `capture_failures`, with that
-/// position's `ON` columns. The whole transform pauses, whichever position
-/// lost its key. Returns
-/// whether it paused any, in which case the caller leaves the table for the
-/// next pass.
+/// The capture pass's re-check of the key every 1-1 `JOIN` rests on: pauses
+/// every 1-1 `JOIN` that joins `table` at some position, that isn't paused
+/// for a capture failure yet, and whose `ON` columns of `table` at that
+/// position no longer contain a unique key of `table` by define's rule
+/// ([`crate::defs::join_one_to_one::joined_key_is_unique_at`]). The whole
+/// transform pauses, whichever position lost its key. Returns whether it
+/// paused any, in which case the caller leaves the table for the next pass.
 ///
 /// Define and `RESUME` refuse such a definition, but dropping an index fires
 /// no trigger and changes no column the other checks compare. While the key
@@ -605,14 +586,10 @@ fn virtual_column_error(table: &str, column: &str, expression: &str) -> String {
 /// One catalog query per such definition, skipped while `table`'s
 /// fingerprint (`drift`, read before any check) and the position's `ON`
 /// columns are the ones its last check found the key at
-/// ([`drift_memo::key_skippable`]): the fingerprint covers
-/// every `pg_index` row's `xmin`, so a drop, a create or a validity change
-/// always forces the check. Reads neither `M` nor `table`'s rows. Runs on
-/// the captured tables only: a joined table that is another definition's
-/// target is keyed by the key Trellis created it with (a 1-1 target's primary
-/// key, an aggregate's group key), which no supported operation drops. The
-/// memo forgets a definition once it is paused or dropped. `instance` is the
-/// capture pass's key for its database and schema.
+/// ([`drift_memo::key_skippable`]). Runs on the captured tables only: a
+/// joined table that is another definition's target is keyed by the key
+/// Trellis created it with, which no supported operation drops. `instance`
+/// is the capture pass's key for its database and schema.
 pub(crate) async fn pause_joins_without_unique_key(
     client: &mut Client,
     instance: &str,
@@ -683,13 +660,12 @@ fn unique_key_gone_error(table: &str, on: &[String]) -> String {
     )
 }
 
-/// The staging worker's capture pass's check of the unique index backing a
-/// table's declared `KEY (...)` (ADR-0026, #1708 rule 3): pauses every
-/// definition that reads `table` and isn't paused for a capture failure yet
-/// when no index backs the key the table's transforms declare for it,
-/// recording why in `capture_failures` with a reason the pass checks again
-/// while they stay paused ([`PauseReason::UnbackedKey`]). Returns whether it paused
-/// any, in which case the caller leaves the table for the next pass.
+/// The capture pass's check of the unique index backing a table's declared
+/// `KEY (...)` (ADR-0026): pauses every definition that reads `table` and
+/// isn't paused for a capture failure yet when no index backs the key the
+/// table's transforms declare for it, with a reason the pass checks again
+/// while they stay paused ([`PauseReason::UnbackedKey`]). Returns whether it
+/// paused any, in which case the caller leaves the table for the next pass.
 ///
 /// While no unique index backs the key, `table` can take two rows with one
 /// key, and every write keyed by it is unsafe, so the pause comes on the
@@ -712,10 +688,8 @@ fn unique_key_gone_error(table: &str, on: &[String]) -> String {
 ///
 /// One catalog query per table, skipped while `table`'s fingerprint (`drift`,
 /// read before any check) is the one its last check found the key backed at
-/// ([`drift_memo::backing_skippable`]): the fingerprint covers every
-/// `pg_index` row's `xmin`, so a drop, a create or a validity change always
-/// forces the check, and steady state costs nothing. Reads none of `table`'s
-/// rows. `instance` is the capture pass's key for its database and schema.
+/// ([`drift_memo::backing_skippable`]). `instance` is the capture pass's key
+/// for its database and schema.
 pub(crate) async fn pause_readers_of_unbacked_key(
     client: &mut Client,
     instance: &str,
@@ -799,34 +773,30 @@ async fn unbacked_shape(
     })
 }
 
-/// The staging worker's capture pass's check of a `MIN`/`MAX` definition's
-/// probe indexes on `table`, its source (#1708 rule 2): per argument, an
-/// index leading with the `GROUP BY` columns then the argument
-/// (`defs::source_index::extreme_indexes`), by define's rule
-/// (`defs::source_index::has_index`, matched by shape in one statement).
-/// Pauses a definition that isn't paused for a capture failure yet once one
-/// of its probe indexes has read missing or invalid on every check for
-/// [`drift_memo::EXTREME_INDEX_GRACE`] of wall-clock time, recording why with
-/// a reason the pass checks again while it stays paused
-/// ([`PauseReason::MissingProbeIndex`]).
-/// Returns whether it paused any, in which case the caller leaves the table
-/// for the next pass.
+/// The capture pass's check of a `MIN`/`MAX` definition's probe indexes on
+/// `table`, its source: per argument, an index leading with the `GROUP BY`
+/// columns then the argument (`defs::source_index::extreme_indexes`), by
+/// define's rule (`defs::source_index::has_index`, matched by shape in one
+/// statement). Pauses a definition that isn't paused for a capture failure
+/// yet once one of its probe indexes has read missing or invalid on every
+/// check for [`drift_memo::EXTREME_INDEX_GRACE`] of wall-clock time, with a
+/// reason the pass checks again while it stays paused
+/// ([`PauseReason::MissingProbeIndex`]). Returns whether it paused any, in
+/// which case the caller leaves the table for the next pass.
 ///
 /// Without the index, every re-read of a group's extreme scans the group:
 /// the target stays exact, but a page can outrun `statement_timeout` on a
 /// large group. A rebuild that drops the old index before it builds the new
 /// one leaves no index for the build's length, so the grace lets one finish:
 /// any check that reads the index met resets the clock
-/// ([`drift_memo::grace`]). The time a miss was first seen lives in this
-/// process ([`drift_memo::ProbeMemo`]): a restart or a new leader starts it
-/// again. A resume re-validates the definition as define would, so it is
-/// refused until the index is back.
+/// ([`drift_memo::grace`]). A resume re-validates the definition as define
+/// would, so it is refused until the index is back.
 ///
 /// Skipped, for a definition, while `table`'s fingerprint (`drift`, read
 /// before any check) is the one its last check found every probe index met
-/// at, so steady state costs nothing; it runs after an index change on the
-/// table, and on every pass while a clock runs. Reads none of `table`'s rows.
-/// `instance` is the capture pass's key for its database and schema.
+/// at; it runs after an index change on the table, and on every pass while a
+/// clock runs. `instance` is the capture pass's key for its database and
+/// schema.
 pub(crate) async fn pause_readers_of_missing_probe_index(
     client: &mut Client,
     instance: &str,
@@ -901,10 +871,9 @@ pub(crate) async fn pause_readers_of_missing_probe_index(
     pause_all(client, pauses).await
 }
 
-/// The staging worker's capture pass's check for a table Trellis can't read
-/// or write correctly. It pauses every definition that reads `table` and
-/// isn't paused for a capture failure yet, recording why in
-/// `capture_failures`, when
+/// The capture pass's check for a table Trellis can't read or write
+/// correctly. It pauses every definition that reads `table` and isn't paused
+/// for a capture failure yet when
 ///
 /// - the table's row-level security policies now apply to the ring's owner
 ///   or to this worker's own role, which read it
@@ -933,8 +902,6 @@ pub(crate) async fn pause_readers_of_missing_probe_index(
 /// gets the record, as for a schema change: its resume is the rebuild either
 /// way, and the next pass pauses it again while the table is still
 /// unsupported.
-///
-/// Costs no query for a table no unpaused definition reads or writes.
 pub(crate) async fn pause_readers_of_unsupported(
     client: &mut Client,
     schema: &str,
@@ -986,9 +953,9 @@ pub(crate) async fn pause_readers_of_unsupported(
     pause_all(client, pauses).await
 }
 
-/// The staging worker's capture pass's check for a captured table in a
-/// partition or inheritance hierarchy
-/// ([`crate::defs::hierarchy`]): a partitioned table, a partition, or an
+/// The capture pass's check for a captured table in a partition or
+/// inheritance hierarchy ([`crate::defs::hierarchy`]): a partitioned table, a
+/// partition, or an
 /// inheritance parent or child, whose writes its statement triggers can't
 /// all see. Define refuses such a table, by the same check, but the table
 /// can join a hierarchy later (`ATTACH PARTITION`, `INHERIT`), or be dropped
@@ -997,14 +964,12 @@ pub(crate) async fn pause_readers_of_unsupported(
 /// Returns whether `table` is in one, in which case the caller installs or
 /// changes no capture on it. Before it returns `true`, it pauses every
 /// definition that reads `table` and isn't paused for a capture failure
-/// yet, recording why in `capture_failures`, as
-/// [`pause_readers_of_unsupported`] does. A definition only frozen keeps its
-/// status but gets the record. A resume re-validates the definition as
-/// define would, so it is refused until the table is plain again.
+/// yet, as [`pause_readers_of_unsupported`] does. A resume re-validates the
+/// definition as define would, so it is refused until the table is plain
+/// again.
 ///
 /// Only for a table the pass captures: a table another definition targets
 /// is fed by the target-mutation seam, and define exempts it the same way.
-/// Costs one catalog query.
 pub(crate) async fn pause_readers_in_hierarchy(
     client: &mut Client,
     catalog: &CaptureCatalog,
@@ -1022,11 +987,12 @@ pub(crate) async fn pause_readers_in_hierarchy(
     pause_all(client, readers.into_iter().map(|id| (id, reason.clone()))).await
 }
 
-/// The staging worker's capture pass's check of the types and collations
-/// of `table`'s columns that a definition keys by, or that a column it
-/// created takes its type from ([`crate::defs::key_types`], [`crate::defs::copies`]). It pauses
-/// every definition that reads `table`
-/// and isn't paused for a capture failure yet when, on `table`,
+/// The capture pass's check of the types and collations of `table`'s columns
+/// that a definition keys by, or that a column it created takes its type
+/// from ([`crate::defs::key_types`], [`crate::defs::copies`];
+/// docs/staging-and-claiming/capture-drift.md#a-re-typed-key-column-or-an-outgrown-copy).
+/// It pauses every definition that reads `table` and isn't paused for a
+/// capture failure yet when, on `table`,
 ///
 /// 1. one of its key columns has a type or collation define would refuse
 ///    for that use now ([`key_types::refusal`]): an `ALTER COLUMN ... TYPE
@@ -1055,7 +1021,7 @@ pub(crate) async fn pause_readers_in_hierarchy(
 ///
 /// The pause's `capture_failure` names every reason and what to do. When
 /// `table` is another definition's target and every reason is about a
-/// column that definition's resume re-typed (`retype_causes`, #828), it
+/// column that definition's resume re-typed (`retype_causes`), it
 /// names that resume instead, and records the upstream definition as the
 /// pause's cause (`capture_failures.caused_by`), unless the definition was
 /// already frozen for another reason or a resume would refuse it
@@ -1084,8 +1050,8 @@ pub(crate) async fn pause_readers_in_hierarchy(
 ///
 /// A key column the table no longer has is
 /// [`pause_readers_of_missing`]'s, which the pass runs first. Returns whether
-/// it paused any. Costs no query for a table no unpaused definition reads.
-/// `instance` is the capture pass's key for its database and schema.
+/// it paused any. `instance` is the capture pass's key for its database and
+/// schema.
 pub(crate) async fn pause_readers_of_retyped(
     client: &mut Client,
     schema: &str,
@@ -1196,12 +1162,9 @@ pub(crate) async fn pause_readers_of_retyped(
             }
         }
 
-        // The columns Trellis created for it typed from columns
-        // of this table, each with the type define would give it now.
-        //
-        // Skipped while every relation it reads is as it was when its
-        // last comparison found every column current
-        // ([`drift_memo`]).
+        // The columns Trellis created for it typed from columns of this
+        // table, each with the type define would give it now. Skipped on an
+        // unchanged stamp ([`drift_memo`]).
         let stamp = drift.stamp(schema, reader);
         if stamp
             .as_deref()
@@ -1266,10 +1229,8 @@ pub(crate) async fn pause_readers_of_retyped(
         states,
     } in checked
     {
-        // A key column whose type moved, or a column Trellis created that a
-        // column of this table outgrew, re-validates the definition over the
-        // live types, as define would: a refusal pauses it naming the
-        // refusal, so the pause never promises a resume define would refuse.
+        // Re-validate over the live types, as define would (see the doc
+        // comment): a refusal pauses naming the refusal.
         if !refused
             && (!moved.is_empty() || states.iter().any(copies::CopyState::outgrown))
             && let Some(reader) = catalog.definitions.iter().find(|r| r.id == id)
@@ -1410,8 +1371,8 @@ pub(crate) async fn pause_readers_of_retyped(
     if pauses.is_empty() {
         return Ok(false);
     }
-    // #828: a pause the re-type of an upstream definition's target caused,
-    // in a resume of that definition.
+    // A pause the re-type of an upstream definition's target caused, in a
+    // resume of that definition.
     let causes = if pauses.iter().any(|p| !p.refused) {
         retype_causes(&*client, table, &live).await?
     } else {
@@ -1428,7 +1389,7 @@ pub(crate) async fn pause_readers_of_retyped(
         if let Some(cause) = pause.cause(&causes) {
             // A definition already frozen (paused by the operator,
             // quarantined) was paused for another reason first: it gets
-            // the record, as before, but not the cause. Read under the lock
+            // the record, but not the cause. Read under the lock
             // above, so the status can't change before the pause's update.
             let frozen = txn
                 .query_opt(
@@ -1804,7 +1765,7 @@ struct Pause {
 }
 
 impl Pause {
-    /// The upstream resume that caused this pause (#828): every reason it
+    /// The upstream resume that caused this pause: every reason it
     /// pauses for is about a column of the checked table one definition's
     /// resume re-typed (`causes`, by column, from [`retype_causes`]). A
     /// refused definition fails its own re-validation, so its own error
@@ -1905,7 +1866,7 @@ async fn retype_causes(
 pub(crate) const CAUSED_RESUMES_ON_ITS_OWN: &str = " This definition resumes on its own once ";
 
 /// The `capture_failure` of a definition `pause` that `cause`'s resume
-/// paused (#828), by re-typing columns of its target `table` the
+/// paused, by re-typing columns of its target `table` the
 /// definition reads. It names that resume, not the columns as if the
 /// operator had altered them, and says the definition resumes on its own once
 /// the upstream is live again (`staging::quarantine::resume_caused_definitions`):

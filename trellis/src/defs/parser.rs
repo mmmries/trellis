@@ -1,36 +1,13 @@
-//! Recursive-descent parser for the transform-definition grammar.
+//! Recursive-descent parser for the statement language
+//! (`docs/transforms.md#statements`, ADR-0004) and the expression grammar
+//! (`docs/expressions.md`, ADR-0022).
 //!
-//! Concrete syntax (documented in full in `docs/decisions/0004-transform-definition-grammar.md`):
-//!
-//! ```text
-//! TRANSFORM <target>
-//! FROM <source>
-//! SELECT <expr> AS <field> [, <expr> AS <field> ...]
-//! [WHERE <predicate>]
-//! ```
-//!
-//! `<target>` and `<source>` (ADR-0011) each
-//! accept either a bare `<table>` (resolved once, later, via `search_path`)
-//! or an explicit `<schema>.<table>` spelling that names its
-//! schema directly and skips that resolution — see [`Self::parse_table_ref`]
-//! for the shared parsing logic and why it doesn't collide with qualified
-//! column references elsewhere in this grammar despite reusing the same
-//! `ident '.' ident` token shape.
-//!
-//! `FROM <source>` is where the key-space clause slots in: absent for 1-1,
-//! `GROUP BY <cols>` for an aggregate, `[LEFT|INNER] JOIN <other> ON <cond>
-//! GROUP BY <cols>` for a join aggregate (ADR-0019). `<expr>` supports column references,
-//! numeric and string literals, `+`, `-`, `*`, `/`, `%`, `>`, prefix `-`,
-//! parenthesized grouping (`(<expr>)`, to override the precedence table's own
-//! grouping), `CAST(<expr> AS <integer, numeric or timestamp type>)`,
-//! `<expr> AT TIME ZONE 'UTC'`, `EXTRACT(<field> FROM <expr>)`, `name(args)`
-//! function calls against [`super::registry::FUNCTIONS`], and
-//! qualified columns, `<table>.<column>` or `<schema>.<table>.<column>`
-//! (see [`Parser::parse_dotted_reference`]). **Typed literals** are spelled
-//! either `<type> '<text>'` or `CAST('<text>' AS <type>)` — see
-//! [`super::typed_literal`] for the allowlisted types, why both spellings
-//! build one AST node, and why `<expr>::<type>` and general casts are
-//! rejected. `<predicate>` accepts only the literal `TRUE`.
+//! Entry points: [`parse_statement`] parses any statement, [`parse`] a
+//! `TRANSFORM` definition only, and [`parse_in`] reads text as a grammar
+//! version's identifier rule says (ADR-0018). Expressions go through
+//! `Parser::parse_expr`, which groups by [`super::registry::OPERATORS`]'s
+//! precedence table; typed literals (`<type> '<text>'` and
+//! `CAST('<text>' AS <type>)`) are specified in [`super::typed_literal`].
 
 use super::ast::{
     AlterClause, AlterTransform, DefinitionRef, Expr, FieldDef, JoinKind, JoinOn, JoinSpec,
@@ -105,11 +82,9 @@ impl Infix {
 /// one is a node deep, and the tree is walked recursively.
 const MAX_PREFIX_MINUS: usize = 100;
 
-/// What [`Parser::parse_statement`] expects to lead a statement, spelled out
-/// in the error a caller sees when it leads with something else — the closest
-/// thing this grammar has to a keyword table, and deliberately only a message
-/// (the parser still recognizes each keyword positionally, via
-/// [`Parser::peek_is_keyword`], the way every other keyword here works).
+/// What [`Parser::parse_statement`] expects to lead a statement, as its
+/// error spells it. Only a message: each keyword is recognized positionally
+/// ([`Parser::peek_is_keyword`]).
 const STATEMENT_KEYWORDS: &str = "a statement keyword: TRANSFORM, PAUSE, RESUME, DROP or ALTER";
 
 /// Parses a transform definition's source text into a [`TransformDef`].
@@ -129,8 +104,7 @@ pub(crate) fn parse_in(input: &str, identifiers: Identifiers) -> Result<Transfor
 /// Parses **any** statement in this grammar into a [`Statement`] — the one
 /// entry point [`crate::Trellis::apply`] uses (ADR-0012).
 ///
-/// The statement's leading keyword alone decides which form is parsed, so
-/// dispatch lives here rather than in the caller: a new form is a new arm.
+/// The statement's leading keyword alone decides which form is parsed.
 ///
 /// The forms, in full (including ADR-0015's `ALTER TRANSFORM`):
 ///
@@ -147,20 +121,12 @@ pub(crate) fn parse_in(input: &str, identifiers: Identifiers) -> Result<Transfor
 ///   where <clause> is  ADD <expr> AS <field>  |  DROP <field>  |  ALTER <field> AS <expr>
 /// ```
 ///
-/// `PAUSE`/`RESUME`/`DROP` keep the kind keyword and
-/// are flat imperatives rather than a `PAUSE`/`RESUME`-flavoured spelling of `ALTER TRANSFORM x PAUSE` (decision
-/// 4 — that specific spelling is still not accepted; `ALTER TRANSFORM` itself
-/// later became real grammar under ADR-0015, but only for the `ADD`/`DROP`/
-/// `ALTER` field-editing clauses above, never as an alternate way to spell
-/// `PAUSE`/`RESUME`/`DROP`). They need no lexer changes: `PAUSE`/`RESUME`/
-/// `DROP` lex as plain `Ident`s and are matched case-insensitively by
-/// [`Parser::peek_is_keyword`], exactly like `TRANSFORM`/`FROM`/`TO` already
-/// are.
+/// `PAUSE`/`RESUME`/`DROP` are flat imperatives: `ALTER TRANSFORM x PAUSE` is
+/// not accepted, and `ALTER TRANSFORM` takes only the `ADD`/`DROP`/`ALTER`
+/// field-editing clauses above.
 ///
-/// [`parse`] remains as the narrower, single-form entry point the engine
-/// itself uses when it re-parses text it persisted and already knows the kind
-/// of (`catalog::definition_by_target`), where unwrapping a [`Statement`]
-/// would be pure ceremony.
+/// [`parse`] is the narrower entry point for text already known to be a
+/// `TRANSFORM` definition.
 pub fn parse_statement(input: &str) -> Result<Statement, ParseError> {
     Parser::new(lex_in(input, Identifiers::Folded)?, Identifiers::Folded).parse_statement()
 }
@@ -333,10 +299,8 @@ struct Parser {
     /// The height of the expression `parse_expr` or `parse_primary` returned last.
     last_height: usize,
     /// Set once [`Self::parse_key_space_clause`] has parsed a `GROUP BY`.
-    /// Gates whether [`Self::parse_primary`] will accept a
-    /// `SUM`/`MIN`/`MAX`/`AVG` call — a plain field rather than threading
-    /// key-space through every expression-parsing method, since it's fixed
-    /// for the whole statement by the time fields are parsed.
+    /// Gates whether [`Self::parse_primary`] accepts a
+    /// `SUM`/`MIN`/`MAX`/`AVG` call.
     is_aggregate: bool,
     /// The `FROM` table's bare name, once [`Self::parse_transform_def`] has
     /// parsed it: a two-part `GROUP BY` key must name this table. `None` for
@@ -504,21 +468,14 @@ impl Parser {
         }
     }
 
-    /// Parses a `TRANSFORM`/`FROM` table reference (ADR-0011
-    /// grammar clause 4): either a bare `<table>`,
-    /// returned as `(table, None)`, or an explicit `<schema>.<table>`
-    /// spelling, returned as `(table, Some(schema))`. Rejects a third
-    /// component (`a.b.c`) with a dedicated error naming the whole
-    /// over-qualified reference, rather than leaving the trailing `.c`
-    /// dangling for a later parse step to trip over with a confusing
-    /// "expected end of input".
+    /// Parses a `TRANSFORM`/`FROM` table reference (ADR-0011): a bare
+    /// `<table>`, returned as `(table, None)`, or `<schema>.<table>`, returned
+    /// as `(table, Some(schema))`. A third component (`a.b.c`) is refused
+    /// naming the whole reference.
     ///
-    /// **Not ambiguous with a qualified column's `a.b`** in
-    /// [`Self::parse_primary`], even though both recognize the same
-    /// `ident '.' ident` token shape: this method only ever runs immediately
-    /// after the `TRANSFORM`/`FROM`/`JOIN` keyword, before `SELECT`'s
-    /// field-expression list is reached, so the two never compete for the
-    /// same tokens.
+    /// Not ambiguous with a qualified column's `a.b` in
+    /// [`Self::parse_primary`]: this runs only directly after
+    /// `TRANSFORM`/`FROM`/`JOIN`, before the `SELECT` list.
     ///
     /// An unquoted first part Postgres reserves (`FROM user`, `FROM order`)
     /// is refused, as Postgres reads it as something else or not at all; the
@@ -537,10 +494,8 @@ impl Parser {
         if !self.peek_is_symbol('.') {
             return Ok((second, Some(first)));
         }
-        // Over-qualified (`a.b.c...`): keep consuming `.`-separated
-        // components so the error message names the whole reference, instead
-        // of bailing after just the third part and leaving the rest to
-        // desync the rest of the parse.
+        // Over-qualified (`a.b.c...`): consume every `.`-separated component so
+        // the error names the whole reference and the parse doesn't desync.
         let mut reference = format!("{first}.{second}");
         while self.peek_is_symbol('.') {
             self.advance();
@@ -564,12 +519,11 @@ impl Parser {
         }
     }
 
-    /// Dispatches on the statement's leading keyword — see
-    /// [`parse_statement`]'s doc comment for the grammar this covers.
+    /// Dispatches on the statement's leading keyword ([`parse_statement`]).
     ///
-    /// The defining form delegates to the same [`Self::parse_transform_def`]
-    /// the narrow entry point uses (including its own end-of-input check), so
-    /// `apply`ing a definition can't drift from `parse`ing one.
+    /// The defining form delegates to [`Self::parse_transform_def`],
+    /// end-of-input check included, so `apply`ing a definition can't drift
+    /// from `parse`ing one.
     fn parse_statement(&mut self) -> Result<Statement, ParseError> {
         if self.peek_is_keyword("TRANSFORM") {
             return self
@@ -610,9 +564,6 @@ impl Parser {
     }
 
     /// Parses the `TRANSFORM <address>` tail of a `PAUSE`/`RESUME` statement.
-    ///
-    /// `TRANSFORM` is the only kind keyword; anything else is refused by the
-    /// ordinary [`Self::expect_keyword`] path below.
     fn parse_transform_ref(&mut self, verb: Verb) -> Result<TransformRef, ParseError> {
         self.expect_keyword("TRANSFORM")?;
         let (target, column) = self.parse_transform_address(verb)?;
@@ -627,9 +578,7 @@ impl Parser {
     fn parse_drop_ref(&mut self) -> Result<DefinitionRef, ParseError> {
         self.expect_keyword("TRANSFORM")?;
         let (target, qualified_table) = self.parse_transform_address(Verb::Drop)?;
-        // `DROP` is whole-definition only, so a dotted address is the
-        // transform's qualified name, `<schema>.<table>` (dropping one
-        // calculated field is an `ALTER TRANSFORM ... DROP <field>`).
+        // `<schema>.<table>`: see this function's doc.
         Ok(DefinitionRef::Transform(match qualified_table {
             Some(table) => format!("{target}.{table}"),
             None => target,
@@ -655,8 +604,7 @@ impl Parser {
         if !self.peek_is_symbol('.') {
             return Ok((target, Some(column)));
         }
-        // Over-qualified: keep consuming so the error names the whole address
-        // rather than bailing mid-way and desyncing the rest of the parse.
+        // Over-qualified: consume it all so the error names the whole address.
         let mut address = format!("{target}.{column}");
         while self.peek_is_symbol('.') {
             self.advance();
@@ -740,8 +688,8 @@ impl Parser {
     /// `JOIN` table, if it follows: the columns Trellis keys that table by,
     /// in the order written. Trellis's statement language, not the
     /// expression grammar. `KEY` not followed by `(` is no key clause: Postgres
-    /// doesn't reserve the word, so it is an alias there, as before. A column
-    /// named twice is refused, since a key names each column once.
+    /// doesn't reserve the word, so it is an alias there. A column named twice
+    /// is refused, since a key names each column once.
     fn parse_table_key(&mut self) -> Result<Option<Vec<String>>, ParseError> {
         if !(self.peek_is_keyword("KEY") && matches!(self.peek_at(1), Token::Symbol('('))) {
             return Ok(None);
@@ -808,12 +756,9 @@ impl Parser {
     }
 
     /// Parses `ALTER TRANSFORM <target> <clause>[, <clause> ...]` (ADR-0015).
-    /// `<target>` is a bare identifier
-    /// ([`Self::expect_ident`], not [`Self::parse_table_ref`]) — an edit
-    /// addresses an already-registered definition by its bare operator-facing
-    /// identity, the same convention [`Self::parse_transform_address`] uses
-    /// for `PAUSE`/`RESUME`/`DROP TRANSFORM`, not the schema-qualifiable table
-    /// reference `TRANSFORM`/`FROM` accept when *declaring* one.
+    /// `<target>` addresses a registered definition, as in
+    /// [`Self::parse_transform_address`]; it is not the table reference
+    /// `TRANSFORM`/`FROM` take when declaring one.
     fn parse_alter_transform(&mut self) -> Result<AlterTransform, ParseError> {
         self.expect_keyword("ALTER")?;
         self.expect_keyword("TRANSFORM")?;
@@ -837,14 +782,11 @@ impl Parser {
     /// Parses one `ADD <expr> AS <field>` / `DROP <field>` /
     /// `ALTER <field> AS <expr>` clause of an `ALTER TRANSFORM` statement.
     ///
-    /// `is_aggregate` stays `false` for every expression parsed here (the
-    /// same fixed setting a plain 1-1 `TRANSFORM ... SELECT` list parses
-    /// under), regardless of the target's actual key-space: this grammar slot
-    /// doesn't repeat `GROUP BY`, so the parser has no way to know the
-    /// target's key-space at parse time. That still accepts every shape a
-    /// 1-1 definition's own field list does, and no aggregate call, matching the current release's
-    /// scope of `ALTER TRANSFORM` to 1-1 targets (see
-    /// [`super::catalog::alter_transform`]'s own doc comment).
+    /// `is_aggregate` stays `false` for every expression parsed here, whatever
+    /// the target's key-space: the clause doesn't repeat `GROUP BY`, so the
+    /// parser can't know it. That admits what a 1-1 field list admits and no
+    /// aggregate call, matching `ALTER TRANSFORM`'s scope of 1-1 targets
+    /// ([`super::catalog::alter_transform`]).
     fn parse_alter_clause(&mut self) -> Result<AlterClause, ParseError> {
         if self.peek_is_keyword("ADD") {
             self.advance();
@@ -1248,12 +1190,9 @@ impl Parser {
         Ok(fields)
     }
 
-    /// Parses a binary-operator expression via precedence climbing (a
-    /// standard hand-rolled Pratt-parser loop, see [`Self::parse_binary_expr`]),
-    /// so `a OP1 b OP2 c` groups the way [`super::registry::OPERATORS`]'s
-    /// precedence table says it should, matching a
-    /// precedence-aware grammar like Postgres's rather than flat
-    /// left-to-right.
+    /// Parses a binary-operator expression: `a OP1 b OP2 c` groups as
+    /// [`super::registry::OPERATORS`]'s precedence table says
+    /// ([`Self::parse_binary_expr`]).
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         if self.nest >= MAX_EXPRESSION_DEPTH {
             return Err(ParseError::ExpressionTooDeep {
@@ -1268,20 +1207,9 @@ impl Parser {
         result
     }
 
-    /// Precedence-climbing loop: parses a primary term, then repeatedly
-    /// consumes a binary operator whose precedence is `>= min_precedence`,
-    /// recursing into the rhs with that operator's precedence + 1.
-    ///
-    /// Every operator in [`super::registry::OPERATORS`] is left-associative,
-    /// so raising the rhs's minimum precedence by 1 (rather than reusing the
-    /// same level) stops that recursive call from also swallowing a
-    /// same-precedence operator to its right — leaving it for *this* call's
-    /// loop instead, which folds it onto the already-built lhs. That's what
-    /// keeps a same-precedence chain left-associative (`a + b + c` ->
-    /// `(a + b) + c`) while still letting a strictly higher-precedence
-    /// operator further right bind its operands first (`a > b + c` ->
-    /// `a > (b + c)`, since `+` outranks `>` and so gets pulled into the
-    /// `parse_binary_expr(COMPARISON + 1)` call parsing `>`'s rhs).
+    /// Precedence climbing: parses a primary term, then consumes each infix
+    /// operator of precedence `>= min_precedence`, parsing its rhs at that
+    /// precedence + 1, which keeps a same-precedence chain left-associative.
     fn parse_binary_expr(&mut self, min_precedence: u8) -> Result<Expr, ParseError> {
         let mut lhs = self.parse_unary()?;
         let mut lhs_height = self.last_height;
@@ -1580,15 +1508,9 @@ impl Parser {
     fn parse_primary_inner(&mut self) -> Result<Expr, ParseError> {
         match self.advance() {
             Token::Symbol('(') => {
-                // Parenthesized grouping (the precedence-climbing
-                // parser needs this for the rare case a caller must override
-                // the precedence table's own grouping — e.g. wrapping a
-                // `>` comparison as an operand of `+`, which the precedence
-                // table alone would never produce since `+` binds tighter).
-                // No new `Expr` variant: a grouping paren only steers which
-                // subtree `parse_binary_expr` builds around it, it carries no
-                // information of its own once parsing is done, so the
-                // parenthesized expression's own tree is returned unwrapped.
+                // Parenthesized grouping. No `Expr` variant: the parentheses
+                // only steer which subtree `parse_binary_expr` builds, so
+                // the inner expression's tree is returned unwrapped.
                 let expr = self.parse_expr()?;
                 if self.peek_is_symbol(',') {
                     return Err(ParseError::RowConstructor);
@@ -1653,33 +1575,21 @@ impl Parser {
                     return Err(ParseError::NonImmutableConstruct { name: upper });
                 }
 
-                // A typed literal's `<type> '<text>'` spelling.
-                // Checked before the `.`/`(` branches below and gated on the
-                // *next* token being a string literal, which makes it
-                // unambiguous against every other use of an identifier here:
-                // a column reference, a qualified column's head and a
-                // function name are each followed by end-of-expression, `.`
-                // or `(` respectively, never by a string. So a source column
-                // genuinely named `date` still parses as a column in
-                // `SELECT date AS d` — only `date '...'` is a literal.
-                // `DOUBLE PRECISION '1.5'` puts an identifier between the
-                // type keyword and the string, so the one-token check below
-                // needs a second position for it.
+                // A typed literal's `<type> '<text>'` spelling, checked
+                // before the `.`/`(` branches. Only a type keyword is
+                // followed by a string, so a column named `date` still
+                // parses as a column (`SELECT date AS d`). `DOUBLE PRECISION
+                // '1.5'` puts an identifier between the keyword and the
+                // string, hence the second position.
                 let is_two_word_type_literal = upper == "DOUBLE"
                     && matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("PRECISION"))
                     && matches!(self.peek_at(1), Token::String(_));
 
                 if is_two_word_type_literal || matches!(self.peek(), Token::String(_)) {
-                    // An identifier directly followed by a string literal is
-                    // a typed-literal attempt and nothing else: everywhere
-                    // else an identifier appears in this grammar it's
-                    // followed by an identifier (`x AS y`), a `.`
-                    // (qualified column), a `(` (function call), an
-                    // operator symbol, or end-of-expression — never a
-                    // string. So an unallowlisted type keyword here gets the
-                    // same purpose-built error the `CAST` spelling gives,
-                    // rather than falling through to a confusing "expected
-                    // AS, found string 'x'" about a column it never was.
+                    // Nothing else puts a string after an identifier, so
+                    // an unallowlisted type keyword gets the error the
+                    // `CAST` spelling gives, not "expected AS, found
+                    // string 'x'".
                     let keyword = self.take_type_keyword(&upper);
                     let Some(spec) = lookup_typed_literal(&keyword) else {
                         return Err(ParseError::UnsupportedLiteralType { name });
@@ -1708,12 +1618,10 @@ impl Parser {
                 if self.peek_is_symbol('(') {
                     self.advance();
 
-                    // `CAST('<literal>' AS <type>)` — standard
-                    // SQL's spelling of the same constant the `<type>
-                    // '<literal>'` form above builds, and the same node,
-                    // because Postgres folds both to one `Const`. Handled
-                    // ahead of the registry lookups because its `AS` keyword
-                    // makes it not a `parse_call_args` argument list at all.
+                    // `CAST('<literal>' AS <type>)` builds the same node as
+                    // `<type> '<literal>'` above, because Postgres folds
+                    // both to one `Const`. Ahead of the registry lookups:
+                    // its `AS` makes it no `parse_call_args` argument list.
                     if upper == "CAST" {
                         return self.parse_cast_body();
                     }
@@ -1745,11 +1653,8 @@ impl Parser {
                         }
 
                         if upper == "COUNT" {
-                            // `COUNT(*)` is `*`
-                            // literally — not a `parse_call_args` expression —
-                            // so it's parsed directly here rather than
-                            // through `AGGREGATE_FUNCTION_SPECS`'s
-                            // expression-argument machinery.
+                            // `COUNT(*)`: `*` is not an expression, so it
+                            // is parsed here.
                             if self.peek_is_symbol('*') {
                                 self.advance();
                                 match self.advance() {
@@ -1772,18 +1677,10 @@ impl Parser {
                                     args: Vec::new(),
                                 });
                             }
-                            // `COUNT(<expr>)`: counts non-null
-                            // occurrences of `<expr>` rather than every row —
-                            // a different Postgres semantic from `COUNT(*)`,
-                            // sharing its name because Postgres's own grammar
-                            // does too. Any single expression this grammar can
-                            // parse is accepted here (a bare column, a
-                            // qualified column, a composed expression); the
-                            // validator (`super::validate::infer_expr`) is
-                            // what actually resolves and types it —
-                            // `count(x)` accepts any argument type in
-                            // Postgres, so there is no type restriction to
-                            // enforce here, unlike `SUM`/`MIN`/`MAX`/`AVG`.
+                            // `COUNT(<expr>)` counts non-null occurrences
+                            // of `<expr>`. Postgres's `count(x)` takes any
+                            // argument type, so nothing is restricted
+                            // here; the validator resolves and types it.
                             let args = self.parse_aggregate_args(&upper)?;
                             if args.len() != 1 {
                                 return Err(ParseError::FunctionArityMismatch {
@@ -2058,7 +1955,7 @@ impl Parser {
     /// The argument list of aggregate call `name`. Postgres's call syntax
     /// also takes `DISTINCT`/`ALL` before the arguments, `ORDER BY` after them
     /// and `FILTER (WHERE ...)` after the `)`; none is supported, so each is
-    /// refused by name (#1739) rather than read as a column or a stray token.
+    /// refused by name rather than read as a column or a stray token.
     fn parse_aggregate_args(&mut self, name: &str) -> Result<Vec<Expr>, ParseError> {
         // `count(distinct)` / `count(all, x)` stay what they were: `DISTINCT`
         // with no argument after it is not the modifier form.
