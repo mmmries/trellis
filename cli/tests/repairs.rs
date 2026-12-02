@@ -124,6 +124,14 @@ async fn the_repairs_run_from_the_cli() {
         trellis(&["self-check", "nosuch"], db.dsn()).status.code(),
         Some(1)
     );
+    // The first error stops the rest and names what was already queued.
+    let partial = trellis(&["backfill", "public.orders", "public.nothing"], db.dsn());
+    let stderr = String::from_utf8_lossy(&partial.stderr);
+    assert!(!partial.status.success());
+    assert!(
+        stderr.contains("public.nothing") && stderr.contains("already queued: public.orders"),
+        "{stderr}"
+    );
 
     // `detect-disruptions` finds nothing, then a disabled trigger.
     let none = ok(&trellis(&["detect-disruptions"], db.dsn()));

@@ -664,12 +664,11 @@ makes a trailing write commit before the claim or roll back.
 
 Each entry names its repair.
 [Operations — Repair tools](operations.md#repair-tools) says what each tool
-fixes and what it costs, and names its `trellis` command (`trellis backfill`,
-`trellis self-check`):
+fixes, what it costs and its `trellis` command:
 
-* **`request_backfill(source_table)`** (`trellis backfill <table>`) re-reads one source table for every
-  definition that reads it, without pausing them. It's the cheapest repair
-  when you know which table missed changes.
+* **`request_backfill(source_table)`** (`trellis backfill <table>`) re-reads
+  one source table for every definition that reads it, without pausing them.
+  It's the cheapest repair when you know which table missed changes.
 * **`PAUSE TRANSFORM` then `RESUME TRANSFORM`** rebuilds one definition from
   its sources.
 * **`PAUSE`, `DROP TRANSFORM` and define again** builds the target from empty.

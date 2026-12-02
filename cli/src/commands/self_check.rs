@@ -100,8 +100,9 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     Ok(parsed)
 }
 
-/// How a run ended, worst first (the exit status).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// How a run ended; the discriminant is the exit status. Not `Ord`: the
+/// exit statuses don't rank by severity, [`Verdict::worse`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Converged = 0,
     Inconclusive = 3,
@@ -190,8 +191,8 @@ async fn check_all(trellis: &Trellis, args: &Args) -> Result<(String, Verdict), 
             {
                 warned = true;
                 eprintln!(
-                    "warning: a job is still queued: no process is running drain workers; \
-                     start `trellis run --drain-threads 1` somewhere"
+                    "warning: a job is still queued after 30 s; a `trellis run` process \
+                     with drain threads (the default) must be up to run it"
                 );
             }
             tokio::time::sleep(Duration::from_millis(500)).await;

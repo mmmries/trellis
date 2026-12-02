@@ -54,12 +54,16 @@ pub async fn run(tables: Vec<String>, database_url: Option<String>) -> Result<St
         .map_err(|err| err.to_string())?;
 
     let mut out = String::new();
+    let mut queued: Vec<&str> = Vec::new();
     let mut outcome = Ok(());
     for table in &tables {
         match trellis.request_backfill(table).await {
-            Ok(()) => out.push_str(&format!("queued a rebuild of the readers of {table}\n")),
+            Ok(()) => {
+                out.push_str(&format!("queued a rebuild of the readers of {table}\n"));
+                queued.push(table);
+            }
             Err(err) => {
-                outcome = Err(format!("{out}{table}: {err}"));
+                outcome = Err(failure(&queued, table, &err.to_string()));
                 break;
             }
         }
@@ -68,6 +72,15 @@ pub async fn run(tables: Vec<String>, database_url: Option<String>) -> Result<St
     outcome?;
     shutdown_outcome?;
     Ok(out)
+}
+
+/// The error for `table`, naming the tables queued before it, if any.
+fn failure(queued: &[&str], table: &str, err: &str) -> String {
+    if queued.is_empty() {
+        format!("{table}: {err}")
+    } else {
+        format!("{table}: {err}\n(already queued: {})", queued.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -92,5 +105,14 @@ mod tests {
             let err = parse(&strings(args)).unwrap_err();
             assert!(err.contains("Usage: trellis backfill"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_failure_names_the_tables_queued_before_it() {
+        assert_eq!(failure(&[], "b", "boom"), "b: boom");
+        assert_eq!(
+            failure(&["a", "c"], "b", "boom"),
+            "b: boom\n(already queued: a, c)"
+        );
     }
 }

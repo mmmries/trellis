@@ -333,8 +333,8 @@ it can find is the "Detected by" column of
 [known correctness gaps](known-correctness-gaps.md#summary).
 
 `trellis self-check` starts the job for each target (every `live` definition
-by default), polls it and prints the report. A process running drain workers
-(`trellis run --drain-threads 1`) must be up, or the job stays queued. It
+by default), polls it and prints the report. A `trellis run` process with
+drain threads (the default) must be up, or the job stays queued. It
 exits 0 when every target converged, 2 on a divergence, 3 when some target
 was not concluded (not caught up, not live), and 1 on an error or a failed
 job.
