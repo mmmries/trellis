@@ -8,8 +8,8 @@
 //! poll or for the grace period.
 //!
 //! `OLD`, `MID` and `NEW` are three releases at or above the catalog floor,
-//! in that order. The test database is migrated by this build, whose own
-//! version is older than all three.
+//! in that order. `OLD` is this build's own release, so the harness's claim of
+//! the database as this build is a claim as `OLD`.
 
 use std::time::Duration;
 
@@ -21,8 +21,8 @@ use trellis::pool::Pool;
 use trellis::staging::ProducerSession;
 use trellis::{Config, ErrorCode, Trellis, TrellisError, TrellisOptions};
 
-const OLD: &str = "0.4.0";
-const MID: &str = "0.5.0-handover-test";
+const OLD: &str = env!("CARGO_PKG_VERSION");
+const MID: &str = "0.5.1-handover-test";
 const NEW: &str = "9.9.9-handover-test";
 const OTHER: &str = NEW;
 
@@ -755,7 +755,7 @@ async fn migrate_beside_a_newer_version_still_refuses_below_the_catalog_floor() 
     // A release at the floor: a development build's own version is below it,
     // and its own migrations' floor doesn't cover one it lacks.
     let trellis = Trellis::connect(
-        config(&db).with_binary_version("0.4.0"),
+        config(&db).with_binary_version(OLD),
         TrellisOptions::default(),
     )
     .await
