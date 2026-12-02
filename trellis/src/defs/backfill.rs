@@ -737,9 +737,10 @@ mod tests {
     use super::*;
 
     /// A key quarantined only for a same-named target in another schema is
-    /// still counted for this one: the narrowing compares the qualified
-    /// target, as the chunk's write does. (The bare-suffix unique index is
-    /// dropped to stage the two targets; the narrowing must not rely on it.)
+    /// still counted for this one, and a key quarantined for this target is
+    /// not: the narrowing compares the qualified target, as the chunk's write
+    /// does. (The bare-suffix unique index is dropped to stage the two
+    /// targets; the narrowing must not rely on it.)
     #[tokio::test]
     async fn narrowing_ignores_poison_of_a_same_named_target_in_another_schema() {
         let cluster = testkit::TestCluster::start();
@@ -785,15 +786,19 @@ mod tests {
                   where target_table = 'public.u'; \
                  insert into poison (transform_id, src_table, key, last_error) \
                   select id, 'public.nums', '3', 'boom' from transform_definitions \
-                   where target_table = 'other.t'",
+                   where target_table = 'other.t'; \
+                 insert into poison (transform_id, src_table, key, last_error) \
+                  select id, 'public.nums', '2', 'boom' from transform_definitions \
+                   where target_table = 'public.t'",
                 crate::config::DEFAULT_SCHEMA
             ))
             .await
-            .expect("stage the same-named target and its poison row");
-        // The range (2, 3] holds key 3, poisoned only for `other.t`: `public.t`
-        // writes it, so the narrowing names it rather than finding the range empty.
+            .expect("stage the same-named target and the poison rows");
+        // The range (1, 3] holds keys 2 and 3. Key 2 is poisoned for
+        // `public.t`, so it is left out; key 3 is poisoned only for `other.t`,
+        // so `public.t` writes it and the narrowing names it.
         let narrowing =
-            narrow_one_to_one_chunk(&client, "public.nums", "public.t", Some("2"), "3", None)
+            narrow_one_to_one_chunk(&client, "public.nums", "public.t", Some("1"), "3", None)
                 .await
                 .expect("narrow");
         assert_eq!(narrowing, ChunkNarrowing::Key("3".to_string()));
