@@ -26,8 +26,23 @@ use pipeline::connect;
 const REMEDY: &str =
     "Change the column back, then RESUME it, or DROP TRANSFORM it and define it again";
 
+/// Records `version` as the instance's owner (ADR-0023). The harness's
+/// database is owned by this build's release; a handle pretending to be
+/// another release stands by unless it owns the instance.
+async fn own(dsn: &str, version: &str) {
+    connect(dsn)
+        .await
+        .execute(
+            "update trellis_instance set attached_version = $1",
+            &[&version],
+        )
+        .await
+        .expect("record the owner");
+}
+
 /// A handle running as 0.3.0, in which the identity integer cast arrived.
 async fn later_release(dsn: &str) -> Trellis {
+    own(dsn, "0.3.0").await;
     Trellis::connect(
         Config::from_dsn(dsn.to_string())
             .expect("valid dsn")
@@ -255,6 +270,7 @@ async fn a_key_retype_the_validator_refuses_names_the_refusal() {
 /// A handle running as 0.3.0 in which `bigint` arrived as a key type (the
 /// join-key allowlist's entry, which also admits a primary key).
 async fn bigint_key_release(dsn: &str) -> Trellis {
+    own(dsn, "0.3.0").await;
     Trellis::connect(
         Config::from_dsn(dsn.to_string())
             .expect("valid dsn")
