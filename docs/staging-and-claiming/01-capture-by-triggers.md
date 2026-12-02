@@ -150,6 +150,7 @@ catalog needs, on every reconcile pass, before it starts builds
 | A new reader needs a column the functions don't image | widen: replace the functions | `SHARE ROW EXCLUSIVE` |
 | The last reader of a column is dropped | narrow: replace the functions | none |
 | The last reader of the table is dropped | uninstall: drop the triggers and functions | `ACCESS EXCLUSIVE` |
+| The table is gone from its name and its readers are paused | uninstall, from the tables that carry the triggers now | `ACCESS EXCLUSIVE` on those tables |
 
 Every locking attempt waits at most 50 ms for the table, so an application
 writer never queues behind one for longer (ADR-0002 I6), and is retried. A

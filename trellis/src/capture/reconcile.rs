@@ -258,14 +258,23 @@ pub(crate) async fn reconcile_with_floors(
     let drift =
         crate::staging::drift_memo::Fingerprints::read(&*client, schema, &snapshot.catalog).await?;
     let mut outcome = PassOutcome::default();
+    // The tables some definition reads whose capture no reader can use: the
+    // uninstall below removes it, as for a table nothing reads.
+    let mut unserved: BTreeSet<String> = BTreeSet::new();
 
     for table in desired.iter().filter(|t| !unusable.tables.contains(*t)) {
         // A table some definition reads that is gone from its name
         // (dropped, renamed away, moved to another schema) pauses its readers;
-        // a resume re-validates them against whatever is there then.
+        // a resume re-validates them against whatever is there then, and
+        // reinstalls capture. Until then capture serves no reader, and the
+        // triggers it left on the table under its new name refuse any write
+        // whose capture re-reads the live row by the recorded name.
         match super::triggers::pause_readers_of_gone_table(client, &snapshot.catalog, table).await {
             Ok(false) => {}
-            Ok(true) => continue,
+            Ok(true) => {
+                unserved.insert(table.clone());
+                continue;
+            }
             Err(err) => {
                 outcome.failed.push((table.clone(), err));
                 continue;
@@ -477,10 +486,35 @@ pub(crate) async fn reconcile_with_floors(
             }
         }
     }
-    for table in installed.iter().filter(|t| !desired_set.contains(t)) {
+    // The uninstall of an unserved table, or of an unread one gone from its
+    // name, drops the triggers of the tables that carry them under another
+    // name, which are listed as installed too: they are left to it, so a held
+    // one is reported once, under the name its readers know. A carrier is a
+    // table at its name, so it never hands its own carriers on.
+    let unread: Vec<&String> = installed
+        .iter()
+        .filter(|t| !desired_set.contains(*t))
+        .collect();
+    let mut carriers: HashSet<String> = HashSet::new();
+    for table in unserved.iter().chain(unread.iter().copied()) {
+        let found = async {
+            if !unserved.contains(table) && !gone_from_its_name(&*client, table).await? {
+                return Ok(Vec::new());
+            }
+            install::bearers(&*client, schema, table).await
+        };
+        match found.await {
+            Ok(found) => carriers.extend(found),
+            Err(err) => outcome.failed.push((table.clone(), err)),
+        }
+    }
+    let unread = unread.into_iter().filter(|t| !carriers.contains(*t));
+    for table in unserved.iter().chain(unread) {
         match install::uninstall(client, schema, table, Some(deadline)).await {
             Ok(Progress::Done(removed)) => {
-                if removed {
+                if removed && unserved.contains(table) {
+                    crate::instance_log::info!(table = %table, "capture uninstalled: no reader can use it");
+                } else if removed {
                     crate::instance_log::info!(table = %table, "capture uninstalled: nothing reads the table");
                 }
                 forget_report(instance, table);
@@ -875,6 +909,21 @@ fn ready_definitions(
         })
         .map(|(id, _, _)| *id)
         .collect()
+}
+
+/// Whether nothing is at `table`'s name: it was dropped, renamed away or
+/// moved to another schema.
+async fn gone_from_its_name(
+    client: &impl GenericClient,
+    table: &str,
+) -> Result<bool, CaptureError> {
+    Ok(client
+        .query_typed_one(
+            "select pg_catalog.to_regclass($1) is null",
+            &[(&crate::defs::ddl::regclass_arg(table), Type::TEXT)],
+        )
+        .await?
+        .get(0))
 }
 
 /// Every table instance `schema` has any capture piece on: a function whose
