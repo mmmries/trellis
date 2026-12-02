@@ -523,7 +523,8 @@ After define: [Retype](transforms.md#retype).
 ### T0082 ComparisonTypeMismatch
 
 A comparison or `NULLIF` between types no family covers (`text` with a number).
-Compare values of one family; `IS NULL` takes any type. After define:
+Compare values of one family; `IS NULL` takes any type, and `x = NULL` is always
+`NULL`, so test with `IS NULL`. After define:
 [Retype](transforms.md#retype).
 
 ### T0083 NullIfFirstArgumentCast

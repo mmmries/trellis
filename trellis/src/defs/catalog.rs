@@ -2164,6 +2164,20 @@ async fn reject_upstream_mid_build(
     Ok(())
 }
 
+/// The name of the first aggregate call in `expr`, in walk order.
+fn first_aggregate_call(expr: &Expr) -> Option<String> {
+    let mut found = None;
+    expr.walk(&mut |e| {
+        if let Expr::FunctionCall { name, .. } = e
+            && found.is_none()
+            && super::registry::is_aggregate_name(name)
+        {
+            found = Some(name.clone());
+        }
+    });
+    found
+}
+
 /// Edits an already-registered 1-1 transform's calculated fields in place —
 /// `ALTER TRANSFORM`'s catalog-side implementation (ADR-0015), reached
 /// through [`crate::Trellis::apply`] like every other definition-changing
@@ -2304,6 +2318,18 @@ pub async fn alter_transform(
              in this release",
             alter.target
         )));
+    }
+
+    // The statement parses its expressions without knowing the target's
+    // key-space, so a 1-1 target refuses an aggregate call here.
+    if let Some(name) = alter.clauses.iter().find_map(|clause| match clause {
+        AlterClause::Add(f) | AlterClause::Alter(f) => first_aggregate_call(&f.expr),
+        AlterClause::Drop(_) => None,
+    }) {
+        return Err(CatalogError::Parse(ParseError::UnsupportedKeySpace {
+            construct: format!("{name}(...)"),
+            detail: "aggregate functions require an aggregate key-space (GROUP BY)".to_string(),
+        }));
     }
 
     let AlterPlan {
