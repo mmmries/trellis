@@ -405,6 +405,14 @@ async fn an_adopting_definition_carries_the_opt_ins_floor() {
     let cluster = TestCluster::start();
     let (db, raw, _) = set_up(&cluster).await;
     raw.batch_execute(ONE_TO_ONE_TABLE).await.expect("table");
+    // The harness's database is owned by this build's release; a handle
+    // pretending to be 0.3.0 stands by unless it owns the instance (ADR-0023).
+    raw.execute(
+        "update trellis_instance set attached_version = '0.3.0'",
+        &[],
+    )
+    .await
+    .expect("record the owner");
     let later = Trellis::connect(
         Config::from_dsn(db.dsn().to_string())
             .expect("config")

@@ -593,6 +593,9 @@ const RUN: &[&str] = &["one", "agg", "jagg", "j1", "part"];
 /// A handle running as release `version` with `CASE` registered at 0.3.0,
 /// with a staging worker and a drain thread.
 async fn running(db: &testkit::TestDatabase, version: &str) -> Trellis {
+    // Own the instance as `version` first: the harness's database is owned by
+    // this build's release, and a handle pretending to be another stands by.
+    own(db, version).await;
     let config = Config::from_dsn(db.dsn().to_string())
         .expect("config")
         .with_binary_version(version)
