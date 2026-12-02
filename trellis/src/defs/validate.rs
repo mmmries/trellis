@@ -4117,7 +4117,7 @@ fn group_by_key_rule(value_type: ValueType) -> Option<super::registry::GroupByKe
         // What saves the `GROUP BY` role is that the group basis
         // (`staging::group_basis`) never matches a group by its text: a
         // change's group is parsed from the image's text into the source's
-        // typed column (`jsonb_populate_record`), through `boolin` — a permissive *input* function that
+        // typed column (`jsonb_to_record`), through `boolin` — a permissive *input* function that
         // accepts both `'t'`/`'f'` and `'true'`/`'false'` — and groups are
         // then matched natively, in SQL. Two renderings of one value always
         // resolve to the same group. `trellis/tests/defs/defs_boolean.rs`'s

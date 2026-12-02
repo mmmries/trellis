@@ -45,9 +45,13 @@ const INNER: &str = "TRANSFORM i FROM public.a JOIN public.b ON a.k = b.k GROUP 
     WITHOUT SOURCE INDEX SELECT a.ga AS ga, COUNT(*) AS n, SUM(a.x) AS sx, SUM(b.y) AS sy";
 
 async fn start(definitions: &[&str]) -> Driver {
+    start_with(DDL, definitions).await
+}
+
+async fn start_with(ddl: &str, definitions: &[&str]) -> Driver {
     Driver::start_with_database_defaults(
         &[],
-        DDL,
+        ddl,
         &[
             ("id", int4()),
             ("ga", int4()),
@@ -1472,4 +1476,39 @@ async fn j_and_t_divergences_are_reported_until_resume_repairs_them() {
     let (found, compared, _) = walk(&d, "i", 100).await;
     assert_eq!(found, [], "the resume recreated J and T");
     assert!(compared > 0);
+}
+
+/// A column of a `NOT NULL` domain on each table that the definitions don't
+/// read is in no ring image, and no read of an image fills it: pending
+/// changes on both sides are subtracted on every part, an image-less change
+/// names its cells, and the drain applies them all (#2333).
+#[tokio::test]
+async fn an_unread_not_null_domain_column_fails_no_read_of_an_image() {
+    let ddl = format!(
+        "create domain public.nn as integer not null; {DDL}; \
+         alter table public.a add column z public.nn default 0; \
+         alter table public.b add column z public.nn default 0"
+    );
+    let mut d = start_with(&ddl, &[LEFT_PAIR, INNER]).await;
+    seed(&mut d).await;
+    exec(
+        &d,
+        "insert into public.a values (10, 5, 1, 1, 4); \
+         update public.a set x = x + 1, ga = 2 where id = 1; \
+         insert into public.b values (10, 1, 9, 60, 2); \
+         update public.b set y = 7 where id = 1; \
+         delete from public.b where id = 7",
+    )
+    .await;
+    check(&d, "both sides pending").await;
+    d.stage_recomputes("public.a", &["1"]).await;
+    d.stage_recomputes("public.b", &["2"]).await;
+    let (found, uncertain) = compare(&d, "i", 100).await;
+    assert_eq!(found, []);
+    assert_eq!(uncertain, ["j:1", "m:1", "p:1\u{1f}2", "t:*"]);
+    d.settle().await;
+    check(&d, "settled").await;
+    for target in ["l", "i"] {
+        assert_eq!(walk(&d, target, 3).await.0, [], "{target}");
+    }
 }

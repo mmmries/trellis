@@ -81,6 +81,7 @@ use crate::defs::join::{self as spec, HiddenTable, Side as JoinSide};
 use crate::defs::model::Definition;
 use crate::pool::{Pool, quote_ident};
 
+use super::ImageColumns;
 use super::group_basis::exact_sums::SumKind;
 use super::group_basis::{self, SumPart};
 use super::self_check::{
@@ -478,6 +479,9 @@ struct Audit<'a> {
     /// was re-collated after define.
     from_basis: Vec<Option<String>>,
     joined_basis: Vec<Option<String>>,
+    /// What each side's ring images are read as ([`Ring::columns`]).
+    from_columns: ImageColumns,
+    joined_columns: ImageColumns,
 }
 
 impl Audit<'_> {
@@ -525,7 +529,7 @@ impl Audit<'_> {
                 source_pk: &self.from_pk,
                 transform_id: self.id,
                 tag: "a",
-                reads: spec::side_columns(self.def, side).into_iter().collect(),
+                columns: self.from_columns.clone(),
             },
             JoinSide::Joined(_) => Ring {
                 src_table: self.joined_src,
@@ -533,7 +537,7 @@ impl Audit<'_> {
                 source_pk: &self.joined_pk,
                 transform_id: self.id,
                 tag: "b",
-                reads: spec::side_columns(self.def, side).into_iter().collect(),
+                columns: self.joined_columns.clone(),
             },
         }
     }
@@ -574,16 +578,16 @@ impl Audit<'_> {
     }
 
     /// The key text (`__k`) over `key`'s columns, and the columns (`__c0`,
-    /// …), of each image of `ring`'s uncertain rows, populated as `__s`, after `rename` (a
-    /// lateral `select` over `__r`, the populated row, naming `key`'s
-    /// columns as `__s`'s; `None`: `__s` is the populated row itself).
+    /// …), of each image of `ring`'s uncertain rows, read as `__s`, after `rename` (a
+    /// lateral `select` over `__r`, the image read as a row, naming `key`'s
+    /// columns as `__s`'s; `None`: `__s` is that row itself).
     fn uncertain_keys(ring: &Ring<'_>, key: &[PrimaryKeyColumn], rename: Option<&str>) -> String {
         let populated = match rename {
-            None => format!("cross join lateral {} as __s", ring.populate("u.__i")),
+            None => format!("cross join lateral {}", ring.record("u.__i", "__s")),
             Some(rename) => format!(
-                "cross join lateral {} as __r \
+                "cross join lateral {} \
                  cross join lateral (select {rename}) as __s",
-                ring.populate("u.__i")
+                ring.record("u.__i", "__r")
             ),
         };
         let carried: String = key
@@ -1207,8 +1211,22 @@ async fn build_audit<'a>(
         joined_args,
         from_basis: Vec::new(),
         joined_basis: Vec::new(),
+        from_columns: ImageColumns::default(),
+        joined_columns: ImageColumns::default(),
     };
     let client = pool.get().await?;
+    for side in [JoinSide::From, spec::JOINED] {
+        let reads = spec::side_columns(&def.def, side);
+        let (source, pk) = match side {
+            JoinSide::From => (&audit.from_table, &audit.from_pk),
+            JoinSide::Joined(_) => (&audit.joined_table, &audit.joined_pk),
+        };
+        let columns = ImageColumns::read(&**client, source, Ring::image_names(&reads, pk)).await?;
+        match side {
+            JoinSide::From => audit.from_columns = columns,
+            JoinSide::Joined(_) => audit.joined_columns = columns,
+        }
+    }
     let from_numeric = numeric_arguments(&client, &audit.hidden(Part::From)).await?;
     let joined_numeric = numeric_arguments(&client, &audit.hidden(Part::Joined)).await?;
     audit.from_parts = sum_parts(&summed(&def.def, &audit.from_args), &from_numeric);

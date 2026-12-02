@@ -53,8 +53,10 @@ segment with one `INSERT … SELECT`:
   `extra_float_digits`), set as the function's own `SET` clauses. So an image
   doesn't depend on the writing session's settings. `old_image` comes from
   the OLD transition table, which carries the whole row, detoasted. Each
-  definition reads only the key and its own columns of an image, so a column
-  retyped after an image was captured reaches only the definitions reading it.
+  definition reads an image as the key and its own columns only, so a column
+  retyped after an image was captured reaches only the definitions reading it,
+  and a column outside the image (an unread `NOT NULL` domain column) is never
+  filled with a `NULL`.
 - **`new_image` is the live row.** When another write to the table ran during
   the statement, capture re-reads each row by primary key (see "When capture
   re-reads" below); otherwise it images the transition table. The re-read

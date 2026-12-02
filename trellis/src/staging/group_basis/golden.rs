@@ -138,8 +138,11 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
     );
     golden.add("staged_ddl", &plan.staged_ddl());
     golden.add("working_ddl", &plan.working_ddl());
-    golden.add("name_groups_sql", &plan.name_groups_sql());
-    golden.add("stage_sql", &plan.stage_sql(&plan.test_image_types()));
+    golden.add(
+        "name_groups_sql",
+        &plan.name_groups_sql(&plan.test_image_columns()),
+    );
+    golden.add("stage_sql", &plan.stage_sql(&plan.test_image_columns()));
     golden.add("lock_sql", &plan.lock_sql());
     golden.add("apply_sql", &plan.apply_sql(None));
     golden.add("apply_sql images", &plan.apply_sql(Some(&images)));
@@ -159,7 +162,10 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
         "recompute_sql images node",
         &plan.recompute_sql(Some(&images), Some("\"public\".\"s_1\"")),
     );
-    golden.add("rebuild_groups_sql", &plan.rebuild_groups_sql(None));
+    golden.add(
+        "rebuild_groups_sql",
+        &plan.rebuild_groups_sql(None, &plan.test_image_columns()),
+    );
     for read_node in [false, true] {
         let scope = RebuildScope {
             hidden: "h.\"g\" > 0".to_string(),
@@ -170,7 +176,7 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
         };
         golden.add(
             &format!("rebuild_groups_sql scope read_node={read_node}"),
-            &plan.rebuild_groups_sql(Some(&scope)),
+            &plan.rebuild_groups_sql(Some(&scope), &plan.test_image_columns()),
         );
     }
     golden.add(
@@ -188,10 +194,13 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
         "rebuild_sql probe",
         &plan.rebuild_sql(None, &RebuildRead::Probe),
     );
-    golden.add("write_once_sql", &plan.write_once_sql(None, None, None));
+    golden.add(
+        "write_once_sql",
+        &plan.write_once_sql(None, None, None, &plan.test_image_columns()),
+    );
     golden.add(
         "write_once_sql images",
-        &plan.write_once_sql(Some(&images), None, None),
+        &plan.write_once_sql(Some(&images), None, None, &plan.test_image_columns()),
     );
 }
 
@@ -272,8 +281,11 @@ fn join_partials(golden: &mut Golden, plan: &GroupTargetPlan) {
     golden.add("staged_ddl", &plan.staged_ddl());
     golden.add("working_ddl", &plan.working_ddl());
     golden.add("deltas_ddl", &plan.deltas_ddl().expect("a side has deltas"));
-    golden.add("name_groups_sql", &plan.name_groups_sql());
-    golden.add("stage_sql", &plan.stage_sql(&plan.test_image_types()));
+    golden.add(
+        "name_groups_sql",
+        &plan.name_groups_sql(&plan.test_image_columns()),
+    );
+    golden.add("stage_sql", &plan.stage_sql(&plan.test_image_columns()));
     golden.add("lock_sql", &plan.lock_sql());
     golden.add("apply_sql", &plan.apply_sql(None));
     golden.add("probe_rows_sql", &plan.probe_rows_sql());
@@ -377,7 +389,7 @@ pub(in crate::staging) fn structure(golden: &mut Golden, label: &str, plan: &Gro
     if let Writer::JoinPartials { .. } = plan.writer {
         golden.add(
             &format!("{label} stage_sql"),
-            &plan.stage_sql(&plan.test_image_types()),
+            &plan.stage_sql(&plan.test_image_columns()),
         );
         golden.add(
             &format!("{label} recompute_sql"),
