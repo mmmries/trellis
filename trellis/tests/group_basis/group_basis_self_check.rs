@@ -1270,3 +1270,40 @@ async fn a_planted_divergence_is_reported_until_request_backfill_repairs_it() {
     // The same walk, a page at a time.
     assert_eq!(walk(&d, 1).await.0, []);
 }
+
+/// A source column of a `NOT NULL` domain that the definition doesn't read
+/// (define can't read one) is in no ring image. Every read of an image as a
+/// source row declares only the definition's columns and the source key, so
+/// the column is never filled with a `NULL` its domain refuses: the
+/// comparison subtracts pending changes and names an image-less change's
+/// groups, a rebuild enumerates the ring's groups, and the drain applies
+/// them all (#2333).
+#[tokio::test]
+async fn an_unread_not_null_domain_column_fails_no_read_of_an_image() {
+    let mut d = start_with(
+        AGG,
+        "create domain public.nn as integer not null; \
+         create table public.src (id integer primary key, g integer, v integer, b public.nn); \
+         create index on public.src (g)",
+        &[("id", int4()), ("g", int4()), ("v", int4())],
+    )
+    .await;
+    d.step("insert into public.src values (1, 1, 10, 0), (2, 2, 5, 0)")
+        .await;
+    d.write("insert into public.src values (3, 1, 7, 0); update public.src set g = 2 where id = 1")
+        .await;
+    assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
+    d.stage_recomputes_with_prior(
+        SRC,
+        &[("2", Some(r#"{"id": 2, "g": 3, "v": 5}"#.to_string()))],
+    )
+    .await;
+    let (found, uncertain, all) = compare(&d, 10).await;
+    assert_eq!(found, []);
+    assert_eq!(uncertain, ["2", "3"]);
+    assert!(!all);
+    request_backfill_and_rebuild(&d).await;
+    d.settle().await;
+    assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
+    assert_eq!(walk(&d, 10).await.0, []);
+}

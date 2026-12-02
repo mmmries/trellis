@@ -15,7 +15,7 @@
 //! | [`widen`] | the table must image a column, key or group-key column it doesn't yet, or a function body is stale | `SHARE ROW EXCLUSIVE` | the table's capture gate |
 //! | [`narrow`] | the table images columns no reader needs any more | none | nothing |
 //! | [`refresh`] | `migrate`: the functions are out of date but image what their readers need ([`is_refresh`]) | `SHARE ROW EXCLUSIVE`, or skipped | the table's capture gate |
-//! | [`uninstall`] | nothing reads the table any more | `ACCESS EXCLUSIVE` (`DROP TRIGGER`'s) | nothing |
+//! | [`uninstall`] | nothing reads the table any more, or it is gone from its name and its readers are paused | `ACCESS EXCLUSIVE` (`DROP TRIGGER`'s), on the tables that carry the triggers for a table gone from its name | nothing |
 //!
 //! [`park_table_catch_ups`]: crate::intake::catch_up::park_table_catch_ups
 //!
@@ -1153,7 +1153,9 @@ pub async fn narrow(
 /// module doc describes. A partitioned root's nodes, and any table detached
 /// from its tree that still carries its triggers, lose theirs too (see
 /// "Partitioned tables"). A table the application already dropped takes its
-/// triggers with it, so only the functions go. Lands `false`, having done
+/// triggers with it, so only the functions go; one renamed away or moved to
+/// another schema keeps them under its new name, and the attempt locks the
+/// tables that carry them instead ([`bearers`]). Lands `false`, having done
 /// nothing, when nothing is installed, or when the table is no longer one
 /// the pass would uninstall: a leaf the pass listed while it was detached
 /// from a captured root, and that was attached to it again before the
@@ -1344,10 +1346,11 @@ async fn run(
         match attempt(client, schema, op, retry.lock_timeout()).await {
             Err(err) if locks::is_lock_not_available(&err) => {
                 if retry.again(&err).await {
-                    log.after_timeout(&*client, op, started, attempts).await;
+                    log.after_timeout(&*client, schema, op, started, attempts)
+                        .await;
                     continue;
                 }
-                let wait = lock_wait(&*client, op, started, attempts).await?;
+                let wait = lock_wait(&*client, schema, op, started, attempts).await?;
                 log.at_deadline(&wait);
                 return Ok(Progress::Waiting(Box::new(wait)));
             }
@@ -1421,6 +1424,18 @@ async fn attempt(
         // wait longer than the attempt's timeout.
         locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
         txn.batch_execute(&op.lock_statement()?).await?;
+    } else if let Op::Uninstall { table, .. } = op
+        && !matches!(op.scope(), Scope::Node(_))
+    {
+        // A table gone from its name (renamed away, moved to another schema)
+        // carries its triggers under its new name: lock the tables that carry
+        // them, under the same timeout, before dropping their triggers.
+        let carriers = bearers(&*txn, schema, table).await?;
+        if !carriers.is_empty() {
+            locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
+            txn.batch_execute(&carriers_lock_statement(&carriers)?)
+                .await?;
+        }
     }
     // An uninstall of a table with no capture functions of its own: one
     // detached from a captured root's tree, still carrying that root's
@@ -1580,9 +1595,10 @@ async fn nodes_in_scope(
 
 /// Every table other than `root` that carries a capture trigger calling one
 /// of `root`'s functions: its tree's nodes and any table detached from the
-/// tree since its install. An uninstall drops their triggers before the
+/// tree since its install, or, for a table gone from its name, the table
+/// under its new name and its tree. An uninstall drops their triggers before the
 /// functions they depend on. Ordered by name.
-async fn bearers(
+pub(crate) async fn bearers(
     client: &impl GenericClient,
     schema: &str,
     root: &str,
@@ -1613,6 +1629,20 @@ async fn bearers(
         .into_iter()
         .map(|row| row.get(0))
         .collect())
+}
+
+/// The `LOCK TABLE` statement for an uninstall of a table gone from its name:
+/// `ACCESS EXCLUSIVE` (`DROP TRIGGER`'s) on each table that carries its
+/// triggers, and on nothing else.
+fn carriers_lock_statement(carriers: &[String]) -> Result<String, CaptureError> {
+    let tables = carriers
+        .iter()
+        .map(|t| sql::quoted_table(t))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!(
+        "lock table only {} in access exclusive mode",
+        tables.join(", ")
+    ))
 }
 
 /// A scalar subquery for the oid of the role that owns the ring of the
@@ -1877,17 +1907,38 @@ async fn blockers_of(
 /// Reads the [`LockWait`] for `op`, waiting since `started`.
 async fn lock_wait(
     client: &impl GenericClient,
+    schema: &str,
     op: Op<'_>,
     started: Instant,
     attempts: u32,
-) -> Result<LockWait, tokio_postgres::Error> {
+) -> Result<LockWait, CaptureError> {
     let conflicts = op.lock().1;
     let observed_at: SystemTime = client
         .query_one("select pg_catalog.clock_timestamp()", &[])
         .await?
         .get(0);
     let tree = matches!(op.scope(), Scope::All);
-    let blockers = blockers_of(client, op.locked(), tree, conflicts).await?;
+    let mut blockers = blockers_of(client, op.locked(), tree, conflicts).await?;
+    // An uninstall of a table gone from its name waits on the tables that
+    // carry its triggers under their new names (`attempt`).
+    if let Op::Uninstall { table, .. } = op
+        && !matches!(op.scope(), Scope::Node(_))
+        && client
+            .query_one(
+                "select pg_catalog.to_regclass($1) is null",
+                &[&crate::defs::ddl::regclass_arg(table)],
+            )
+            .await?
+            .get::<_, bool>(0)
+    {
+        for carrier in bearers(client, schema, table).await? {
+            for blocker in blockers_of(client, &carrier, false, conflicts).await? {
+                if !blockers.contains(&blocker) {
+                    blockers.push(blocker);
+                }
+            }
+        }
+    }
     Ok(LockWait {
         table: op.table().to_string(),
         operation: op.operation(),
@@ -1941,6 +1992,7 @@ impl BlockerLog {
     async fn after_timeout(
         &mut self,
         client: &impl GenericClient,
+        schema: &str,
         op: Op<'_>,
         started: Instant,
         attempts: u32,
@@ -1948,7 +2000,7 @@ impl BlockerLog {
         if !self.due() {
             return;
         }
-        match lock_wait(client, op, started, attempts).await {
+        match lock_wait(client, schema, op, started, attempts).await {
             Ok(wait) => self.log(&wait, "retrying"),
             Err(error) => crate::instance_log::debug!(
                 what = self.operation.what(),

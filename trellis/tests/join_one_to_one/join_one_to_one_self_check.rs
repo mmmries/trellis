@@ -86,14 +86,17 @@ fn columns() -> Vec<(&'static str, ValueType)> {
 }
 
 async fn start(built: bool) -> Driver {
-    let ddl = format!("{DDL}; {SEED}");
+    start_with(built, &format!("{DDL}; {SEED}")).await
+}
+
+async fn start_with(built: bool, ddl: &str) -> Driver {
     let definitions: Vec<String> = KINDS.iter().map(|k| k.definition()).collect();
     let definitions: Vec<&str> = definitions.iter().map(String::as_str).collect();
     let columns = columns();
     if built {
-        Driver::start(&ddl, &columns, &definitions, &["public.a", "public.b"]).await
+        Driver::start(ddl, &columns, &definitions, &["public.a", "public.b"]).await
     } else {
-        Driver::start_unbuilt(&[], &ddl, &columns, &definitions, &["public.a", "public.b"]).await
+        Driver::start_unbuilt(&[], ddl, &columns, &definitions, &["public.a", "public.b"]).await
     }
 }
 
@@ -1267,4 +1270,34 @@ async fn the_self_check_job_audits_a_1_1_join_target() {
         )
         .await;
     }
+}
+
+/// A column of a `NOT NULL` domain on each table that the definitions don't
+/// read is in no ring image, and no read of an image (or of a page's key
+/// objects) fills it: pending changes on both sides are subtracted on every
+/// part, and the drain applies them (#2333).
+#[tokio::test]
+async fn an_unread_not_null_domain_column_fails_no_read_of_an_image() {
+    let ddl = format!(
+        "create domain public.nn as integer not null; {DDL}; \
+         alter table public.a add column z public.nn default 0; \
+         alter table public.b add column z public.nn default 0; {SEED}"
+    );
+    let mut d = start_with(true, &ddl).await;
+    for sql in PENDING {
+        write(&d, sql).await;
+    }
+    for kind in KINDS {
+        for limit in [1, 4, 1000] {
+            let (found, all, keys) = compare_walk(&d, &kind.target(), limit).await;
+            assert_eq!(found, Vec::new(), "{kind:?} at {limit}");
+            assert!(
+                !all && keys.is_empty(),
+                "{kind:?} at {limit}: {all} {keys:?}"
+            );
+        }
+    }
+    let batch = d.seal().await;
+    d.drain(batch, "pending").await;
+    assert_clean(&d, "after the pending changes are applied").await;
 }

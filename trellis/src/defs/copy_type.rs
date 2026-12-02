@@ -128,10 +128,11 @@ mod tests {
             "a partition key's type name for the partition key allowlist",
         ),
         (
-            "staging/group_basis.rs",
+            "staging/mod.rs",
             1,
-            "the source's own current column types, with modifiers, in the \
-             drain's `jsonb_to_record` column list; no column is created from it",
+            "the source's own current column types, with modifiers, in an image \
+             read's `jsonb_to_record` column list (`ImageColumns`); no column is \
+             created from it",
         ),
         (
             "staging/schema_change.rs",

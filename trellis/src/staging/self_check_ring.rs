@@ -49,14 +49,15 @@
 //! partition's truncate, a schema change) touches every group, and the whole
 //! page falls back ([`Ring::global_sql`]).
 //!
-//! Every image is evaluated by `jsonb_populate_record` over the source's
-//! row type and then by the audit's own renderer, never by the apply path's
+//! Every image is read as the audited definition's columns of the source
+//! ([`super::ImageColumns`]) and then evaluated by the audit's own renderer, never by the apply path's
 //! staging SQL (ADR-0013's independence).
 
 use crate::defs::ddl::{self, PrimaryKeyColumn};
 use crate::defs::ledger as ledger_schema;
 use crate::pool::{quote_ident, quote_literal};
 
+use super::ImageColumns;
 use super::converge::per_ring_table;
 use super::page::{ring_row_pending_sql, ring_slot_applied_sql};
 
@@ -67,7 +68,7 @@ pub(super) const WEIGHT: &str = "__trellis_w";
 pub(super) struct Ring<'a> {
     /// The source as the ring names it (`src_table`).
     pub(super) src_table: &'a str,
-    /// The source, quoted and qualified: the row type its images populate.
+    /// The source, quoted and qualified.
     pub(super) source_row: String,
     /// The source's row identity, which a ring row's `key` encodes.
     pub(super) source_pk: &'a [PrimaryKeyColumn],
@@ -75,10 +76,10 @@ pub(super) struct Ring<'a> {
     pub(super) transform_id: i64,
     /// A prefix naming this source's CTEs, unique within the statement.
     pub(super) tag: &'a str,
-    /// The source columns the audited definition reads: an image is
-    /// populated with these and the source key only
-    /// ([`super::populate_image`]).
-    pub(super) reads: Vec<String>,
+    /// The source columns the audited definition reads and the source key,
+    /// at their current types: what an image is read as, and what the
+    /// weighted rows hold ([`super::ImageColumns`]).
+    pub(super) columns: ImageColumns,
 }
 
 /// Where a side of an unapplied change lands, for the page that would apply
@@ -87,7 +88,7 @@ pub(super) struct Ring<'a> {
 pub(super) struct Lands<'a> {
     pub(super) floor_key: &'a str,
     pub(super) basis: Option<Basis<'a>>,
-    /// More conditions a side must meet to apply, over its populated image
+    /// More conditions a side must meet to apply, over its image read as
     /// `r` (` and …`, or empty): a joined row with a `NULL` join-key part
     /// applies to nothing.
     pub(super) filter: String,
@@ -118,17 +119,22 @@ pub(super) struct Basis<'a> {
 }
 
 impl Ring<'_> {
-    /// The source row populated from the jsonb `image` as the audited
-    /// definition reads it: its columns and the source key.
-    pub(super) fn populate(&self, image: &str) -> String {
-        super::populate_image(
-            &self.source_row,
-            image,
-            self.reads
-                .iter()
-                .chain(self.source_pk.iter().map(|c| &c.name))
-                .map(String::as_str),
-        )
+    /// The jsonb `image` read as the row `alias` of [`Self::columns`].
+    pub(super) fn record(&self, image: &str, alias: &str) -> String {
+        self.columns.sql(image, alias)
+    }
+
+    /// The names of the columns `source` (quoted, qualified) reads of an
+    /// image, for [`ImageColumns::read`]: `reads` and the key.
+    pub(super) fn image_names<'a>(
+        reads: impl IntoIterator<Item = &'a String>,
+        source_pk: &'a [PrimaryKeyColumn],
+    ) -> Vec<&'a str> {
+        reads
+            .into_iter()
+            .chain(source_pk.iter().map(|c| &c.name))
+            .map(String::as_str)
+            .collect()
     }
 
     /// The name of this source's CTE `what`.
@@ -305,7 +311,7 @@ impl Ring<'_> {
             .map(|member| {
                 format!(
                     " and exists (select 1 from {} where {member})",
-                    self.populate("__i")
+                    self.record("__i", "__m")
                 )
             })
             .unwrap_or_default();
@@ -356,9 +362,9 @@ impl Ring<'_> {
         }
         format!(
             "select d.__txid, d.__sgn, d.__i from {sides} d \
-             cross join lateral {image} as r \
+             cross join lateral {image} \
              where {floor}{basis}{filter}",
-            image = self.populate("d.__i"),
+            image = self.record("d.__i", "r"),
             basis = unseen_by_basis(lands, "d", "r"),
             filter = lands.filter,
         )
@@ -366,8 +372,8 @@ impl Ring<'_> {
 
     /// The source's rows as the target has applied them: every current row
     /// at weight `+1` ([`WEIGHT`]) and each kept image at the opposite of its
-    /// sign, as a derived table's body, its columns the source's plus the
-    /// weight first. `lands` is what [`Self::ctes`] was given: under
+    /// sign, as a derived table's body, its columns [`Self::columns`] after
+    /// the weight. `lands` is what [`Self::ctes`] was given: under
     /// [`Lands::late_probe`], its filter and basis apply here, after any
     /// condition the page puts on these rows.
     pub(super) fn weighted_sql(&self, lands: &Lands<'_>) -> String {
@@ -377,13 +383,15 @@ impl Ring<'_> {
             String::new()
         };
         format!(
-            "(select 1 as {WEIGHT}, s.* from {src} s \
+            "(select 1 as {WEIGHT}, {s} from {src} s \
               union all \
-              select -k.__sgn, r.* from {kept} k \
-              cross join lateral {image} as r \
+              select -k.__sgn, {r} from {kept} k \
+              cross join lateral {image} \
               where true{late})",
+            s = self.columns.select("s"),
+            r = self.columns.select("r"),
             src = self.source_row,
-            image = self.populate("k.__i"),
+            image = self.record("k.__i", "r"),
             kept = self.cte("kept"),
         )
     }
@@ -460,7 +468,7 @@ fn image_or_null(image: &str) -> String {
 }
 
 /// ` and …`: the change of the image `image` (a row of a CTE carrying its
-/// `__txid`), populated as `alias`, is unseen by the basis of the row
+/// `__txid`), read as `alias`, is unseen by the basis of the row
 /// it lands in (`lands`), or empty when `lands` has no basis.
 fn unseen_by_basis(lands: &Lands<'_>, image: &str, alias: &str) -> String {
     match &lands.basis {

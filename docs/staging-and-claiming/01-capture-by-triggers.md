@@ -53,8 +53,10 @@ segment with one `INSERT … SELECT`:
   `extra_float_digits`), set as the function's own `SET` clauses. So an image
   doesn't depend on the writing session's settings. `old_image` comes from
   the OLD transition table, which carries the whole row, detoasted. Each
-  definition reads only the key and its own columns of an image, so a column
-  retyped after an image was captured reaches only the definitions reading it.
+  definition reads an image as the key and its own columns only, so a column
+  retyped after an image was captured reaches only the definitions reading it,
+  and a column outside the image (an unread `NOT NULL` domain column) is never
+  filled with a `NULL`.
 - **`new_image` is the live row.** When another write to the table ran during
   the statement, capture re-reads each row by primary key (see "When capture
   re-reads" below); otherwise it images the transition table. The re-read
@@ -150,6 +152,7 @@ catalog needs, on every reconcile pass, before it starts builds
 | A new reader needs a column the functions don't image | widen: replace the functions | `SHARE ROW EXCLUSIVE` |
 | The last reader of a column is dropped | narrow: replace the functions | none |
 | The last reader of the table is dropped | uninstall: drop the triggers and functions | `ACCESS EXCLUSIVE` |
+| The table is gone from its name and its readers are paused | uninstall, from the tables that carry the triggers now | `ACCESS EXCLUSIVE` on those tables |
 
 Every locking attempt waits at most 50 ms for the table, so an application
 writer never queues behind one for longer (ADR-0002 I6), and is retried. A
