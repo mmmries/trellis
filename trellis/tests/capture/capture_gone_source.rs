@@ -304,3 +304,133 @@ async fn removing_a_gone_source_s_capture_waits_for_a_held_lock() {
     assert!(outcome.waiting.is_empty(), "{outcome:?}");
     assert_eq!(capture_triggers_on(&raw, "public.t_lk_away").await, 0);
 }
+
+/// The last reader of a source renamed away is dropped: the pass uninstalls
+/// it as a table nothing reads, from the table under its new name, and an
+/// application transaction holding that table keeps it waiting rather than
+/// queueing the pass behind it.
+#[tokio::test]
+async fn dropping_the_last_reader_of_a_gone_source_waits_for_a_held_lock() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    let trellis = definer(db.dsn()).await;
+    plain_source(&raw, &trellis, "dt").await;
+    bring_live_all(&mut raw, &db.pool).await;
+    let app = connect(db.dsn()).await;
+
+    app.batch_execute("alter table public.t_dt rename to t_dt_away")
+        .await
+        .unwrap();
+    for reader in ["r", "s"] {
+        trellis
+            .apply(&format!("PAUSE TRANSFORM {reader}_dt"))
+            .await
+            .unwrap_or_else(|e| panic!("pause {reader}_dt: {e}"));
+        trellis
+            .apply(&format!("DROP TRANSFORM {reader}_dt"))
+            .await
+            .unwrap_or_else(|e| panic!("drop {reader}_dt: {e}"));
+    }
+    let holder = connect(db.dsn()).await;
+    holder
+        .batch_execute("begin; lock table public.t_dt_away in row exclusive mode")
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let outcome = capture_pass_within(&mut raw, &db.pool, Duration::from_millis(300)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the pass queued behind the holder for {:?}",
+        started.elapsed()
+    );
+    assert!(outcome.failed.is_empty(), "{outcome:?}");
+    assert_eq!(outcome.waiting.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.waiting[0].operation, LockingOperation::Uninstall);
+    assert_eq!(capture_triggers_on(&raw, "public.t_dt_away").await, 5);
+
+    holder.batch_execute("commit").await.unwrap();
+    let outcome = capture_pass(&mut raw, &db.pool).await;
+    assert!(outcome.waiting.is_empty(), "{outcome:?}");
+    assert_eq!(capture_triggers_on(&raw, "public.t_dt_away").await, 0);
+}
+
+/// A table renamed back while its readers are paused, before `RESUME`:
+/// with nothing recorded under the name any more, the passes in between and
+/// `RESUME` reinstall capture once, and the readers rebuild to the source.
+#[tokio::test]
+async fn a_source_renamed_back_before_resume_is_captured_again() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    let trellis = definer(db.dsn()).await;
+    plain_source(&raw, &trellis, "bk").await;
+    bring_live_all(&mut raw, &db.pool).await;
+    let app = connect(db.dsn()).await;
+
+    app.batch_execute("alter table public.t_bk rename to t_bk_away")
+        .await
+        .unwrap();
+    capture_pass(&mut raw, &db.pool).await;
+    assert_eq!(capture_triggers_on(&raw, "public.t_bk_away").await, 0);
+    app.batch_execute("alter table public.t_bk_away rename to t_bk")
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let outcome = capture_pass(&mut raw, &db.pool).await;
+        assert!(
+            outcome.waiting.is_empty() && outcome.failed.is_empty(),
+            "{outcome:?}"
+        );
+    }
+    app.batch_execute(
+        "update public.t_bk set b = b + 7 where id between 5 and 12; \
+         delete from public.t_bk where id = 3",
+    )
+    .await
+    .unwrap();
+    resume_and_check(&mut raw, &db.pool, &trellis, "bk").await;
+    assert_eq!(capture_triggers_on(&raw, "public.t_bk").await, 5);
+}
+
+/// A plain source swapped out by renames: the table at the name pauses its
+/// readers (its triggers are gone), the old table under its new name loses
+/// its capture in the same pass, and the new one gets none until `RESUME`.
+#[tokio::test]
+async fn a_plain_source_swapped_out_by_renames_loses_its_capture() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    let trellis = definer(db.dsn()).await;
+    plain_source(&raw, &trellis, "sw").await;
+    bring_live_all(&mut raw, &db.pool).await;
+    let app = connect(db.dsn()).await;
+
+    app.batch_execute(
+        "create table public.t_sw_n (id int primary key, g int not null, b int); \
+         insert into public.t_sw_n select id, g, b + 1 from public.t_sw; \
+         alter table public.t_sw rename to t_sw_old; \
+         alter table public.t_sw_n rename to t_sw",
+    )
+    .await
+    .unwrap();
+    capture_pass(&mut raw, &db.pool).await;
+    for reader in ["r", "s"] {
+        let status = trellis
+            .status(&format!("{reader}_sw"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.status, TransformStatus::Paused, "{reader}_sw");
+    }
+    assert_eq!(capture_triggers_on(&raw, "public.t_sw_old").await, 0);
+    assert_eq!(capture_triggers_on(&raw, "public.t_sw").await, 0);
+    app.batch_execute("update public.t_sw_old set b = b + 1 where id = 10")
+        .await
+        .expect("a write to the old table");
+
+    resume_and_check(&mut raw, &db.pool, &trellis, "sw").await;
+    assert_eq!(capture_triggers_on(&raw, "public.t_sw").await, 5);
+    assert_eq!(capture_triggers_on(&raw, "public.t_sw_old").await, 0);
+}

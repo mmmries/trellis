@@ -433,9 +433,10 @@ record of a table nothing reads as well.
 A table gone from its name loses its capture in the pass that pauses its
 readers: the pass drops the triggers from whatever carries them now (the table
 under its new name or schema, or a partitioned root swapped out, with its
-tree) and the functions. A capture that re-reads the live row looks the table
-up by its recorded name, so the triggers would otherwise refuse the
-application's writes. `RESUME` reinstalls capture once the table is back.
+tree), the functions, and its trigger and column records. A capture that
+re-reads the live row looks the table up by its recorded name, so the triggers
+would otherwise refuse the application's writes. `RESUME` reinstalls capture
+once the table is back.
 
 Routine maintenance moves none of these: `VACUUM FULL`, `CLUSTER`,
 `REINDEX`, pg_repack, a catalog freeze, a rename and back within one

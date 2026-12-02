@@ -486,20 +486,29 @@ pub(crate) async fn reconcile_with_floors(
             }
         }
     }
-    // An unserved table's uninstall drops the triggers of the tables that
-    // carry them under another name, which are listed as installed too: they
-    // are left to it, so a held one is reported once, under the name its
-    // readers know.
+    // The uninstall of an unserved table, or of an unread one gone from its
+    // name, drops the triggers of the tables that carry them under another
+    // name, which are listed as installed too: they are left to it, so a held
+    // one is reported once, under the name its readers know. A carrier is a
+    // table at its name, so it never hands its own carriers on.
+    let unread: Vec<&String> = installed
+        .iter()
+        .filter(|t| !desired_set.contains(*t))
+        .collect();
     let mut carriers: HashSet<String> = HashSet::new();
-    for table in &unserved {
-        match install::bearers(&*client, schema, table).await {
+    for table in unserved.iter().chain(unread.iter().copied()) {
+        let found = async {
+            if !unserved.contains(table) && !gone_from_its_name(&*client, table).await? {
+                return Ok(Vec::new());
+            }
+            install::bearers(&*client, schema, table).await
+        };
+        match found.await {
             Ok(found) => carriers.extend(found),
             Err(err) => outcome.failed.push((table.clone(), err)),
         }
     }
-    let unread = installed
-        .iter()
-        .filter(|t| !desired_set.contains(t) && !carriers.contains(*t));
+    let unread = unread.into_iter().filter(|t| !carriers.contains(*t));
     for table in unserved.iter().chain(unread) {
         match install::uninstall(client, schema, table, Some(deadline)).await {
             Ok(Progress::Done(removed)) => {
@@ -900,6 +909,21 @@ fn ready_definitions(
         })
         .map(|(id, _, _)| *id)
         .collect()
+}
+
+/// Whether nothing is at `table`'s name: it was dropped, renamed away or
+/// moved to another schema.
+async fn gone_from_its_name(
+    client: &impl GenericClient,
+    table: &str,
+) -> Result<bool, CaptureError> {
+    Ok(client
+        .query_typed_one(
+            "select pg_catalog.to_regclass($1) is null",
+            &[(&crate::defs::ddl::regclass_arg(table), Type::TEXT)],
+        )
+        .await?
+        .get(0))
 }
 
 /// Every table instance `schema` has any capture piece on: a function whose
