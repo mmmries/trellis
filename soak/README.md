@@ -104,7 +104,8 @@ soak/canary.py status                                       # status.json and th
 - **Instance.** Under `~/canary` (`--home`, `$TRELLIS_CANARY_HOME`), never under `/tmp` or a
   `target/`: 20k accounts, 200k orders, two workers, Postgres on port 56801. It defines
   `defs.txt` less what `--without` names (0.3.x has no `WHERE`), plus `acct_names`, which every
-  release can define, for the probe; an `upgrade` defines the rest once the release accepts them.
+  release can define, for the probe; each daemon start and `upgrade` defines the rest once the
+  release accepts them.
   The workers stay in the daemon's cgroup, so the service's memory cap and CPU weight cover them.
 - **Load.** Hourly rounds from `ROUNDS`, rotating, over 80% idle and trickle (steady is
   20 writes/s). While a logbook reservation of kind `bench` is active the load stops and the
