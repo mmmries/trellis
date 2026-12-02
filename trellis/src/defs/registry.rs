@@ -629,7 +629,7 @@ impl TypeRule {
                 | AggregateRule::AvgFloat
                 | AggregateRule::AvgExact
                 | AggregateRule::Extreme => BASELINE,
-                AggregateRule::AvgInterval => super::floor::DEVELOPING,
+                AggregateRule::AvgInterval => Release::new(0, 4, 0),
             },
             TypeRule::AggregateAdmission(rule) => match rule {
                 AggregateAdmissionRule::Count
@@ -638,7 +638,7 @@ impl TypeRule {
                 | AggregateAdmissionRule::SumAvgNumeric
                 | AggregateAdmissionRule::Extreme => BASELINE,
                 AggregateAdmissionRule::SumAvgFloat | AggregateAdmissionRule::SumAvgInterval => {
-                    super::floor::DEVELOPING
+                    Release::new(0, 4, 0)
                 }
             },
             TypeRule::GroupByKey(rule) => match rule {
