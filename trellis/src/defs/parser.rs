@@ -332,7 +332,8 @@ struct Parser {
     nest: usize,
     /// The height of the expression `parse_expr` or `parse_primary` returned last.
     last_height: usize,
-    /// Set once [`Self::parse_key_space_clause`] has parsed a `GROUP BY`.
+    /// Set once [`Self::parse_key_space_clause`] has parsed a `GROUP BY`, and
+    /// for every `ALTER TRANSFORM` ([`Self::parse_alter_clause`]).
     /// Gates whether [`Self::parse_primary`] will accept a
     /// `SUM`/`MIN`/`MAX`/`AVG` call — a plain field rather than threading
     /// key-space through every expression-parsing method, since it's fixed

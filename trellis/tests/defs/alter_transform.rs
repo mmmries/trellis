@@ -762,6 +762,7 @@ async fn an_aggregate_expression_on_an_aggregate_transform_reports_the_alter_ref
     for text in [
         "ALTER TRANSFORM t ALTER total AS COUNT(*)",
         "ALTER TRANSFORM t ADD SUM(price) AS other",
+        "ALTER TRANSFORM t ADD MIN(price) AS lo",
     ] {
         let err = trellis.apply(text).await.expect_err("an aggregate target");
         match err {
@@ -776,17 +777,27 @@ async fn an_aggregate_expression_on_an_aggregate_transform_reports_the_alter_ref
         .await
         .expect("define the 1-1 transform");
     start_and_settle_builds(&db.pool).await;
-    let one_to_one = &trellis;
-    let err = one_to_one
-        .apply("ALTER TRANSFORM u ADD COUNT(*) AS n")
-        .await
-        .expect_err("a 1-1 target takes no aggregate");
-    match err {
-        TrellisError::Catalog(CatalogError::Parse(ParseError::UnsupportedKeySpace {
-            construct,
-            ..
-        })) => assert_eq!(construct, "COUNT(...)"),
-        other => panic!("expected the aggregate key-space refusal, got {other:?}"),
+    // Refused ahead of the edit's other checks: `nosuch` is no column, and
+    // `p` is a passthrough.
+    for (text, call) in [
+        ("ALTER TRANSFORM u ADD COUNT(*) AS n", "COUNT(...)"),
+        ("ALTER TRANSFORM u ADD 1 + SUM(nosuch) AS s", "SUM(...)"),
+        (
+            "ALTER TRANSFORM u ALTER p AS CASE WHEN MAX(price) > 0 THEN 1 END",
+            "MAX(...)",
+        ),
+    ] {
+        let err = trellis
+            .apply(text)
+            .await
+            .expect_err("a 1-1 target takes no aggregate");
+        match err {
+            TrellisError::Catalog(CatalogError::Parse(ParseError::UnsupportedKeySpace {
+                construct,
+                ..
+            })) => assert_eq!(construct, call, "{text}"),
+            other => panic!("expected the aggregate key-space refusal for {text}, got {other:?}"),
+        }
     }
     trellis.shutdown().await.expect("shutdown");
 }
