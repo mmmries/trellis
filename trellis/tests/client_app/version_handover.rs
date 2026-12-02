@@ -9,8 +9,10 @@
 //!
 //! `OLD`, `MID` and `NEW` are three releases at or above the catalog floor,
 //! in that order. `OLD` is this build's own release, so the harness's claim of
-//! the database as this build is a claim as `OLD`.
+//! the database as this build is a claim as `OLD`; `MID` is a pre-release of
+//! `OLD`'s next patch, so it stays between them at every version.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use testkit::TestCluster;
@@ -22,7 +24,15 @@ use trellis::staging::ProducerSession;
 use trellis::{Config, ErrorCode, Trellis, TrellisError, TrellisOptions};
 
 const OLD: &str = env!("CARGO_PKG_VERSION");
-const MID: &str = "0.5.1-handover-test";
+static MID: LazyLock<String> = LazyLock::new(|| {
+    let patch: u64 = env!("CARGO_PKG_VERSION_PATCH").parse().expect("patch");
+    format!(
+        "{}.{}.{}-handover-test",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        patch + 1
+    )
+});
 const NEW: &str = "9.9.9-handover-test";
 const OTHER: &str = NEW;
 
@@ -280,8 +290,8 @@ async fn a_newer_worker_claims_by_itself() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let raw = raw(&db).await;
-    migrate_as(&db, MID).await;
-    assert!(pass(&db, MID, "mid-1").await.works);
+    migrate_as(&db, &MID).await;
+    assert!(pass(&db, &MID, "mid-1").await.works);
     assert!(
         stands_by(&pass(&db, OLD, "old-1").await),
         "an older worker never claims by rule 5"
@@ -294,7 +304,7 @@ async fn a_newer_worker_claims_by_itself() {
     assert!(log.contains("newer than the owner"), "{log}");
     assert_eq!(owner(&raw).await.0.as_deref(), Some(NEW));
     assert!(!owner(&raw).await.1);
-    assert!(stands_by(&pass(&db, MID, "mid-1").await));
+    assert!(stands_by(&pass(&db, &MID, "mid-1").await));
 }
 
 /// A handle that runs no background work never claims: connecting a
@@ -595,7 +605,7 @@ async fn a_worker_claim_overtaken_by_an_explicit_migrate_changes_nothing() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let raw = raw(&db).await;
-    migrate_as(&db, MID).await;
+    migrate_as(&db, &MID).await;
 
     let overtaken = pass_between(&db, NEW, "new-1", async || {
         migrate_as(&db, OLD).await;
