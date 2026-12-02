@@ -5,8 +5,9 @@
 //!
 //! Each subcommand lives in its own `commands::<name>` module; this file is
 //! just the top-level usage/help and the match that dispatches to one.
-//! The commands are `apply`, `migrate`, `run`, `status`, `release`, `dump`,
-//! `restore`, `rollback` and `uninstall`.
+//! The commands are `apply`, `migrate`, `run`, `status`, `release`,
+//! `backfill`, `self-check`, `detect-disruptions`, `dump`, `restore`,
+//! `rollback` and `uninstall`.
 
 mod commands;
 mod connection;
@@ -26,6 +27,13 @@ Commands:
   status              Print registered definitions and exit.
   release <TRANSFORM> <SOURCE_TABLE> <KEY>
                       Release one key a transform holds in quarantine.
+  backfill <SOURCE_TABLE>...
+                      Rebuild every definition that reads each source table.
+  self-check [TARGET...]
+                      Compare targets with a recompute of them (all live
+                       ones by default); exit non-zero on a divergence.
+  detect-disruptions  Pause the readers of tables whose capture was
+                       changed outside Trellis.
   dump                Write a schema-only dump that carries the definitions.
   restore <FILE>      Load such a dump into an empty database and restore
                        its definitions.
@@ -103,6 +111,9 @@ fn run(mut args: Vec<String>) -> ExitCode {
         "run" => run_run(args, database_url),
         "status" => run_status(args, database_url),
         "release" => run_release(args, database_url),
+        "backfill" => run_backfill(args, database_url),
+        "self-check" => run_self_check(args, database_url),
+        "detect-disruptions" => run_detect_disruptions(args, database_url),
         "dump" => run_dump(args, database_url),
         "restore" => run_restore(args, database_url),
         "rollback" => run_leave(commands::leave::Command::Rollback, args, database_url),
@@ -306,6 +317,87 @@ fn run_release(args: Vec<String>, database_url: Option<String>) -> ExitCode {
     match runtime.block_on(commands::release::run(parsed, database_url)) {
         Ok(message) => {
             println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Dispatches `trellis backfill`.
+fn run_backfill(args: Vec<String>, database_url: Option<String>) -> ExitCode {
+    if wants_help(&args) {
+        print!("{}", commands::backfill::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let tables = match commands::backfill::parse(&args) {
+        Ok(tables) => tables,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    print_outcome(block_on(commands::backfill::run(tables, database_url)))
+}
+
+/// Dispatches `trellis detect-disruptions`.
+fn run_detect_disruptions(args: Vec<String>, database_url: Option<String>) -> ExitCode {
+    if wants_help(&args) {
+        print!("{}", commands::detect_disruptions::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    if let Some(extra) = args.first() {
+        eprintln!(
+            "{}\nerror: unexpected argument {extra:?}",
+            commands::detect_disruptions::USAGE
+        );
+        return ExitCode::FAILURE;
+    }
+    print_outcome(block_on(commands::detect_disruptions::run(database_url)))
+}
+
+/// Dispatches `trellis self-check`: the report goes to stdout whatever the
+/// verdict, and the exit status is the verdict's.
+fn run_self_check(args: Vec<String>, database_url: Option<String>) -> ExitCode {
+    if wants_help(&args) {
+        print!("{}", commands::self_check::USAGE);
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match commands::self_check::parse(&args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match block_on(commands::self_check::run(parsed, database_url)) {
+        Ok((report, verdict)) => {
+            print!("{report}");
+            ExitCode::from(verdict.code())
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs `future` on a single-use tokio runtime.
+fn block_on<T>(future: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(future),
+        Err(err) => Err(format!("failed to start async runtime: {err}")),
+    }
+}
+
+/// Prints a command's output (stdout) or error (stderr) and picks the exit
+/// code.
+fn print_outcome(outcome: Result<String, String>) -> ExitCode {
+    match outcome {
+        Ok(message) => {
+            print!("{message}");
             ExitCode::SUCCESS
         }
         Err(message) => {

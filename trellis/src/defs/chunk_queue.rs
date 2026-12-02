@@ -696,7 +696,7 @@ pub async fn fail_chunk(
     error: &ChunkQueueError,
 ) -> Result<ChunkFailure, ChunkQueueError> {
     let kind = FailureKind::of(error);
-    let message = error.to_string();
+    let message = crate::staging::quarantine::cap_message(&error.to_string());
     let sqlstate = crate::staging::quarantine::sqlstate_of(error);
     let (outcome, attempts, location) = match &chunk.work {
         // Narrowing counts the keys the chunk's range holds. That holds for
@@ -936,9 +936,7 @@ async fn fail_range_chunk(
             backfill::narrow_one_to_one_chunk(
                 &*txn,
                 &source_table,
-                target_table
-                    .split_once('.')
-                    .map_or(target_table.as_str(), |(_, target)| target),
+                &target_table,
                 lo,
                 hi,
                 key_collations.as_deref(),

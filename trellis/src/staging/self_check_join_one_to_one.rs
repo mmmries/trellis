@@ -31,11 +31,13 @@
 //! one. No cursor starts the target's part.
 //!
 //! Each part reads a source as its copy (`R`, or a position's `M`) has
-//! applied it ([`Side::applied`]). The target part joins `a` as `R` has
-//! applied it to each position's table as its `M` has: each `a` row to the
-//! row the newest live entry of its key names (the apply's rule: the latest
-//! applied position, then the highest key), so a target that follows `R` and
-//! the `M`s agrees while changes are in flight.
+//! applied it ([`super::self_check_ring`]): a key with an unapplied change is
+//! the row before its unapplied changes, any other key its live row. The
+//! target part joins `a` as `R` has applied it to each position's table as
+//! its `M` has: each `a` row to the row the newest live entry of its key
+//! names (the apply's rule: the latest applied position, then the highest
+//! key), so a target that follows `R` and the `M`s agrees while changes are
+//! in flight.
 //!
 //! In `Standard` mode a divergence is re-checked after a fresh wait on a key
 //! the ring can't vouch for; on every key of the target part while the
@@ -224,8 +226,8 @@ impl Side {
     }
 
     /// The source's rows as its ledger has applied them: the live row of a key
-    /// with no unapplied change, the old image of its earliest unapplied change
-    /// otherwise (no row for an insert), as a derived table's body.
+    /// with no unapplied change, the row before its unapplied changes
+    /// otherwise (no row if there was none), as a derived table's body.
     fn applied(&self, ring: &Ring<'_>) -> String {
         let pend = ring.pend_cte();
         format!(

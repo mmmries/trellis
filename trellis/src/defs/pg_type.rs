@@ -240,9 +240,12 @@ impl PgType {
     }
 }
 
+/// The type as a user names it in a message: an enum by its schema-qualified
+/// name (`public.status`), every other type by [`Self::name`]. Never persisted
+/// or parsed back; [`Self::name`] is the persisted token.
 impl fmt::Display for PgType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.name())
+        f.write_str(self.enum_qualified_name().unwrap_or(self.name()))
     }
 }
 
@@ -546,6 +549,13 @@ mod tests {
     fn enum_qualified_name_strips_the_persisted_prefix() {
         assert_eq!(DEMO_ENUM.enum_qualified_name(), Some("public.demo_enum"));
         assert_eq!(PgType::Bytea.enum_qualified_name(), None);
+    }
+
+    #[test]
+    fn display_names_an_enum_without_the_persisted_prefix() {
+        assert_eq!(DEMO_ENUM.to_string(), "public.demo_enum");
+        assert_eq!(DEMO_ENUM.name(), "enum:public.demo_enum");
+        assert_eq!(PgType::Bytea.to_string(), "bytea");
     }
 
     #[test]

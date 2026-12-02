@@ -7,7 +7,7 @@
 //!   current row at `+1`, each unapplied change's images at the opposite of
 //!   their sign. Their aggregates are what the target has applied.
 //! - [`Ring::one_to_one_ctes`]: for a 1-1 page ([`super::self_check`]), the
-//!   old image of each key's earliest unapplied change.
+//!   row before each key's unapplied changes, which is what its target holds.
 //! - [`Ring::uncertain_keys_sql`], [`Ring::uncertain_images_sql`] and
 //!   [`Ring::global_sql`]: the unapplied rows that can't be subtracted, whose
 //!   keys, groups or whole page fall back to the re-check.
@@ -180,19 +180,30 @@ impl Ring<'_> {
 
     /// The CTEs a 1-1 page needs of this source (ending `, `): the unapplied
     /// rows, and `{tag}_pend`, `(__k, __i)`: for each key whose unapplied
-    /// changes can all be subtracted, the *old image* of its earliest
-    /// unapplied change (JSON `null` for an insert). A 1-1 target holds the
-    /// row as of that image, since it has applied every change before it and
-    /// none from it on. A key with an unapplied row that can't be
-    /// subtracted ([`Self::uncertain_keys_sql`]) isn't in it, and is compared
-    /// against its live source row.
+    /// changes can all be subtracted, the row before them (JSON `null` for
+    /// none). A 1-1 target holds that row, since it has applied every change
+    /// of the key before them and none of them.
+    /// A key with an unapplied row that can't be subtracted
+    /// ([`Self::uncertain_keys_sql`]) isn't in it, and is compared against
+    /// its live source row.
     ///
-    /// A change its page would refuse (ADR-0002's I2, against the key's entry
-    /// on `ledger`) is no unapplied change here: one at or below the entry's
-    /// `applied_lsn`, one its `basis` saw, and one at or below the target's
-    /// truncate floor. The changes I2 refuses are always a prefix of a key's
-    /// in `lsn` order, so the earliest one it doesn't is the first the target
-    /// hasn't applied.
+    /// The row before them is not always the earliest change's old image: a
+    /// nested write (an application `AFTER` trigger rewriting the row its
+    /// statement wrote) is captured before the statement, with the
+    /// statement's never-committed value as its old image. So it is read off
+    /// the changes' transition rows, which telescope (capture's "Every
+    /// transition row counts once") within a transaction and across the
+    /// key's transactions: the one old side no new side cancels is the row
+    /// before them. When every side cancels, the key ended where it began,
+    /// at its last change's live new image.
+    ///
+    /// A change the page that applies it would refuse (ADR-0002's I2, against
+    /// the key's entry on `ledger`) never reaches the target, so it is no unapplied
+    /// change here: one at or below the entry's `applied_lsn` (a later batch
+    /// of the key drained first), one its `basis` saw (a Re-derive read the
+    /// live row after it), and one at or below the target's truncate floor.
+    /// The changes I2 refuses are always a prefix of a key's in `lsn` order,
+    /// so the rest are the changes the target hasn't applied.
     ///
     /// `__unledgered` says the key has no entry on `ledger` at all, which
     /// [`Self::uncertain_keys_sql`] reads.
@@ -203,9 +214,9 @@ impl Ring<'_> {
         format!(
             "{rows} as materialized ({rows_sql}), \
              {pend} as materialized ( \
-                 select distinct on (d.__key) d.__key as __k, \
-                        case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'old' \
-                             else d.__o end as __i, \
+                 with s as ( \
+                 select d.__key, d.__lsn, \
+                        {old} as __old, {new} as __new, {live} as __live, \
                         l.{key_col} is null as __unledgered \
                  from {rows} d \
                  left join {ledger} l on l.{key_col} = d.__key \
@@ -218,8 +229,25 @@ impl Ring<'_> {
                    and (l.{applied} is null or d.__lsn > l.{applied}) \
                    and d.__lsn > coalesce( \
                        (select floor from ledger_truncate_floor where target_table = {floor}), \
-                       '0/0'::pg_lsn) \
-                 order by d.__key, d.__lsn), ",
+                       '0/0'::pg_lsn)) \
+                 select distinct on (__k) __k, __i, __unledgered from ( \
+                     select __key as __k, __i, bool_or(__unledgered) as __unledgered, \
+                            0 as __last, min(__lsn) filter (where __sgn < 0) as __at \
+                     from (select __key, __lsn, __unledgered, -1 as __sgn, __old as __i from s \
+                           union all \
+                           select __key, __lsn, __unledgered, 1, __new from s) g \
+                     group by __key, __i having sum(__sgn) < 0 \
+                     union all \
+                     (select distinct on (__key) __key, __live, __unledgered, 1, null::pg_lsn \
+                      from s order by __key, __lsn desc)) f \
+                 order by __k, __last, __at), ",
+            old = image_or_null(
+                "case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'old' else d.__o end"
+            ),
+            new = image_or_null(
+                "case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'new' else d.__n end"
+            ),
+            live = image_or_null("d.__n"),
             rows_sql = self.rows_sql(),
             id = self.transform_id,
             src = quote_literal(self.src_table),
@@ -231,28 +259,31 @@ impl Ring<'_> {
         )
     }
 
-    /// The name of the CTE [`Self::one_to_one_ctes`] defines of each key's
-    /// earliest old image.
+    /// The name of the CTE [`Self::one_to_one_ctes`] defines of the row
+    /// before each key's unapplied changes.
     pub(super) fn pend_cte(&self) -> String {
         self.cte("pend")
     }
 
     /// The keys (`(__k)`) of a 1-1 page the comparison can't vouch for: those
     /// with an unapplied row that isn't subtractable, held keys whose parked
-    /// origin is unknown, and keys with no ledger entry whose earliest
-    /// unapplied change has an old image. Applying a change always leaves an
+    /// origin is unknown, and keys with no ledger entry that had a row before
+    /// their unapplied changes. Applying a change always leaves an
     /// entry (a delete its tombstone), so only a build makes the last kind:
-    /// it read the source past a change still in the ring, whose old image is
-    /// not what the target holds until it drains. In a statement with
-    /// [`Self::one_to_one_ctes`]'s CTEs.
+    /// it read the source past a change still in the ring, and wrote no entry
+    /// for a row that change had already changed or deleted. Until the change
+    /// drains, that row is not what the target holds. In a statement
+    /// with [`Self::one_to_one_ctes`]'s CTEs.
     pub(super) fn uncertain_keys_sql(&self) -> String {
         self.uncertain_keys_sql_where(None)
     }
 
     /// [`Self::uncertain_keys_sql`] for a 1-1 definition with a `WHERE`,
     /// `member` being its membership test over the source's bare column
-    /// names. A failing row has no ledger entry and no target row, so only
-    /// a member old image makes an unledgered key uncertain.
+    /// names. A failing row has no ledger entry either, and holds no target
+    /// row: a key with no entry whose row before its unapplied changes is no
+    /// member is one the target agrees with, so only a member row makes the
+    /// key uncertain.
     pub(super) fn uncertain_keys_sql_where(&self, member: Option<&str>) -> String {
         let member = member
             .map(|member| {
@@ -406,6 +437,12 @@ impl Ring<'_> {
             src = quote_literal(self.src_table),
         )
     }
+}
+
+/// The jsonb `image`, or JSON `null` where it is no object (no row), so that
+/// every "no row" side compares equal.
+fn image_or_null(image: &str) -> String {
+    format!("(case when jsonb_typeof({image}) = 'object' then {image} else 'null'::jsonb end)")
 }
 
 /// ` and …`: the change of the image `image` (a row of a CTE carrying its

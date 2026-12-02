@@ -272,6 +272,9 @@ pub enum ValidationError {
         operator: &'static str,
         lhs: ValueType,
         rhs: ValueType,
+        /// One side is an untyped `NULL` (or a field holding one), which
+        /// Postgres reads as the other side's type.
+        untyped_null: bool,
     },
     /// `NULLIF(a, b)` where Postgres casts `a` to compare it (an integer
     /// beside a `numeric`, an exact numeric beside a float), so the result
@@ -1663,7 +1666,19 @@ impl std::fmt::Display for FieldMessage<'_> {
                 field,
                 operator,
                 lhs,
+                untyped_null: true,
+                ..
+            } => write!(
+                f,
+                "calculated field '{field}': '{operator}' cannot compare a {lhs} value with NULL, \
+                 which Postgres reads as that type. Test for NULL with IS NULL or IS NOT NULL"
+            ),
+            ValidationError::ComparisonTypeMismatch {
+                field,
+                operator,
+                lhs,
                 rhs,
+                untyped_null: false,
             } => write!(
                 f,
                 "calculated field '{field}': '{operator}' cannot compare a {lhs} value with a \
@@ -4499,6 +4514,7 @@ fn comparison_type(
     rhs: &Expr,
     lhs_t: ValueType,
     rhs_t: ValueType,
+    untyped_null: bool,
     field_name: &str,
 ) -> Result<ValueType, ValidationError> {
     if let Some(result) = super::registry::comparison_result_type(op, lhs_t, rhs_t) {
@@ -4543,6 +4559,7 @@ fn comparison_type(
             operator,
             lhs: lhs_t,
             rhs: rhs_t,
+            untyped_null,
         }
     })
 }
@@ -4792,6 +4809,7 @@ fn infer_expr(
                 &args[1],
                 lhs_t,
                 rhs_t,
+                arg_types.contains(&None),
                 field_name,
             )?;
             // Postgres casts the first argument when no `=` takes the pair as
@@ -5151,12 +5169,17 @@ fn name_construct(err: ValidationError, construct: &'static str) -> ValidationEr
             }
         }
         ValidationError::ComparisonTypeMismatch {
-            field, lhs, rhs, ..
+            field,
+            lhs,
+            rhs,
+            untyped_null,
+            ..
         } => ValidationError::ComparisonTypeMismatch {
             field,
             operator: construct,
             lhs,
             rhs,
+            untyped_null,
         },
         other => other,
     }
@@ -5288,7 +5311,7 @@ fn infer_binary_op(
         if let Some(result) = enum_literal_comparison(op, lhs, rhs, lhs_t, rhs_t) {
             return Ok(result);
         }
-        return comparison_type(op, lhs, rhs, lhs_t, rhs_t, field_name);
+        return comparison_type(op, lhs, rhs, lhs_t, rhs_t, null_operand, field_name);
     }
     // No operator takes the other operand's type on both sides (or
     // none this grammar admits), so Postgres's pick, if it has one,
@@ -6559,6 +6582,7 @@ mod tests {
                 operator: ">",
                 lhs: ValueType::Text,
                 rhs: ValueType::Integer(IntWidth::Int4),
+                untyped_null: false,
             }
         );
     }
@@ -8392,10 +8416,9 @@ mod tests {
         );
         assert_eq!(validate(&counted, &columns), Ok(()));
 
-        // `ALTER TRANSFORM ... ADD` parses its field as a 1-1 one.
-        assert!(
-            crate::defs::parser::parse_statement("ALTER TRANSFORM t ADD MIN(v) AS lo").is_err()
-        );
+        // `ALTER TRANSFORM ... ADD` parses the aggregate; the catalog refuses
+        // the edit of an aggregate target.
+        assert!(crate::defs::parser::parse_statement("ALTER TRANSFORM t ADD MIN(v) AS lo").is_ok());
         // A merged definition that gains a MIN/MAX field is refused as define
         // refuses it.
         let mut merged = counted.clone();

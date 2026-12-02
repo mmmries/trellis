@@ -336,7 +336,7 @@ const SOURCE_ALIAS: &str = "__trellis_src";
 /// SQL predicate over a source row aliased [`SOURCE_ALIAS`]: its key isn't
 /// quarantined (`poison`) for the source table bound as `$param` (the
 /// canonical, qualified identity quarantine keys on) and the definition whose
-/// bare target is bound as `$param + 1`. Whole-key poison is per transform,
+/// qualified target is bound as `$param + 1`, as the chunk's write binds it. Whole-key poison is per transform,
 /// so a key held for a sibling definition on the same source is
 /// written as usual.
 fn not_quarantined(pk: &[PrimaryKeyColumn], param: usize) -> String {
@@ -344,7 +344,7 @@ fn not_quarantined(pk: &[PrimaryKeyColumn], param: usize) -> String {
         "not exists (select 1 from poison p \
                      join transform_definitions d on d.id = p.transform_id \
                      where p.src_table = ${param} and p.key = {} \
-                       and split_part(d.target_table, '.', 2) = ${})",
+                       and d.target_table = ${})",
         ddl::pk_key_sql_expr(pk, Some(SOURCE_ALIAS)),
         param + 1,
     )
@@ -671,6 +671,74 @@ mod tests {
     use super::super::ast::{FieldDef, KeySpace, Operator, Predicate};
     use super::super::oracle::render_expr_sql;
     use super::*;
+
+    /// A key quarantined only for a same-named target in another schema is
+    /// still counted for this one, and a key quarantined for this target is
+    /// not: the narrowing compares the qualified target, as the chunk's write
+    /// does. (The bare-suffix unique index is dropped to stage the two
+    /// targets; the narrowing must not rely on it.)
+    #[tokio::test]
+    async fn narrowing_ignores_poison_of_a_same_named_target_in_another_schema() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let config = crate::config::Config::from_dsn(db.dsn().to_string()).expect("valid dsn");
+        let pool = crate::pool::Pool::new(&config).expect("pool");
+        client
+            .batch_execute(
+                "create table public.nums (id bigint primary key, x integer); \
+                 insert into public.nums select i, i from generate_series(1, 30) i",
+            )
+            .await
+            .expect("seed");
+        let columns = HashMap::from([
+            (
+                "id".to_string(),
+                super::super::ast::ValueType::Integer(crate::integer::IntWidth::Int8),
+            ),
+            (
+                "x".to_string(),
+                super::super::ast::ValueType::Integer(crate::integer::IntWidth::Int4),
+            ),
+        ]);
+        for text in [
+            "TRANSFORM t FROM nums SELECT x + x AS a",
+            "TRANSFORM u FROM nums SELECT x + x AS a",
+        ] {
+            crate::defs::install_definition(&pool, text, &columns, "public")
+                .await
+                .expect("install");
+        }
+        client
+            .batch_execute(&format!(
+                "set search_path to {}, public; \
+                 drop index transform_definitions_target_suffix_idx; \
+                 update transform_definitions set target_table = 'other.t' \
+                  where target_table = 'public.u'; \
+                 insert into poison (transform_id, src_table, key, last_error) \
+                  select id, 'public.nums', '3', 'boom' from transform_definitions \
+                   where target_table = 'other.t'; \
+                 insert into poison (transform_id, src_table, key, last_error) \
+                  select id, 'public.nums', '2', 'boom' from transform_definitions \
+                   where target_table = 'public.t'",
+                crate::config::DEFAULT_SCHEMA
+            ))
+            .await
+            .expect("stage the same-named target and the poison rows");
+        // The range (1, 3] holds keys 2 and 3. Key 2 is poisoned for
+        // `public.t`, so it is left out; key 3 is poisoned only for `other.t`,
+        // so `public.t` writes it and the narrowing names it.
+        let narrowing =
+            narrow_one_to_one_chunk(&client, "public.nums", "public.t", Some("1"), "3", None)
+                .await
+                .expect("narrow");
+        assert_eq!(narrowing, ChunkNarrowing::Key("3".to_string()));
+    }
 
     /// Every column of a key range is compared under its
     /// recorded collation, and a column with none bare, so an index of that

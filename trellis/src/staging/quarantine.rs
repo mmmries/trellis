@@ -253,11 +253,34 @@ pub(crate) fn pg_message(err: &(dyn std::error::Error + 'static)) -> Option<Stri
     let mut link: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(err) = link {
         if let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() {
-            return pg.as_db_error().map(|db| db.message().to_string());
+            return pg.as_db_error().map(|db| cap_message(db.message()));
         }
         link = err.source();
     }
     None
+}
+
+/// The longest error text a pause reason or status line carries.
+const MAX_MESSAGE_CHARS: usize = 300;
+
+/// `message`, cut to at most [`MAX_MESSAGE_CHARS`] characters by dropping
+/// its middle, with a count of what was dropped. Postgres can print a whole
+/// value in an error, before what failed (`"2000…0" is out of range for type
+/// double precision`, 1,300 digits long) or after it (`invalid input syntax
+/// for type integer: "…"`), so both ends are kept. Capping a capped message
+/// changes nothing.
+pub(crate) fn cap_message(message: &str) -> String {
+    let total = message.chars().count();
+    if total <= MAX_MESSAGE_CHARS {
+        return message.to_string();
+    }
+    let marker = |cut: usize| format!(" ... ({cut} characters cut) ... ");
+    // The marker for `total` is at least as long as the one for any count cut.
+    let kept = MAX_MESSAGE_CHARS - marker(total).chars().count();
+    let tail = kept / 3;
+    let head: String = message.chars().take(kept - tail).collect();
+    let end: String = message.chars().skip(total - tail).collect();
+    format!("{head}{}{end}", marker(total - kept))
 }
 
 /// The SQLSTATE of the first [`tokio_postgres::Error`] on `err`'s
@@ -1697,6 +1720,7 @@ const DESCRIBED_FAILING_KEYS: usize = 5;
 /// spelled out, e.g. `numeric field overflow (tables public.m; keys public.m
 /// key=3, public.m key=4)`.
 fn describe_failing_share(message: &str, tables: &[String], keys: &[String]) -> String {
+    let message = cap_message(message);
     let mut detail = format!(
         "{message} (tables {}; keys {}",
         tables.join(", "),
@@ -2033,7 +2057,7 @@ async fn attribute(
         transform_id: id,
         target: target.to_string(),
         epoch: epochs.get(&id).copied().flatten(),
-        last_error,
+        last_error: cap_message(&last_error),
     };
     let direct: Vec<&crate::defs::model::Definition> = readers
         .iter()
@@ -2651,6 +2675,7 @@ pub(crate) async fn charge_column_failure(
     key: &str,
     error: &str,
 ) -> Result<(), ApplyError> {
+    let error = &cap_message(error);
     // The charge's connection goes back before any trip: the trip takes
     // connections of its own (and nests one more under its cascade), and a
     // drain thread must never hold more than two pooled connections at once
@@ -5613,6 +5638,8 @@ async fn pause_refused_readers(
 /// empty. Trellis doesn't empty the target itself, because the application
 /// reads it.
 fn retype_failed_error(target: &str, labels: &[String], error: &str, retyped: &[String]) -> String {
+    // The error can spell out the value that couldn't be converted.
+    let error = cap_message(error);
     // Each table is re-typed in its own transaction, so the copies of a
     // table re-typed before this one keep their new types; the next resume
     // finds them current.
@@ -7427,6 +7454,65 @@ mod unit_tests {
             "value out of range (tables public.m; keys public.m key=1, public.m key=2, \
              public.m key=3, public.m key=4, public.m key=5, and 2 more)"
         );
+    }
+
+    /// A message with a huge value in it (a `float8` overflow prints its
+    /// whole 1,300-digit sum) is cut to a bounded reason that keeps both
+    /// ends: the value's start and what failed.
+    #[test]
+    fn a_failing_shares_reason_caps_a_huge_message() {
+        let tables = vec!["public.m".to_string()];
+        let keys = vec!["public.m key=1".to_string()];
+        let huge = format!(
+            "\"2{}1.1\" is out of range for type double precision",
+            "0".repeat(1300)
+        );
+        let detail = describe_failing_share(&huge, &tables, &keys);
+        assert!(detail.chars().count() < 350, "{detail}");
+        assert!(detail.starts_with("\"2000"), "{detail}");
+        assert!(
+            detail.contains(" ... (1079 characters cut) ... 000"),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with(
+                "0001.1\" is out of range for type double precision \
+                 (tables public.m; keys public.m key=1)"
+            ),
+            "{detail}"
+        );
+        let capped = cap_message(&huge);
+        assert_eq!(capped.chars().count(), MAX_MESSAGE_CHARS, "{capped}");
+        assert_eq!(cap_message(&capped), capped);
+        assert_eq!(cap_message("short"), "short");
+    }
+
+    /// The cut counts and lands on characters, not bytes: a message of
+    /// multibyte characters is cut between them, and the count dropped is
+    /// what makes up the whole.
+    #[test]
+    fn a_capped_message_is_cut_on_characters() {
+        for len in [MAX_MESSAGE_CHARS + 1, 1000, 12_345] {
+            let message: String = "é€😀".chars().cycle().take(len).collect();
+            let capped = cap_message(&message);
+            assert!(capped.chars().count() <= MAX_MESSAGE_CHARS, "{capped}");
+            let (head, rest) = capped.split_once(" ... (").expect("the marker");
+            let (count, end) = rest
+                .split_once(" characters cut) ... ")
+                .expect("the marker");
+            let cut: usize = count.parse().expect("a count");
+            assert_eq!(
+                head.chars().count() + cut + end.chars().count(),
+                len,
+                "{capped}"
+            );
+            assert!(
+                message.starts_with(head) && message.ends_with(end),
+                "{capped}"
+            );
+        }
+        let exact: String = "é".repeat(MAX_MESSAGE_CHARS);
+        assert_eq!(cap_message(&exact), exact);
     }
 
     /// Rules 6 and 8 of #2130: no share is probed for an error outside the

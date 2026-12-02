@@ -298,9 +298,9 @@ struct Parser {
     nest: usize,
     /// The height of the expression `parse_expr` or `parse_primary` returned last.
     last_height: usize,
-    /// Set once [`Self::parse_key_space_clause`] has parsed a `GROUP BY`.
-    /// Gates whether [`Self::parse_primary`] accepts a
-    /// `SUM`/`MIN`/`MAX`/`AVG` call.
+    /// Set once [`Self::parse_key_space_clause`] has parsed a `GROUP BY`, and
+    /// for every `ALTER TRANSFORM` ([`Self::parse_alter_clause`]). Gates
+    /// whether [`Self::parse_primary`] accepts a `SUM`/`MIN`/`MAX`/`AVG` call.
     is_aggregate: bool,
     /// The `FROM` table's bare name, once [`Self::parse_transform_def`] has
     /// parsed it: a two-part `GROUP BY` key must name this table. `None` for
@@ -762,6 +762,7 @@ impl Parser {
     fn parse_alter_transform(&mut self) -> Result<AlterTransform, ParseError> {
         self.expect_keyword("ALTER")?;
         self.expect_keyword("TRANSFORM")?;
+        self.is_aggregate = true;
         let mut target = self.expect_ident()?;
         if self.peek_is_symbol('.') {
             // `<schema>.<table>`, the qualified name `apply` returns.
@@ -782,11 +783,10 @@ impl Parser {
     /// Parses one `ADD <expr> AS <field>` / `DROP <field>` /
     /// `ALTER <field> AS <expr>` clause of an `ALTER TRANSFORM` statement.
     ///
-    /// `is_aggregate` stays `false` for every expression parsed here, whatever
-    /// the target's key-space: the clause doesn't repeat `GROUP BY`, so the
-    /// parser can't know it. That admits what a 1-1 field list admits and no
-    /// aggregate call, matching `ALTER TRANSFORM`'s scope of 1-1 targets
-    /// ([`super::catalog::alter_transform`]).
+    /// The expressions parse as an aggregate target's do, because this grammar
+    /// slot doesn't repeat `GROUP BY` and the parser can't know the target's
+    /// key-space. [`super::catalog::alter_transform`] refuses an aggregate or
+    /// `JOIN` target first, then an aggregate call on a 1-1 target.
     fn parse_alter_clause(&mut self) -> Result<AlterClause, ParseError> {
         if self.peek_is_keyword("ADD") {
             self.advance();

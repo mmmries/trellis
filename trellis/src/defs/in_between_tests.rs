@@ -558,6 +558,7 @@ fn an_enum_takes_label_literals_in_a_list() {
     // grammar admits, in a list as beside `=`.
     assert!(live("st = NULL").is_err());
     assert!(live("st IN ('open', NULL)").is_err());
+    assert!(live("st = st").is_err());
     assert!(live("st BETWEEN 'open' AND 'closed'").is_err());
     assert!(live("st BETWEEN st AND st").is_err());
 }
@@ -603,4 +604,33 @@ fn the_operators_raise_the_floor() {
         Feature::Expr(ExprNode::Between).since(),
         Some(Release::new(0, 4, 0))
     );
+}
+
+/// The refusal names an enum by its type, not its internal token, and an
+/// untyped `NULL` as `NULL` with a pointer to `IS NULL`.
+#[test]
+fn the_comparison_refusal_names_an_enum_type_and_an_untyped_null() {
+    for text in [
+        "st = NULL",
+        "st IN ('open', NULL)",
+        "st IS DISTINCT FROM NULL",
+        "NULLIF(st, NULL)",
+        // A field holding an untyped `NULL` is one too.
+        "NULL AS n, st = n",
+    ] {
+        let message = live(text).unwrap_err().to_string();
+        assert!(
+            message.contains("a public.status value with NULL") && message.contains("IS NULL"),
+            "`{text}`: {message}"
+        );
+        // Not true of `IS DISTINCT FROM`, `NULLIF` or an `IN` with other elements.
+        assert!(!message.contains("always NULL"), "`{text}`: {message}");
+        assert!(!message.contains("enum:"), "`{text}`: {message}");
+    }
+    let message = live("st = st").unwrap_err().to_string();
+    assert!(
+        message.contains("cannot compare a public.status value with a public.status value"),
+        "{message}"
+    );
+    assert!(!message.contains("enum:"), "{message}");
 }

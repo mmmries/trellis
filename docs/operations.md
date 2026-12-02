@@ -94,10 +94,16 @@ Two more messages describe a paused definition's state rather than a reason:
 
 `PAUSE`, `RESUME` and `DROP` are statements: run them through
 `Trellis::apply` or `trellis apply '<statement>'`. The other repairs here and in
-[known correctness gaps](known-correctness-gaps.md) (`request_backfill`,
-`self_check`, `detect_capture_disruptions`) are
-library calls with no `trellis` command: run them from the Rust, Ruby or Elixir
-binding.
+[known correctness gaps](known-correctness-gaps.md) are calls with a `trellis`
+command each:
+
+| Call | Command |
+|---|---|
+| `request_backfill(source_table)` | `trellis backfill <SOURCE_TABLE>...` |
+| `self_check(target)` | `trellis self-check [TARGET...]` |
+| `detect_capture_disruptions()` | `trellis detect-disruptions` |
+
+`trellis <command> --help` has the options.
 
 ### `request_backfill`
 
@@ -109,7 +115,8 @@ Each reader reports `backfilling` and is rebuilt in place, and returns to
 It takes the table's `schema.table` name, or a bare name when exactly one
 captured table carries it; a bare name two captured tables share is refused,
 naming both. It repairs what a rebuild repairs, with the same exceptions
-(below).
+(below). The command queues the rebuilds and returns; poll `trellis status`
+until the readers are `live`.
 
 ### `PAUSE` and `RESUME`
 
@@ -324,6 +331,13 @@ nothing. It's a background job
 It compares every shape of target, hidden tables included; which wrong rows
 it can find is the "Detected by" column of
 [known correctness gaps](known-correctness-gaps.md#summary).
+
+`trellis self-check` starts the job for each target (every `live` definition
+by default), polls it and prints the report. A `trellis run` process with
+drain threads (the default) must be up, or the job stays queued. It
+exits 0 when every target converged, 2 on a divergence, 3 when some target
+was not concluded (not caught up, not live), and 1 on an error or a failed
+job.
 
 ## Rewrites that rebuild by themselves
 
