@@ -123,8 +123,10 @@ until the readers are `live`.
 `PAUSE TRANSFORM <target>` freezes a definition, holding its last values
 ([ADR-0014](decisions/0014-pause-and-drop-a-transform.md)).
 `RESUME TRANSFORM <target>` rebuilds it from its sources, returning it to
-`waiting_to_backfill`. A `PAUSE` of a definition whose resume is still
-waiting (below) withdraws the resume, and its `capture_failure` says so.
+`waiting_to_backfill`. A source whose readers are all paused loses its
+capture triggers at the next reconcile pass, until a reader resumes. A
+`PAUSE` of a definition whose resume is still waiting (below) withdraws the
+resume, and its `capture_failure` says so.
 
 **What a resume checks.** A resume first runs define's validation against the
 live schema, and refuses while define would (a column it reads is gone or
@@ -559,7 +561,12 @@ so it doesn't fail an application transaction.
     staging worker's first pass has responded. One already running when the
     database is restored under it can apply rows staged before the detection,
     until a staging pass runs; the `RESUME` rebuild overwrites them;
-  * the sources restored alone pause their readers: `RESUME` them;
+  * the sources restored alone pause their readers: `RESUME` them. A source
+    whose readers were all paused or dropped has no capture functions any
+    more, so `pg_restore` reports an error for each of its
+    `trellis_capture_*` triggers and restores the rest (with
+    `--exit-on-error` or `--single-transaction`, leave those triggers out
+    with `-L`). The `RESUME` installs capture afresh;
   * Trellis's schema or the targets restored without the rest need the
     affected transforms paused, dropped and defined again, or the whole
     database restored from one backup.

@@ -26,7 +26,9 @@
 //! oids, and `definition_keys` with them: a record whose stored
 //! `definition_keys` oid isn't the live one came with a restore of the
 //! tables at the same names, so it holds by name until it is tied to them
-//! again ([`retie_restored`], at attach and on a detected restore). A
+//! again ([`retie_restored`]): a schema dump's load (stored oid `0`) at
+//! attach, a logical restore when the capture pass responds to it, for which
+//! the record is the signal (`capture::restore`). A
 //! partition conversion is a drop and a create: the record is the old
 //! table's.
 //!
@@ -356,18 +358,22 @@ pub(crate) async fn recorded_for(
         .map(|row| row.get(0)))
 }
 
-/// Ties each record a logical restore brought (its stored `definition_keys`
-/// oid isn't the live one) to the table at its name now, so a drop and
-/// create after the restore unties it again. A record whose table doesn't
-/// exist is left as it is. Run at attach ([`backfill_in`]) and by the
-/// capture pass's response to a restore (`capture::restore`).
+/// Ties each record a logical restore or a schema dump's load brought (its
+/// stored `definition_keys` oid isn't the live one) to the table at its name
+/// now, so a drop and create after it unties it again. A record whose table
+/// doesn't exist is left as it is. With `loaded_only`, only a load's (stored
+/// oid `0`): attach ([`backfill_in`]) leaves a restore's records to the
+/// capture pass's response (`capture::restore`), for which they are the
+/// signal.
 pub(crate) async fn retie_restored(
     client: &impl GenericClient,
+    loaded_only: bool,
 ) -> Result<(), tokio_postgres::Error> {
     let restored: Vec<String> = client
         .query(
-            "select k.table_name from definition_keys k where k.catalog_oid <> k.tableoid",
-            &[],
+            "select k.table_name from definition_keys k \
+             where k.catalog_oid <> k.tableoid and (not $1 or k.catalog_oid = 0)",
+            &[&loaded_only],
         )
         .await?
         .into_iter()
@@ -1145,7 +1151,7 @@ pub(crate) async fn backfill_in(
     oldest: i32,
     current: i32,
 ) -> Result<usize, CatalogError> {
-    retie_restored(txn).await?;
+    retie_restored(txn, true).await?;
     let rows = txn
         .query(
             &format!(
@@ -2046,7 +2052,7 @@ mod tests {
             .await
             .expect("restored");
         assert_eq!(key(&client, "public.t").await, ["a"], "held by name");
-        retie_restored(&client).await.expect("retie");
+        retie_restored(&client, false).await.expect("retie");
         assert_eq!(key(&client, "public.t").await, ["a"], "tied again");
         client
             .batch_execute(

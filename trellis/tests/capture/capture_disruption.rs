@@ -766,18 +766,9 @@ async fn a_real_dump_and_restore_pauses_everything() {
         );
     }
 
-    // Back over the same database.
-    run(Command::new("pg_restore")
-        .args(["--clean", "--if-exists", "--no-owner", "-d", db.dsn()])
-        .arg(&dump));
-    let mut raw = connect(db.dsn()).await;
-    capture_pass(&mut raw, &db.pool).await;
-    capture_pass(&mut raw, &db.pool).await;
-    for (t, s) in statuses(&raw).await {
-        assert_eq!(s, TransformStatus::Paused, "restored over itself: {t}");
-    }
-
-    // The application's schema alone.
+    // The application's schema alone, while its readers are live and its
+    // capture installed: with every reader paused, a pass removes the
+    // functions the dump's triggers call.
     run(Command::new("pg_restore")
         .args([
             "--clean",
@@ -796,6 +787,17 @@ async fn a_real_dump_and_restore_pauses_everything() {
             TransformStatus::Paused,
             "the application schema alone: {t}"
         );
+    }
+
+    // Back over the same database.
+    run(Command::new("pg_restore")
+        .args(["--clean", "--if-exists", "--no-owner", "-d", db.dsn()])
+        .arg(&dump));
+    let mut raw = connect(db.dsn()).await;
+    capture_pass(&mut raw, &db.pool).await;
+    capture_pass(&mut raw, &db.pool).await;
+    for (t, s) in statuses(&raw).await {
+        assert_eq!(s, TransformStatus::Paused, "restored over itself: {t}");
     }
 }
 
@@ -862,11 +864,12 @@ async fn detect_capture_disruptions_pauses_readers_without_a_pass() {
     );
 }
 
-/// A disruption while every reader is paused by the operator is recorded on
-/// them with kind `capture`, not `disruption`, and the operator's
-/// `RESUME` repairs it in one go: it forgets the table's recorded capture, so
-/// the next pass reinstalls it rather than finding the disruption again and
-/// pausing the resumed readers.
+/// A disruption while a reader is paused by the operator is recorded on it
+/// with kind `capture`, not `disruption`, and on the live one with kind
+/// `disruption`. Their `RESUME`s, before any pass removes the table's
+/// capture, repair it in one go: they forget the table's recorded capture,
+/// so the next pass reinstalls it rather than finding the disruption again
+/// and pausing the resumed readers.
 #[tokio::test]
 async fn an_operator_resume_repairs_a_disruption_seen_while_paused() {
     let cluster = TestCluster::start();
@@ -877,12 +880,7 @@ async fn an_operator_resume_repairs_a_disruption_seen_while_paused() {
     bring_live_all(&mut raw, &db.pool).await;
     let app = connect(db.dsn()).await;
 
-    for target in ["r_op", "s_op"] {
-        trellis
-            .apply(&format!("PAUSE TRANSFORM {target}"))
-            .await
-            .unwrap();
-    }
+    trellis.apply("PAUSE TRANSFORM r_op").await.unwrap();
     app.batch_execute(
         "alter table public.t_op disable trigger all; \
          update public.t_op set b = b + 100 where id <= 5; \
@@ -891,17 +889,19 @@ async fn an_operator_resume_repairs_a_disruption_seen_while_paused() {
     .await
     .unwrap();
     capture_pass(&mut raw, &db.pool).await;
-    for target in ["r_op", "s_op"] {
+    for (target, kind) in [
+        ("r_op", trellis::CaptureFailureKind::Capture),
+        ("s_op", trellis::CaptureFailureKind::Disruption),
+    ] {
         let status = trellis.status(target).await.unwrap().unwrap();
         assert_eq!(status.status, TransformStatus::Paused, "{target}");
         let recorded = status.capture_failure.expect("the disruption is recorded");
-        assert_eq!(
-            recorded.kind,
-            trellis::CaptureFailureKind::Capture,
-            "{target}"
-        );
+        assert_eq!(recorded.kind, kind, "{target}");
     }
 
+    // Resumed before a pass removes the paused table's capture, so the
+    // resumes' own forgetting of the record is what lets the next pass
+    // reinstall it.
     for target in ["r_op", "s_op"] {
         trellis
             .apply(&format!("RESUME TRANSFORM {target}"))

@@ -7,8 +7,11 @@
 //! - a table some definition reads ([`crate::defs::tables_to_capture`]) is
 //!   installed, widened or narrowed to its [`super::columns::capture_spec`]
 //!   ([`super::install::reconcile`]);
-//! - a table this instance captures that nothing reads any more is
-//!   uninstalled.
+//! - a table this instance captures that nothing reads any more, or whose
+//!   readers are all paused or quarantined, is uninstalled. A resume
+//!   rebuilds from the source, so it has no use for what capture stages
+//!   while it is paused; once a reader resumes, the pass installs capture
+//!   again before its rebuild is ready.
 //!
 //! First, the pass pauses every definition that reads a table in a
 //! partition or inheritance hierarchy, which it can't capture
@@ -165,8 +168,9 @@ pub struct PassOutcome {
 }
 
 /// One pass: brings every table in `desired` (the tables some definition
-/// reads, as [`crate::defs::tables_to_capture`] lists them) to its capture
-/// spec, uninstalls this instance's capture from every other table, and
+/// reads, as [`crate::defs::tables_to_capture`] lists them) that some
+/// unpaused reader reads to its capture spec, uninstalls this instance's
+/// capture from every other table, and
 /// works out which waiting definitions are ready. `deadline` bounds the
 /// retries on locked tables, shared by the whole pass.
 ///
@@ -279,6 +283,36 @@ pub(crate) async fn reconcile_with_floors(
                 outcome.failed.push((table.clone(), err));
                 continue;
             }
+        }
+        // Every reader paused or quarantined: each resume rebuilds from the
+        // source, so nothing staged until then is ever applied. The resume
+        // makes the table served again, and the pass installs capture before
+        // the rebuild is ready ([`ready_definitions`]). A partition is left
+        // as it is: its readers are paused for the hierarchy, and its
+        // triggers may be a captured root's, which the root's readers need.
+        // A partitioned root still has its tree checked and recorded, with
+        // nothing queued: a recorded tree from another cluster is a restore,
+        // which pauses every definition of the database.
+        if !snapshot.catalog.serves(table) {
+            match is_partition(&*client, table).await {
+                Ok(false) => {
+                    match partitions::begin(client, instance, &snapshot.catalog, table).await {
+                        Ok(
+                            partitions::Begin::Held { deep: true }
+                            | partitions::Begin::Proceed(partitions::Proceed { deep: true, .. }),
+                        ) => outcome.partition_deep_checks.push(table.clone()),
+                        Ok(_) => {}
+                        Err(err) => {
+                            outcome.failed.push((table.clone(), err));
+                            continue;
+                        }
+                    }
+                    unserved.insert(table.clone());
+                }
+                Ok(true) => {}
+                Err(err) => outcome.failed.push((table.clone(), err)),
+            }
+            continue;
         }
         // ADR-0017, "The reconcile pass detects tree changes by two persisted
         // fingerprints": a partitioned root that is no partition and in no
@@ -909,6 +943,18 @@ fn ready_definitions(
         })
         .map(|(id, _, _)| *id)
         .collect()
+}
+
+/// Whether the table at `table`'s name is a partition.
+async fn is_partition(client: &impl GenericClient, table: &str) -> Result<bool, CaptureError> {
+    Ok(client
+        .query_typed_one(
+            "select coalesce((select c.relispartition from pg_catalog.pg_class c \
+                 where c.oid = pg_catalog.to_regclass($1)), false)",
+            &[(&crate::defs::ddl::regclass_arg(table), Type::TEXT)],
+        )
+        .await?
+        .get(0))
 }
 
 /// Whether nothing is at `table`'s name: it was dropped, renamed away or

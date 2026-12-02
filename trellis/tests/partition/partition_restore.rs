@@ -386,6 +386,69 @@ async fn a_changed_identifier_with_new_oids_is_a_restore() {
     fx.assert_restore_pauses_then_resume_rebuilds().await;
 }
 
+/// A restore into another cluster is found by the recorded tree of a
+/// partitioned source whose readers are all paused, and whose capture is gone
+/// with them: every other definition of the database pauses too.
+#[tokio::test]
+async fn a_restore_is_found_by_a_source_whose_readers_are_all_paused() {
+    let mut fx = Fx::start().await;
+    let handle = crate::support::pipeline::definer(fx.d.db.dsn()).await;
+    handle
+        .apply("PAUSE TRANSFORM agg")
+        .await
+        .expect("pause agg");
+    fx.pass().await;
+    let triggers: i64 =
+        fx.d.ctl
+            .query_one(
+                "select count(*) from pg_catalog.pg_trigger \
+                 where tgrelid = 'public.items'::regclass and not tgisinternal",
+                &[],
+            )
+            .await
+            .expect("count the triggers")
+            .get(0);
+    assert_eq!(triggers, 0, "no reader can use the capture");
+    assert!(fx.recorded().await, "the tree stays recorded");
+    assert_eq!(fx.status("plain_agg").await, "live");
+
+    fx.exec(
+        "update partition_sources set system_identifier = '1', nodes = jsonb_set(nodes, \
+             '{nodes}', (select jsonb_agg(jsonb_set(n, '{oid}', \
+                 to_jsonb((n->>'oid')::bigint + 100000))) \
+             from jsonb_array_elements(nodes->'nodes') n))",
+    )
+    .await;
+    let outcome = fx.pass().await;
+    assert_eq!(outcome.partition_deep_checks, [SOURCE]);
+    assert_eq!(fx.status("plain_agg").await, "paused");
+    let failure = fx
+        .capture_failure("plain_agg")
+        .await
+        .expect("a capture failure");
+    assert!(
+        failure.contains("restored from a logical dump"),
+        "{failure}"
+    );
+
+    for target in ["agg", "plain_agg"] {
+        trellis::staging::quarantine::resume_transform(fx.d.pool(), target)
+            .await
+            .expect("resume");
+    }
+    for _ in 0..3 {
+        fx.full_pass().await;
+        fx.settle_builds().await;
+    }
+    assert_eq!(fx.status("agg").await, "live");
+    assert_eq!(fx.status("plain_agg").await, "live");
+    assert_eq!(fx.wrong_groups("items", "agg").await, Vec::<String>::new());
+    assert_eq!(
+        fx.wrong_groups("plain", "plain_agg").await,
+        Vec::<String>::new()
+    );
+}
+
 /// A root dropped and recreated, or swapped in by renames, under the same
 /// identifier and catalog oid is no restore: it is table maintenance,
 /// so the pass pauses the readers with the changed-outside-Trellis wording

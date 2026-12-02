@@ -86,7 +86,8 @@ Everything after registration runs in the background, driven by the staging
 worker's maintenance loop and executed on drain threads. Only the staging
 worker changes capture, and the catalog is its only source of truth for what
 to capture: a drop removes catalog rows, and the next reconcile pass
-uninstalls the triggers of a table nothing reads any more.
+uninstalls the triggers of a table nothing reads any more, or whose readers
+are all paused.
 
 ### Builds
 
