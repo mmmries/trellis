@@ -145,30 +145,73 @@ pub(crate) mod status_gauges;
 pub(crate) mod target_mutations;
 pub mod worker_registry;
 
-/// `jsonb_populate_record(null::<row_type>, …)` over the jsonb `image`, as
-/// one reader of it: only `columns`' keys are kept. A ring image holds every
-/// column some reader of its table reads, at the type it was captured at,
-/// so a column retyped since (`24.00` in a column now `integer`) would fail
-/// the population of every reader. The readers of that column pause on the
-/// retype; this keeps it from reaching the others (#2313). A key the image
-/// lacks reads as `NULL`, as it does unprojected.
-pub(crate) fn populate_image<'a>(
-    row_type: &str,
-    image: &str,
-    columns: impl IntoIterator<Item = &'a str>,
-) -> String {
-    let columns: std::collections::BTreeSet<&str> = columns.into_iter().collect();
-    let pairs: Vec<String> = columns
-        .into_iter()
-        .map(|column| {
-            let key = crate::pool::quote_literal(column);
-            format!("{key}, ({image}) -> {key}")
-        })
-        .collect();
-    format!(
-        "jsonb_populate_record(null::{row_type}, {})",
-        crate::pool::jsonb_build_object_sql(&pairs)
-    )
+/// The source columns one reader reads of a ring image, each with its
+/// current type (`format_type`), sorted by name: the reader's columns and the
+/// source key. Every read of an image as a source row goes through
+/// [`Self::sql`], `jsonb_to_record` over these columns alone. A ring image
+/// holds only the columns some reader of its table reads, at the type each
+/// had when captured, so no read parses the whole row: a column no reader
+/// reads is never filled (a `NOT NULL` domain would refuse its `NULL`,
+/// #2333), and one retyped since is parsed only by its own readers, which
+/// pause on the retype (#2313). A key the image lacks reads as `NULL`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ImageColumns(Vec<(String, String)>);
+
+impl ImageColumns {
+    /// The current types of `names` in `source_row` (quoted, qualified).
+    /// A name the source no longer has is left out, as a populated row type
+    /// would lack it.
+    pub(crate) async fn read<'a>(
+        client: &impl tokio_postgres::GenericClient,
+        source_row: &str,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, tokio_postgres::Error> {
+        let names: Vec<&str> = names.into_iter().collect();
+        let rows = client
+            .query(
+                "select a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod) \
+                 from pg_catalog.pg_attribute a \
+                 where a.attrelid = $1::text::regclass and a.attnum > 0 \
+                   and not a.attisdropped and a.attname = any($2::text[]) \
+                 order by a.attname::text",
+                &[&source_row, &names],
+            )
+            .await?;
+        Ok(Self(rows.iter().map(|r| (r.get(0), r.get(1))).collect()))
+    }
+
+    /// `names` as `integer` columns, for SQL built with no database.
+    #[cfg(test)]
+    pub(crate) fn integers<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let names: std::collections::BTreeSet<&str> = names.into_iter().collect();
+        Self(
+            names
+                .into_iter()
+                .map(|n| (n.to_string(), "integer".to_string()))
+                .collect(),
+        )
+    }
+
+    /// `jsonb_to_record(<image>) as <alias>(<column> <type>, ...)`: the jsonb
+    /// `image` read as a row `alias` of these columns.
+    pub(crate) fn sql(&self, image: &str, alias: &str) -> String {
+        let list: Vec<String> = self
+            .0
+            .iter()
+            .map(|(name, ty)| format!("{} {ty}", crate::pool::quote_ident(name)))
+            .collect();
+        format!("jsonb_to_record({image}) as {alias}({})", list.join(", "))
+    }
+
+    /// The columns read through `alias`, as a select list: what a union of
+    /// source rows with images selects on both sides.
+    pub(crate) fn select(&self, alias: &str) -> String {
+        self.0
+            .iter()
+            .map(|(name, _)| format!("{alias}.{}", crate::pool::quote_ident(name)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 // This module is tier 3 (`pub(crate)`, ADR-0012), so these flattened

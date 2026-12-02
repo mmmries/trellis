@@ -284,6 +284,12 @@ async fn routed_groups(
         }
     };
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    // A ring image read as the source's group (or cell) columns alone
+    // ([`crate::staging::ImageColumns`]).
+    let record = {
+        let client = pool.get().await?;
+        crate::staging::ImageColumns::read(&**client, &source_row, names.iter().copied()).await?
+    };
     // The group columns of a row aliased `alias`, each as its hidden
     // column's type, so the parts' rows compare and deduplicate as values.
     let values = |alias: &str| -> String {
@@ -310,7 +316,7 @@ async fn routed_groups(
         let predicate = route_predicate(route, &route_columns_named(&names, recorded, "s"));
         // Only a change's images are rows of the source. A marker's object
         // (a node truncate's `{node, oid}`, a schema change's `{missing,
-        // key_missing}`) is not, and populated as one it would fill a source
+        // key_missing}`) is not, and read as one it would fill a source
         // column of that name.
         for slot in 0..RING_SIZE {
             let ring = ring_table_name(slot).map_err(CorrectionError::Staging)?;
@@ -318,11 +324,11 @@ async fn routed_groups(
                 "select {o} from {schema}.{ring} r \
                  cross join lateral (values (r.old_image), (r.new_image), \
                      (r.transition_images -> 'old'), (r.transition_images -> 'new')) as i(img) \
-                 cross join lateral {image} as s \
+                 cross join lateral {image} \
                  where r.src_table = $1 and r.op in ('insert', 'update', 'delete', 'recompute') \
                    and jsonb_typeof(i.img) = 'object' and {predicate}",
                 o = values("s"),
-                image = crate::staging::populate_image(&source_row, "i.img", names.iter().copied()),
+                image = record.sql("i.img", "s"),
             ));
         }
     }
@@ -574,8 +580,7 @@ mod tests {
 
     /// A user's `TRUNCATE` (or any DDL) of a partitioned table locks it,
     /// then the tables under it. A node lock that took the leaf first would
-    /// hold it while a later statement of the same transaction (the
-    /// enumeration's `jsonb_populate_record(null::root, ..)`, or a read
+    /// hold it while a later statement of the same transaction (a read
     /// through the root) waited for the user's table: a deadlock Postgres
     /// resolves by failing the user's statement. The node's ancestors are
     /// locked first, root down, so the lock waits behind the user's

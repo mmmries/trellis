@@ -544,7 +544,7 @@ fn page_sql(
          unc as ( \
             select distinct ({unc_key}) collate {BYTE_ORDER} as __k{unc_carried} \
             from ({uncertain}) u \
-            cross join lateral {image} as r), ",
+            cross join lateral {image}), ",
         ring_ctes = ring.ctes(&lands),
         ext = ext
             .as_ref()
@@ -560,7 +560,7 @@ fn page_sql(
         unc_key = ddl::pk_key_sql_expr(identity, Some("r")),
         unc_carried = keyset.select_carried(&keyset.refs(Some("r"))),
         uncertain = ring.uncertain_images_sql(),
-        image = ring.populate("u.__i"),
+        image = ring.record("u.__i", "r"),
     );
     // An uncertain image's key is the page's equal key's text, which may not
     // be the image's own (`1.250` of the group the page reports as `1.25`).
@@ -783,13 +783,20 @@ async fn statement(
 ) -> Result<String, SelfCheckError> {
     let hidden = group_basis::hidden_table_ident(pool.schema(), def.id);
     let source_pk = ddl::source_primary_key(pool, &def.source_table).await?;
+    let source_row = ddl::qualified_source_table(&def.source_table);
+    let columns = super::ImageColumns::read(
+        client,
+        &source_row,
+        Ring::image_names(&shape.reads, &source_pk),
+    )
+    .await?;
     let ring = Ring {
         src_table: &def.source_table,
-        source_row: ddl::qualified_source_table(&def.source_table),
+        source_row,
         source_pk: &source_pk,
         transform_id: def.id,
         tag: "s",
-        reads: shape.reads.clone(),
+        columns,
     };
     let mut keyset = Keyset::resolve(client, identity).await?;
     keyset.set_cursor(after)?;

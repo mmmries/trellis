@@ -251,3 +251,28 @@ async fn a_truncate_naming_several_nodes_queues_one_correction_per_node() {
     assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
     assert_eq!(fx.target_rows().await, 4);
 }
+
+/// A column of a `NOT NULL` domain the definition doesn't read is in no ring
+/// image: the correction's read of the ring's images as group columns never
+/// fills it, so a leaf truncate is corrected as on any table (#2333).
+#[tokio::test]
+async fn a_leaf_truncate_is_corrected_beside_an_unread_not_null_domain_column() {
+    let ddl = FLAT.replacen(
+        "create table public.items (id integer not null, g integer not null, \
+         v integer not null,",
+        "create domain public.nn as integer not null; \
+         create table public.items (id integer not null, g integer not null, \
+         v integer not null, z public.nn default 0,",
+        1,
+    );
+    assert_ne!(ddl, FLAT);
+    let mut fx = Fx::start(&ddl).await;
+    fx.exec("truncate public.items_p1").await;
+    fx.d.settle().await;
+    assert_eq!(fx.queued().await, [truncated("public.items_p1")]);
+    assert_eq!(fx.wrong_groups().await, range(4, 8));
+    let outcome = fx.correct().await;
+    assert_eq!(outcome.completed, 1);
+    assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
+    assert_eq!(fx.target_rows().await, 12);
+}

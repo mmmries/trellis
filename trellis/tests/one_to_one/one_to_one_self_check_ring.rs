@@ -364,3 +364,35 @@ async fn a_pending_write_an_application_trigger_rewrote_is_subtracted() {
     d.drain(batch, "the rewritten write").await;
     assert_eq!(compare(&d, 100).await, (vec![], vec![], false));
 }
+
+/// A column of a `NOT NULL` domain the definition doesn't read is in no ring
+/// image, and no read of an image fills it: pending changes are subtracted,
+/// an image-less change leaves only its key uncertain, and the drain applies
+/// them (#2333).
+#[tokio::test]
+async fn an_unread_not_null_domain_column_fails_no_read_of_an_image() {
+    let mut d = Driver::start(
+        "create domain public.nn as integer not null; \
+         create table public.src (id integer primary key, v integer, w integer, \
+             z public.nn default 0)",
+        &[("id", int4()), ("v", int4()), ("w", int4())],
+        &["TRANSFORM t FROM public.src SELECT v + w AS total, w AS w WHERE v > 0"],
+        &[SRC],
+    )
+    .await;
+    d.step("insert into public.src values (1, 10, 1), (2, 20, 2), (3, 30, 3), (5, 50, 5)")
+        .await;
+    d.write(
+        "update public.src set v = 11 where id = 1; delete from public.src where id = 2; \
+         insert into public.src values (4, 40, 4); update public.src set v = -1 where id = 3",
+    )
+    .await;
+    assert_eq!(compare(&d, 2).await, (vec![], vec![], false));
+    d.stage_recomputes(SRC, &["5"]).await;
+    assert_eq!(
+        compare(&d, 100).await,
+        (vec![], vec!["5".to_string()], false)
+    );
+    d.settle().await;
+    assert_eq!(compare(&d, 2).await, (vec![], vec![], false));
+}
