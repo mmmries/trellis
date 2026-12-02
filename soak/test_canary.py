@@ -180,6 +180,43 @@ class Daemon(unittest.TestCase):
                 canary.cmd_run(args)
             self.assertEqual(order, ["quiet_point", "adopt", "round"])
 
+    def test_upgrade_sees_a_040_claim(self):
+        """0.4.0 logs "claimed the instance", not "taking over"; the upgrade must still see it."""
+        with tempfile.TemporaryDirectory() as d:
+            bins = {}
+            for v in ("0.3.1", "0.4.0"):
+                bins[v] = os.path.join(d, v)
+                with open(bins[v], "w") as f:
+                    f.write(f"#!/bin/sh\necho trellis {v}\n")
+                os.chmod(bins[v], 0o755)
+            c = canary.Canary(d)
+            with open(c.upgrade_path, "w") as f:
+                json.dump({"bin": bins["0.4.0"]}, f)
+            h = mock.Mock(bin=bins["0.3.1"], cfg={}, cfg_path=os.path.join(d, "cfg.json"), run_dir=d)
+            h.workers = {"w1": {"proc": mock.Mock(poll=lambda: None)}, "w2": {"proc": mock.Mock(poll=lambda: None)}}
+            h.worker_names.return_value = ["w1", "w2"]
+            h.psql.return_value = "0.4.0"  # the catalog's owner
+
+            def start_worker(name, path):
+                with open(os.path.join(d, f"{name}.log"), "w") as f:
+                    f.write(
+                        "claimed the instance: this version is newer than the owner (rule 5); ran its takeover work\n"
+                    )
+
+            h.start_worker.side_effect = start_worker
+            points = []
+            clock = iter(range(0, 10**6, 100))
+            with (
+                mock.patch.object(canary.time, "sleep"),
+                mock.patch.object(canary.time, "time", lambda: next(clock)),
+                mock.patch.object(canary.Canary, "finish"),
+                mock.patch.object(canary.Canary, "reserve"),
+                mock.patch.object(canary, "quiet_point", lambda c, h, kind, detail, rows, extra: points.append(extra)),
+                mock.patch.object(canary, "adopt"),
+            ):
+                canary.upgrade(c, h)
+            self.assertEqual((points, h.bin), ([[]], bins["0.4.0"]))
+
     def test_provision_never_touches_an_existing_cluster(self):
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "cluster", "data"))  # a provision that never wrote setup.json

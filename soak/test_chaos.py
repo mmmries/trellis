@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -548,6 +549,29 @@ class TookOver(unittest.TestCase):
     def test_same_version_ignores_the_catalog(self):
         log = self.log("")
         self.assertFalse(chaos.took_over(self.Harness("0.4.0"), log, "0.4.0", "0.4.0"))
+
+
+class Handover(unittest.TestCase):
+    def test_a_040_claim_is_a_takeover(self):
+        """0.4.0 logs "claimed the instance", not "taking over"; `handover:` must still see it."""
+        with tempfile.TemporaryDirectory() as d:
+            h = mock.Mock(bin="/old/trellis", run_dir=d)
+            h.workers = {"w1": {"proc": mock.Mock(poll=lambda: None)}}
+            h.worker_names.return_value = ["w1"]
+            h.psql.return_value = "0.4.0"
+
+            def start_worker(name, path):
+                with open(os.path.join(d, f"{name}.log"), "w") as f:
+                    f.write(
+                        "claimed the instance: this version is newer than the owner (rule 5); ran its takeover work\n"
+                    )
+
+            h.start_worker.side_effect = start_worker
+            versions = {"/new/trellis": "0.4.0", "/old/trellis": "0.3.1"}
+            with mock.patch.object(chaos, "bin_version", versions.get):
+                chaos.handover(h, "/new/trellis", "5")
+            h.fail.assert_not_called()
+            self.assertIn("w2 took over", h.event.call_args.args[0])
 
 
 class RunUsage(unittest.TestCase):
