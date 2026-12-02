@@ -91,7 +91,9 @@ if Code.ensure_loaded?(Mix.Tasks.Ecto.Migrate) do
       end
     end
 
-    defp terminal?, do: match?({:ok, _}, :io.columns())
+    # Tests set `:leave_terminal` to stand in for a terminal.
+    defp terminal?,
+      do: Application.get_env(:trellis_pg, :leave_terminal, match?({:ok, _}, :io.columns()))
 
     defp done_message(:rollback, repo, plan) do
       "#{inspect(repo)}: rolled back: #{length(plan.definitions)} definitions queued. Now " <>

@@ -99,6 +99,8 @@ defmodule Trellis.LeaveTest do
   end
 
   test "without --yes, anything but the command's name changes nothing", %{pg: pg} do
+    Application.put_env(:trellis_pg, :leave_terminal, true)
+    on_exit(fn -> Application.delete_env(:trellis_pg, :leave_terminal) end)
     send(self(), {:mix_shell_input, :prompt, "yes"})
 
     assert_raise Mix.Error, ~r/nothing changed.*not confirmed/, fn ->
