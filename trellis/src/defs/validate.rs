@@ -286,6 +286,9 @@ pub enum ValidationError {
         operator: &'static str,
         lhs: ValueType,
         rhs: ValueType,
+        /// One side is an untyped `NULL`, which Postgres reads as the other
+        /// side's type.
+        untyped_null: bool,
     },
     /// `NULLIF(a, b)` where Postgres casts `a` to compare it (an integer
     /// beside a `numeric`, an exact numeric beside a float), so the result
@@ -1727,13 +1730,29 @@ impl std::fmt::Display for FieldMessage<'_> {
                 field,
                 operator,
                 lhs,
-                rhs,
+                untyped_null: true,
+                ..
             } => write!(
                 f,
-                "calculated field '{field}': '{operator}' cannot compare a {lhs} value with a \
-                 {rhs} value; it compares two exact numerics, two floats, two values of one \
+                "calculated field '{field}': '{operator}' cannot compare a {} value with NULL; \
+                 Postgres reads the NULL as that type, and the result is always NULL. Test for \
+                 NULL with IS NULL or IS NOT NULL",
+                type_display_name(*lhs)
+            ),
+            ValidationError::ComparisonTypeMismatch {
+                field,
+                operator,
+                lhs,
+                rhs,
+                untyped_null: false,
+            } => write!(
+                f,
+                "calculated field '{field}': '{operator}' cannot compare a {} value with a \
+                 {} value; it compares two exact numerics, two floats, two values of one \
                  temporal type (date, timestamp, timestamptz, time, timetz), two booleans, two \
-                 uuids, or two text values (text with =, <>, != and IS [NOT] DISTINCT FROM only)"
+                 uuids, or two text values (text with =, <>, != and IS [NOT] DISTINCT FROM only)",
+                type_display_name(*lhs),
+                type_display_name(*rhs)
             ),
             ValidationError::NullIfFirstArgumentCast {
                 field,
@@ -4749,6 +4768,17 @@ fn infer_case(
     Ok(common.unwrap_or(ValueType::Text))
 }
 
+/// A type as a user names it: an enum by its schema-qualified name
+/// (`public.status`), not its internal `enum:` token.
+fn type_display_name(t: ValueType) -> String {
+    match t {
+        ValueType::Other(pg) => pg
+            .enum_qualified_name()
+            .map_or_else(|| pg.to_string(), str::to_string),
+        other => other.to_string(),
+    }
+}
+
 /// The result type of the comparison `op` over `lhs` and `rhs` (typed
 /// `lhs_t` and `rhs_t`), or the refusal naming why the pair is not one a
 /// comparison family covers ([`super::registry::comparison_result_type`]).
@@ -4807,6 +4837,7 @@ fn comparison_type(
             operator,
             lhs: lhs_t,
             rhs: rhs_t,
+            untyped_null: matches!(lhs, Expr::Null) || matches!(rhs, Expr::Null),
         }
     })
 }
@@ -5455,12 +5486,17 @@ fn name_construct(err: ValidationError, construct: &'static str) -> ValidationEr
             }
         }
         ValidationError::ComparisonTypeMismatch {
-            field, lhs, rhs, ..
+            field,
+            lhs,
+            rhs,
+            untyped_null,
+            ..
         } => ValidationError::ComparisonTypeMismatch {
             field,
             operator: construct,
             lhs,
             rhs,
+            untyped_null,
         },
         other => other,
     }
@@ -6869,6 +6905,7 @@ mod tests {
                 operator: ">",
                 lhs: ValueType::Text,
                 rhs: ValueType::Integer(IntWidth::Int4),
+                untyped_null: false,
             }
         );
     }
