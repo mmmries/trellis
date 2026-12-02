@@ -332,7 +332,8 @@ struct Parser {
     nest: usize,
     /// The height of the expression `parse_expr` or `parse_primary` returned last.
     last_height: usize,
-    /// Set once [`Self::parse_key_space_clause`] has parsed a `GROUP BY`.
+    /// Set once [`Self::parse_key_space_clause`] has parsed a `GROUP BY`, and
+    /// for every `ALTER TRANSFORM` ([`Self::parse_alter_clause`]).
     /// Gates whether [`Self::parse_primary`] will accept a
     /// `SUM`/`MIN`/`MAX`/`AVG` call — a plain field rather than threading
     /// key-space through every expression-parsing method, since it's fixed
@@ -817,6 +818,7 @@ impl Parser {
     fn parse_alter_transform(&mut self) -> Result<AlterTransform, ParseError> {
         self.expect_keyword("ALTER")?;
         self.expect_keyword("TRANSFORM")?;
+        self.is_aggregate = true;
         let mut target = self.expect_ident()?;
         if self.peek_is_symbol('.') {
             // `<schema>.<table>`, the qualified name `apply` returns.
@@ -837,14 +839,10 @@ impl Parser {
     /// Parses one `ADD <expr> AS <field>` / `DROP <field>` /
     /// `ALTER <field> AS <expr>` clause of an `ALTER TRANSFORM` statement.
     ///
-    /// `is_aggregate` stays `false` for every expression parsed here (the
-    /// same fixed setting a plain 1-1 `TRANSFORM ... SELECT` list parses
-    /// under), regardless of the target's actual key-space: this grammar slot
-    /// doesn't repeat `GROUP BY`, so the parser has no way to know the
-    /// target's key-space at parse time. That still accepts every shape a
-    /// 1-1 definition's own field list does, and no aggregate call, matching the current release's
-    /// scope of `ALTER TRANSFORM` to 1-1 targets (see
-    /// [`super::catalog::alter_transform`]'s own doc comment).
+    /// The expressions parse as an aggregate target's do, because this grammar
+    /// slot doesn't repeat `GROUP BY` and the parser can't know the target's
+    /// key-space. [`super::catalog::alter_transform`] refuses an aggregate or
+    /// `JOIN` target first, then an aggregate call on a 1-1 target.
     fn parse_alter_clause(&mut self) -> Result<AlterClause, ParseError> {
         if self.peek_is_keyword("ADD") {
             self.advance();

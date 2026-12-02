@@ -64,7 +64,8 @@ use tokio_postgres::Client;
 use trellis::config::{DEFAULT_SCHEMA, DEFAULT_TARGET_SCHEMA};
 use trellis::defs::chunk_queue;
 use trellis::{
-    Applied, CatalogError, Config, TransformStatus, Trellis, TrellisError, TrellisOptions,
+    Applied, CatalogError, Config, ParseError, TransformStatus, Trellis, TrellisError,
+    TrellisOptions,
 };
 
 /// The live pipeline: capture, ring maintenance, and drain workers — what
@@ -740,6 +741,64 @@ async fn altering_a_varchar_passthrough_into_a_text_expression_changes_no_column
         .expect("read")
         .get(0);
     assert_eq!(first, "a1");
+    trellis.shutdown().await.expect("shutdown");
+}
+
+/// An aggregate field expression on a `GROUP BY` target reports the target's
+/// refusal (T0157), not the 1-1 parse refusal (T0005); a 1-1 target still
+/// refuses the aggregate call itself.
+#[tokio::test]
+async fn an_aggregate_expression_on_an_aggregate_transform_reports_the_alter_refusal() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = connect(db.dsn()).await;
+    let trellis = modifier_fixture(
+        &db,
+        &raw,
+        "TRANSFORM t FROM public.posts GROUP BY id SELECT id AS id, SUM(price) AS total",
+    )
+    .await;
+
+    for text in [
+        "ALTER TRANSFORM t ALTER total AS COUNT(*)",
+        "ALTER TRANSFORM t ADD SUM(price) AS other",
+        "ALTER TRANSFORM t ADD MIN(price) AS lo",
+    ] {
+        let err = trellis.apply(text).await.expect_err("an aggregate target");
+        match err {
+            TrellisError::Catalog(CatalogError::UnsupportedAlter(detail)) => {
+                assert!(detail.contains("aggregate (GROUP BY)"), "{detail}");
+            }
+            other => panic!("expected CatalogError::UnsupportedAlter for {text}, got {other:?}"),
+        }
+    }
+    trellis
+        .apply("TRANSFORM u FROM public.posts SELECT price AS p")
+        .await
+        .expect("define the 1-1 transform");
+    start_and_settle_builds(&db.pool).await;
+    // Refused ahead of the edit's other checks: `nosuch` is no column, and
+    // `p` is a passthrough.
+    for (text, call) in [
+        ("ALTER TRANSFORM u ADD COUNT(*) AS n", "COUNT(...)"),
+        ("ALTER TRANSFORM u ADD 1 + SUM(nosuch) AS s", "SUM(...)"),
+        (
+            "ALTER TRANSFORM u ALTER p AS CASE WHEN MAX(price) > 0 THEN 1 END",
+            "MAX(...)",
+        ),
+    ] {
+        let err = trellis
+            .apply(text)
+            .await
+            .expect_err("a 1-1 target takes no aggregate");
+        match err {
+            TrellisError::Catalog(CatalogError::Parse(ParseError::UnsupportedKeySpace {
+                construct,
+                ..
+            })) => assert_eq!(construct, call, "{text}"),
+            other => panic!("expected the aggregate key-space refusal for {text}, got {other:?}"),
+        }
+    }
     trellis.shutdown().await.expect("shutdown");
 }
 
