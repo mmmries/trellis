@@ -290,9 +290,23 @@ pub(crate) async fn reconcile_with_floors(
         // the rebuild is ready ([`ready_definitions`]). A partition is left
         // as it is: its readers are paused for the hierarchy, and its
         // triggers may be a captured root's, which the root's readers need.
+        // A partitioned root still has its tree checked and recorded, with
+        // nothing queued: a recorded tree from another cluster is a restore,
+        // which pauses every definition of the database.
         if !snapshot.catalog.serves(table) {
             match is_partition(&*client, table).await {
                 Ok(false) => {
+                    match partitions::begin(client, instance, &snapshot.catalog, table).await {
+                        Ok(
+                            partitions::Begin::Held { deep: true }
+                            | partitions::Begin::Proceed(partitions::Proceed { deep: true, .. }),
+                        ) => outcome.partition_deep_checks.push(table.clone()),
+                        Ok(_) => {}
+                        Err(err) => {
+                            outcome.failed.push((table.clone(), err));
+                            continue;
+                        }
+                    }
                     unserved.insert(table.clone());
                 }
                 Ok(true) => {}

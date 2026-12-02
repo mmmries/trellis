@@ -429,7 +429,8 @@ Uninstalling the triggers stays the pass's job, and the pass forgets any
 record of a table nothing reads as well. A table whose readers are all paused
 or quarantined loses its capture and its trigger and column records the same
 way: each resume rebuilds from the source, so its next reader gets a fresh
-install.
+install. A partitioned root keeps its tree record, which the pass still checks
+and records: a tree recorded in another cluster is a restore.
 
 A table gone from its name loses its capture in the pass that pauses its
 readers: the pass drops the triggers from whatever carries them now (the table

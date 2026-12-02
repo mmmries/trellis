@@ -396,6 +396,22 @@ async fn resume_and_write(raw: &mut Client, trellis: &Trellis, pool: &trellis::p
     )
     .await
     .expect("writes");
+    // Staged in the active segment's slot, whatever slot the dump's mirror
+    // named: a write staged in another slot would sit where no seal looks
+    // (the worker seals only a non-empty active segment), and no change
+    // after the restore would ever apply.
+    let slot: i16 = raw
+        .query_one("select ring_slot from segment_pointer", &[])
+        .await
+        .expect("the active slot")
+        .get(0);
+    let staged = ring_rows(raw).await;
+    assert!(staged > 0, "the writes after the resume are captured");
+    assert_eq!(
+        count(raw, &format!("select count(*) from seg_{slot}")).await,
+        staged,
+        "the writes are staged in the active segment's slot"
+    );
     settle(pool, raw).await;
     assert_oracle(
         raw,
@@ -497,29 +513,16 @@ async fn a_logical_restore_behind_the_original_pauses_everything_and_resume_conv
     capture_pass(&mut raw, &restored.pool).await;
     assert_paused_by_the_restore(&raw, &trellis).await;
 
-    // Writes between the detection and the resume. The insert is staged in
-    // the active segment's slot: a write staged in another slot would sit
-    // where no seal looks (the worker seals only a non-empty active
-    // segment), and no change after the restore would ever apply. The
-    // resume's rebuild covers both writes.
+    // Writes between the detection and the resume. Every reader is paused,
+    // so the pass removed capture and nothing is staged; the resume's
+    // rebuild covers both writes. The writes after it are staged in the
+    // active segment's slot ([`resume_and_write`]).
     raw.batch_execute(
         "update public.s1 set v = 555 where id = 5; insert into public.s1 values (20, 200)",
     )
     .await
     .expect("writes while paused");
-    let slot: i16 = raw
-        .query_one("select ring_slot from segment_pointer", &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        (
-            count(&raw, &format!("select count(*) from seg_{slot}")).await,
-            ring_rows(&raw).await
-        ),
-        (1, 1),
-        "the insert is staged in the active segment's slot"
-    );
+    assert_eq!(ring_rows(&raw).await, 0, "nothing captures while paused");
 
     resume_and_write(&mut raw, &trellis, &restored.pool).await;
     assert_eq!(

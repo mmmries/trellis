@@ -753,11 +753,12 @@ async fn a_sub_level_outside_the_group_key_pauses_the_reader() {
         "{err:?}"
     );
 
-    // With its only reader paused, the next pass removes the tree's capture
-    // and checks the tree no more: the resume re-validates it.
+    // With its only reader paused, the next pass removes the tree's capture.
+    // It still looks at the tree every pass while it doesn't comply: a
+    // recorded tree is how a restore into another cluster shows.
     for _ in 0..2 {
         let outcome = clean_pass(&mut it).await;
-        assert!(outcome.partition_deep_checks.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.partition_deep_checks, [SOURCE]);
         assert_eq!(
             tables_with_triggers(&it.raw).await,
             Vec::<String>::new(),
