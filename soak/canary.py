@@ -810,9 +810,7 @@ def upgrade(c, h):
     t0 = time.time()
     took = False
     while time.time() - t0 < HANDOVER_SECS and not took:
-        took = any(
-            "taking over" in open(os.path.join(h.run_dir, f"{w}.log"), errors="replace").read() for w in new_names
-        )
+        took = any(chaos.took_over(h, os.path.join(h.run_dir, f"{w}.log"), new_version, old_version) for w in new_names)
         c.beat("upgrading")
         time.sleep(1)
     h.bin = h.cfg["bin"] = new
@@ -918,6 +916,7 @@ def cmd_run(args):
         c.beat("running", version=c.version(h.bin))
         time.sleep(5)
         quiet_point(c, h, "start", c.version(h.bin))
+        adopt(c, h)  # idempotent; finishes an upgrade whose own adopt never ran (it failed or was killed)
         done = 0
         while not args.rounds or done < args.rounds:
             if bench_active():
