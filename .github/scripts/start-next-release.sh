@@ -33,6 +33,14 @@ key() {
   set -- $1
   printf '%010d%010d%010d' "$1" "$2" "$3"
 }
+# A feature the tagged release shipped must be pinned to that release's
+# literal before the next one starts, or it reports <next> as its floor.
+if grep -nE '(=>|^\s*)\s*(super::floor::)?DEVELOPING\b' \
+  "$root/trellis/src/defs/registry.rs" "$floor_rs" |
+  grep -vE '^[^:]+:[0-9]+:\s*(//|pub const DEVELOPING|assert)' >&2; then
+  echo "start-next-release: the lines above stamp a feature with DEVELOPING; pin them to $current's literal first" >&2
+  exit 1
+fi
 if [ "$current" = "$next" ]; then
   echo "start-next-release: DEVELOPING is already $next"
   exit 0
