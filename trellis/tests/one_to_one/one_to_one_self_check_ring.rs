@@ -331,13 +331,96 @@ async fn a_key_the_build_read_past_its_undrained_change_is_uncertain_until_it_dr
     assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
 }
 
+/// [`a_key_the_build_read_past_its_undrained_change_is_uncertain_until_it_drains`],
+/// with the key then put back as it was: its unapplied changes cancel, so
+/// the row before them is their last change's live image. The build wrote no
+/// entry and the target holds no row until they drain, so the key stays
+/// uncertain rather than a divergence reported from one pass.
+#[tokio::test]
+async fn a_key_put_back_past_its_build_is_uncertain_until_it_drains() {
+    let mut d = start().await;
+    d.step("insert into public.src values (1, 10, 1)").await;
+    let t = trellis::Trellis::connect(
+        trellis::config::Config::from_dsn(d.db.dsn().to_string()).expect("valid dsn"),
+        trellis::TrellisOptions::default(),
+    )
+    .await
+    .expect("connect a Trellis");
+    t.apply("PAUSE TRANSFORM t").await.expect("pause");
+    t.apply("RESUME TRANSFORM t").await.expect("resume");
+    d.step("insert into public.src values (9, 90, 9)").await;
+    d.write("update public.src set v = 91 where id = 9; delete from public.src where id = 9")
+        .await;
+    let pending = d.seal().await;
+    trellis::intake::harness::start_registered_builds(d.pool())
+        .await
+        .expect("start the resumed build");
+    trellis::intake::harness::settle_builds(d.pool()).await;
+    d.write("insert into public.src values (9, 90, 9)").await;
+    assert_eq!(
+        compare(&d, 10).await,
+        (
+            vec![Divergence::MissingRow { key: "9".into() }],
+            vec!["9".to_string()],
+            false
+        ),
+        "9 is expected as it was before its changes, and is uncertain"
+    );
+    d.drain(pending, "the update and delete").await;
+    let put_back = d.seal().await;
+    d.drain(put_back, "the insert").await;
+    assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
+}
+
+/// A key's earliest unapplied transaction rewritten by an application
+/// trigger and then written again: the target holds the row before that
+/// transaction, whatever its later statements and transactions did. Key 1
+/// moves on after its rewrite; key 2 returns to where it began, so only its
+/// last change's live image says so, and a later transaction moves it on;
+/// key 3 is inserted and then rewritten, so the target holds no row.
+#[tokio::test]
+async fn a_rewritten_transaction_is_expected_as_the_row_before_it() {
+    let mut d = start().await;
+    d.step("insert into public.src values (1, 10, 1), (2, 20, 2)")
+        .await;
+    d.write(
+        "create function public.bump() returns trigger language plpgsql as $$ \
+         begin \
+             if new.v = 500 then update public.src set v = 501 where id = new.id; end if; \
+             return null; \
+         end $$; \
+         create trigger bump after update on public.src \
+             for each row execute function public.bump()",
+    )
+    .await;
+    d.write(
+        "update public.src set v = 500 where id in (1, 2); \
+         update public.src set v = 7 where id = 1; \
+         update public.src set v = 20 where id = 2; \
+         insert into public.src values (3, 30, 3); \
+         update public.src set v = 500 where id = 3",
+    )
+    .await;
+    d.write("update public.src set v = 8 where id in (1, 2)")
+        .await;
+    for limit in [1, 100] {
+        assert_eq!(
+            compare(&d, limit).await,
+            (vec![], vec![], false),
+            "limit {limit}"
+        );
+    }
+    let batch = d.seal().await;
+    d.drain(batch, "the rewritten transactions").await;
+    assert_eq!(compare(&d, 100).await, (vec![], vec![], false));
+}
+
 /// An application `AFTER ROW` trigger rewrites the row its statement wrote:
 /// the nested update is captured first, with the statement's value (never
 /// committed) as its old image, then the statement's own update with the row
 /// before it. Pending, the key is expected as the target applied it, the row
 /// before the statement; once drained, as the live row.
 #[tokio::test]
-#[ignore = "#2209: the earliest pending change's old image is the statement's own value"]
 async fn a_pending_write_an_application_trigger_rewrote_is_subtracted() {
     let mut d = start().await;
     d.step("insert into public.src values (1, 10, 1), (2, 20, 2)")

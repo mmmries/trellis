@@ -49,8 +49,8 @@
 //! every position it reads and recomputes the rows it affects (ADR-0021). `R`
 //! and each `M` are the 1-1 ledger's copies of `a` and of the position's
 //! table. So each part reads a source as its copy has applied it
-//! ([`super::self_check_ring`]): a key with an unapplied change is its earliest
-//! such change's old image, any other key its live row. The target part joins
+//! ([`super::self_check_ring`]): a key with an unapplied change is the row
+//! before its unapplied changes, any other key its live row. The target part joins
 //! `a` as `R` has applied it to each position's table as its `M` has, one
 //! lateral join per position: each `a` row to the row the newest live entry of
 //! its key at that position names (the apply's rule: the latest applied
@@ -248,8 +248,8 @@ impl Side {
     }
 
     /// The source's rows as its ledger has applied them: the live row of a key
-    /// with no unapplied change, the old image of its earliest unapplied change
-    /// otherwise (no row for an insert), as a derived table's body.
+    /// with no unapplied change, the row before its unapplied changes
+    /// otherwise (no row if there was none), as a derived table's body.
     fn applied(&self, ring: &Ring<'_>) -> String {
         let pend = ring.pend_cte();
         format!(

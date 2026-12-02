@@ -220,9 +220,8 @@ pub enum SelfCheckMode {
     ///
     /// **A 1-1 target** compares each row of a page against what the target
     /// has applied of it, in the same statement that reads the target
-    /// (`super::self_check_ring`): the old image of the key's
-    /// earliest unapplied change its page would apply (no row, for an
-    /// insert), or the live source row when the ring holds no such change
+    /// (`super::self_check_ring`): the row before the key's unapplied
+    /// changes its page would apply (no row, if there was none), or the live source row when the ring holds no such change
     /// for the key. A divergence on
     /// a key so compared is reported from one pass. Only a divergence on a
     /// key the comparison can't vouch for is re-checked: one with an
@@ -1356,8 +1355,8 @@ fn page_sql(
         persisted.push(format!("{}::text", quote_ident(&field.name)));
     }
     // The recompute side reads the source as the target has applied it
-    // (`super::self_check_ring`): a key with an unapplied change is its
-    // earliest such change's old image (no row for an insert), any other key
+    // (`super::self_check_ring`): a key with an unapplied change is the row
+    // before its unapplied changes (no row if there was none), any other key
     // its live row.
     let ring = Ring {
         src_table: &def.source_table,
