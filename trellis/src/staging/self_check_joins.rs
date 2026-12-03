@@ -1,74 +1,52 @@
-//! `self_check` of a `JOIN` target (ADR-0013 "Scope", ADR-0019).
+//! `self_check` of a `JOIN` target (ADR-0013, ADR-0019).
 //!
-//! A `JOIN` target is audited in four parts, walked in this order, each a
-//! keyset walk of its own keys:
+//! [`compare`] audits one page of one of four parts, walked in this order,
+//! each a keyset walk of its own keys ([`super::self_check_keyset`]), each
+//! page one statement under one snapshot:
 //!
-//! 1. **`T` and the visible target**, a page of target groups, by the target's
-//!    identity columns ([`super::self_check_keyset`]), named in a report by
-//!    their key text (`ddl::pk_key_sql_expr`). One
-//!    statement reads, under one snapshot, the definition's own `JOIN …
-//!    GROUP BY` over the two tables as the target has applied them (each group's row count, each
-//!    argument's non-null count and, for a summed argument, its sum, and
-//!    each visible field as the definition writes it), `T`'s partials, and
-//!    the visible rows. `T` is compared against the query's partials, which
-//!    are `Σ_k P ⊗ M` over the sides as they are (the cross terms of
-//!    ADR-0019, `LEFT`'s unmatched rows included), and the visible rows
-//!    against the query's rows: a group the query has and the target lacks,
-//!    or the reverse, is a missing or extra row.
-//! 2. **`P`**, a page of `FROM`-side cells (its join key, then its `GROUP BY`
-//!    columns), against a `GROUP BY` of the `FROM` table over those columns.
+//! 1. **`T` and the visible target** ([`Audit::target_page`]), a page of
+//!    target groups by the target's identity columns: `T`'s partials and the
+//!    visible rows against the definition's own `JOIN … GROUP BY` over the
+//!    two tables, whose partials are `Σ_k P ⊗ M` (`LEFT`'s unmatched rows
+//!    included).
+//! 2. **`P`** ([`Audit::side_page`]), a page of `FROM`-side cells (its join
+//!    key, then its `GROUP BY` columns), against a `GROUP BY` of the `FROM`
+//!    table over those columns.
 //! 3. **`M`**, the same for the joined table, over its rows with no `NULL`
 //!    join-key part (the only ones that can join anything).
-//! 4. **`J`**, a page of join keys: each key's `__matches` against the
-//!    joined table's row count for that key.
+//! 4. **`J`** ([`Audit::matches_page`]), a page of join keys: each key's
+//!    `__matches` against the joined table's row count for that key.
 //!
-//! Each hidden table is compared against what the source tables say it
-//! holds, not against the other hidden tables, so a damaged `P`, `M`, `J` or
-//! `T` is reported on that table alone: a divergence of a hidden table is a
-//! [`Divergence::Cell`] whose column is `join_<id>_<part>.<column>`, and whose
-//! key is the cell's, the join key's or the group's key text. A cell or key
-//! on one side only is all zeros on the other: the hidden tables keep a cell
-//! that emptied, and `J` keeps every key a page ever named.
-//! Keys, cells and visible fields compare as values, as an aggregate's do
-//! (`super::self_check_groups`): a key by its columns' equality, a field
-//! whose text differs by its type's `=`.
+//! Each hidden table is compared against the source tables, not the other
+//! hidden tables, so a damaged one is reported alone: a [`Divergence::Cell`]
+//! whose column is `join_<id>_<part>.<column>` and whose key is the cell's,
+//! the join key's or the group's key text. A cell or key on one side only is
+//! all zeros on the other: the hidden tables keep a cell that emptied, and
+//! `J` keeps every key a page ever named. Keys, cells and visible fields
+//! compare as values, as `super::self_check_groups`' do.
 //!
 //! The walk's cursor ([`super::self_check::SelfCheckScope::after`]) carries
 //! the part: `t:<key>`, `p:<key>`, `m:<key>` or `j:<key>` continues a part
-//! after a key, and a bare `p`, `m` or `j` starts one. The first page of a
-//! walk (no cursor) starts the target's part, and the last part's end ends
-//! the walk.
+//! after a key, and a bare `p`, `m` or `j` starts one. No cursor starts the
+//! target's part, and the last part's end ends the walk.
 //!
-//! It reports, never repairs (ADR-0013): the remedy is a
-//! `request_backfill` or a `PAUSE`/`RESUME`. Like every page, it is read only
-//! after `super::self_check::audit`'s convergence wait. Each part reads its
-//! tables minus the ring rows not applied yet ([`super::self_check_ring`]):
-//! every row weighted `+1`, each unapplied change's old image `+1` and new
-//! image `-1` (left out where its page would refuse it, by its `P` or `M`
-//! cell's basis or its side's truncate floor). `P`, `M` and `J` sum their
-//! side's weights; the target's part runs the definition's `JOIN … GROUP BY`
-//! over both tables' weighted rows, each pair weighing the product of its
-//! rows' weights, which is `Σ_k (P − ΔP) ⊗ (M − ΔM)` without the partial
-//! algebra. So a divergence is reported from one pass. An unapplied change
-//! with no usable image names the cells of its side it may touch as
-//! uncertain, and every group of the target's part, which any pair may hold;
-//! a divergence there is reported only if it reproduces after a second wait.
+//! Each part reads its tables minus the ring rows not applied yet
+//! ([`super::self_check_ring`]), an image left out where its page would
+//! refuse it (by its `P` or `M` cell's basis or its side's truncate floor).
+//! The target's part weighs each pair by the product of its rows' weights,
+//! which is `Σ_k (P − ΔP) ⊗ (M − ΔM)` without the partial algebra. An
+//! unapplied change with no usable image makes the cells of its side it may
+//! touch uncertain, and every group of the target's part, which any pair may
+//! hold.
 //!
-//! The SQL here is rendered from the definition separately from the apply
-//! path's (`super::join`): the query is the definition's own `JOIN …
-//! GROUP BY`, so a rendering bug in the product the apply computes
-//! disagrees with it instead of agreeing with itself.
+//! The SQL is rendered apart from the apply path's (`super::join`), so a
+//! rendering bug in the product the apply computes disagrees with it.
 //!
-//! Cost: a page of `P` or `M` is keyed in the hidden table's cell identity
-//! (`spec::side_key_columns`): the join key, then the side's group columns not
-//! among them. The hidden table's identity index has that order, so the hidden side
-//! is a range scan of it. The source side is a range scan of an index leading
-//! with the side's join columns (`a`'s for `P`, `b`'s for `M`), the group
-//! columns sorted within each join key, and the walk of the part reads its
-//! table about once. `J` is the same with `b`'s join key. Without such an
-//! index the part's source side scans its table per page, aggregating only the
-//! keys up to the hidden side's last key. The target's part reads the join of
-//! both tables, which no index orders, so each of its pages scans them.
+//! Cost: `P`, `M` and `J` page in the hidden table's identity order
+//! (`spec::side_key_columns`, the join key first), so its index serves the
+//! hidden side and an index leading with the source's join columns the
+//! source side; without one a page scans the table. The target's part reads
+//! the join of both tables, which no index orders, so each page scans them.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -373,8 +351,9 @@ struct RingReads {
 }
 
 /// The statement of a page of `P`, `M` or `J`: `$1` is the limit, and the
-/// cursor is in the statement ([`Keyset::set_cursor`]); each row is `(side, page_end, key, values)`, side 1 the source's and 2 the
-/// hidden table's, as `super::self_check_groups`' page, and sides 5 and 6 its
+/// cursor is in the statement ([`Keyset::set_cursor`]); each row is
+/// `(side, page_end, key, values)`, side 1 the source's and 2 the hidden
+/// table's, as `super::self_check_groups`' page, and sides 5 and 6 its
 /// uncertain keys and its "every key" row. `source_from` names the weighted
 /// source rows as `__s`, carrying `keyset`'s columns, `source_where`
 /// (`and …`, or empty) filters them, and `having` keeps a key whose partials
@@ -745,14 +724,13 @@ impl Audit<'_> {
     /// The target part's statement (the module doc): each row is `(side,
     /// page_end, key, values)`, side 1 the query's partials, 2 `T`'s, 3 the
     /// query's visible rows and 4 the target's, and side 6 says every group
-    /// may still differ. `identity` is the target's group key;
-    /// `field_types` the visible fields' column types.
+    /// may still differ. `field_types` are the visible fields' column types.
     ///
     /// The query is the definition's `JOIN … GROUP BY` over both tables'
     /// weighted rows (`super::self_check_ring`): each pair's weight is the
-    /// product of its rows', and each partial and field sums weights, so it
-    /// reads both tables as the target has applied them. A `LEFT JOIN`'s
-    /// row is unmatched while its key's joined rows weigh 0 in all.
+    /// product of its rows', and each partial and field sums weights. A
+    /// `LEFT JOIN`'s row is unmatched while its key's joined rows weigh 0 in
+    /// all.
     fn target_page(
         &self,
         keyset: &Keyset,
@@ -1035,9 +1013,7 @@ impl Audit<'_> {
 /// infinities, don't cancel out (as `NaN − NaN` and `Infinity − Infinity`
 /// would not), the infinity while one doesn't, and otherwise the weighted
 /// finite values' sum at the largest scale whose weighted count is above 0.
-/// `args` are the pairs' `__x<i>` columns, in order. [`render`] for weighted
-/// rows, on the audit's own walk ([`render_audit`]), not shared with the
-/// apply path.
+/// `args` are the pairs' `__x<i>` columns, in order.
 fn render_signed(
     def: &TransformDef,
     expr: &Expr,
@@ -1285,11 +1261,7 @@ impl Audit<'_> {
         // A part's key columns are typed and collated as its hidden table's,
         // which define made from the source's and a change between
         // deterministic collations of the source leaves alone: a walk then
-        // pages in one order from its first page to its last, as an
-        // aggregate's does by its target's columns. A side's key is its
-        // hidden identity's order, the join key first, so the hidden table's
-        // index serves the hidden side and an index on the source's join
-        // columns serves the source side.
+        // pages in one order from its first page to its last.
         let mut keyset = match part {
             Part::Target => Keyset::resolve(client, identity).await?,
             Part::From | Part::Joined | Part::Matches => {

@@ -1,289 +1,48 @@
 //! Installs, widens, narrows and uninstalls one table's capture triggers,
 //! and reads back what is installed.
 //!
-//! The staging worker's reconcile pass ([`super::reconcile`]) computes
-//! each captured table's [`CaptureSpec`] from the catalog
-//! ([`super::columns::capture_spec`]) and hands it to [`reconcile`], one
-//! table at a time, so a table whose lock is held doesn't hold back another
-//! table's install.
+//! The reconcile pass ([`super::reconcile`]) computes each captured table's
+//! [`CaptureSpec`] ([`super::columns::capture_spec`]) and hands it to
+//! [`reconcile`], one table at a time, so a table whose lock is held doesn't
+//! hold back another table's install.
 //!
-//! # What each operation does
+//! # Entry points
 //!
-//! | Operation | When ([`plan`]) | Table lock | What it records |
-//! |---|---|---|---|
-//! | [`install`] | nothing, or a partial install, is there | `SHARE ROW EXCLUSIVE` | the table's capture gate, and a rebuild of each of the table's applying readers ([`park_table_catch_ups`]) |
-//! | [`widen`] | the table must image a column, key or group-key column it doesn't yet, or a function body is stale | `SHARE ROW EXCLUSIVE` | the table's capture gate |
-//! | [`narrow`] | the table images columns no reader needs any more | none | nothing |
-//! | [`refresh`] | `migrate`: the functions are out of date but image what their readers need ([`is_refresh`]) | `SHARE ROW EXCLUSIVE`, or skipped | the table's capture gate |
-//! | [`uninstall`] | nothing reads the table any more, or it is gone from its name and its readers are paused | `ACCESS EXCLUSIVE` (`DROP TRIGGER`'s), on the tables that carry the triggers for a table gone from its name | nothing |
+//! - [`installed`] reads what the catalog holds; [`plan`] picks the
+//!   operation.
+//! - [`install`], [`widen`], [`narrow`], [`uninstall`]: which runs when, and
+//!   under which table lock, is
+//!   `docs/staging-and-claiming/01-capture-by-triggers.md#installing-widening-narrowing-and-uninstalling`.
+//!   The locking ones go through `run`, whose `attempt` is one short
+//!   transaction: its order of locks is documented there.
+//! - [`refresh`] is `migrate`'s (ADR-0023): it re-creates out-of-date
+//!   functions that image what their readers need ([`is_refresh`]), and
+//!   installs, widens and drops nothing.
+//! - A locking operation that runs out of its deadline returns
+//!   [`Progress::Waiting`] with a [`LockWait`], which the reconcile pass
+//!   records in `capture_holdups`.
 //!
-//! [`park_table_catch_ups`]: crate::intake::catch_up::park_table_catch_ups
+//! # Rules owned elsewhere
 //!
-//! # Never blocking a writer (ADR-0002 I6)
+//! - No attempt queues a writer for longer than
+//!   [`USER_TABLE_DDL_LOCK_TIMEOUT`] (ADR-0002 I6):
+//!   `docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#ddl-on-a-user-table-never-blocks-a-writer-adr-0002-i6`.
+//! - The install commits exactly when capture starts:
+//!   `docs/staging-and-claiming/01-capture-by-triggers.md#the-install-is-the-fence`.
+//! - The capture gate an install or widen records ([`super::gate`]), and
+//!   what it holds back:
+//!   `docs/staging-and-claiming/01-capture-by-triggers.md#which-definitions-may-start-a-build`.
+//! - Partitioned roots (every node carries the root's triggers, node-by-node
+//!   installs past [`SINGLE_TRANSACTION_TABLES`], detached tables): ADR-0017.
+//! - The one role that owns the ring and the capture functions:
+//!   `docs/recommendations.md#one-trellis-role`.
 //!
-//! `CREATE TRIGGER`, `ALTER TABLE … ENABLE ALWAYS TRIGGER` and `LOCK TABLE …
-//! IN SHARE ROW EXCLUSIVE MODE` all conflict with a writer's `ROW
-//! EXCLUSIVE`, and every writer that arrives while one of them waits queues
-//! behind it. So each attempt is one short transaction whose table lock waits
-//! at most [`USER_TABLE_DDL_LOCK_TIMEOUT`] (50 ms), and
-//! [`crate::locks::DdlRetry`] retries it until it lands or, with a deadline,
-//! until the next attempt couldn't end by it (see "Waiting, never
-//! cancelling" for what it returns then). The attempt locks the definitions
-//! it rebuilds *before* it asks for the table lock, under the session's
-//! `lock_timeout`: waiting for a row lock of Trellis's own while holding the
-//! table lock would queue the application's writers behind a Trellis
-//! transaction. Once the attempt holds the table lock, nothing in it waits
-//! for anything else, and the whole stretch runs under the 50 ms timeout
-//! anyway.
-//!
-//! `DROP TRIGGER` takes `ACCESS EXCLUSIVE`, so an uninstall's attempt also
-//! queues readers of the table for up to 50 ms. A late drop only costs
-//! capture writes nobody reads, so it retries the same way.
-//!
-//! # Waiting, never cancelling
-//!
-//! Every lock holder is waited out, an autovacuum included: nothing here
-//! cancels or terminates a backend. (Postgres itself cancels an autovacuum
-//! that holds a lock a waiter wants, but only from the waiter's deadlock
-//! check after `deadlock_timeout`, 1 s by default, which a 50 ms attempt
-//! never reaches. So an install on a table under a long vacuum waits the
-//! whole vacuum out.)
-//!
-//! Waiting is kept off `apply`'s path: defining a transform only registers
-//! it, and the staging worker's background reconcile does the install. So a wait has to be
-//! visible some other way, and that is the [`LockWait`] report. The
-//! `deadline` an operation takes bounds one pass. When the retries run out
-//! of it, the operation returns [`Progress::Waiting`], having changed
-//! nothing, with the table, the operation, the lock it asks for, when the
-//! pass began waiting, and every session that holds or is queued for a
-//! conflicting lock ([`Blocker`]: its pid, or a prepared transaction's gid;
-//! its backend type; its lock mode; since when; and the start of its query).
-//! The reconcile pass retries on its next pass and records the report in
-//! `capture_holdups`, where `Trellis::status` reports it as a waiting
-//! definition's `capture_wait`. Without a deadline an operation waits until it
-//! lands. While it retries, it logs the blockers at most every five seconds.
-//!
-//! `pg_stat_activity` shows another role's backend only to a superuser or a
-//! member of `pg_read_all_stats`. To any other role such a blocker reads as
-//! `unknown`, with no transaction start and `<insufficient privilege>` for
-//! its query. Its pid, lock mode, and (for a queued request) how long it has
-//! waited still show.
-//!
-//! # The install is the fence
-//!
-//! An install creates the triggers in one transaction under the table lock,
-//! so the install commits exactly when capture starts. A write committed
-//! before the install is visible to the snapshot of any build that starts
-//! after it; one after it runs the trigger. The table lock makes that split
-//! exact: no writer of the table is in flight when the triggers commit.
-//!
-//! # Widening and the capture gate
-//!
-//! A table's capture functions image only the columns its readers need
-//! ([`super::columns`]). A new reader can need a column the functions don't
-//! image yet, so the functions are replaced with wider ones. Two things can
-//! then put a row without that column in front of the new reader:
-//!
-//! 1. **A writer already running the old body.** `CREATE OR REPLACE
-//!    FUNCTION` takes no table lock, so a writer mid-transaction keeps
-//!    committing rows the old function imaged. A widen therefore takes the
-//!    same `SHARE ROW EXCLUSIVE` lock a join takes: once it holds it, no
-//!    writer of the table is in flight, every row the old body staged has
-//!    committed, and every later statement on the table runs the new body.
-//! 2. **Rows the old body staged that haven't drained yet.** A definition
-//!    applies every ring row drained after its build starts, and a
-//!    row staged before the widen lacks the new column: the reader fails it
-//!    for want of the column and the key is quarantined. The rows
-//!    can be in the ring. A row held in `poison_held` never reaches
-//!    a reader with its images: its release re-stages an image-less
-//!    `Recompute` that re-derives the key from its live row.
-//!
-//! **The capture gate closes the second gap.** Holding the table lock, the
-//! install or widen reads `pg_current_wal_insert_lsn()` and records it as the
-//! table's gate (`capture_gates`, [`super::gate`]). A capture
-//! function reads the insert position before it inserts and commits, so
-//! every row the old body staged has an `origin_lsn` below the gate, and
-//! every row the new body stages, which can only run after the widen
-//! commits, has one above it. No waiting definition's build starts while any
-//! change to the table at or below the gate is still pending ([`crate::staging::converge::table_changes_pending_through`]).
-//! Those rows drain through the definitions that were already applying,
-//! which read only columns the old body imaged. Once they have, nothing
-//! staged by the old body is left for the new reader to meet: a drained row
-//! is never applied again, and a released or re-staged one keeps its origin,
-//! so it would have held the gate.
-//!
-//! Why "below" holds for every old-body row: a statement that fires a
-//! capture function holds `ROW EXCLUSIVE` on the table (`ACCESS EXCLUSIVE`
-//! for a `TRUNCATE`) from before the trigger runs until its transaction
-//! ends, and a prepared transaction keeps it until `COMMIT PREPARED`. A
-//! subtransaction that rolls back releases its lock, but the rows it staged
-//! roll back with it. So once the widen holds `SHARE ROW EXCLUSIVE`, every
-//! statement that ran the old body has read its insert position and
-//! committed or aborted, and the insert position only moves forward. Other
-//! tables' WAL only moves the gate later, which old rows are still below.
-//! The gate must be read *after* `LOCK TABLE`: read at the start of the
-//! attempt, a writer already holding the table could stage and commit an
-//! old-body row while the attempt waits (the test
-//! `a_row_staged_while_the_widen_waits_for_its_lock_is_below_the_gate`).
-//!
-//! **The gate only holds definitions sourced from the gated table.** A build
-//! start checks the gate of its definition's `source_table`. A widen of a
-//! `JOIN`'s joined table `T` for a new `JOIN` sourced from `U` (it reads a new
-//! column of `T`) gates `T`, but the new definition is sourced from `U`,
-//! which no gate holds. The reconcile pass closes this
-//! ([`super::reconcile`], rule 3): such a definition isn't started while `T`
-//! has a gate a pending change holds.
-//!
-//! Why not the alternatives:
-//!
-//! - **Re-deriving rows below the new reader's build horizon** instead of
-//!   evaluating them would be the cheaper wait, but apply had no
-//!   per-definition horizon, and every consumer path (1-1, aggregate,
-//!   `JOIN`) would need one.
-//!   That is a ledger change, not a capture one.
-//! - **A seal after the widen** would bound the pre-widen rows to the
-//!   batches up to the widen's, but a batch drained doesn't mean every row in
-//!   it did (`poison_held`, re-staged reverses), and a phase-gap straggler
-//!   belongs to its successor's batch. The origin predicate covers each of
-//!   those, and it is the one [`crate::staging::converge`] already keeps
-//!   exact.
-//!
-//! What the gate costs: a new definition waits for the table's pending
-//! changes to drain before its build starts, normally one seal and drain.
-//! A key held in `poison_held` doesn't hold the gate: it is held for
-//! the definitions that hold it, never for the new one, and its release
-//! re-derives it from the live row rather than replaying its images.
-//!
-//! Every install and widen sets the gate, not only a widen: an install can
-//! follow an uninstall whose last rows haven't drained, and those were imaged
-//! for a column set that may not cover the new reader.
-//!
-//! **The reconcile runs before the build starts**, on the same connection: a
-//! definition registered on a captured table must not start before the widen
-//! its columns need. On one staging worker the two run in sequence.
-//!
-//! # Narrowing
-//!
-//! A narrow replaces the functions with ones that image fewer columns, with
-//! no table lock and no gate. A writer still running the old body stages
-//! rows with more columns than anyone reads, which harms nothing. The
-//! reconcile pass narrows only from a catalog read after the drop of the
-//! definition that read the dropped columns committed, since the next rows
-//! lack them.
-//!
-//! # Refreshing from `migrate` (ADR-0023)
-//!
-//! `migrate` re-creates functions that are out of date but image what their
-//! readers need ([`refresh`]), so a role that owns the sources brings them
-//! current with no staging worker of its own. It installs, widens and drops
-//! nothing. It takes the lock a widen takes, so it never interleaves with
-//! the staging leader's install, widen or uninstall of the table, and under
-//! the lock it reads what is installed again: a table the leader changed
-//! meanwhile is left as it is. It re-creates the functions with the spec
-//! they record, even when the readers need fewer columns now: it changes no
-//! column set, so no reader that started while it ran (one a DML-only
-//! leader started on the old functions, say) loses a column. The leader
-//! narrows them afterwards; it narrows only current functions, and
-//! `migrate` refreshes only out-of-date ones, so neither undoes the other.
-//!
-//! A table it can't lock within its budget, or whose functions its role
-//! can't re-create ([`missing_refresh_privilege`], read before the lock),
-//! is left for the leader or another `migrate`, and reported.
-//!
-//! # Partitioned tables (ADR-0017)
-//!
-//! A statement trigger fires only for the table a statement names, so a
-//! partitioned root's capture needs the five triggers on the root, on each
-//! middle and on each leaf ([`descendants`] lists them). All of them call the
-//! *root's* one function set, so every write stages under the root's
-//! identity. The generated bodies name columns instead of numbering them, so
-//! one function set serves leaves whose attribute numbers differ (dropped or
-//! reordered columns). A statement trigger isn't copied from a partitioned
-//! table to its partitions, so the nodes' triggers are created explicitly,
-//! and an install is idempotent per node (`CREATE OR REPLACE TRIGGER`).
-//!
-//! A tree of up to [`SINGLE_TRANSACTION_TABLES`] tables (root included)
-//! installs, and uninstalls, in one transaction under one `LOCK TABLE` of
-//! the root, which locks every table under it. A larger tree installs the
-//! root first and then one table per transaction, so no writer waits behind
-//! a long hold; the gate and the rebuilds are recorded in the last
-//! transaction, the one that completes capture. [`installed`] reports a root whose tree is missing any
-//! node's triggers as [`Installed::Partial`], so a restart mid-install runs
-//! the install again and it adds only the missing nodes. An uninstall of a
-//! large tree drops the nodes' triggers first and the root's last, so an
-//! interrupted one is found again the same way.
-//!
-//! A table attached to the tree later gets no triggers from `ATTACH
-//! PARTITION`, which clones only row triggers, so it reads as a bare node
-//! and the next install adds its five. A table detached from the tree keeps
-//! its triggers, which still call the root's functions: [`uninstall`] drops
-//! them along with the nodes' ([`bearers`]), and the reconcile pass lists
-//! such a table as installed in its own right, so it drops them while the
-//! root stays captured (ADR-0017's cleanup). The cleanup waits for a
-//! `DETACH CONCURRENTLY` to complete: a writer with an older snapshot can
-//! still write through the parent into the pending leaf.
-//!
-//! Until the pass drops them, the detached table's triggers stage nothing:
-//! a partitioned source's functions begin by comparing
-//! `pg_partition_root(tg_relid)` with the root ([`sql`]'s "A table that left
-//! the tree stages nothing"). [`installed`] marks the spec it reads back as
-//! partitioned from the root's `relkind`, so the comparison of generated and
-//! installed function bodies covers the check.
-//!
-//! # What is installed
-//!
-//! What is installed is read from the catalog: the triggers in
-//! `pg_trigger`, and each function's spec in its `COMMENT ON FUNCTION`
-//! ([`sql::comment_text`]). `pg_dump` carries both. [`installed`] reads them
-//! back, and also compares each function's source and `SET` clauses with
-//! what this build generates, so a function an older generator left behind
-//! is replaced.
-//!
-//! An install also records what it did, in the same transaction, so the
-//! capture pass can tell a change it made from one made under it: the
-//! triggers' oids, `xmin` and enabled mode in `capture_triggers`
-//! ([`super::triggers`]), and the read columns as they were in
-//! `capture_baselines` ([`super::baseline`]). Those records never decide what
-//! is installed; one that disagrees with the catalog is a disruption the pass
-//! pauses for.
-//!
-//! Nothing else this module writes is installed state. The capture gate is
-//! a row of its own ([`super::gate`]) that goes when no pending change holds
-//! it. A [`LockWait`] is returned;
-//! the reconcile pass records the latest one per table in `capture_holdups`,
-//! which describes other sessions, not what is installed.
-//!
-//! # The Trellis role
-//!
-//! One role does everything Trellis does: it owns the ring (and the
-//! instance schema, unless a DBA pre-created it, below), runs the migrations
-//! and the staging worker, and installs and owns the capture functions.
-//! There is no separate capture role. What that role needs:
-//!
-//! - **On each captured table, ownership or membership in the owning
-//!   role.** `CREATE TRIGGER` needs the `TRIGGER` privilege, but `ALTER TABLE
-//!   … ENABLE ALWAYS TRIGGER` needs ownership, and
-//!   membership in the owner counts as ownership.
-//! - **No superuser.** Nothing here signals a backend, and reading the
-//!   blockers needs no privilege (`pg_read_all_stats` only makes other
-//!   roles' blockers less `unknown`).
-//!
-//! The functions are `SECURITY DEFINER`, so they run as their owner, the
-//! Trellis role, whichever application role writes the table, and the
-//! application needs no privilege on Trellis's schema. What they write is the
-//! ring (`seg_*`, the `change_id` sequence and `ring_slot_mirror`), so their
-//! owner is the ring's owner, the role that ran the migrations. A session
-//! that isn't that role itself but a member of it (a login role granted the
-//! Trellis role, say) hands the functions to it with `ALTER FUNCTION … OWNER
-//! TO` in the same transaction, and a session that isn't a member fails
-//! there, loudly, instead of installing functions that can't write.
-//!
-//! The schema's owner is not a stand-in for the ring's. A DBA
-//! can pre-create the schema as one role and have a login role that is a
-//! member of it run the migrations: `create schema if not exists` keeps the
-//! DBA's role as the schema's owner, while the ring belongs to the login
-//! role, and the schema's owner has no privilege on it. Functions owned by
-//! the schema's owner would fail every captured write.
+//! What is installed is read from the catalog alone (`pg_trigger`, and each
+//! function's spec in its `COMMENT ON FUNCTION`, [`sql::comment_text`]). The
+//! rows an install records beside it (`capture_triggers`,
+//! [`super::triggers`]; `capture_baselines`, [`super::baseline`]) never
+//! decide what is installed: one that disagrees with the catalog is a
+//! disruption the pass pauses for.
 
 use crate::defs::floor::Floors;
 use std::time::{Duration, Instant, SystemTime};
@@ -351,7 +110,7 @@ pub fn plan(installed: &Installed, desired: &CaptureSpec) -> CaptureAction {
 /// only their source or settings differ from what this build generates (an
 /// older release's functions, say). The spec may narrow. A refresh the
 /// worker's role is refused leaves the table captured as it was, so its
-/// readers start anyway (#2291), and `migrate` performs one ([`refresh`]); a
+/// readers start anyway, and `migrate` performs one ([`refresh`]); a
 /// first install, or a widen that adds capture, still needs the staging
 /// leader and the source owner.
 pub fn is_refresh(installed: &Installed, desired: &CaptureSpec) -> bool {
@@ -404,11 +163,18 @@ pub(crate) enum Refreshed {
     Waiting,
 }
 
-/// `migrate`'s refresh of `installed`'s capture functions (see "Refreshing
-/// from `migrate`"): `installed` is the spec they record, read before the
-/// lock, and they are re-created with it, imaging the same columns, so no
-/// reader loses one. `deadline` bounds the retries of a locked table, as
-/// [`DdlRetry::new`]'s does.
+/// `migrate`'s refresh of `installed`'s capture functions (ADR-0023), so a
+/// role that owns the sources brings them current with no staging worker of
+/// its own. `installed` is the spec they record, read before the lock, and
+/// they are re-created with it even when the readers need fewer columns now:
+/// no reader that started while it ran (one a DML-only leader started on the
+/// old functions, say) loses a column. The leader narrows them afterwards;
+/// it narrows only current functions and this refreshes only out-of-date
+/// ones, so neither undoes the other.
+///
+/// A table it can't lock by `deadline` (as [`DdlRetry::new`]'s), or whose
+/// functions its role can't re-create ([`missing_refresh_privilege`], read
+/// before the lock), is left for the leader or another `migrate`.
 pub(crate) async fn refresh(
     client: &mut Client,
     schema: &str,
@@ -448,7 +214,11 @@ pub(crate) async fn refresh(
     }
 }
 
-/// One attempt of [`refresh`], in one transaction under the table lock.
+/// One attempt of [`refresh`], in one transaction under the table's `SHARE
+/// ROW EXCLUSIVE` lock, the one a widen takes: it never interleaves with the
+/// staging leader's install, widen or uninstall of the table. Under the lock
+/// it reads what is installed again, and leaves a table the leader changed
+/// meanwhile as it is.
 async fn refresh_attempt(
     client: &mut Client,
     schema: &str,
@@ -467,7 +237,7 @@ async fn refresh_attempt(
     if installed(&*txn, schema, spec.table()).await? != stale {
         return Ok(Refreshed::NotARefresh);
     }
-    // After the lock, as a widen's (see "Widening and the capture gate").
+    // After the lock, as a widen's (`attempt`).
     let gate: PgLsn = txn
         .query_one("select pg_catalog.pg_current_wal_insert_lsn()", &[])
         .await?
@@ -588,6 +358,8 @@ pub async fn installed(
             ],
         )
         .await?;
+    // From the root's `relkind`, so the comparison of generated and installed
+    // bodies covers a partitioned source's left-the-tree check.
     let partitioned: bool = rows.first().is_some_and(|row| row.get(12));
     let mut present = false;
     let mut current = true;
@@ -837,8 +609,7 @@ async fn nodes_missing_capture(
 /// A recorded node whose triggers were dropped by hand is not. Neither is an
 /// install that also changes the functions (a reader registered in the same
 /// pass needs a column they don't image): its capture gate holds that
-/// reader's build until every row the old functions staged has drained (see
-/// "Widening and the capture gate").
+/// reader's build until every row the old functions staged has drained.
 async fn adds_only_new_nodes(
     client: &impl GenericClient,
     schema: &str,
@@ -905,8 +676,7 @@ pub enum Progress<T> {
     /// The operation landed (or had nothing to do), with its result.
     Done(T),
     /// The deadline passed while the table lock was held against it. Nothing
-    /// changed. The report says who holds it (see "Waiting, never
-    /// cancelling").
+    /// changed. The report says who holds it.
     Waiting(Box<LockWait>),
 }
 
@@ -978,8 +748,8 @@ pub(crate) async fn reconcile_for(
 }
 
 /// Installs `spec`'s capture, and records the table's capture gate, in one
-/// transaction under the table's `SHARE ROW EXCLUSIVE` lock, retried as the
-/// module doc describes. Lands `false`, having done nothing, when `spec` is
+/// transaction under the table's `SHARE ROW EXCLUSIVE` lock, retried as
+/// `run` describes. Lands `false`, having done nothing, when `spec` is
 /// already installed and current: a repeat install takes no lock and records
 /// no gate.
 #[cfg(any(test, feature = "test-util"))]
@@ -1013,8 +783,13 @@ pub async fn install(
 pub const SINGLE_TRANSACTION_TABLES: usize = 100;
 
 /// Installs `spec`'s capture on its table and, for a partitioned root, on
-/// every table under it (see "Partitioned tables"). The gate is recorded in
-/// the transaction that completes the install.
+/// every table under it (ADR-0017). A tree of [`SINGLE_TRANSACTION_TABLES`]
+/// tables or more installs the root first and then one table per
+/// transaction; the gate and the rebuilds are recorded in the transaction
+/// that completes the install. [`installed`] reports a tree missing any
+/// node's triggers as [`Installed::Partial`], so an interrupted install runs
+/// again and adds only the missing nodes: `ATTACH PARTITION` clones only row
+/// triggers, so a table attached later is such a node too.
 async fn install_tree(
     client: &mut Client,
     schema: &str,
@@ -1120,9 +895,10 @@ fn trigger_names(schema: &str) -> Vec<String> {
 }
 
 /// Replaces an installed table's capture functions with `spec`'s under the
-/// table's `SHARE ROW EXCLUSIVE` lock, and records the table's capture gate
-/// (see "Widening and the capture gate"), retried as the module doc
-/// describes.
+/// table's `SHARE ROW EXCLUSIVE` lock, and records the table's capture gate,
+/// retried as `run` describes. `CREATE OR REPLACE FUNCTION` takes no table
+/// lock, so without this one a writer mid-transaction would keep committing
+/// rows the old body imaged after the widen.
 #[cfg(any(test, feature = "internals"))]
 pub async fn widen(
     client: &mut Client,
@@ -1135,7 +911,8 @@ pub async fn widen(
 
 /// Replaces an installed table's capture functions with `spec`'s, which
 /// image a subset of the installed columns, in one transaction with no table
-/// lock and no gate (see "Narrowing").
+/// lock and no gate: a writer still running the old body stages rows with
+/// more columns than anyone reads, which harms nothing.
 pub async fn narrow(
     client: &mut Client,
     schema: &str,
@@ -1149,13 +926,15 @@ pub async fn narrow(
 }
 
 /// Drops `table`'s capture triggers and functions, in one transaction under
-/// the table's `ACCESS EXCLUSIVE` lock (`DROP TRIGGER`'s), retried as the
-/// module doc describes. A partitioned root's nodes, and any table detached
-/// from its tree that still carries its triggers, lose theirs too (see
-/// "Partitioned tables"). A table the application already dropped takes its
-/// triggers with it, so only the functions go; one renamed away or moved to
-/// another schema keeps them under its new name, and the attempt locks the
-/// tables that carry them instead ([`bearers`]). Lands `false`, having done
+/// the table's `ACCESS EXCLUSIVE` lock (`DROP TRIGGER`'s), retried as `run`
+/// describes: an attempt queues the table's readers too, for up to the lock
+/// timeout, and a late drop only costs capture writes nobody reads. A
+/// partitioned root's nodes, and any table detached from its tree that still
+/// carries its triggers, lose theirs too (ADR-0017). A table the application
+/// already dropped takes its triggers with it, so only the functions go; one
+/// renamed away or moved to another schema keeps them under its new name,
+/// and the attempt locks the tables that carry them instead ([`bearers`]).
+/// Lands `false`, having done
 /// nothing, when nothing is installed, or when the table is no longer one
 /// the pass would uninstall: a leaf the pass listed while it was detached
 /// from a captured root, and that was attached to it again before the
@@ -1230,9 +1009,8 @@ enum Scope<'a> {
 #[derive(Clone, Copy)]
 enum Op<'a> {
     /// `last` is whether this attempt completes the install, and so records
-    /// the gate (see "Partitioned tables"). `new_nodes` is whether
-    /// the install only adds nodes new to the recorded tree to a captured
-    /// root ([`adds_only_new_nodes`]).
+    /// the gate. `new_nodes` is whether the install only adds nodes new to
+    /// the recorded tree to a captured root ([`adds_only_new_nodes`]).
     Install {
         spec: &'a CaptureSpec,
         scope: Scope<'a>,
@@ -1330,6 +1108,12 @@ impl Op<'_> {
 /// retries (see [`DdlRetry`]). After a timed-out attempt it logs who holds
 /// the table ([`BlockerLog`]), and once `deadline` stops the retries it
 /// reads them afresh for the [`LockWait`] it returns.
+///
+/// Every lock holder is waited out: nothing here cancels or terminates a
+/// backend. Postgres cancels an autovacuum that holds a lock a waiter wants
+/// only from the waiter's deadlock check, after `deadlock_timeout` (1 s by
+/// default), which a 50 ms attempt never reaches, so an install on a table
+/// under a long vacuum waits the whole vacuum out.
 async fn run(
     client: &mut Client,
     schema: &str,
@@ -1362,6 +1146,9 @@ async fn run(
 
 /// One attempt at `op`: the readers it rebuilds (if any) under the session's
 /// `lock_timeout`, then the table lock under `lock_timeout` and the DDL.
+/// The definitions are locked first: waiting for a row lock of Trellis's own
+/// while holding the table lock would queue the application's writers behind
+/// a Trellis transaction.
 async fn attempt(
     client: &mut Client,
     schema: &str,
@@ -1389,6 +1176,9 @@ async fn attempt(
     let mut rebuilt = crate::staging::build::BuildStarts::default();
     // An install that only adds nodes new to a captured root's tree leaves the
     // functions as they are, so no row staged by an older body is in flight.
+    // Every other install sets the gate, as a widen does: it can follow an
+    // uninstall whose last rows haven't drained, imaged for a column set that
+    // may not cover the new reader.
     let records_gate = matches!(
         op,
         Op::Install {
@@ -1451,9 +1241,8 @@ async fn attempt(
     // would look to the next pass like a disruption of a recorded node. So the
     // list is read again under the lock, which an `ATTACH` of the table (or
     // of any table above a node of it) waits for, and a table no longer on
-    // it is left as it is. A table with functions of its own is a captured
-    // root, which the list always holds, so only a detached one is looked
-    // for: the read is no cost per node of a large root's uninstall.
+    // it is left as it is. Only a detached table is looked for: one with
+    // functions of its own is a captured root, which the list always holds.
     if let Op::Uninstall { table, .. } = op
         && detached
         && !super::reconcile::installed_tables(&*txn, schema)
@@ -1463,6 +1252,15 @@ async fn attempt(
         txn.rollback().await?;
         return Ok(());
     }
+    // The gate must be read after `LOCK TABLE`: read earlier, a writer
+    // already holding the table could stage and commit an old-body row above
+    // it while the attempt waits. Under the lock every old-body row is below
+    // it: a statement that fires a capture function holds `ROW EXCLUSIVE`
+    // (`ACCESS EXCLUSIVE` for a `TRUNCATE`) until its transaction ends, a
+    // prepared one until `COMMIT PREPARED`, and a rolled-back subtransaction's
+    // rows roll back with its lock. So each has read its insert position
+    // already, and the position only moves forward. A key in `poison_held`
+    // doesn't hold the gate: its release re-stages an image-less `Recompute`.
     let gate: PgLsn = txn
         .query_one("select pg_catalog.pg_current_wal_insert_lsn()", &[])
         .await?
@@ -1646,8 +1444,11 @@ fn carriers_lock_statement(carriers: &[String]) -> Result<String, CaptureError> 
 }
 
 /// A scalar subquery for the oid of the role that owns the ring of the
-/// instance schema bound to `$1`, the role the capture functions belong to
-/// (see "The Trellis role"); `null` when the schema has no ring. `seg_0`
+/// instance schema bound to `$1`, the role the capture functions belong to:
+/// they are `SECURITY DEFINER` and write the ring. `null` when the schema
+/// has no ring. The schema's owner is no stand-in: a DBA can pre-create the
+/// schema as one role while a member of it runs the migrations and owns the
+/// ring, and the schema's owner has no privilege on it. `seg_0`
 /// stands for the ring: the migrations create every ring table as one role,
 /// and `self_check`'s capture audit, which expects the functions to belong
 /// to this same role, also checks that it holds every privilege their body
@@ -1657,8 +1458,10 @@ pub(crate) const RING_OWNER: &str = "(select c.relowner from pg_catalog.pg_class
      where n.nspname = $1 and c.relname = 'seg_0')";
 
 /// The role that owns instance schema `schema`'s ring ([`RING_OWNER`]), when
-/// the session's role isn't it: the functions are handed to it (see "The
-/// Trellis role").
+/// the session's role isn't it. A session that is a member of it hands the
+/// functions to it with `ALTER FUNCTION … OWNER TO` in the install's
+/// transaction; one that isn't a member fails there, instead of installing
+/// functions that can't write.
 async fn foreign_ring_owner(
     client: &impl GenericClient,
     schema: &str,
@@ -1715,10 +1518,9 @@ impl LockingOperation {
     }
 }
 
-/// What a capture operation that ran out of its deadline was waiting for
-/// (see "Waiting, never cancelling"). Every field is plain data (text,
-/// integers, timestamps and a three-way enum), so the reconcile pass can store
-/// one as it is.
+/// What a capture operation that ran out of its deadline was waiting for.
+/// Every field is plain data (text, integers, timestamps and a three-way
+/// enum), so the reconcile pass can store one as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockWait {
     /// The table the operation locks, as its spec names it.

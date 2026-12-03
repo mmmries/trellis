@@ -4,15 +4,15 @@
 //! same row shape in SQL (`capture::sql`). See
 //! docs/staging-and-claiming/02-the-staging-ring.md.
 //!
-//! [`StagedChange`] makes the image-bearing/image-less distinction the
-//! design depends on first-class in the type: [`StagedChange::Cdc`] carries
-//! `old_image`/`new_image`; [`StagedChange::Recompute`] — the shape the
-//! non-CDC producers use — carries neither, because it isn't a
-//! change, it's an instruction ("recompute this key") that the fold (stage
-//! 04) must not confuse with one. [`StagedChange::Truncate`] is
-//! a third, distinct shape: key-less and image-less, one row per truncated
-//! `src_table`, carrying only the commit position a whole-keyspace clear
-//! happened at.
+//! [`StagedChange`] makes the image-bearing/image-less distinction
+//! (docs/staging-and-claiming/02-the-staging-ring.md#the-producers)
+//! first-class in the type: [`StagedChange::Cdc`] carries
+//! `old_image`/`new_image`; [`StagedChange::Recompute`] carries neither,
+//! because it isn't a change, it's an instruction ("recompute this key")
+//! that the fold must not confuse with one. [`StagedChange::Truncate`] is a
+//! third shape: key-less and image-less, one row per truncated `src_table`,
+//! carrying only the commit position a whole-keyspace clear happened at.
+//! [`append`] is the write; [`active_ring_slot`] resolves the slot.
 
 use std::time::SystemTime;
 
@@ -46,34 +46,25 @@ impl CdcOp {
     }
 }
 
-/// The sentinel key every [`StagedChange::Truncate`] row carries — a
-/// truncate is whole-keyspace, not keyed to any one row, but the ring's schema
-/// requires a `key` on every row (the ring tables' `not null`), and the
-/// fold groups by `(src_table, key)`. Prefixed with U+001F (INFORMATION
-/// SEPARATOR ONE) — not a NUL byte: Postgres `text` cannot store an embedded
-/// NUL at all (it's a null-terminated C string internally; the wire protocol
-/// rejects it outright), which a real truncate sentinel value would need to
-/// survive an actual round trip through the ring. U+001F is exactly the
-/// separator a capture trigger and `defs::ddl::join_pk_key` join composite-key
-/// parts on, and this sentinel — unlike a real key — never passes through that
-/// encoding at all: it is one fixed literal, compared (and grouped by the fold)
-/// as an opaque whole string, not split back into parts.
+/// The sentinel key every [`StagedChange::Truncate`] row carries: a truncate
+/// is whole-keyspace, but the ring tables require a `key` on every row
+/// (`not null`), and the fold groups by `(src_table, key)`. Prefixed with
+/// U+001F (INFORMATION SEPARATOR ONE), not a NUL byte, which Postgres `text`
+/// cannot store. U+001F is the separator a capture trigger and
+/// `defs::ddl::join_pk_key` join composite-key parts on, but this sentinel
+/// never passes through that encoding: it is one fixed literal, compared
+/// (and grouped by the fold) as an opaque whole string.
 ///
-/// This is a *different* question from a real, in-value U+001F misparsing as
-/// a field boundary (`defs::ddl` escapes one in a multi-column key, and a
-/// single-column key is never split at all). That escaping does not narrow
-/// this sentinel, which collides with any key whose text happens to *equal*
-/// this exact literal, in two ways:
-/// a single-column key whose own value literally spells
-/// `"\u{1f}trellis-truncate-sentinel"` (arity-1 keys are deliberately
-/// verbatim, see `defs::ddl::push_escaped_composite_key_part`'s "why arity 1
-/// is exempt"), and a composite key whose first declared-order component is
-/// a genuine empty string and whose remaining components spell
-/// `"trellis-truncate-sentinel"` (the U+001F between them is a real,
-/// correctly-unescaped field boundary). Both are accepted as the same class
-/// of vanishingly unlikely risk every fixed reserved-token sentinel in this
-/// crate carries — narrowing them further would mean this sentinel stops being a short,
-/// fixed, greppable literal, which is judged not worth it here.
+/// `defs::ddl`'s escaping of an in-value U+001F does not narrow this
+/// sentinel, which collides with any key whose text *equals* this literal,
+/// in two ways: a single-column key whose value spells
+/// `"\u{1f}trellis-truncate-sentinel"` (arity-1 keys are verbatim, see
+/// `defs::ddl::push_escaped_composite_key_part`), and a composite key whose
+/// first declared-order component is an empty string and whose remaining
+/// components spell `"trellis-truncate-sentinel"` (the U+001F between them
+/// is a real, correctly-unescaped field boundary). Both are accepted, as for
+/// every fixed reserved-token sentinel in this crate: narrowing them would
+/// cost a short, fixed, greppable literal.
 pub const TRUNCATE_SENTINEL_KEY: &str = "\u{1f}trellis-truncate-sentinel";
 
 /// The ring key of a capture function's `schema_changed` marker:
@@ -100,9 +91,8 @@ pub const NODE_TRUNCATE_SENTINEL_KEY: &str = "\u{1f}trellis-node-truncate";
 /// explicit `::text::jsonb` cast so a malformed payload fails on the insert
 /// rather than being mis-typed. The intermediate `::text` matters: Postgres
 /// infers a placeholder's type from its immediate cast, so `$n::jsonb` alone
-/// would make the driver describe the parameter as `jsonb` — which
-/// `Option<&str>`'s `ToSql` rejects — failing the bind before the value ever
-/// reaches Postgres.
+/// would describe the parameter as `jsonb`, which `Option<&str>`'s `ToSql`
+/// rejects before the value reaches Postgres.
 #[derive(Debug, Clone)]
 pub enum StagedChange {
     /// A capture trigger's shape: an image-bearing change. The
@@ -128,18 +118,13 @@ pub enum StagedChange {
     /// trigger. It asserts nothing about the row's state — only "recompute
     /// this key."
     ///
-    /// `src_changed` (for multi-hop propagation) is the
-    /// timestamp of the real source commit this recompute traces back to,
-    /// when one is known — `Some` for forward propagation and quarantine
-    /// replay (both of which inherit it from the triggering
-    /// change), `None` for a build's staged pre-existing rows (there is no
-    /// meaningful origin for a row nothing ever "changed"). Without this, an
-    /// automatically-propagated hop-to-hop chain (transform A's output
-    /// feeding transform B as B's input, entirely through `Recompute` rows)
-    /// would carry no origin at all past the first hop, leaving both the
-    /// per-transform latency histogram and the end-to-end latency
-    /// histogram unable to observe anything for it — exactly the gap
-    /// this field closes.
+    /// `src_changed` is the timestamp of the real source commit this
+    /// recompute traces back to, when one is known: `Some` for forward
+    /// propagation and quarantine replay (both inherit it from the
+    /// triggering change), `None` for a build's staged pre-existing rows.
+    /// Without it a hop-to-hop chain made only of `Recompute` rows would
+    /// carry no origin past the first hop, and neither latency histogram
+    /// could observe anything for it.
     Recompute {
         src_table: String,
         key: String,
@@ -276,7 +261,7 @@ pub(crate) fn ring_table_name(ring_slot: i16) -> Result<&'static str, StagingErr
 }
 
 /// Resolves the ring slot a writer appends into
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md, "The two-phase seal").
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror).
 /// Every ring writer resolves its slot here, never from `segment_pointer`. Two
 /// things make the read safe for the fence, and both are in this one statement:
 ///
@@ -299,8 +284,7 @@ pub(crate) fn ring_table_name(ring_slot: i16) -> Result<&'static str, StagingErr
 ///   result, so the order holds within one round trip.
 ///
 /// The read takes no lock: locking would serialize every append against
-/// every seal. A read of a slot the seal has just flipped away from is
-/// expected and is exactly what the fence accounts for.
+/// every seal. A read one flip stale is what the fence accounts for.
 ///
 /// `segment_pointer` stays the registry's authority for `active_seq` and for
 /// Trellis's own `READ COMMITTED` readers (the seal's `active_pointer` and
@@ -325,16 +309,13 @@ pub async fn active_ring_slot(client: &impl GenericClient) -> Result<i16, Stagin
 /// Appends `changes` into the active ring segment as a single blind
 /// multi-row `INSERT` — no `ON CONFLICT`, no merge, one row per change.
 /// `row_txid`, `appended_at`, and `route` come from the tables' own
-/// defaults/generated expression (see the staging-ring migration), so every
+/// defaults/generated expression
+/// (docs/staging-and-claiming/02-the-staging-ring.md#the-append), so every
 /// producer computes them identically.
 ///
-/// Takes an already-open `Transaction` so the pointer read and the insert
-/// share one transaction, and so callers can compose this atomically with
-/// something else (stage 01's watermark advance) rather than have a
-/// transaction opened and committed underneath them.
-///
-/// The active slot comes from [`active_ring_slot`] — the unlocked,
-/// snapshot-independent mirror read the fence (stage 03) accounts for.
+/// Takes an already-open `Transaction` so the slot read
+/// ([`active_ring_slot`]) and the insert share one transaction, and so
+/// callers can compose this atomically with their own writes.
 pub async fn append(txn: &Transaction<'_>, changes: &[StagedChange]) -> Result<(), StagingError> {
     if changes.is_empty() {
         return Ok(());
@@ -390,10 +371,8 @@ pub async fn append(txn: &Transaction<'_>, changes: &[StagedChange]) -> Result<(
 }
 
 /// The `RingFull` predicate: whether `ring_slot` is free to seal into, i.e.
-/// no live `segments` row occupies it.
-///
-/// **Defined here, but not enforced here** — enforcement is stage 03's job.
-/// This exists now so stage 03 has something correct to call.
+/// no live `segments` row occupies it. `super::seal::seal_phase1` enforces
+/// it.
 pub async fn ring_slot_is_free(
     client: &impl GenericClient,
     ring_slot: i16,

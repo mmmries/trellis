@@ -1,97 +1,46 @@
 //! The capture audit `self_check` runs before its recompute comparison
-//! (ADR-0013, "The capture audit").
+//! (docs/decisions/0013-self-check-production-recompute-audit.md#the-capture-audit-runs-first).
 //!
-//! A captured table's changes reach the ring only through its five capture
-//! triggers ([`crate::capture`]). A trigger an operator disabled, dropped or
-//! re-pointed breaks that silently: nothing errors, the ring just stops
-//! getting the table's changes, and the target goes stale. So does the
-//! table joining a partition or inheritance hierarchy after its definition
-//! was accepted, because a statement trigger fires only for the table a
-//! statement names ([`crate::defs::hierarchy`]: define refuses such a table,
-//! but nothing refuses the later `ATTACH PARTITION` or `INHERIT`; the
-//! staging worker's capture pass pauses the table's readers for it, by the
-//! same check the audit runs). A partitioned root whose tree the pass has
-//! recorded is no such fault (ADR-0017): its five triggers are audited on
-//! every recorded node still in the tree, each calling the root's functions.
-//! A function handed to a role without the privileges its body
-//! uses, a `SECURITY INVOKER` function, or a privilege revoked from the
-//! Trellis role is loud instead: every captured write to the table fails,
-//! naming the capture function. The audit names the cause either way.
-//!
-//! It also reports row-level security that applies to the Trellis role, the
-//! ring's owner, or to the role `self_check` runs as
-//! ([`crate::defs::row_security`]). Capture's re-read is refused under it,
-//! which halts the table's readers, and a read that the policies would
-//! filter, the recompute's included, fails rather than agree with a wrong
-//! answer. The staging worker's capture pass pauses the table's readers for
-//! it.
-//!
-//! The same goes for the definition's target, checked for the
-//! role `self_check` runs as, standing in for the workers' role that writes
-//! it: policies that apply to the writer filter apply's updates and deletes
-//! and fail its inserts. The capture pass pauses the target's writer for it.
-//!
-//! And it reports a table a logical-replication subscription replicates
-//! into ([`crate::defs::subscription`]). The triggers are all
-//! in place, but the subscription's apply worker fires only row-level
-//! triggers, so none of its changes reach the ring. The capture pass pauses
-//! the table's readers for that too.
-//!
-//! [`audit`] reads all of that from the catalog (`pg_trigger`, `pg_proc`,
-//! `pg_inherits`, `pg_subscription_rel` and the `has_*_privilege`
-//! functions) for every table a
-//! definition's target depends on, and reports each problem as a
-//! [`CaptureFault`].
+//! [`audit`] reads the catalog for every table a definition reads and
+//! reports each problem as a [`CaptureFault`]. A silent fault stops the
+//! table's changes reaching the ring; a loud one fails every captured write.
 //!
 //! # What the audit expects
 //!
-//! What `capture::install` installs (one Trellis role does
-//! everything):
+//! What `capture::install` installs:
 //!
 //! - **Five triggers per captured table**, named by
-//!   [`crate::capture::sql::trigger_name`], each `ENABLE ALWAYS`
-//!   (`tgenabled = 'A'`) and calling its event's function.
+//!   [`crate::capture::sql::trigger_name`], each `ENABLE ALWAYS` and calling
+//!   its event's function. A recorded partitioned root (ADR-0017) is audited
+//!   on every recorded node still in the tree, each calling the root's
+//!   functions.
 //! - **Five functions in the instance schema**, named by
 //!   [`crate::capture::sql::function_name`], each `SECURITY DEFINER` and
-//!   owned by the role that owns the ring, the one `capture::install` hands
-//!   them to (its `RING_OWNER` query, which this audit shares). That is the
-//!   role that ran the migrations, and need not own the schema: a DBA can
-//!   pre-create the schema as another role.
-//! - **The privileges a function's body uses, held by the role it runs
-//!   as** (its owner): `USAGE` on the instance schema, `INSERT` on every ring
-//!   segment, `USAGE` (or `UPDATE`) on `staging_change_id_seq`, which the segments'
-//!   `change_id` default draws from, `USAGE` (or `SELECT`) on `ring_slot_mirror`,
-//!   which `pg_sequence_last_value` reads, and `SELECT` on the captured table, which
-//!   the function re-reads when another write to the table ran in the same statement.
-//!   The ring's owner holds them all (the schema's `USAGE` through a grant or
-//!   membership in the schema's owner, if it isn't that role) unless someone revokes
-//!   them; a superuser always does.
+//!   owned by the ring's owner (`capture::install`'s `RING_OWNER` query,
+//!   shared here), which need not own the schema.
+//! - **The privileges a function's body uses, held by its owner**: `USAGE`
+//!   on the instance schema, `INSERT` on every ring segment, `USAGE` (or
+//!   `UPDATE`) on `staging_change_id_seq`, `USAGE` (or `SELECT`) on
+//!   `ring_slot_mirror`, which `pg_sequence_last_value` reads, and `SELECT`
+//!   on the captured table, which the function re-reads.
+//! - **No hierarchy** ([`crate::defs::hierarchy`]) the pass has not recorded.
 //!
-//! # Which definitions and tables
+//! It also reports, on every table the definition reads, the seam-fed ones
+//! included: row-level security that applies to the ring's owner or to the
+//! role `self_check` runs as ([`crate::defs::row_security`]), and a
+//! logical-replication subscription into the table
+//! ([`crate::defs::subscription`]), whose apply worker fires only row-level
+//! triggers. The definition's target is checked for row-level security
+//! against the caller's role, which stands in for the workers' that write it.
 //!
-//! Only a definition whose capture must already be installed is audited:
-//! one that is `backfilling`, `catching_up` or `live`. A build starts for a
-//! waiting definition only once its tables are captured (see
-//! `capture::reconcile`, "Which definitions a build may start"), so
-//! before that a missing trigger is expected. A paused or quarantined
-//! definition is frozen and reads nothing until it resumes.
+//! # Scope
 //!
-//! The tables are the definition's source and a `JOIN`'s joined table,
-//! less any that is some definition's target in this instance: the target-mutation seam feeds
-//! those, not a trigger (`defs::tables_to_capture`).
-//!
-//! # What it doesn't check
-//!
-//! Whether the installed functions image every column the definitions now
-//! read, or were generated by this build. Those change as definitions come
-//! and go, and the staging worker's reconcile pass widens or replaces the
-//! functions (holding back a definition until its columns are imaged), so a
-//! mismatch there is the normal state between two passes, not a fault. The
-//! same pass pauses the readers of a plain table whose trigger is missing or
-//! disabled, and reinstalls one on a partitioned source's node or on a table
-//! a restore brought back that way, so a fault this audit reports on a live
-//! definition persists only while no staging worker runs, or while the pass
-//! can't land (its lock waits and failures are on `Trellis::status`).
+//! Only a definition whose capture must already be installed is audited
+//! (docs/staging-and-claiming/01-capture-by-triggers.md#which-definitions-may-start-a-build).
+//! The trigger and function checks cover the tables capture feeds
+//! (`defs::tables_to_capture`), not another definition's target. The audit
+//! does not check that the functions image every column now read: the
+//! reconcile pass widens them, so a mismatch is normal between two passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -280,8 +229,7 @@ impl fmt::Display for CaptureFault {
 /// order, then its hierarchy faults, then its row-level security, then the
 /// subscription that replicates into it; then the row-level security on
 /// the definition's target; then the privilege faults, per role.
-/// Empty for a definition whose capture needn't be installed yet (see the
-/// module doc).
+/// Empty for a definition whose capture needn't be installed yet.
 pub async fn audit(
     client: &impl GenericClient,
     schema: &str,
@@ -303,13 +251,12 @@ pub async fn audit(
                 runs_as.entry(owner).or_default().insert(table.clone());
             }
             faults.extend(installed_faults(&table, &installed));
-            // A partitioned root the reconcile pass records complies (a root
-            // that doesn't is paused by the pass), so it isn't a fault, but
-            // each recorded node carries the root's function set on its own
-            // five triggers (ADR-0017). Only a node still in the tree is
-            // audited: one attached since the pass is bare until the next
-            // pass installs its triggers, and one detached since keeps them
-            // only until that pass drops them.
+            // A recorded partitioned root is no fault (the pass pauses one
+            // that doesn't comply), but each recorded node carries the
+            // root's functions on its own five triggers (ADR-0017). Only a
+            // node still in the tree is audited: one attached since the pass
+            // is bare until the next pass, and one detached since keeps its
+            // triggers only until then.
             let recorded = partitions::recorded(client, &table)
                 .await
                 .map_err(|e| capture_error(&table, e))?;

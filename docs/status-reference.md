@@ -497,7 +497,7 @@ A 1-1 `JOIN` ([ADR-0021](decisions/0021-one-to-one-join-transforms.md)) sets
   position (1 for the first joined table), `PlanningChunks` while it walks
   `a`'s primary key, `Chunks { remaining }` while the chunks of that key run,
   and `SweepStale` and `SweepOrphans` for the two passes of the sweep that
-  ends a rebuild in place. It is read from the jobs' cursors as above.
+  ends the build. It is read from the jobs' cursors as above.
 - `fan_out_warnings` holds a warning for each joined position whose largest
   group of live `R` entries on one join key holds more rows than the
   threshold, in position order: a change of that position's row on the key

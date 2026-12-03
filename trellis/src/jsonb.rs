@@ -1,229 +1,48 @@
-//! Postgres's `jsonb` type — the typed-literal ("computed 1-1
-//! target") canonical-form checker, and the shared evidence the `jsonb_agg`
-//! aggregate role and the join/primary/`GROUP BY` key roles are decided
-//! against.
+//! Postgres's `jsonb` type: the typed-literal canonical-form checker
+//! ([`canonical_jsonb`]). The roles `jsonb` holds and is refused are in
+//! `docs/type-support.md#jsonb`.
 //!
-//! # Why there is no `ValueType::Jsonb`
+//! There is no `ValueType::Jsonb` for the same reason as
+//! [`crate::temporal`]: every role is a function of the family alone, so it
+//! stays `ValueType::Other(PgType::Jsonb)`.
 //!
-//! Same reasoning as [`crate::temporal`]/[`crate::netaddr`]'s module docs:
-//! every role this issue grants stays a function of the family alone, which
-//! [`PgType::Jsonb`] already carries, so it stays
-//! `ValueType::Other(PgType::Jsonb)`.
+//! `jsonb` has no `pg_cast` row to `text`, so `::text` is `jsonb_out`, and
+//! `jsonb_in`/`jsonb_out` are both `IMMUTABLE`.
 //!
-//! # `pg_cast`: no second renderer, unlike `boolean`/`inet`
+//! # Why `jsonb` is not a key
 //!
-//! Checked live rather than assumed:
+//! `jsonb_out` canonicalizes key order but not number scale: a JSON number
+//! is stored and re-emitted through `numeric`'s scale-preserving rendering
+//! (`1.50` stays `1.50`; `1e2` becomes `100`; `-0` becomes `0`), so
+//! `'{"a":1}'::jsonb = '{"a":1.0}'::jsonb` is true while the two render
+//! differently. That is why `jsonb` is not in
+//! `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES` and is refused by
+//! `validate::reject_unsupported_group_by_key_type`.
 //!
-//! ```sql
-//! select castfunc::regproc from pg_cast
-//! where castsource = 'jsonb'::regtype and casttarget = 'text'::regtype;
-//! -- (0 rows)
-//! ```
+//! # What the checker enforces
 //!
-//! `::text` is `jsonb_out` directly, and `jsonb_in`/`jsonb_out` are both
-//! `IMMUTABLE` (`pg_proc.provolatile = 'i'`) — no relative spellings, no GUC
-//! read, unlike `date_in`/`timestamp_in`.
+//! [`canonical_jsonb`] validates and never normalizes: the text must
+//! already be what `jsonb_out` would print. Because it only rejects, it
+//! needs no `numeric` arithmetic: it refuses exponents and negative zero,
+//! and every other number JSON's grammar accepts is already canonical.
 //!
-//! # Key order is canonicalized; embedded numbers are not — a fresh hazard shape
+//! * **Whitespace**: exactly one space after `:` and after `,`; none
+//!   anywhere else, including around the literal.
+//! * **Object keys**: sorted by `(byte length, bytes)` ascending on their
+//!   decoded content (`"e"` before `"é"`: 1 UTF-8 byte against 2), no
+//!   duplicates (`jsonb_in` keeps the last occurrence).
+//! * **Numbers**: no exponent, no negative zero.
+//! * **Strings**: the short escapes are `\"`, `\\`, `\n`, `\t`, `\r`, `\b`,
+//!   `\f`; every other control character (below 0x20) must be `\u00xx` in
+//!   lowercase hex; anything at or above 0x20, `/` and non-ASCII included,
+//!   must be its own UTF-8 bytes. A raw control byte is invalid JSON.
 //!
-//! `jsonb_out` re-sorts object keys by **byte length, then bytewise** (not
-//! insertion order, not codepoint order):
+//! # `JSONB_AGG`
 //!
-//! ```sql
-//! select '{"bb":1,"a":2,"c":3,"ab":4}'::jsonb::text;
-//! -- {"a": 2, "c": 3, "ab": 4, "bb": 1}
-//! select '{"é":1,"e":2}'::jsonb::text;
-//! -- {"e": 2, "é": 1}   -- "e" is 1 UTF-8 byte, "é" is 2
-//! ```
-//!
-//! and duplicate keys collapse to the last occurrence
-//! (`'{"a":1,"a":2}'::jsonb::text` is `{"a": 2}`). Both are exactly what a
-//! canonical-form checker can reject outright — an out-of-order or
-//! duplicate-keyed literal is simply not accepted, the same "reject rather
-//! than guess" posture every other checker in [`super::defs::typed_literal`]
-//! takes.
-//!
-//! What key-order canonicalization does *not* buy is a text-stable key role,
-//! and this is the hazard worth stating plainly, because it looks solved
-//! once key order is off the table: **embedded numbers are not
-//! renormalized the way key order is.**
-//!
-//! ```sql
-//! select '{"a":1}'::jsonb = '{"a":1.0}'::jsonb as eq,
-//!        '{"a":1}'::jsonb::text, '{"a":1.0}'::jsonb::text;
-//! --  eq | ...          | ...
-//! -- ----+--------------+----------------
-//! --  t  | {"a": 1}     | {"a": 1.0}
-//! ```
-//!
-//! One value (`jsonb`'s `=` holds), two renderings — structurally the same
-//! equivalence-class defect `real`/`double precision`'s `-0`/`0` and
-//! `interval`'s `'1 day'`/`'24 hours'` have (`docs/type-support.md`), just
-//! discovered one type deeper: a JSON number is stored and re-emitted
-//! through `numeric`'s own scale-preserving rendering (`1.50` stays `1.50`,
-//! `1.500` stays `1.500`, `1e2` renormalizes to the non-exponential `100`),
-//! so any two literal spellings of one JSON number that differ in scale are
-//! `jsonb`-equal but `::text`-distinct. `numeric` itself is exactly why this
-//! is unsurprising in hindsight — `docs/type-support.md`'s own `numeric`
-//! row already states `1.0`≠`1.00` under text match — but it had never been
-//! checked whether embedding a number inside a composite container the
-//! *container's own* key-order canonicalization might paper over it. It
-//! does not: sorting keys and renormalizing numbers are independent axes,
-//! and `jsonb_out` only does the first. This is why `jsonb` is **not**
-//! added to `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES` or admitted by
-//! `validate::reject_unsupported_group_by_key_type` — the unlock is the
-//! same typed key index every other numeric-bearing family
-//! (`numeric`/`real`/`double precision`/`timestamptz`) is waiting on, not a
-//! new mechanism jsonb-specific.
-//!
-//! (`-0`/`-0.0` do get normalized away, to plain `0`/`0.0` — verified live —
-//! so that particular pair is not itself a hazard; the general
-//! arbitrary-scale case above is.)
-//!
-//! # The typed-literal canonical-form checker
-//!
-//! [`canonical_jsonb`] is a small recursive-descent validator, not a
-//! transformer: it never rewrites a literal into canonical form (no
-//! `jsonb_in`/`jsonb_out` reimplementation, contrary to what this module's
-//! doc comment in `typed_literal.rs` once predicted would be needed) — it
-//! only *checks* that the given text is already exactly what `jsonb_out`
-//! would print for itself, matching every other checker in
-//! [`super::defs::typed_literal`]. That turns out to be tractable *without*
-//! reimplementing `numeric`'s scale-tracking arithmetic: since the checker
-//! only has to reject non-canonical spellings rather than accept-and-
-//! normalize them, it can simply refuse exponent notation outright (never
-//! canonical output) and refuse a negative-zero spelling (`-0`, `-0.0`,
-//! ...; verified live to always normalize to positive), and any exponent-
-//! free JSON number that survives JSON's own grammar (which already bans a
-//! leading zero the way `-01` etc. would need) is automatically canonical —
-//! no digit-by-digit renormalization needed.
-//!
-//! The checker enforces, all verified against a live server:
-//!
-//! * **Whitespace** — none, except exactly one space after `:` and after
-//!   `,` (`jsonb_out`'s `{"a": 1, "b": 2}`/`[1, 2, 3]` separators). No space
-//!   after `{`/`[`, none before `}`/`]`, none anywhere else, no leading or
-//!   trailing whitespace on the literal as a whole.
-//! * **Object keys** — sorted by `(byte length, bytes)` ascending on their
-//!   *decoded* content, no duplicates (see above).
-//! * **Numbers** — no exponent (`1e2`/`1E2` rejected outright: `jsonb_out`
-//!   never emits one), no negative zero, otherwise whatever JSON's own
-//!   number grammar accepts is already canonical.
-//! * **Strings** — `\"`, `\\`, `\n`, `\t`, `\r`, `\b`, `\f` are the only
-//!   short escapes `jsonb_out` uses; every other control character (0x00
-//!   through 0x1F, minus those seven) must be `\u00xx` in **lowercase**
-//!   hex; anything at or above 0x20 — including the solidus `/` and every
-//!   non-ASCII character, verified live for a direct UTF-8 byte, a `\uXXXX`
-//!   escape, and a surrogate-pair emoji, all three of which `jsonb_out`
-//!   renders as the raw UTF-8 bytes — must appear as its own literal UTF-8
-//!   bytes, not an escape. A raw (unescaped) control byte is not merely
-//!   non-canonical, it is invalid JSON, and `jsonb_in` itself rejects it the
-//!   same way.
-//!
-//! # `jsonb_agg`'s `STABLE` marking: root-caused, not assumed
-//!
-//! `pg_proc.provolatile` for `jsonb_agg` is `s` (`STABLE`). The epic's own
-//! framing lumped it in with `array_agg`/`string_agg` as "order-sensitive,
-//! hence `STABLE`" — checked live, that assumption is wrong on its own
-//! terms:
-//!
-//! ```sql
-//! select proname, provolatile from pg_proc
-//! where proname in ('array_agg','string_agg','jsonb_agg')
-//!   and pronamespace = 'pg_catalog'::regnamespace;
-//! --   array_agg  | i      (IMMUTABLE)
-//! --   string_agg | i      (IMMUTABLE)
-//! --   jsonb_agg  | s      (STABLE)
-//! ```
-//!
-//! `array_agg`/`string_agg` are just as order-sensitive as `jsonb_agg`
-//! (none of the three accepts an internal `ORDER BY` clause's *absence* as
-//! grounds for `STABLE` — Postgres does not consider "output order depends
-//! on scan order" a volatility concern at all), so order-sensitivity is
-//! **not** why `jsonb_agg` alone is marked `STABLE`. The real reason,
-//! verified live: `jsonb_agg` is polymorphic (`anyelement`) and converts
-//! each row through the same machinery `to_jsonb()` uses, which for some
-//! argument types reads a session GUC:
-//!
-//! ```sql
-//! set timezone = 'UTC';              select jsonb_agg(v) from tstz;
-//! -- ["2024-01-01T12:00:00+00:00"]
-//! set timezone = 'America/New_York'; select jsonb_agg(v) from tstz;
-//! -- ["2024-01-01T07:00:00-05:00"]
-//!
-//! select jsonb_agg(v::money) from (values (1.5)) t(v);
-//! -- ["$1.50"]     -- lc_monetary-dependent, verified separately
-//! ```
-//!
-//! Postgres cannot declare a polymorphic function's volatility per
-//! instantiation — one `pg_proc` row covers every possible argument type —
-//! so the whole function is marked `STABLE` to cover the argument types
-//! (`timestamptz`, `money`, ...) where the conversion genuinely is. This is
-//! the same shape `super::defs::typed_literal`'s module doc documents for
-//! `date_in`/`timestamp_in`: `STABLE` because of a *specific, excludable*
-//! hazard (there, relative spellings; here, a GUC-dependent conversion for
-//! *some* possible argument types), not because of genuine non-determinism
-//! in every call.
-//!
-//! **The exclusion is reachable, and cheap: restrict `JSONB_AGG`'s argument
-//! to `jsonb` itself**, rather than accepting it polymorphically the way
-//! Postgres's own grammar does. Converting an already-`jsonb` value through
-//! `to_jsonb`-equivalent logic is the identity — no GUC lookup happens at
-//! all, verified live (a `jsonb` column's `jsonb_agg` is unaffected by
-//! `TimeZone`). With the argument type pinned this way,
-//! `super::defs::registry::AGGREGATE_FUNCTION_SPECS`'s `JSONB_AGG` row
-//! never reaches the hazardous instantiations at all — the same "each
-//! aggregate/type pair is checked, not the family as a whole" discipline
-//! `BIT_AND`/`BIT_OR`'s `Other` split already established.
-//!
-//! What is left, once the GUC hazard is excluded, is exactly the
-//! ordering concern every order-sensitive aggregate has (and
-//! `array_agg`/`string_agg` have too, without being marked `STABLE` for
-//! it): without an `ORDER BY` inside the aggregate call — a grammar
-//! extension this issue does not add — two recomputes of the same group
-//! over the same Postgres heap layout will usually agree, but are not
-//! *guaranteed* to (a `VACUUM`/`HOT` update can reshuffle physical row
-//! order between them). This is a materially different kind of hazard than
-//! `MIN`/`MAX(interval)`'s (`docs/type-support.md`): the *set* of
-//! elements a Trellis-computed `jsonb_agg` produces is always correct — no
-//! row is fabricated, dropped, or corrupted — only the *array's element
-//! order* is not contractually stable across a recompute. A deleted row's
-//! contribution can't be subtracted from a folded array the way a running
-//! sum can, so the group basis keeps no partial for it: a definition calling
-//! `JSONB_AGG` is refused at define
-//! (`ValidationError::DeferredAggregate`, #1040), with
-//! `array_agg`/`string_agg`.
-//!
-//! # `jsonb_agg` is the one aggregate in the registry that does not skip `NULL`
-//!
-//! Every other aggregate here (`SUM`/`AVG`/`MIN`/`MAX`/`BOOL_AND`/
-//! `BOOL_OR`/`BIT_AND`/`BIT_OR`) follows Postgres's ordinary "a `NULL` row
-//! contributes nothing, and an aggregate over zero non-`NULL` values is
-//! itself `NULL`" rule. `jsonb_agg` does not — verified live, its transition
-//! function is not `proisstrict`:
-//!
-//! ```sql
-//! select jsonb_agg(v) from (values ('"a"'::jsonb),(NULL),('"b"'::jsonb)) t(v);
-//! -- ["a", null, "b"]      -- the SQL NULL row becomes a JSON null element
-//! select jsonb_agg(v) from (values (NULL::jsonb)) t(v);
-//! -- [null]                 -- one row, one JSON null element -- not SQL NULL
-//! select jsonb_agg(v) from (values (1)) t(v) where false;
-//! -- NULL                   -- only a genuinely *empty* group is SQL NULL
-//! ```
-//!
-//! Postgres computes the aggregate, so a rendered `JSONB_AGG` keeps that
-//! behavior by construction.
-//!
-//! # `MIN`/`MAX(jsonb)` — not attempted
-//!
-//! Out of this issue's explicit scope (the issue asks for the key,
-//! computed-target and `jsonb_agg` roles only) and not investigated live
-//! beyond a spot check that Postgres does give `jsonb` a real `<`/`>`
-//! btree opclass — `crate::netaddr`'s and `crate::temporal`'s own
-//! `MIN`/`MAX` work is a meaningfully sized undertaking on its own (a
-//! comparator that reproduces `jsonb_cmp`'s type-then-structure ordering
-//! byte-for-byte), left for a future pass rather than bolted on
-//! speculatively here.
+//! Refused at define (`ValidationError::DeferredAggregate`), with
+//! `array_agg`/`string_agg`: a deleted row's contribution cannot be
+//! subtracted from a folded array the way it can from a running sum, so the
+//! group basis keeps no partial for it.
 
 const SHAPE: &str = "expected a canonical jsonb literal: the exact text `jsonb_out` would \
      print for itself — object keys sorted by (byte length, then bytes) with no duplicates, \
@@ -231,12 +50,10 @@ const SHAPE: &str = "expected a canonical jsonb literal: the exact text `jsonb_o
      string escape `jsonb_out` itself would not use (e.g. `\\/` for `/`, or `\\u00e9` for a \
      literal non-ASCII character)";
 
-/// Checks `text` is already in `jsonb_out`'s exact canonical spelling — see
-/// this module's doc comment for the full rule set and the live evidence
-/// behind each clause. A pure validator, never a normalizer: a
-/// non-canonical (but perfectly valid) JSON spelling is rejected outright,
-/// the same "reject rather than guess" posture
-/// [`super::defs::typed_literal`]'s other checkers take.
+/// Checks `text` is already in `jsonb_out`'s exact canonical spelling (the
+/// rule set is in this module's doc comment). A validator, never a
+/// normalizer: a non-canonical but valid JSON spelling is rejected, like
+/// [`super::defs::typed_literal`]'s other checkers.
 pub fn canonical_jsonb(text: &str) -> Result<(), &'static str> {
     let parser = Parser {
         bytes: text.as_bytes(),
@@ -302,9 +119,7 @@ impl Parser<'_> {
             if let Some(prev) = &prev_key
                 && key_order(prev, &key) != std::cmp::Ordering::Less
             {
-                // Out of order, or a duplicate (`Ordering::Equal`) — either
-                // way `jsonb_out` would not print this literal back as
-                // written (see this module's doc comment).
+                // Out of order, or a duplicate (`Ordering::Equal`).
                 return Err(SHAPE);
             }
             prev_key = Some(key);
@@ -348,11 +163,8 @@ impl Parser<'_> {
     }
 
     /// Parses a JSON string starting at `*pos`, returning its *decoded*
-    /// content bytes (escapes resolved) — needed both to validate each
-    /// escape is the one `jsonb_out` itself would use, and, for an object
-    /// key, to compare decoded byte length/content against the previous key
-    /// (`jsonb_out` sorts on the decoded string, not its literal spelling —
-    /// see this module's doc comment's `"é"` example).
+    /// content bytes (escapes resolved): `jsonb_out` sorts object keys on
+    /// the decoded string, not its literal spelling.
     fn parse_string(&self, pos: &mut usize) -> Result<Vec<u8>, &'static str> {
         self.expect(pos, b'"')?;
         let mut out = Vec::new();
@@ -399,8 +211,7 @@ impl Parser<'_> {
                             let cp = self.parse_hex4(pos)?;
                             // Canonical only for a control character with no
                             // short escape of its own (0x08/0x09/0x0a/0x0c/
-                            // 0x0d must use `\b`/`\t`/`\n`/`\f`/`\r`
-                            // instead) — see this module's doc comment.
+                            // 0x0d must use `\b`/`\t`/`\n`/`\f`/`\r`).
                             if cp >= 0x20 || matches!(cp, 0x08 | 0x09 | 0x0a | 0x0c | 0x0d) {
                                 return Err(SHAPE);
                             }
@@ -412,9 +223,8 @@ impl Parser<'_> {
                         _ => return Err(SHAPE),
                     }
                 }
-                // A raw, unescaped control byte is not merely
-                // non-canonical, it is invalid JSON — `jsonb_in` rejects it
-                // too (verified live).
+                // A raw control byte is invalid JSON: `jsonb_in` rejects it
+                // too.
                 Some(b) if b < 0x20 => return Err(SHAPE),
                 Some(b) => {
                     out.push(b);
@@ -440,13 +250,11 @@ impl Parser<'_> {
         Ok(value)
     }
 
-    /// A JSON number with no exponent (`jsonb_out` never emits one — any
-    /// literal spelling one would round-trip through is rejected outright,
-    /// not normalized) and no negative-zero spelling (`-0`/`-0.0`/...,
-    /// which `jsonb`'s underlying `numeric` storage always normalizes to
-    /// positive — verified live). Every other exponent-free spelling JSON's
-    /// own number grammar accepts is already canonical, since `jsonb`
-    /// preserves a number's input scale verbatim (`1.50` stays `1.50`).
+    /// A JSON number with no exponent (`jsonb_out` never emits one) and no
+    /// negative-zero spelling (`-0`/`-0.0`/..., which `jsonb`'s `numeric`
+    /// storage normalizes to positive). Every other spelling JSON's number
+    /// grammar accepts is already canonical, since `jsonb` preserves a
+    /// number's input scale (`1.50` stays `1.50`).
     fn parse_number(&self, pos: &mut usize) -> Result<(), &'static str> {
         let start = *pos;
         if self.peek(*pos) == Some(b'-') {
@@ -487,8 +295,8 @@ impl Parser<'_> {
 }
 
 /// `jsonb_out`'s object-key sort order: ascending by decoded byte length,
-/// then bytewise — verified live (`"e"` sorts before `"é"`: 1 UTF-8 byte
-/// against 2). `Ordering::Equal` means a duplicate key, which
+/// then bytewise (`"e"` sorts before `"é"`: 1 UTF-8 byte against 2).
+/// `Ordering::Equal` means a duplicate key, which
 /// [`Parser::parse_object`] also rejects via this same comparison.
 fn key_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))

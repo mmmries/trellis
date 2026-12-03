@@ -1,16 +1,11 @@
-//! Validator for the 1-1 transform-definition subset.
+//! Validator for transform definitions.
 //!
-//! Operates on the parsed [`TransformDef`] AST, independent of whether it
-//! came from [`super::parse`] or was hand-built (e.g. in tests), per the
-//! issue's requirement that the validator itself — not just the parser —
-//! guards against invalid definitions. Two of the ticket's rejection
-//! categories (aggregate/cross-join key-spaces, general predicates) are
-//! actually unrepresentable in the AST today: [`super::ast::KeySpace`] and
-//! [`super::ast::Predicate`] are closed enums with only the 1-1/`TRUE`
-//! variant, so the exhaustive matches below are the "guard" — adding a
-//! variant to either enum without updating this module fails to compile.
-//! What genuinely needs runtime validation, because the AST *can* encode
-//! it, is column resolution, cycle detection, and type-checking.
+//! Operates on the parsed [`TransformDef`] AST, whether it came from
+//! [`super::parse`] or was hand-built (tests): the validator, not only the
+//! parser, guards against an invalid definition. Start from [`validate`] (a
+//! one-table definition), [`validate_join`] (a `JOIN`) and [`validate_live`]
+//! (a one-table definition over its table's live columns).
+//! [`infer_field_types`] types the fields. The grammar is ADR-0004.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -56,9 +51,7 @@ pub enum ValidationError {
     /// A field's name starts with `RESERVED_COLUMN_PREFIX`, which is kept
     /// for the hidden columns Trellis adds to a target
     /// (`super::ddl::MEMBERS_COLUMN`, an `AVG`'s `__{field}_sum`, a
-    /// `SUM`'s `__{field}_count`). Without the reservation such a name could
-    /// equal one of them, and install failed with a raw Postgres
-    /// duplicate-column error.
+    /// `SUM`'s `__{field}_count`): the name could equal one of them.
     ReservedFieldName { field: String },
     /// A `GROUP BY` key's target column name starts with
     /// `RESERVED_COLUMN_PREFIX` (see [`ValidationError::ReservedFieldName`]).
@@ -69,8 +62,7 @@ pub enum ValidationError {
     /// whether it passes that column through (`id AS id`) or
     /// computes something else under its name. The target already carries
     /// every key column as its own key, so the field would declare the column
-    /// a second time. Raised by `reject_primary_key_named_fields`, which the
-    /// catalog runs once it knows the source's key.
+    /// a second time.
     FieldNamedAfterPrimaryKey { field: String },
     /// A field's expression references a name that is neither a known
     /// source column nor another calculated field on the same target.
@@ -81,20 +73,14 @@ pub enum ValidationError {
     /// build does, yields more expression nodes than a build can render: a
     /// chain of fields that each read the previous one more than once.
     FieldExpansionTooLarge,
-    /// Adding a table-to-table dependency edge from a definition's source to
-    /// its target would create a cycle in the two-level dependency graph
-    /// (cycle detection runs over the whole graph of tables connected
-    /// by `super::model::SchemaEdge`s — currently just `Source` edges, but
-    /// checked generically over whatever edge kinds exist). Distinct
-    /// from [`ValidationError::Cycle`], which names calculated *columns*
-    /// within a single definition, since this names *tables* across
-    /// definitions and is only ever detected once the persisted graph is
-    /// consulted — see `super::catalog`.
+    /// A definition's source-to-target edge would close a cycle in the graph
+    /// of tables across definitions. [`ValidationError::Cycle`] names
+    /// calculated columns within one definition; this names tables, and is
+    /// found only against the persisted graph.
     TableCycle { cycle: Vec<String> },
     /// The target table is the same as the source table. Calculated columns
-    /// must live on a separate neighbor table — writing them back onto the
-    /// source would feed our own writes back into capture (see
-    /// `docs/data-flow.md`).
+    /// live on a separate table: writing them onto the source would feed
+    /// Trellis's own writes back into capture.
     TargetEqualsSource { table: String },
     /// `validate` was handed a `JOIN` definition. A `JOIN` is checked
     /// against both tables' columns, by `validate_join`; this entry point
@@ -396,12 +382,10 @@ pub enum ValidationError {
         enum_type: String,
         label: String,
     },
-    /// A typed literal's text isn't in its family's **canonical**
-    /// Postgres output spelling — `DATE '2024-1-5'`, `DATE 'today'`,
-    /// `BYTEA '\xAB'`. See `super::typed_literal`'s module doc comment for
-    /// why the bar is canonical form rather than "Postgres would parse it":
-    /// in short, immutability (`date_in` is `STABLE` precisely because of
-    /// `'today'`) and a validity check that needs no Postgres.
+    /// A typed literal's text isn't in its family's **canonical** Postgres
+    /// output spelling: `DATE '2024-1-5'`, `DATE 'today'`, `BYTEA '\xAB'`.
+    /// Canonical form, not "Postgres would parse it", keeps a literal
+    /// immutable (`date_in` is `STABLE` because of `'today'`).
     InvalidTypedLiteral {
         field: String,
         value_type: ValueType,
@@ -410,10 +394,7 @@ pub enum ValidationError {
     },
     /// A hand-built `super::ast::Expr::TypedLiteral` names a `ValueType`
     /// outside `super::typed_literal::TYPED_LITERALS`'s allowlist. The
-    /// parser can't produce one — it only builds the node from that same
-    /// table — so this is the validator's defense-in-depth against an AST
-    /// assembled directly, in the same spirit as
-    /// the cycle check.
+    /// parser can't produce one: it builds the node from that table.
     UnsupportedLiteralType {
         field: String,
         value_type: ValueType,
@@ -421,30 +402,10 @@ pub enum ValidationError {
     /// An `super::ast::KeySpace::Aggregate` definition's `GROUP BY` names a
     /// column that isn't a real source column.
     UnresolvedGroupByColumn { column: String },
-    /// An `super::ast::KeySpace::Aggregate` definition's `GROUP BY` names a
-    /// column typed `ValueType::Other` — a Postgres
-    /// family the OID registry recognizes but that `docs/type-support.md`
-    /// still lists as passthrough-only, with no key role.
-    ///
-    /// This is the `GROUP BY` twin of the check the two *other* key roles
-    /// already make on the raw pg type name
-    /// (`super::join_key_types::is_text_stable_join_key_type`, gating `JOIN`
-    /// keys and 1-1 primary keys). A `GROUP BY` key is
-    /// matched by its `::text` rendering exactly like those are, so the same
-    /// hazards apply and then some: `interval`'s native `=` holds
-    /// `'1 day' = '24 hours'` while their renderings differ (two groups
-    /// where Postgres's own `GROUP BY` has one), `money` renders under
-    /// `lc_monetary`, and `json` has no `=` at all, so its key column can't
-    /// even take the unique index the aggregate target needs. `bytea`
-    /// used to be another name on this list; it turned out not
-    /// to belong there — `byteaout` under the pinned `bytea_output = 'hex'`
-    /// is a bijection with no session-GUC dependence at all, so it is
-    /// admitted below alongside `oid`, and `timestamptz` is a
-    /// second former name here now admitted the same way, once `TimeZone`
-    /// was pinned identically on every connection Trellis opens rather than
-    /// varying by session.
-    ///
-    /// The typed key index (docs/glossary.md) is what lifts it per family.
+    /// A `GROUP BY` names a column whose type is no `GROUP BY` key: `real` or
+    /// `double precision`, or a family Trellis only passes through (for
+    /// example `interval`, whose `'1 day' = '24 hours'` render differently;
+    /// `money`, which renders under `lc_monetary`; `json`, which has no `=`).
     UnsupportedGroupByKeyType {
         column: String,
         value_type: ValueType,
@@ -489,27 +450,17 @@ pub enum ValidationError {
         reference: String,
         source: String,
     },
-    /// An `super::ast::KeySpace::Aggregate` definition has a calculated
-    /// field whose name matches one of its grouping columns, but whose
-    /// expression isn't a passthrough of that same column (e.g.
-    /// `GROUP BY order_id SELECT SUM(order_id) AS order_id`). DDL generation
-    /// treats a grouping-column-named field as that column's passthrough and
-    /// gives it no separate target column, so a different expression under
-    /// that name would compute a value with nowhere to go — silently
-    /// dropped by DDL while eval still computed it. Rejecting this here
-    /// keeps that assumption enforced at validation, not a silent DDL-time
-    /// skip.
+    /// An aggregate definition has a calculated field named after one of its
+    /// grouping columns whose expression isn't a passthrough of that column
+    /// (`GROUP BY order_id SELECT SUM(order_id) AS order_id`). The target has
+    /// one column of that name, the key's, so the field's value would have
+    /// nowhere to go.
     GroupingColumnFieldMustBePassthrough { field: String },
-    /// A `KeySpace::OneToOne` definition has a calculated field whose alias
-    /// matches the name of a real source column, but whose expression isn't a
-    /// passthrough of that same column (bare, or qualified with the `FROM`
-    /// table). Without this guard, a *different*
-    /// field referencing that name would resolve it via `fields_by_name`
-    /// (inter-field composition) and get the calculated value
-    /// instead of the real column, with the alias unconditionally — and
-    /// silently — shadowing the column. Mirrors
-    /// [`ValidationError::GroupingColumnFieldMustBePassthrough`]'s guard for
-    /// the `Aggregate` arm.
+    /// A 1-1 definition has a calculated field named after a source column
+    /// whose expression isn't a passthrough of that column (bare, or
+    /// qualified with the `FROM` table). Another field reading that name
+    /// would get the calculated value, silently shadowing the column. The
+    /// 1-1 twin of [`ValidationError::GroupingColumnFieldMustBePassthrough`].
     CalculatedFieldShadowsSourceColumn { field: String },
     /// A column the engine matches as a key by its exact text has a
     /// nondeterministic collation: the source's row-identity key
@@ -534,29 +485,16 @@ pub enum ValidationError {
     /// `NULL`, so the definition would define and then fail every write.
     /// The grammar has no `COLLATE` clause to pick one.
     ConflictingCollations(Box<ConflictingCollations>),
-    /// An explicitly-qualified `FROM <schema>.<table>` source reference
-    /// (ADR-0011) named a schema that does not
-    /// actually contain a table by that name, as introspected live against
-    /// `information_schema.tables`
-    /// (`super::catalog::confirm_qualified_source`). Distinct
-    /// from [`super::catalog::CatalogError::SourceTableNotFound`]: that
-    /// variant means "no schema on `search_path` has this bare name",
-    /// whereas this one means "the exact schema the definition named is
-    /// real, or isn't, but either way doesn't have this table" — an explicit
-    /// spelling resolves to that one relation, never a `search_path` walk.
+    /// An explicitly-qualified `FROM <schema>.<table>` (ADR-0011) names a
+    /// schema that holds no table of that name. An explicit spelling
+    /// resolves to that one relation, never through `search_path`; a bare
+    /// name no schema on `search_path` holds is
+    /// [`super::catalog::CatalogError::SourceTableNotFound`].
     QualifiedSourceTableNotFound { schema: String, table: String },
     /// The `TRANSFORM <target>` twin of
-    /// [`ValidationError::QualifiedSourceTableNotFound`]: an explicitly-qualified
-    /// `TRANSFORM <schema>.<target>` reference named a schema
-    /// that doesn't actually contain a table by that name. For the common
-    /// `super::catalog::install_definition` path this schema is checked
-    /// *after* the physical `CREATE TABLE` DDL already ran under the same
-    /// explicit schema, so a miss here would mean that DDL itself failed
-    /// silently rather than a genuine spelling error; for the ring-path entry
-    /// points (`super::catalog::create_definition`/
-    /// `super::catalog::create_definition_without_backfill`), which assume
-    /// their caller already created the physical target table, this is the
-    /// only check that a bogus explicit schema ever gets.
+    /// [`ValidationError::QualifiedSourceTableNotFound`]: an
+    /// explicitly-qualified `TRANSFORM <schema>.<target>` names a schema that
+    /// holds no table of that name.
     QualifiedTargetTableNotFound { schema: String, table: String },
     /// `STRING_AGG`'s separator is not a string literal. The
     /// separator is fixed per definition so the ledger's contribution column
@@ -898,10 +836,8 @@ fn collect_text_columns<'a>(
 /// text, so the two would disagree. `resolve` gives a read's table, as the
 /// refusal names it, and live column; a read it can't resolve passes, since
 /// the validators own that error. `only_fields`, if given, limits the check
-/// to those fields (`ALTER TRANSFORM`'s added and altered ones). The plain
-/// shape's catalog checks and the `JOIN` validators
-/// ([`check_join_collation_reads`]) both call it, at define and on every
-/// resume.
+/// to those fields (`ALTER TRANSFORM`'s added and altered ones). Checked at
+/// define and on every resume.
 pub(crate) fn check_collation_reads<'a>(
     def: &TransformDef,
     only_fields: Option<&[FieldDef]>,
@@ -2040,10 +1976,8 @@ impl std::fmt::Display for FieldMessage<'_> {
 
 impl std::error::Error for ValidationError {}
 
-/// Validates `def` against the 1-1 subset. `source_columns` maps each
-/// column name known to exist on `def.source` to its [`ValueType`];
-/// resolving it against a real Postgres schema is out of scope here, so
-/// callers supply it explicitly.
+/// Validates a one-table definition. `source_columns` maps each column of
+/// `def.source` to its [`ValueType`]; the caller reads it from the schema.
 pub fn validate(
     def: &TransformDef,
     source_columns: &HashMap<String, ValueType>,
@@ -2058,25 +1992,19 @@ pub fn validate(
 
     validate_qualified_columns(def, source_columns, def.explicit_source_schema.as_deref())?;
 
-    // Exhaustive matches: these are the "re-verify at this layer" guard for
-    // the already-enforced 1-1/TRUE-only constructs (see module docs).
-    // `Aggregate` has real runtime checks (below), since — unlike the other
-    // arm here — the AST can encode an invalid one.
+    // Exhaustive match: a new key space fails to compile until it is
+    // handled here.
     match &def.key_space {
         KeySpace::Join(_) | KeySpace::JoinOneToOne(_) => {
             return Err(ValidationError::JoinNeedsBothTables);
         }
         KeySpace::OneToOne => {
             for field in &def.fields {
-                // A calculated field aliased to a real source column's name
-                // must be a passthrough of it, bare or qualified
-                // (`Expr::reads_source_column`) — the same shape the
-                // `Aggregate` arm below enforces for grouping columns. `is_self_passthrough`'s exemption in `infer_expr`
-                // only covers a field referencing its *own* name;
-                // without this check here, a different, non-passthrough
-                // field could still claim the column's name, and any *third*
-                // field referencing that name would then silently resolve to
-                // the calculated value instead of the real column.
+                // A field named after a source column must be a passthrough of
+                // it, bare or qualified (`Expr::reads_source_column`).
+                // `is_self_passthrough` in `infer_expr` only covers a field
+                // reading its own name: without this, another field reading
+                // the name would get the calculated value, not the column.
                 if source_columns.contains_key(&field.name)
                     && !field.expr.reads_source_column(&field.name)
                 {
@@ -2108,13 +2036,9 @@ pub fn validate(
                 })
             }))?;
             for field in &def.fields {
-                // DDL generation (`ddl::create_aggregate_target_table`)
-                // treats a field named after a grouping column's target
-                // column name as that key's passthrough and gives it no
-                // target column of its own. Any other expression under that
-                // name would compute a value with nowhere to go — enforce
-                // the passthrough shape here rather than let DDL silently
-                // drop it.
+                // The target has one column per grouping key, so a field
+                // named after one must be that key's passthrough
+                // (`GroupingColumnFieldMustBePassthrough`).
                 if let Some(key) = group_by.iter().find(|k| k.as_str() == field.name)
                     && !expr_is_group_by_key_passthrough(&field.expr, key)
                 {
@@ -2181,22 +2105,13 @@ pub fn validate(
         let mut calc_deps = Vec::new();
         for column in refs {
             let is_source_column = source_columns.contains_key(&column);
-            // A field referencing a source column of its own name (a plain
-            // rename, e.g. `SELECT order_id AS order_id`) is not a
-            // self-dependency — it's a passthrough of the source column.
-            // Without this, `field_names.contains(&column)` would treat it
-            // as the field depending on itself and report a spurious cycle.
+            // A field reading a source column of its own name (`order_id AS
+            // order_id`) is a passthrough, not a self-dependency.
             let is_self_passthrough = column == field.name && is_source_column;
-            // A field referencing its own name that ISN'T a source column
-            // (e.g. a passthrough of a column whose type isn't representable
-            // by `ValueType`, or a plain typo) must not be treated as a
-            // reference to a *different* calculated field of the same name —
-            // `field_names` was built from `def.fields` before this loop, so
-            // it always contains `field.name` itself. Without this check,
-            // `field_names.contains(&column)` would be true purely because
-            // `column == field.name`, misclassifying an unresolvable column
-            // as a self-dependency and producing a spurious cycle instead of
-            // `UnresolvedColumn`.
+            // `field_names` always holds `field.name` itself, so a field
+            // reading its own name that is no source column must not count
+            // as reading another field: it is an `UnresolvedColumn`, not a
+            // cycle.
             let is_a_different_calc_field = column != field.name && field_names.contains(&column);
             let is_calc_field = !is_self_passthrough && is_a_different_calc_field;
             if !is_source_column && !is_calc_field {
@@ -3741,7 +3656,7 @@ pub(crate) fn validate_qualified_columns(
 ///
 /// Two reads of such a name are not ambiguous, and keep their meaning:
 /// * a field reading its own name reads the source column (`SUM(val) AS
-///   val`), as it always has, since a field can't read itself;
+///   val`), since a field can't read itself;
 /// * an aggregate field's name inside another aggregate's argument is the
 ///   source column ([`aggregate_field_names`]).
 ///
@@ -3842,17 +3757,13 @@ pub(crate) fn check_table_width(
 }
 
 /// Rejects any of a 1-1 definition's `fields` named after one of the
-/// source's `primary_key` columns. The target already carries
-/// every key column as its own key, so such a field would be declared a second
-/// time, and install used to fail with a raw Postgres duplicate-column error.
-/// `id AS id` is refused too, not quietly treated as the key column: the
-/// field adds nothing, and refusing it keeps the stored definition exactly
-/// what was written. A key column under another name (`id AS order_id`) is an
-/// ordinary column and passes.
+/// source's `primary_key` columns: the target already carries every key
+/// column as its own key. `id AS id` is refused too, which keeps the stored
+/// definition exactly what was written. A key column under another name
+/// (`id AS order_id`) is an ordinary column and passes.
 ///
-/// [`validate`] can't run this itself, since it doesn't know the source's
-/// key; the catalog calls it at install and for an `ALTER TRANSFORM`'s added
-/// fields, before [`validate`], so this error wins over
+/// [`validate`] doesn't know the source's key, so the catalog calls this
+/// first: this error wins over
 /// [`ValidationError::CalculatedFieldShadowsSourceColumn`], whose advice (use
 /// a passthrough) would be wrong for a key column.
 pub fn reject_primary_key_named_fields(
@@ -3870,13 +3781,10 @@ pub fn reject_primary_key_named_fields(
     }
 }
 
-/// Walks a [`KeySpace::Aggregate`] field's expression, rejecting a bare
-/// (not wrapped in `SUM`/`MIN`/`MAX`/`AVG`) reference to a source column
-/// that isn't a grouping key. `in_aggregate_call` tracks whether the current
-/// position is already inside such a call; only a real source column
-/// reference is checked — a reference to another calculated field (already
-/// a single value per group by the time it's used) is unaffected, the same
-/// as inter-field composition in a 1-1 definition.
+/// Walks a [`KeySpace::Aggregate`] field's expression, rejecting a
+/// reference to a source column that is neither a grouping key nor inside
+/// an aggregate call (`in_aggregate_call`). A reference to another
+/// calculated field, already one value per group, passes.
 fn validate_aggregate_field_expr(
     expr: &Expr,
     field_name: &str,
@@ -3937,13 +3845,11 @@ fn validate_aggregate_field_expr(
     }
 }
 
-/// Whether `expr` is exactly the passthrough shape `GROUP BY` key `key`
-/// requires of a field named after it (see
-/// [`ValidationError::GroupingColumnFieldMustBePassthrough`]): a
-/// read of the key's column, bare or qualified with the `FROM` table
-/// ([`Expr::reads_source_column`]) — there is no other expression shape
-/// DDL generation gives a target column of its own for that name, so
-/// anything else is rejected rather than silently dropped.
+/// Whether `expr` is the passthrough `GROUP BY` key `key` requires of a
+/// field named after it
+/// ([`ValidationError::GroupingColumnFieldMustBePassthrough`]): a read of
+/// the key's column, bare or qualified with the `FROM` table
+/// ([`Expr::reads_source_column`]).
 fn expr_is_group_by_key_passthrough(expr: &Expr, key: &str) -> bool {
     expr.reads_source_column(key)
 }
@@ -4040,17 +3946,6 @@ pub(crate) fn collect_reads(
     }
 }
 
-/// Infers every calculated field's [`ValueType`], type-checking each
-/// operator's operands along the way. Reused by [`super::ddl`] to pick each
-/// target column's Postgres type, since a field's inferred type *is* its
-/// target column's declared type — this grammar has no separate "declare a
-/// target column's type" syntax.
-///
-/// Assumes `def`'s column references already resolved (this module's own
-/// [`validate`] checks that first) and that `def` is acyclic; a definition
-/// that reaches this function without either guarantee having been checked
-/// gets a `Cycle` refusal as defense in depth, rather than overflowing the
-/// stack.
 /// Rejects an [`super::ast::KeySpace::Aggregate`] `GROUP BY` key whose
 /// column is typed [`ValueType::Other`] — see
 /// [`ValidationError::UnsupportedGroupByKeyType`] for why a key role needs
@@ -4080,100 +3975,34 @@ pub(crate) fn reject_unsupported_group_by_key_type(
 /// release it arrived in; [`reject_unsupported_group_by_key_type`] records it.
 fn group_by_key_rule(value_type: ValueType) -> Option<super::registry::GroupByKeyRule> {
     match value_type {
-        // An exact integer's text rendering is canonical (no
-        // leading zeros, no `+`, no whitespace), so it round-trips through
-        // the still-text-keyed group-key path byte-for-byte — the same
-        // property that already puts `smallint`/`integer`/`bigint` on
-        // `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`.
-        //
-        // `Numeric` is admitted here as it always has been, and that is
-        // knowingly weaker: `1.0` and `1.00` are equal to Postgres but
-        // distinct under `::text` matching, which is exactly why `numeric`
-        // is *rejected* as a `JOIN` key and as a primary key.
-        // Tightening the `GROUP BY` gate to match belongs with the
-        // typed key index, not here.
+        // An exact integer's text is canonical. `numeric` is a key although
+        // `1.0` and `1.00` render differently: a group is one equal value
+        // (`docs/type-support.md#numeric-and-floating-point`).
         ValueType::Integer(_) => Some(super::registry::GroupByKeyRule::Integer),
         ValueType::Numeric => Some(super::registry::GroupByKeyRule::Numeric),
         ValueType::Text => Some(super::registry::GroupByKeyRule::Text),
         ValueType::Uuid => Some(super::registry::GroupByKeyRule::Uuid),
-        // `boolean` was already admitted here (this arm
-        // predates the issue), and it is genuinely safe, but not for the
-        // reason every other admission on this function is — this is the
-        // one type where the *raw-text* premise the function's own error
-        // message states ("GROUP BY keys are matched by their text
-        // rendering") is not actually what happens underneath.
-        //
-        // `boolean` is the only type with a `pg_cast`-registered `::text`
-        // function distinct from its output function (`pg_catalog.text
-        // (boolean)` renders `'true'`/`'false'`; `boolout` — what a capture
-        // trigger's `format('%s', col)` writes into the ring — renders
-        // `'t'`/`'f'`), so a `GROUP BY` key genuinely does have two
-        // possible spellings depending on which code path produced it. See
-        // `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`'s doc comment for the live
-        // `pg_cast` evidence and why that divergence is exactly why
-        // `boolean` is *not* on that allowlist (the join/primary-key role
-        // really does raw-text `{col}::text = $1` matching in places).
-        //
-        // What saves the `GROUP BY` role is that the group basis
-        // (`staging::group_basis`) never matches a group by its text: a
-        // change's group is parsed from the image's text into the source's
-        // typed column (`jsonb_to_record`), through `boolin` — a permissive *input* function that
-        // accepts both `'t'`/`'f'` and `'true'`/`'false'` — and groups are
-        // then matched natively, in SQL. Two renderings of one value always
-        // resolve to the same group. `trellis/tests/defs/defs_boolean.rs`'s
-        // `a_boolean_group_key_seeded_by_cdc_and_by_live_read_is_one_group_not_two`
-        // pins it.
+        // `boolean` has two spellings (`boolout`'s `t`/`f` in a capture
+        // image, the `::text` cast's `true`/`false`), which keeps it off the
+        // join-key allowlist. The group basis never matches a group by its
+        // text: it parses the image into the typed column through `boolin`,
+        // which accepts both (`docs/type-support.md#text-rendering`).
         ValueType::Boolean => Some(super::registry::GroupByKeyRule::Boolean),
-        // `real`/`double precision` are rejected outright, and
-        // this is a deliberate *tightening* — before the float split they
-        // reached here as `ValueType::Numeric` and were waved through.
-        //
-        // Postgres's own float `=` is perfectly well-defined as a grouping
-        // predicate (it is a total order: `NaN = NaN` is true, `-0 = 0` is
-        // true), so the problem is not the type — it is that this path
-        // still matches keys by raw `::text`, and float text is not stable
-        // under that equality. `-0` and `0` are one value with two
-        // renderings, so a text-keyed `GROUP BY` would split one Postgres
-        // group into two target rows, and the ADR-0013 self-check would
-        // (correctly) report a divergence against a server-side `GROUP BY`.
-        // Admitting floats here is the typed key index's to grant, by
-        // comparing decoded values; until
-        // then, rejecting is the honest answer and `numeric` is the
-        // steer-to. See `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`.
+        // `real`/`double precision` are refused. Postgres's float `=` is a
+        // fine grouping predicate (`NaN = NaN`, `-0 = 0`), but `-0` and `0`
+        // are one value with two renderings, which a key matched by its
+        // `::text` splits into two target rows. `numeric` is the steer-to.
         ValueType::Float(_) => None,
-        // `oid` is one `Other` family admitted as a key:
-        // Postgres renders it as canonical unsigned decimal, so it is
-        // text-stable in exactly the way `interval` is not. It stays an
-        // `Other` rather than joining `ValueType::Integer` because Postgres
-        // gives it no arithmetic at all — see `pg_type::PgType::Oid`.
+        // `oid` renders as canonical unsigned decimal. It stays an `Other`
+        // because Postgres gives it no arithmetic (`pg_type::PgType::Oid`).
         ValueType::Other(PgType::Oid) => Some(super::registry::GroupByKeyRule::Oid),
-        // `bytea` is the other, on the same "text-stability is
-        // a property of the rendering, not the operator set" reasoning:
         // `byteaout` under the pinned `bytea_output = 'hex'` is a bijection
-        // on every byte string, with no session-GUC dependence at all (see
-        // `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`'s doc comment for the live
-        // evidence). Unlike the temporal families it needs no per-value
-        // predicate here — every `bytea` value clears the bar, not just a
-        // subset — so it is a plain admit rather than a call into a sibling
-        // module.
+        // on every byte string.
         ValueType::Other(PgType::Bytea) => Some(super::registry::GroupByKeyRule::Bytea),
-        // `date`, `timestamp`, `time`, `timetz` and
-        // `timestamptz` join `oid` on the same grounds, gated by
-        // `crate::temporal`'s own per-family verdict rather than by a list
-        // repeated here — see that module's doc comment for the live
-        // evidence, and `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES` for the
-        // join-key/PK half of the same decision. `timestamp` is admitted
-        // because its rendering is consistent across renderers;
-        // `timestamptz` additionally needs a pinned `TimeZone` — its
-        // rendering is `TimeZone`-dependent, so every renderer must pin
-        // the same `TimeZone` (`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`,
-        // pinned on the pool and in every capture function).
-        //
-        // `interval` is the one temporal family still rejected here, for a
-        // reason no GUC or renderer reconciliation touches: it has no
-        // canonical rendering at all — `'24 hours'` and `'1 day'` are `=`
-        // and render differently, so a text-matched `GROUP BY` would split
-        // one Postgres group in two, exactly as a float `-0`/`0` key would.
+        // `crate::temporal` gives the per-family verdict. `timestamptz`
+        // renders by `TimeZone`, which every renderer pins
+        // (`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`). `interval` is
+        // refused: `'24 hours'` and `'1 day'` are `=` and render differently.
         ValueType::Other(pg_type) if crate::temporal::is_text_stable(pg_type) => match pg_type {
             PgType::Date => Some(super::registry::GroupByKeyRule::Date),
             PgType::Time => Some(super::registry::GroupByKeyRule::Time),
@@ -4184,155 +4013,55 @@ fn group_by_key_rule(value_type: ValueType) -> Option<super::registry::GroupByKe
             // takes a release.
             _ => None,
         },
-        // `cidr`/`macaddr`/`macaddr8` join `oid`/`bytea` above —
-        // each is on `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES` (see that
-        // constant's doc comment for the live `pg_cast`/renderer evidence),
-        // and unlike the temporal families every value of each clears the
-        // bar, not just a subset, so a plain admit is enough here too.
+        // `cidr`, `macaddr` and `macaddr8` have one spelling each
+        // (`docs/type-support.md#network-addresses`).
         ValueType::Other(PgType::Cidr) => Some(super::registry::GroupByKeyRule::Cidr),
         ValueType::Other(PgType::MacAddr) => Some(super::registry::GroupByKeyRule::MacAddr),
         ValueType::Other(PgType::MacAddr8) => Some(super::registry::GroupByKeyRule::MacAddr8),
-        // `inet` is admitted here despite being deliberately *absent* from
-        // `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES` — the same split
-        // `boolean` has, for the same mechanical reason.
-        //
-        // `inet_out` (what a capture trigger's `format('%s', col)` writes
-        // into the ring) and `network_show` (`<col>::text` — what this engine's
-        // own live reads use) disagree on a bare-host `inet`
-        // value's spelling (`192.168.1.5` vs `192.168.1.5/32` — see
-        // `crate::netaddr`'s module doc for the live grid), the identical
-        // "one value, two renderers" shape that keeps `inet` off the
-        // join/primary-key allowlist. That divergence does not reach the
-        // `GROUP BY` role, because the group basis (`staging::group_basis`)
-        // never compares a group key's text — it casts it to the column's native
-        // type, and `inet_in` is permissive enough to parse both spellings
-        // back to the identical stored value (`'192.168.1.5'::inet =
-        // '192.168.1.5/32'::inet` is `true`, verified live).
+        // `inet` has two spellings (`inet_out` omits a bare host's `/32`,
+        // `network_show`, its `::text`, prints it), which keeps it off the
+        // join-key allowlist. As for `boolean`, the group basis compares the
+        // typed column, and `inet_in` reads both spellings as one value.
         ValueType::Other(PgType::Inet) => Some(super::registry::GroupByKeyRule::Inet),
-        // `bit varying` is safe here for a *different* reason
-        // than every arm above it — it isn't about `::text`-vs-native-`=`
-        // rendering agreement at all. `bit`/`varbit` have no `pg_cast`
-        // override the way `boolean` does (verified live; see
-        // `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`'s doc comment), so raw-text
-        // matching was never the concern.
-        //
-        // The hazard here is purely a DDL one:
-        // `ddl::create_aggregate_target_table` declares a `GROUP BY` key's
-        // own target column from bare `ValueType` alone
-        // (`ddl::pg_type_name`), with no per-column length carried anywhere
-        // (`PgType::Bit`/`PgType::VarBit` are unit variants — no typmod).
-        // For almost every family admitted above, a bare/unmodified
-        // Postgres type name is a *superset* of any concretely-typed source
-        // column (bare `numeric`, bare `text`: unconstrained, never
-        // narrower). Fixed-length `bit` is the one family on this whole
-        // gate where that assumption is false: Postgres's own default
-        // typmod for a **fixed-length** `bit` column with no length given
-        // is `bit(1)`, not "unconstrained" — verified live (`create table
-        // t(x bit)` then `\d t` shows `x bit(1)`). A `bit(5)` source
-        // column's `GROUP BY` key value would then fail to write into the
-        // `bit(1)` column `pg_type_name(Other(Bit))` creates for it, on the
-        // very first apply (`insert into t values ('101')` against a bare
-        // `x bit` column raises `bit string length 3 does not match type
-        // bit(1)` on a live server) — every group, not an edge case.
-        //
-        // `bit varying`'s bare default has no such trap: `bit varying` with
-        // no length is genuinely unconstrained, losslessly holding any
-        // width (verified live: `'10100101'::bit varying` keeps all 8
-        // bits), so `pg_type_name(Other(VarBit))` is exactly as safe a
-        // brand-new-column type here as bare `numeric`/`text` already are.
-        // Fixed-length `bit` is *not* refused for any text-rendering
-        // reason — it is perfectly safe as a `JOIN` key or a 1-1
-        // primary key (`join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`), neither of
-        // which ever asks a bare `ValueType` to conjure a new column: a
-        // join key only ever compares against an already-existing column,
-        // and a 1-1 primary key copies the source's own *concrete*
-        // introspected type (`bit(5)`, not bare `bit`) verbatim
-        // (`ddl::source_primary_key`). It is refused *only* here, and only
-        // because this one role's DDL has no concrete-type-introspection
-        // escape hatch to reach for. `trellis/tests/defs/defs_bit.rs` pins both
-        // halves of this split live.
+        // `bit varying` only, for a DDL reason, not a rendering one
+        // (`docs/type-support.md#bit-strings`): a `GROUP BY` key's column is
+        // declared from its bare `ValueType` (`ddl::pg_type_name`), and a
+        // bare `bit` is `bit(1)`, which a `bit(5)` key value fails to write
+        // into (`bit string length 3 does not match type bit(1)`). A bare
+        // `bit varying` is unconstrained. Fixed-length `bit` is still a
+        // `JOIN` and primary key, which reuse the existing column's type.
         ValueType::Other(PgType::VarBit) => Some(super::registry::GroupByKeyRule::VarBit),
-        // `jsonb` falls through to the reject arm below like
-        // every other unlisted `Other` family, and — unlike `bit`/`oid`/
-        // `bytea` — this is *not* a rendering-vs-key-order gap that turned
-        // out to be already closed. `jsonb_out` genuinely does
-        // canonicalize object key order (verified live), but that is
-        // independent of a second, real hazard: an embedded JSON number
-        // preserves its literal input scale (`numeric`'s own rendering),
-        // so `'{"a":1}'::jsonb` and `'{"a":1.0}'::jsonb` are `=` but
-        // `::text`-distinct — the same equivalence-class defect `real`/
-        // `double precision`'s `-0`/`0` and `interval`'s `'1 day'`/
-        // `'24 hours'` have, discovered one type deeper. See
-        // `crate::jsonb`'s module doc for the full live evidence. The
-        // unlock is the typed key index, same as `numeric`/`real`/
-        // `double precision`/`timestamptz` above — not a jsonb-specific
-        // mechanism.
-        // An enum type is safe here on *both* of this gate's two
-        // independent hazard axes, unlike `bit`'s split above.
+        // `jsonb` falls through to the refusal: `jsonb_out` canonicalizes
+        // key order but keeps a number's scale, so `'{"a":1}'` and
+        // `'{"a":1.0}'` are `=` and render differently
+        // (`docs/type-support.md#jsonb`).
         //
-        // Text-stability: `enumout` (what `<col>::text` calls — no `pg_cast`
-        // override the way `boolean` has, verified live in
-        // `defs_enum.rs`) renders each value as its own label text
-        // verbatim; an enum value's identity *is* that label (a `pg_enum`
-        // row keyed by OID), so there is no deeper representation for two
-        // distinct values to collide under — see `join_key_types::JoinKey::Enum`'s
-        // own doc comment for the fuller version of this same reasoning
-        // (the join-key/PK key roles' dynamic counterpart of this
-        // static gate).
-        //
-        // DDL typmod: unlike fixed-length `bit`'s `bit(1)` narrowing
-        // default, a bare enum type name has no narrower "default" to fall
-        // back to at all — the type itself already names the complete,
-        // exact value domain (there is no such thing as an "unconstrained"
-        // vs. "narrowed" enum the way there is a `bit`/`bit(n)` split), so
-        // `ddl::create_aggregate_target_table` declaring a `GROUP BY` key's
-        // column as bare `pg_type_name(Other(Enum(_)))` can never lose
-        // precision the way a bare `bit` column declaration can.
+        // An enum's `enumout` renders its label, which is the value's
+        // identity, with no second renderer; and a bare enum type name
+        // declares the whole type, with no narrower default as `bit` has
+        // (`docs/type-support.md#enums`).
         ValueType::Other(PgType::Enum(_)) => Some(super::registry::GroupByKeyRule::Enum),
         ValueType::Other(_) => None,
     }
 }
 
-/// [`GROUP_BY_KEY_TYPE_NAMES`] rendered for a user-facing error message, so
-/// the "supported GROUP BY key types are ..." list in
-/// [`ValidationError::UnsupportedGroupByKeyType`]'s `Display` cannot drift
-/// out of step with the allowlist it describes. A hand-maintained second copy
-/// of the list is the failure mode already avoided for the join-key allowlist
-/// via [`super::join_key_types::supported_join_key_types`].
+/// [`GROUP_BY_KEY_TYPE_NAMES`] rendered for
+/// [`ValidationError::UnsupportedGroupByKeyType`]'s message, so the list
+/// it prints can't drift from the allowlist.
 pub(crate) fn supported_group_by_key_types() -> String {
     GROUP_BY_KEY_TYPE_NAMES.join(", ")
 }
 
-/// The names [`reject_unsupported_group_by_key_type`] actually admits, in
-/// the same order as that function's `Ok` arms, kept here as the single
-/// source [`supported_group_by_key_types`] renders instead of a
-/// hand-written string.
+/// The names [`reject_unsupported_group_by_key_type`] admits, in the order
+/// of [`group_by_key_rule`]'s arms: the one source
+/// [`supported_group_by_key_types`] renders.
 ///
-/// This is **not** the same set as
-/// [`super::join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`] — the two gates are
-/// checked against each other, deliberately, not assumed identical:
-///
-/// * `numeric` and `boolean` are admitted *here* but refused as a
-///   `JOIN`/primary key (`numeric`: its own text
-///   rendering isn't a `1.0`/`1.00` bijection; `boolean`: a second
-///   `pg_cast`-registered `::text` renderer disagrees with `boolout`). Both
-///   are safe for this role for reasons specific to it — `boolean`'s
-///   because the group basis (`staging::group_basis`) never does the raw-text
-///   comparison that trips it up elsewhere.
-/// * `inet` is admitted here for the identical reason `boolean` is (its own
-///   `network_show`-vs-`inet_out` split, closed the same way), but stays off
-///   the join-key list.
-/// * Fixed-length `bit` is refused *here only*, for a DDL-only reason with
-///   nothing to do with text-rendering: `ddl::create_aggregate_target_table`
-///   would declare a brand-new `bit(1)` column from a bare `ValueType`,
-///   truncating any wider source column (the `VarBit` arm has the
-///   live evidence). It is a perfectly good join/primary key, where the
-///   role only ever reuses an already-existing column's own concrete type.
-///
-/// See [`reject_unsupported_group_by_key_type`]'s own arm-by-arm comments
-/// for the live evidence behind each entry; the
+/// Not the same set as
+/// [`super::join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`]: `numeric`,
+/// `boolean` and `inet` are `GROUP BY` keys only, and fixed-length `bit` is
+/// a join and primary key only ([`group_by_key_rule`] says why). The
 /// `unsupported_group_by_key_type_message_matches_the_real_admission_list`
-/// test below drives that function directly so this list can't silently
+/// test holds this list to that function.
 /// fall out of sync with it again.
 const GROUP_BY_KEY_TYPE_NAMES: &[&str] = &[
     "numeric",
@@ -4438,6 +4167,13 @@ impl<'a> ColumnTypes<'a> {
     }
 }
 
+/// Infers every calculated field's [`ValueType`], type-checking each
+/// operator's operands along the way. A field's inferred type is its target
+/// column's declared type ([`super::ddl`]).
+///
+/// Assumes `def`'s column references resolved and that `def` is acyclic
+/// ([`validate`] checks both first); a definition that isn't gets a `Cycle`
+/// refusal, not a stack overflow.
 pub(crate) fn infer_field_types(
     def: &TransformDef,
     source_columns: &HashMap<String, ValueType>,
@@ -4953,13 +4689,10 @@ fn infer_expr(
             Err(refusal)
         }
         Expr::TypedLiteral { value_type, text } => {
-            // Checked here, not in the parser, for the same reason
-            // `regexp_count`'s pattern is (see `validate_regexp_pattern`):
-            // this runs on every path into the catalog, including a
-            // hand-built AST that never went through `parse`, so a literal
-            // can't reach the renderer un-checked. See
-            // `super::typed_literal` for why the bar is *canonical* form
-            // rather than merely "Postgres would parse it".
+            // Checked here, not in the parser, as `regexp_count`'s pattern
+            // is (`validate_regexp_pattern`): a hand-built AST reaches the
+            // catalog without `parse`. Canonical form is
+            // `super::typed_literal`'s bar.
             let spec = super::typed_literal::lookup_typed_literal(
                 &super::ddl::pg_type_name(*value_type).to_ascii_uppercase(),
             )
@@ -5189,15 +4922,11 @@ fn infer_expr(
                     continue;
                 };
                 if let Some(ct) = common_type {
-                    // `COALESCE`'s arguments used to have to be
-                    // the identical `ValueType`. Splitting exact integers
-                    // out of `Numeric` would otherwise have *newly rejected*
-                    // `coalesce(int_col, numeric_col)` — and even
-                    // `coalesce(smallint_col, bigint_col)` — both of which
-                    // Postgres resolves happily, through the same implicit
-                    // coercions `registry::operator_result_type` encodes.
-                    // `common_numeric_type` is that rule applied pairwise;
-                    // every other type still has to match exactly.
+                    // Postgres resolves `coalesce(int_col, numeric_col)` and
+                    // `coalesce(smallint_col, bigint_col)` through its
+                    // implicit numeric coercions; `common_numeric_type` is
+                    // that rule, pairwise. Every other type must match
+                    // exactly.
                     match common_numeric_type(ct, arg_t) {
                         Some(unified) => common_type = Some(unified),
                         None => {
@@ -5219,13 +4948,10 @@ fn infer_expr(
             Ok(common_type.unwrap_or(ValueType::Text))
         }
         Expr::FunctionCall { name, args } => {
-            // The parser only ever builds a `FunctionCall` node for a name
-            // it already looked up in `registry::FUNCTIONS` and checked
-            // arity against; a name absent from the registry here (a
-            // hand-built AST bypassing the parser) has no argument types to
-            // check against, so it type-checks as Numeric, matching this
-            // function's own fallback for an unresolved column reference
-            // just above.
+            // The parser builds a `FunctionCall` only for a registry name.
+            // A name absent from it (a hand-built AST) has no argument
+            // types to check, so it types as Numeric, as an unresolved
+            // column does.
             let aggregate_spec = super::registry::lookup_aggregate_function(name);
             let is_aggregate = aggregate_spec.is_some();
             if !is_aggregate && super::registry::function_overloads(name).nth(1).is_some() {
@@ -5262,22 +4988,11 @@ fn infer_expr(
                 }
                 return Ok(ValueType::Numeric);
             };
-            // `COUNT` is special-cased ahead of the generic
-            // per-argument loop below, for both its accepted shapes —
-            // `COUNT(*)` (`args` empty) and `COUNT(<expr>)` (`args` one
-            // element). `AGGREGATE_FUNCTION_SPECS`'s `COUNT` row declares
-            // `arg_types: &[]` (the parser, not this table, enforces
-            // `COUNT`'s arity — see `super::parser`'s own `COUNT` branch), so
-            // the generic `args.iter().zip(spec.arg_types)` loop just below
-            // would `zip` a real one-element `args` against an empty
-            // `arg_types` and silently produce *zero* iterations — meaning
-            // `COUNT(<expr>)`'s argument would never be recursively
-            // validated at all (an unresolved column etc. would sail
-            // through unchecked). Postgres's own `count(x)`
-            // accepts any argument type with no restriction, so there is
-            // nothing to admit here beyond "the argument itself resolves" —
-            // unlike `SUM`/`MIN`/`MAX`/`AVG`, whose argument type gates
-            // through `registry::aggregate_result_type` below.
+            // `COUNT` comes first: its spec declares `arg_types: &[]` (the
+            // parser enforces its arity), so the per-argument loop below
+            // would zip a one-element `args` against nothing and never
+            // check `COUNT(<expr>)`'s argument. Postgres's `count(x)` takes
+            // any type, so the argument only has to resolve.
             if name == "COUNT" {
                 for arg in args {
                     infer_expr(arg, field_name, columns, fields_by_name, types, in_progress)?;
@@ -5288,15 +5003,13 @@ fn infer_expr(
             for (i, (arg, expected)) in args.iter().zip(spec.arg_types).enumerate() {
                 let arg_t =
                     infer_expr(arg, field_name, columns, fields_by_name, types, in_progress)?;
-                // A `Numeric`-declared *aggregate* argument now
-                // means "any exact-numeric type" — `SUM`/`AVG`/`MIN`/`MAX`
-                // accept every exact-integer width as well as `numeric`, and
-                // the result type depends on which one
+                // A `Numeric`-declared aggregate argument means any
+                // exact-numeric type, and the result type depends on which
                 // (`registry::aggregate_result_type`). A scalar function's
-                // argument list stays an exact match: all four of those take
-                // `Text`, and Postgres would not coerce an integer into one.
-                // `MIN`/`MAX` is typed over the types the group basis keeps
-                // an extreme of, and refused by name over any other.
+                // arguments match exactly: Postgres would not coerce an
+                // integer into `Text`. `MIN`/`MAX` is typed over the types
+                // the group basis keeps an extreme of, and refused by name
+                // over any other.
                 if is_aggregate
                     && matches!(name.as_str(), "MIN" | "MAX")
                     && !super::registry::extreme_type_admitted(arg_t)
@@ -5308,36 +5021,19 @@ fn infer_expr(
                     });
                 }
                 let admissible = if is_aggregate && *expected == ValueType::Numeric {
-                    // A `Numeric`-declared *aggregate*
-                    // argument means "any numeric type", floats included —
-                    // Postgres has a `sum`/`avg`/`min`/`max` for `real` and
-                    // `double precision` just as it does for the exact
-                    // types. It extends past the numeric family
-                    // entirely (`MIN`/`MAX` over the temporal types,
-                    // `SUM(interval)`), at which point "what does this
-                    // aggregate accept?" and "what does it return?" are one
-                    // question with one answer, so the admissibility test
-                    // *is* `registry::aggregate_result_type` resolving —
-                    // rather than a predicate here that a future family
-                    // could teach one of the two and not the other.
+                    // Floats too, and past the numeric family (`MIN`/`MAX`
+                    // over the temporal types, `SUM(interval)`): what an
+                    // aggregate accepts is what
+                    // `registry::aggregate_result_type` resolves, so the
+                    // two can't drift apart.
                     super::registry::aggregate_result_type(name, arg_t).is_some()
                 } else if is_aggregate && matches!(name.as_str(), "BIT_AND" | "BIT_OR") {
-                    // `bit_and`/`bit_or` accept *two* distinct
-                    // `ValueType::Other` families (`PgType::Bit` and
-                    // `PgType::VarBit`) — Postgres genuinely has both
-                    // `bit_and(bit)` and an implicit `bit varying -> bit`
-                    // widening that lets a `bit varying` argument reach it
-                    // too (verified live against `pg_aggregate`/
-                    // `pg_cast`). `bool_and`/`bool_or`'s single fixed
-                    // `ValueType::Boolean` `expected` has no such split, so
-                    // its plain exact-match `else` arm below was enough;
-                    // this pair needs the same "ask the registry" widen-check
-                    // the `Numeric` branch above uses, since one static
-                    // `arg_types` slot can't name two acceptable types. The
-                    // `AGGREGATE_FUNCTION_SPECS` row's own `arg_types` entry
-                    // is therefore just a representative placeholder
-                    // (`Other(PgType::Bit)`), never compared against
-                    // directly.
+                    // `bit_and`/`bit_or` accept both `PgType::Bit` and
+                    // `PgType::VarBit` (Postgres has `bit_and(bit)` and an
+                    // implicit `bit varying -> bit` cast), which one
+                    // `arg_types` slot can't name: the spec's
+                    // `Other(PgType::Bit)` is a placeholder, and the
+                    // registry decides.
                     super::registry::aggregate_result_type(name, arg_t).is_some()
                 } else {
                     arg_t == *expected
@@ -5590,13 +5286,11 @@ fn infer_binary_op(
 ) -> Result<ValueType, ValidationError> {
     let null_operand = lhs_t.is_none() || rhs_t.is_none();
     let (lhs_t, rhs_t) = resolve_null_operands(op, lhs_t, rhs_t, field_name)?;
-    // Operand admissibility *and* the result type both
-    // come from `registry::operator_result_type`, which models
-    // Postgres's family of `+`/`>` operators (`int4pl`,
-    // `numeric_add`, and the implicit `int -> numeric` coercion
-    // between them) rather than the single exact signature this used
-    // to compare against. `OperatorSpec::arg_types` survives only as
-    // the canonical shape a `TypeMismatch` names.
+    // Operand admissibility and the result type both come from
+    // `registry::operator_result_type`, which models Postgres's
+    // operator families and implicit `int -> numeric` coercion.
+    // `OperatorSpec::arg_types` is only the shape a `TypeMismatch`
+    // names.
     if let Some(result) = super::registry::operator_result_type(op, lhs_t, rhs_t) {
         if op == super::ast::Operator::AtTimeZone {
             check_utc_zone(rhs, field_name)?;
@@ -6061,15 +5755,12 @@ pub(super) fn common_numeric_type(a: ValueType, b: ValueType) -> Option<ValueTyp
         return None;
     } else {
         match (a, b) {
-            // `COALESCE` resolves through Postgres's
-            // `select_common_type`, which is *not* the same algorithm
-            // operator overload resolution uses, and the difference is
-            // visible: a live server types `coalesce(1::real, 1::numeric)`
-            // (and `coalesce(1::numeric, 1::real)`, and both orders of
-            // `real`/`integer`) as **`real`**, while `1::real + 1::numeric`
-            // is `double precision`. So a float wins over every exact type
-            // here without being widened, and only a genuine `double
-            // precision` operand produces `double precision`.
+            // `COALESCE` resolves through Postgres's `select_common_type`,
+            // not operator resolution: `coalesce(1::real, 1::numeric)` is
+            // `real` (either order, and for `real`/`integer`), while
+            // `1::real + 1::numeric` is `double precision`. A float wins
+            // over every exact type unwidened; only a `double precision`
+            // operand gives `double precision`.
             (ValueType::Float(x), ValueType::Float(y)) => {
                 (ValueType::Float(x.wider(y)), UnifyRule::Float)
             }
@@ -6164,13 +5855,12 @@ enum Mark {
     Done(usize),
 }
 
-/// DFS with a visiting/done mark set, hand-rolled per the repo's convention
-/// of avoiding a graph crate for a problem this small. It also bounds how
-/// deep the fields' reads of one another nest: a field's expression, with the
-/// calculated fields it reads inlined (each read costing at least one level),
-/// may be at most [`MAX_EXPRESSION_DEPTH`] high, so the passes that walk the
-/// fields' dependency graph or an inlined expression recurse a bounded number
-/// of times.
+/// DFS with a visiting/done mark set. It also bounds how deep the fields'
+/// reads of one another nest: a field's expression, with the calculated
+/// fields it reads inlined (each read costing at least one level), may be
+/// at most [`MAX_EXPRESSION_DEPTH`] high, so the passes that walk the
+/// fields' dependency graph or an inlined expression recurse a bounded
+/// number of times.
 fn detect_cycle(deps: &HashMap<&str, FieldDeps>) -> Result<(), ValidationError> {
     let mut marks: HashMap<&str, Mark> = HashMap::with_capacity(deps.len());
     let mut names: Vec<&str> = deps.keys().copied().collect();

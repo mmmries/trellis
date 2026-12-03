@@ -1,168 +1,53 @@
 //! A `JOIN` transform's apply step (ADR-0019).
 //!
-//! # When it runs
+//! A `JOIN` definition ([`applies`]) applies every captured change from its
+//! build's start on. Entry points, all through one writer ([`write_locked`]):
 //!
-//! A `JOIN` definition ([`applies`]) is built by its plan
-//! job (a fresh build or a `RESUME`) or its sweep job (a rebuild in place) in
-//! one transaction ([`build`], "A build" below), and applies every captured
-//! change from the build's start on.
-//!
-//! Either table may be another definition's target (ADR-0019).
-//! A target is never captured: its writers stage each changed key
-//! through the target-mutation seam as exact old and new images ordered by
-//! the write token (`super::target_mutations`, "The image feed"), and the side
-//! consumes them as it consumes captured images. A target is never truncated
-//! as a ring operation (a source `TRUNCATE` upstream clears the target key by
-//! key), so such a side's truncate floor never rises. Its fresh build or
-//! `RESUME` waits for the seam fence first (`super::build`'s "Seam-fed
-//! sources"). An upstream build that writes its target outside the seam
-//! rebuilds the `JOIN` (`intake::catch_up::park_target_catchup_if_read`).
-//!
-//! Either table may be a partitioned root (ADR-0019 "Either side may
-//! be partitioned"). A node operation (`DROP`, `DETACH`, `TRUNCATE`,
-//! `ATTACH`, a new leaf, a `DEFAULT` whose siblings changed, the complement
-//! sweep's hit) is corrected by `super::partition_correction`, which
-//! recomputes that side's cells that route to the node through
-//! [`recompute_routed`]: steps 2 to 5 below, so the cells' change reaches
-//! `T` under their `J` locks.
+//! - [`apply_join_target`]: one page (the steps below).
+//! - [`build`]: a fresh build, a `RESUME` or a rebuild in place, one
+//!   transaction, or one per [`BuildWork`] step with a partitioned side
+//!   (`super::build::run_join_steps` keeps the cursor).
+//! - [`release`]: a quarantine release, or the automatic retry, of a key.
+//! - [`recompute_routed`]: a partition correction's cells
+//!   (`super::partition_correction`).
+//! - [`JoinTargetPlan::truncate`]: a source `TRUNCATE`, cleared by the page
+//!   that carries it.
 //!
 //! # One page ([`apply_join_target`])
 //!
-//! A page carries changes of either table, or both. In its one transaction,
-//! under `READ COMMITTED` so every statement after a lock sees each writer
-//! the lock waited for (ADR-0019's JR2):
+//! A page carries changes of either table, or both, in one `READ COMMITTED`
+//! transaction (JR2):
 //!
-//! 1. **Stage.** Each side's ring rows are split into sides and summed per
-//!    (cell, transaction, statement) into a session table, before any lock,
-//!    by the group-basis writer (`super::group_basis`): `P`'s cells are the `FROM`
-//!    side's `GROUP BY` columns and join key, `M`'s the joined side's. A
-//!    joined row with a `NULL` in any join-key column joins nothing and is
-//!    never staged. An image-less change (a `Recompute`: a released key, a
-//!    Re-derive, a catch-up) has no sides: it names the cells to recompute,
-//!    its key's current row's and its prior-image hint's, read before any
-//!    lock as a plain aggregate's do (`super::group_basis`).
-//! 2. **Lock (JR1).** The pair's lock row: `FOR SHARE`, or `FOR UPDATE` on
-//!    a page that carries a `TRUNCATE` of either side (below). Then `J`:
-//!    one sorted `insert … on conflict do nothing` of every non-null key
-//!    the page names, then one sorted `select … for update` of the same
-//!    keys. `J` rows are never deleted (ADR-0019), which is what makes that
-//!    pair of statements exact. A key with a `NULL` part takes no `J` row
-//!    and no lock. Then the `P` cells and the `M` cells, each in one sorted
-//!    statement. `FOR UPDATE` on both sides makes every key's lock mode the
-//!    page's one mode, so a mixed page never upgrades.
-//! 3. **Apply the sides.** The group-basis writer applies the staged sides to `P`
-//!    and `M` (each cell's basis and its side's truncate floor filter them),
-//!    and records the change it applied per cell. Then each cell to
-//!    recompute is rewritten from a `GROUP BY` of its source rows, with the
-//!    statement's snapshot as its basis (ADR-0002's R1, R5, R6), and its
-//!    change recorded the same way.
-//! 4. **The product (JR3).** One statement computes the change to `T` from
-//!    the cells' changes and the partials the page holds locked:
-//!    `ΔP ⊗ M_new + P_old ⊗ ΔM`, and for `LEFT` the unmatched terms: a `P`
-//!    cell with a `NULL` key part always lands in the `NULL` joined group,
-//!    and every `P` cell of a key moves in or out of it as the key's
-//!    `J.matches` crosses zero. The same statement adds `ΣΔM.n` to each
+//! 1. **Stage.** Each side's ring rows are summed per (cell, transaction,
+//!    statement) into a session table, before any lock (`super::group_basis`).
+//!    `P`'s cells are the `FROM` side's `GROUP BY` columns and join key, `M`'s
+//!    the joined side's. A joined row with a `NULL` in any join-key column
+//!    joins nothing and is never staged. An image-less change names the cells
+//!    to recompute: its key's current row's and its prior-image hint's.
+//! 2. **Lock (JR1).** The pair's lock row, `J` (insert, then lock), the `P`
+//!    cells, the `M` cells, each in one sorted statement.
+//! 3. **Apply the sides** to `P` and `M`, recording each cell's change; then
+//!    each cell to recompute is rewritten from a `GROUP BY` of its source
+//!    rows, with the statement's snapshot as its basis (R1, R5, R6).
+//! 4. **The product (JR3).** One statement stages the change to `T` from the
+//!    cells' changes and the partials held locked, and adds `ΣΔM.n` to each
 //!    key's `J.matches`.
-//! 5. **`T`.** The changed `T` groups are created and locked in one sorted
-//!    statement (a zero group the tombstone pass collected is created
-//!    afresh: `super::group_basis`'s "Zero groups"), then the group-basis writer
-//!    adds the deltas to `T`'s hidden partials and writes each visible row
-//!    whose value changed (only while its row count is above 0), through
-//!    the target-mutation seam.
+//! 5. **`T`.** The changed groups are created and locked in one sorted
+//!    statement, then written through the target-mutation seam.
 //!
-//! The lock order is ADR-0019's: lock row, `J` sorted, `P` then `M` cells
-//! sorted, `T` groups sorted. A page applies its `JOIN` targets in target
-//! order, after its other aggregate targets.
+//! # Owning docs
 //!
-//! # `TRUNCATE` ([`JoinTargetPlan::truncate`])
-//!
-//! A source `TRUNCATE` drains on a page of its own segment, which the drain
-//! barrier orders after every page of earlier segments and before every
-//! page of later ones, of either table (`super::apply::next_claimable_segments`).
-//! That is ADR-0019's two-sided barrier, mixed pages included. Holding the
-//! lock row `FOR UPDATE`, before its `J` locks, the page clears what the
-//! truncate empties: for the `FROM` side, `P` and `T`; for the joined side,
-//! `M`, every `J.matches` (to 0) and `T`, then refills `T` from `P` (each
-//! cell's unmatched term for `LEFT`, nothing for `INNER`). Each side raises
-//! its own truncate floor, so a change from before the truncate that still
-//! reaches a page is refused. The visible target is cleared through the
-//! seam. Then the page applies its other changes as any page does. The
-//! hidden tables are emptied by `DELETE`, not `TRUNCATE`: another writer
-//! (a release) may hold a hidden table's `ACCESS SHARE` from its working
-//! tables' `create … as select` while it queues on the lock row.
-//!
-//! # A build ([`build`])
-//!
-//! With both sides unpartitioned (or empty), a fresh build, a `RESUME`
-//! (which recreates the hidden tables and keeps the visible target) and a
-//! rebuild in place of a live `JOIN` (a
-//! `request_backfill` of either table, a re-installed capture) are one
-//! `READ COMMITTED` transaction over both structures: a page
-//! whose two sides both recompute every cell they enumerate from one `GROUP
-//! BY` of the whole table, through the same writer ([`write_locked`]).
-//!
-//! 1. The lock row `FOR SHARE`.
-//! 2. **Enumerate** each side's cells (ADR-0002's R8): its hidden table's,
-//!    its table's, and those of the old images in the ring, by a `create
-//!    temp table … as select`, which Postgres can run in parallel.
-//! 3. `J` `FOR UPDATE` on the union of both sides' keys, in one sorted
-//!    statement, then the `P` cells with a `NULL` key part, which take no `J`
-//!    row (`J` holds every other cell). Pages of keys the
-//!    build holds wait for its commit; the other keys' pages run through.
-//! 4. Each side's snapshot statement, one `GROUP BY` of its table into a
-//!    temp table (parallel where Postgres can), whose snapshot is each cell's
-//!    basis, taken after every lock statement; then its write of the cells it
-//!    enumerated, each written once: an update of a cell the hidden table
-//!    holds, an insert of one it doesn't. A cell first seen after the
-//!    enumeration is left to its pages. Then the product of both sides'
-//!    changes into `T`. The working tables are analyzed as they fill, so
-//!    these statements are planned for millions of cells.
-//! 5. `T`: its groups are locked **after** the product, so the set is exactly
-//!    the groups the product reads under `J`, with every group of the visible
-//!    target and of `T`'s hidden table added (R8 one level up). One sorted
-//!    upsert locks and writes them (ADR-0028, W3): each group's delta, zero or not, is
-//!    inserted as a new row or added to the row there, so the groups it
-//!    locks are the groups it writes, and a page's strict two-step form and
-//!    its lock-gap check have nothing to catch here. `T` changes only as the
-//!    product's delta; each group's visible row is then compared with the
-//!    row the target holds (prior images are the held rows), which also
-//!    removes the row of a group no source row backs.
-//!
-//! Readers see the old `T` and the old visible rows until the commit. A
-//! `TRUNCATE` page waits for the commit on the lock row and then clears what
-//! the build wrote; the build holds `ACCESS SHARE` of both tables, so a
-//! `TRUNCATE` statement queues behind it. The build's hold on both
-//! structures, the xmin horizon and the ring's retirement lasts the whole
-//! transaction (`docs/recommendations.md`).
-//!
-//! A rebuild in place repairs what capture missed and visible rows that
-//! disagree with `T`, not a hand edit of a hidden table, which a `RESUME`
-//! recreates.
-//!
-//! # A build with a partitioned side
-//!
-//! A side that is a partitioned root with rows is built per side and
-//! per leaf, in transactions of their own ([`BuildWork`]): every unpartitioned
-//! side whole, then each partitioned side's leaves in oid order and its
-//! remainder, each step the shape of [`recompute_routed`] (steps 1 to 4 above
-//! over the region's cells, `T` written as a delta from the partials), then a
-//! final step that locks every group of the visible target and of `T` (step
-//! 5's upsert, with no delta) and compares each visible row with the row the target holds. The job's cursor
-//! names the last step committed (`super::build::run_join_steps`). Readers
-//! see progressive values until the final step commits.
-//!
-//! A `RESUME` build parks its readers' catch-up when it commits: its
-//! pages computed prior images from empty partials while the target kept the
-//! earlier rows, so a reader holds rows those images don't match, and its
-//! rebuild overwrites them. The park is in the last transaction, once.
-//!
-//! # Release ([`release`])
-//!
-//! A quarantine release, and the automatic retry, of a key held for a
-//! `JOIN` recomputes every cell of the key's side it could owe (ADR-0002's
-//! R8): those its parked changes named (`poison_held.agg_groups`) and its
-//! current row's, through steps 2 to 5 above, in the release's own
-//! transaction.
+//! - Lock order and modes (JR1 to JR3):
+//!   `docs/decisions/0019-join-transforms.md#a-page-takes-one-lock-mode-per-key-and-never-upgrades`.
+//! - `TRUNCATE`:
+//!   `docs/decisions/0019-join-transforms.md#truncate-of-either-side-excludes-writers-of-both-behind-a-two-sided-barrier`.
+//! - A side that is another definition's target (`super::target_mutations`):
+//!   `docs/decisions/0019-join-transforms.md#a-side-may-be-another-transforms-target-through-the-target-change-feed`.
+//! - A build, whole or per leaf:
+//!   `docs/decisions/0019-join-transforms.md#a-build-fills-p-and-m-from-each-source-and-t-from-them`,
+//!   `docs/staging-and-claiming/builds.md#an-aggregates-or-a-joins-build`.
+//! - A page's place among its targets:
+//!   `docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#join-targets`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -578,8 +463,8 @@ impl JoinTargetPlan {
                     Side::From => t_shape.args[..from_args.len()].to_vec(),
                     Side::Joined(_) => t_shape.args[from_args.len()..].to_vec(),
                 };
-                // An argument is never evaluated on a row that is no member
-                // (#1991), whatever order the planner evaluates quals in.
+                // An argument is never evaluated on a row that is no member,
+                // whatever order the planner evaluates quals in.
                 let args: Vec<Arg> = args
                     .into_iter()
                     .map(|arg| match &predicate {
@@ -721,7 +606,7 @@ impl JoinTargetPlan {
     }
 
     /// Adds one folded change of `side`'s table. An image-less change names
-    /// cells to recompute (see the module doc).
+    /// cells to recompute.
     pub(crate) fn push(&mut self, side: Side, change: &FoldedChange) -> Result<(), ApplyError> {
         let plan = self.side_mut(side);
         plan.plan.push(change)?;
@@ -731,8 +616,10 @@ impl JoinTargetPlan {
     }
 
     /// Adds a `TRUNCATE` of `side`'s table, `change`, whose `lsn` is `lsn`:
-    /// the page clears what it empties before its other changes (see the
-    /// module doc).
+    /// the page clears what it empties before its other changes (`clear`).
+    /// The drain barrier gives a `TRUNCATE` a page of its own segment, after
+    /// every page of earlier segments and before every page of later ones,
+    /// of either table (`super::apply::next_claimable_segments`).
     pub(crate) fn truncate(&mut self, side: Side, lsn: PgLsn, change: &FoldedChange) {
         Truncate::add(&mut self.truncate, side, lsn, change);
         self.t.note(change);
@@ -768,8 +655,7 @@ impl JoinTargetPlan {
         )
     }
 
-    /// A `TRUNCATE` of the joined side's refill of `T` (see the module doc):
-    /// stages, into `T`'s staging table, each `P` cell's unmatched term `P ⊗
+    /// A `TRUNCATE` of the joined side's refill of `T`: stages, into `T`'s staging table, each `P` cell's unmatched term `P ⊗
     /// U` per `T` group. Run after `T` is emptied and before the page's own
     /// sides apply, so it reads `P` as it was before them.
     fn refill_sql(&self) -> String {
@@ -841,12 +727,13 @@ impl JoinTargetPlan {
         j_lock_statement(&self.j_ident, &cols, &cols.join(", "), &keys)
     }
 
-    /// Step 4's statement (see the module doc): stages the product's change
-    /// per `T` group into `T`'s staging table and adds each key's `ΣΔM.n`
-    /// to `J.matches`. Every read is of rows the page holds locked. A
-    /// `numeric` sum's maps of exceptions are `NULL` while they count
-    /// nothing, the common case, and a product or difference of `NULL` maps
-    /// is `NULL` with no map built ([`SumPart::times`], [`SumPart::sub`]).
+    /// Step 4's statement: stages the product's change per `T` group into
+    /// `T`'s staging table, `ΔP ⊗ M_new + P_old ⊗ ΔM` plus `LEFT`'s
+    /// unmatched terms, and adds each key's `ΣΔM.n` to `J.matches`. Every
+    /// read is of rows the page holds locked. A `numeric` sum's maps of
+    /// exceptions are `NULL` while they count nothing, the common case, and
+    /// a product or difference of `NULL` maps is `NULL` with no map built
+    /// ([`SumPart::times`], [`SumPart::sub`]).
     fn product_sql(&self) -> String {
         let p = self.from.plan.hidden();
         let m = self.joined.plan.hidden();
@@ -1284,8 +1171,8 @@ macro_rules! pause {
     };
 }
 
-/// One page's work on one `JOIN` target (see the module doc). Returns the
-/// visible rows written and deleted.
+/// One page's work on one `JOIN` target (the module doc's steps). Returns
+/// the visible rows written and deleted.
 #[tracing::instrument(
     name = "staging.apply_join_target",
     skip_all,
@@ -1330,7 +1217,7 @@ async fn create_working_tables(
     Ok(())
 }
 
-/// Steps 2 to 5 of a page (see the module doc), over the sides already
+/// Steps 2 to 5 of a page (the module doc's), over the sides already
 /// staged and the cells already named: the lock row and a truncate's clear,
 /// `J`, the cells, the cells' changes, the product and `T`.
 ///
@@ -1348,7 +1235,10 @@ async fn write_locked(
     build: bool,
     bulk: bool,
 ) -> Result<(usize, usize), ApplyError> {
-    // 2. The pair's lock row, a truncate's clear, `J`, then the cells.
+    // 2. The pair's lock row, a truncate's clear, `J`, then the cells. `J`
+    // rows are never deleted, so its insert-then-lock holds every key; a key
+    // with a `NULL` part takes no `J` row. `FOR UPDATE` from both sides, so
+    // a mixed page never upgrades a lock.
     let mode = if plan.truncate.is_some() {
         LockRowMode::Update
     } else {
@@ -1443,7 +1333,7 @@ async fn write_locked(
         // so only it can count their rows. An `ANALYZE` from outside, or an
         // autovacuum mid-build, records them as empty (`reltuples = 0`),
         // and the product, `J`'s update above all, is planned as a nested
-        // loop over millions of rows (#1839).
+        // loop over millions of rows.
         group_basis::analyze(
             txn,
             &[
@@ -1533,11 +1423,17 @@ async fn write_locked(
     Ok((written, deleted + removed))
 }
 
-/// A page's `TRUNCATE` clear (see the module doc), under the lock row held
-/// `FOR UPDATE`: empties the truncated sides' cells and raises their
-/// floors, zeroes every `J.matches` for the joined side, empties `T` and
-/// the visible target (through the seam), and for the joined side refills
-/// `T`'s staging from `P`. Returns how many visible rows it deleted.
+/// A page's `TRUNCATE` clear, under the lock row held `FOR UPDATE` and
+/// before its `J` locks: empties the truncated sides' cells and raises their
+/// floors (so a change from before the truncate that still reaches a page
+/// is refused), zeroes every `J.matches` for the joined side, empties `T`
+/// and the visible target (through the seam), and for the joined side
+/// refills `T`'s staging from `P` (`LEFT` only). Returns how many visible
+/// rows it deleted.
+///
+/// The hidden tables are emptied by `DELETE`, not `TRUNCATE`: another writer
+/// (a release) may hold a hidden table's `ACCESS SHARE` from its working
+/// tables' `create … as select` while it queues on the lock row.
 async fn clear(
     txn: &Transaction<'_>,
     plan: &JoinTargetPlan,
@@ -1658,11 +1554,11 @@ pub(crate) async fn plan_for(
 }
 
 /// A quarantine release's (or the automatic retry's) work on `definition`, a
-/// `JOIN` that applies, for `key` of `src_table` (see the module doc):
-/// recomputes every cell of the key's side named by `cells` (the held row's
+/// `JOIN` that applies, for `key` of `src_table`, in the release's own
+/// transaction: recomputes every cell of the key's side named by `cells` (the held row's
 /// `agg_groups`: objects of the side's cell columns) and the cell of the
-/// key's current row, carries the change to `T` under the `J` locks, and
-/// stages the seam's rows for every visible row that changed. The caller
+/// key's current row (R8), carries the change to `T` under the `J` locks
+/// (steps 2 to 5 of a page), and stages the seam's rows for every visible row that changed. The caller
 /// holds the version fence of `src_table`, so no page of it runs meanwhile.
 /// Returns whether `definition` is such a `JOIN`; when it isn't, does
 /// nothing.
@@ -1695,8 +1591,9 @@ pub(crate) async fn release(
 }
 
 /// A partition correction's recompute on `definition`, a `JOIN` that
-/// applies (ADR-0019 "Either side may be partitioned";
-/// `super::partition_correction`): every cell of `side` named by `cells`
+/// applies (`super::partition_correction`,
+/// `docs/decisions/0019-join-transforms.md#either-side-may-be-partitioned-when-its-partial-key-holds-every-partition-key-column`):
+/// every cell of `side` named by `cells`
 /// (objects of the side's cell columns: the cells that route to the node,
 /// which the correction enumerates) is locked and rewritten from a
 /// `GROUP BY` of its rows, with the statement's snapshot as its basis,
@@ -1751,17 +1648,16 @@ pub(crate) async fn recompute_routed(
 ///    cells, `P`'s and `M`'s snapshot statements and absolute writes (each
 ///    side's `GROUP BY`, after every lock statement, holds the snapshot that
 ///    is its cells' basis; each cell is written once), then the product of
-///    the cells' changes into `T`.
-///    A cell first seen after the enumeration is not locked, so it is not
-///    written: its pages apply it.
+///    the cells' changes into `T`. Pages of keys the build holds wait for
+///    its commit. A cell first seen after the enumeration is not locked, so
+///    it is not written: its pages apply it.
 /// 4. `T`: its groups are locked and written after the product, in one
-///    sorted upsert, so the set is the product's groups, read from rows held
-///    under `J`, plus every group of the visible target and of `T`'s hidden
-///    table (R8 one level up). `T` changes only as the product's delta; every
-///    locked group's visible row is then
-///    compared with the row the target holds, which removes the row of a
-///    group no source row backs and repairs a row that disagrees with `T`'s
-///    partials.
+///    sorted upsert (W3), so the set is the product's groups, read from rows
+///    held under `J`, plus every group of the visible target and of `T`'s
+///    hidden table (R8 one level up). `T` changes only as the product's
+///    delta; every locked group's visible row is then compared with the row
+///    the target holds, which removes the row of a group no source row backs
+///    and repairs a row that disagrees with `T`'s partials.
 ///
 /// [`BuildWork::Side`], one step of a build with a partitioned side: steps 1
 /// to 3 over that side's cells in the region alone, `J` on their keys, `T`

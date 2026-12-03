@@ -1,4 +1,4 @@
-//! Aggregate-call modifiers (#1739): Postgres parses `DISTINCT`/`ALL` before
+//! Aggregate-call modifiers: Postgres parses `DISTINCT`/`ALL` before
 //! the arguments, `ORDER BY` after them and `FILTER (WHERE ...)` after the
 //! `)`. Trellis supports none, so each gets a named refusal. Text Postgres
 //! rejects keeps its existing error (ADR-0022).

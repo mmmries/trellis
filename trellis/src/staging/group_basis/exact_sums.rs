@@ -1,6 +1,7 @@
-//! Float and `interval` sums ("Float and interval sums" in the module doc of
-//! `super`): how a `SUM` or `AVG` over `real`, `double precision` or
-//! `interval` enters the `numeric` partials and is read back out.
+//! Float and `interval` sums
+//! (`docs/decisions/0002-async-data-flow.md#float-and-interval-sums-are-exact`):
+//! how a `SUM` or `AVG` over `real`, `double precision` or `interval` enters
+//! the `numeric` partials and is read back out.
 //!
 //! Each value is converted exactly to one `numeric` ([`SumKind::summand`]),
 //! so its partials are a `numeric` argument's ([`super::NUMERIC_PARTS`]),

@@ -4,15 +4,14 @@
 //! A leaf created, written and dropped between two reconcile passes changes
 //! neither fingerprint the pass compares ([`super::partitions`]), so no
 //! correction is queued for it, and the groups its rows reached stay counted.
-//! Those groups lie where no current leaf takes a row: in the complement of
-//! the tree's bounds. Every pass therefore looks for target groups there and,
-//! when it finds any, queues a correction of the whole complement, which the
-//! correction engine ([`crate::staging::partition_correction`]) runs like a
-//! gone node's: it recomputes the groups that route to it.
+//! Those groups lie in the complement of the tree's bounds. [`sweep`] looks
+//! for target groups there every pass and, when it finds any, queues a
+//! correction of the whole complement, which the correction engine
+//! ([`crate::staging::partition_correction`]) runs like a gone node's.
 //!
 //! # The complement forms
 //!
-//! The complement is computed from each partitioned node's children's bounds
+//! [`complement`] computes it from each partitioned node's children's bounds
 //! (`pg_get_expr(relpartbound)`), read live:
 //!
 //! - **`HASH`**: the remainders of the greatest modulus that no child covers,
@@ -23,33 +22,24 @@
 //!   `RANGE` child takes.
 //! - **`LIST`**: every value no child lists, `NULL` included unless one does.
 //!
-//! A partitioned node with a `DEFAULT` child has no complement: the
-//! `DEFAULT` takes everything its siblings don't. Under a middle, the
-//! complement is the middle's own route (its bound and its ancestors') and
-//! its children's gaps. When no node has a complement (a `DEFAULT` under the
-//! root, or every `HASH` remainder present) the sweep runs no statement.
+//! A partitioned node with a `DEFAULT` child has no complement. Under a
+//! middle, the complement is the middle's own route (its bound and its
+//! ancestors') and its children's gaps. When no node has a complement the
+//! sweep runs no statement.
 //!
-//! # Ordering against DDL
-//!
-//! The sweep runs in its own `READ COMMITTED` transaction under the pinned
-//! settings ([`super::partitions::pinned_settings`]). It reads the lifecycle
-//! fingerprint, **then** the bounds, finds and queues the hits, and reads the
-//! fingerprint again in a new statement. If the tree changed, it rolls back
-//! and starts over (up to [`ATTEMPTS`] times a pass). A leaf created after
-//! the bounds were read, whose rows the stale complement would include, is
-//! seen by the second read; reading the bounds before the first would let a
-//! leaf created between the two reads pass both.
-//!
-//! The groups of a gone node whose correction is still queued (with a usable
-//! text) are left out of the search: that correction covers them. The
-//! queued complement itself is not narrowed by them, so the same complement
-//! is queued once however long the gone node's correction takes.
-//!
-//! # What the sweep reads
+//! # What the sweep reads, and when
 //!
 //! The groups of every aggregate that reads the source and applies, and the
 //! cells of every `JOIN` side it is (`P` or `M`, whose key holds every
-//! partition-key column, where the `JOIN`'s target may not).
+//! partition-key column, where the `JOIN`'s target may not). The groups of a
+//! gone node whose correction is still queued (with a usable text) are left
+//! out of the search: that correction covers them. The queued complement
+//! itself is not narrowed by them, so the same complement is queued once
+//! however long the gone node's correction takes.
+//!
+//! The sweep runs in its own `READ COMMITTED` transaction under the pinned
+//! settings ([`super::partitions::pinned_settings`]), and re-reads the
+//! lifecycle fingerprint after it queues (`attempt` has the order).
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -775,7 +765,10 @@ async fn attempt(
     txn.batch_execute("set local standard_conforming_strings = on")
         .await?;
     let started = crate::clock::now();
-    // The lifecycle catalog first, then the bounds: see the module doc.
+    // The lifecycle catalog first, then the bounds: a leaf created after the
+    // bounds were read, whose rows the stale complement would include, is
+    // seen by the second fingerprint read. Bounds first would let a leaf
+    // created between the two reads pass both (ADR-0017).
     let Some(first) = partitions::read_fingerprints(&*txn, table).await? else {
         return Ok(Attempt::Done);
     };

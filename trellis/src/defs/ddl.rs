@@ -1,59 +1,28 @@
 //! Target-table DDL for a 1-1 [`TransformDef`].
 //!
-//! **Neighbor-table convention**: the target table is created under the
-//! literal name `def.target`, in a separately-configurable *target schema*
-//! (`Config::target_schema`) — deliberately decoupled from the
-//! Trellis-managed catalog schema (`Config::schema`) `crate::pool` points
-//! `search_path` at, and defaulting to `public` (the
-//! same default any other bare `CREATE TABLE` would land in) rather than
-//! the Trellis instance schema: a POC that defaulted target tables into the
-//! Trellis schema found a high chance of future name conflicts as Trellis
-//! grows its own catalog/state tables there. The target table never lands
-//! back onto the source table either way (`docs/data-flow.md`'s
-//! "calculated columns live on a neighbor table" rule: writing them onto the
-//! captured source row would feed our own writes back into capture). No extra
-//! prefix/suffix is added to `def.target` because `transform_definitions.target_table`
-//! is already `unique` (see the catalog migration), so collisions
-//! across definitions are already ruled out at the catalog layer; deriving
-//! a *different* name from it would just be a second name to keep in sync
-//! for no benefit. That catalog constraint is global across every target
-//! schema today (not scoped per-schema) — more conservative than strictly
-//! necessary now that target tables can live in different schemas, but
-//! left as-is pending a decision on whether per-schema uniqueness is worth
-//! the extra catalog complexity.
+//! Also the key contract: how a table's key is read ([`source_primary_key`],
+//! [`identity_key_columns`]) and how one row's key renders as text
+//! ([`pk_key_sql_expr`]/[`join_pk_key`], decoded by [`split_pk_key`]). Every
+//! producer and consumer of key text goes through those, at any arity.
 //!
-//! The target's primary key is inherited from the source table's own primary
-//! key (name and type, introspected live from `pg_catalog` — the one piece
-//! of schema introspection this issue needs, distinct from the general
-//! "introspect the whole source schema" question the catalog module
-//! left open), at whatever arity the source declares it: a composite
-//! (multi-column) source primary key mirrors onto the target as a real,
-//! composite `primary key (...)` table constraint, and a source
-//! keyed by a nullable unique index (an aggregate or `JOIN` target's `GROUP
-//! BY` columns) gives the target the same `unique nulls not distinct` key
-//! over its nullable columns — every
-//! consumer of a 1-1 target's own key (this DDL, the Re-derive build's
-//! key-range chunks, `staging::apply`'s live CDC apply,
-//! `staging::quarantine`'s recompute, `staging::self_check`'s divergence
-//! detector) renders and compares it through the shared, arity-generic
-//! key-contract text ([`pk_key_sql_expr`]/[`join_pk_key`]/[`split_pk_key`]),
-//! the same encoding an aggregate's `GROUP BY` key uses, at any arity
-//! ([`source_primary_key`] accepts a composite key, and no 1-1-specific
-//! consumer narrows it back to one column).
-//! Every key column's Postgres type must be
-//! [text-stable](super::join_key_types::is_text_stable_join_key_type) — the same
-//! allowlist a `JOIN` key is held to — since every
-//! consumer of this key compares it via `::text` casts just like a join key;
-//! an unsafe type (e.g. `numeric`, `interval`) is rejected at
-//! definition time rather than risking a silent missed/duplicated target row
-//! later. `bytea` and `timestamptz` are on the allowlist: `bytea`'s `::text`
-//! rendering is a bijection once `bytea_output` is pinned, and
-//! `timestamptz`'s `TimeZone` is pinned everywhere `DateStyle` is.
+//! The target table is named `def.target` and lives in the target schema
+//! (`Config::target_schema`), never on the source table
+//! (`docs/data-flow.md#capture-by-triggers`). SQL names it through
+//! [`qualified_target_table`]: no Trellis session has the target schema on
+//! its `search_path` (ADR-0011).
 //!
-//! Every calculated field is typed per its inferred
-//! [`super::ast::ValueType`] (reusing
-//! [`super::validate::infer_field_types`] rather than a second type-inference
-//! implementation).
+//! A 1-1 target mirrors its source's key ([`pk_columns_ddl`]): a `primary
+//! key`, or `unique nulls not distinct` when a key column is nullable. Which
+//! key a table is keyed by is ADR-0026
+//! (`docs/transforms.md#the-key-a-transform-keys-each-table-by`). Every key
+//! column's type must be
+//! [text-stable](super::join_key_types::is_text_stable_join_key_type), the
+//! allowlist a `JOIN` key is held to, since every consumer compares the key
+//! as `::text`.
+//!
+//! A calculated field's column takes its inferred [`super::ast::ValueType`]
+//! ([`super::validate::infer_field_types`]); a passthrough takes its source
+//! column's copy type ([`field_column_pg_types`], ADR-0020).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -69,54 +38,35 @@ use super::ast::{FieldDef, KeySpace, TransformDef, ValueType};
 use super::validate::ValidationError;
 
 /// The Postgres column type for a calculated field or grouping column of a
-/// given [`ValueType`] — shared by [`create_target_table`] and
-/// [`create_aggregate_target_table`] rather than duplicated. `pub(crate)`
-/// so the rest of the crate (the ledger's DDL, the backfill) renders the
-/// same casts without a second type-name table.
+/// given [`ValueType`]: the crate's one type-name table (target DDL, the
+/// ledger's DDL, the backfill's casts).
 ///
-/// Returns [`Cow`] rather than a bare `&'static str`: every
-/// family but one renders a fixed keyword and stays `Cow::Borrowed`;
-/// [`PgType::Enum`] is the one family whose rendering
-/// is a function of *which* enum type a given column is — see
-/// [`PgType::sql_type_name`]'s own doc comment.
+/// A [`Cow`] because [`PgType::Enum`] renders the name of its own enum type
+/// ([`PgType::sql_type_name`]); every other family is a fixed keyword.
 pub(crate) fn pg_type_name(value_type: ValueType) -> Cow<'static, str> {
     match value_type {
         ValueType::Numeric => Cow::Borrowed("numeric"),
-        // A derived exact-integer column is declared with the
-        // width Postgres would give the same expression, not the `numeric`
-        // every integer used to collapse into.
+        // A derived integer or float column is declared with the width
+        // Postgres gives the same expression, not `numeric`.
         ValueType::Integer(width) => Cow::Borrowed(width.pg_name()),
-        // Likewise a derived float column is declared `real` or
-        // `double precision`, the type Postgres gives the same expression —
-        // not the `numeric` both used to collapse into.
         ValueType::Float(width) => Cow::Borrowed(width.pg_name()),
         ValueType::Text => Cow::Borrowed("text"),
         ValueType::Boolean => Cow::Borrowed("boolean"),
         ValueType::Uuid => Cow::Borrowed("uuid"),
-        // A passthrough-only `Other` family still needs a real
-        // column type when it *is* rendered into DDL/cast SQL (e.g. a
-        // `SELECT jsonb_col AS jsonb_col` passthrough field) —
-        // `PgType::sql_type_name` is that keyword. Note it is deliberately
-        // *not* `PgType::name` (the persisted token): `Unrecognized` has no
-        // real Postgres type keyword and renders as `text` here. See that
-        // method's doc comment.
+        // `sql_type_name`, not `PgType::name` (the persisted token):
+        // `Unrecognized` has no Postgres type keyword and renders as `text`.
         ValueType::Other(pg_type) => pg_type.sql_type_name(),
     }
 }
 
 /// The source column a bare passthrough/rename field reads, if `field`'s
 /// expression is exactly a reference to one source column (`SELECT author AS
-/// author` or `SELECT author AS foo`) — the only shape whose target column
-/// type can be narrowed to the source column's *concrete* Postgres type.
-/// Returns `None` for any other expression (arithmetic,
-/// aggregates, function calls, literals), whose result genuinely can't be
-/// narrower than its inferred [`ValueType`], so those keep collapsing through
-/// [`pg_type_name`] exactly as before.
+/// author` or `SELECT author AS foo`): the only shape whose target column
+/// takes the source column's concrete type. `None` for any other expression,
+/// which takes [`pg_type_name`] of its inferred [`ValueType`].
 ///
-/// Mirrors [`super::validate`]'s resolution order: a reference
-/// to a *different* calculated field that happens to share a source column's
-/// name resolves to that field, not the source column, so it isn't treated as
-/// a source-column passthrough here.
+/// Resolves as [`super::validate`] does: a reference to another calculated
+/// field that shares a source column's name is that field, not a passthrough.
 pub(crate) fn passthrough_source_column<'a>(
     field: &'a FieldDef,
     def: &TransformDef,
@@ -133,16 +83,11 @@ pub struct PrimaryKeyColumn {
     pub name: String,
     /// The column's Postgres type as a copy declares it, rendered by
     /// `defs::copy_type::type_sql`: no modifier, and schema-qualified unless
-    /// it is a `pg_catalog` type (e.g. `integer`, `text`, `numeric`) — safe
-    /// to interpolate directly into DDL text since it comes from the
-    /// catalog, not user input.
+    /// it is a `pg_catalog` type. Catalog text, safe to interpolate into DDL.
     pub data_type: String,
     /// Whether this key column is **encoded**: a `NULL` renders as
-    /// `chr(1)` and a real `chr(1)` is doubled. It selects between this
-    /// crate's two key-component encodings — see [`encode_key_part`]'s
-    /// "[`nullable`](PrimaryKeyColumn::nullable) selects the encoding"
-    /// section — and every reader treats an encoded column as one that can
-    /// hold `NULL`.
+    /// `chr(1)` and a real `chr(1)` is doubled ([`encode_key_part`]). Every
+    /// reader treats an encoded column as one that can hold `NULL`.
     ///
     /// It is the table's recorded encoding (`definition_keys.encoded_columns`,
     /// [`super::recorded_keys`]), never the live catalog's nullability, so a
@@ -286,53 +231,36 @@ pub enum DdlError {
         /// [`DdlError::RecordedKeyMissing`].
         indexes: Vec<String>,
     },
-    /// A composite primary-key identity string (U+001F-joined, matching
-    /// `join_pk_key`'s composite-key encoding) split into a different number
-    /// of parts than the source table's current primary key has columns —
-    /// either stale staged data from before a primary-key shape change, or a
-    /// real bug in whatever produced the string. Not a definition-time
-    /// validation failure like this enum's other variants, but the same
-    /// typed-error posture: surfaced rather than panicking on staged data this
-    /// module doesn't fully control the provenance of.
+    /// A composite key's text (U+001F-joined) split into a different number
+    /// of parts than the source table's key has columns: stale staged data
+    /// from before a key shape change, or a bug in whatever produced the
+    /// string.
     MalformedCompositeKey {
         source_table: String,
         key: String,
         expected_arity: usize,
         actual_arity: usize,
     },
-    /// The source table's (single-column) primary key resolved to a Postgres
-    /// type outside `super::join_key_types::is_text_stable_join_key_type`'s
-    /// allowlist. Every 1-1 apply/backfill path
-    /// (`staging::apply`, `staging::backfill`) compares this primary key via
-    /// `::text` casts, exactly like a `JOIN` key — so a
-    /// non-text-stable type (`numeric`/`real`/`double precision`: `1.0` vs
-    /// `1.00`; `interval`: `'1 day'` vs `'24 hours'`; `boolean`,
-    /// `json`/`jsonb`; or any unknown type) would let logically-identical
-    /// keys rendered two different ways silently fail to match, missing or
-    /// duplicating target rows with no error. Rejected at definition time
-    /// instead, mirroring [`ValidationError::JoinUnsupportedKeyType`]'s
-    /// treatment of the same class of type for `JOIN` keys.
+    /// A key column of the source table has a type off the key-type
+    /// allowlist. Trellis compares keys as `::text`, so a type whose equal
+    /// values render two ways (`numeric`: `1.0` vs `1.00`; `interval`:
+    /// `'1 day'` vs `'24 hours'`) would miss or duplicate target rows. The
+    /// same rule as [`ValidationError::JoinUnsupportedKeyType`]'s for `JOIN`
+    /// keys.
     UnsupportedPrimaryKeyType {
         source_table: String,
         column: String,
         pg_type: String,
     },
-    /// `def`'s calculated fields failed type inference — meaning `def`
-    /// reached DDL generation without having passed `super::validate::validate`
-    /// against this same `source_columns`, since a validated definition's
-    /// fields always type-check.
+    /// `def`'s calculated fields failed type inference: it reached DDL
+    /// generation without passing validation against the same source
+    /// columns.
     InvalidDefinition(ValidationError),
-    /// Substituting an `super::ast::KeySpace::Aggregate` definition's
-    /// cross-field-alias references (see
-    /// `super::backfill::substituted_field_exprs`) failed — a cyclic alias
-    /// chain or a pathologically large expansion. A real cycle is already
-    /// rejected by `super::validate::validate` before DDL generation runs,
-    /// so this should not be reachable for a definition that reaches this
-    /// point; kept as a typed error rather than a panic, matching this
-    /// module's treatment of every other "should not happen" case above.
-    /// Boxed because `super::backfill::BackfillError` itself has a
-    /// `super::backfill::BackfillError::Ddl` variant holding a [`DdlError`]
-    /// — an unboxed cycle here would make both types infinite-sized.
+    /// Substituting an aggregate definition's references to its other
+    /// fields failed: a cyclic alias chain or an oversized expansion.
+    /// Validation refuses a cycle first, so a validated definition doesn't
+    /// reach this. Boxed because `BackfillError` holds a [`DdlError`] in
+    /// turn.
     AliasSubstitution(Box<super::backfill::BackfillError>),
     /// An aggregate definition the group basis doesn't route reached target
     /// DDL. Define refuses every such aggregate by family before it gets
@@ -354,16 +282,12 @@ pub enum DdlError {
 }
 
 impl DdlError {
-    /// This error's stable, coarse [`ErrorCode`] category (`docs/decisions/0008-public-api-design.md`,
-    /// decision 3). Delegates to the wrapped error's own `code()` where one
-    /// nests here ([`DdlError::InvalidDefinition`], [`DdlError::AliasSubstitution`],
-    /// [`DdlError::Pool`]) or to `error_code::classify_pg_error` for a raw
-    /// Postgres error, so the mapping composes rather than re-deriving a
-    /// category for an error type that already has one.
+    /// This error's stable, coarse [`ErrorCode`] category (ADR-0008). A
+    /// variant that wraps another error reports that error's category.
     pub fn code(&self) -> ErrorCode {
         match self {
-            // The source table's key can't identify its rows — a rejected
-            // definition, same category as any other validation failure.
+            // The source table's key can't identify its rows: a rejected
+            // definition.
             DdlError::NoPrimaryKey { .. }
             | DdlError::DeferrablePrimaryKey { .. }
             | DdlError::KeyOnTrellisTarget { .. }
@@ -728,17 +652,11 @@ pub async fn source_primary_key(
     source_primary_key_in_txn(&**client, source_table).await
 }
 
-/// [`source_primary_key`] against a caller-supplied client instead of a fresh
-/// pooled one — for callers already holding an open transaction
-/// (`catalog::create_definition_inner`'s create-time key gate). Two reasons that
-/// matters there rather than just calling [`source_primary_key`]: taking a *second*
-/// pooled connection while the first one is mid-transaction is the classic
-/// pool-exhaustion deadlock (N concurrent definition creations against a pool of N
-/// connections would each wait forever for a connection the others are holding),
-/// and reading the source relation's shape on the transaction's own connection
-/// keeps this check reading the same session/transaction state (`search_path`,
-/// locks, anything that transaction has itself written) as every check around it,
-/// instead of an unrelated session's independent view.
+/// [`source_primary_key`] on the caller's client, for a caller inside an open
+/// transaction. Taking a second pooled connection mid-transaction can
+/// deadlock the pool (N concurrent defines on N connections each waiting for
+/// one more), and this read must see what the transaction sees (its locks
+/// and its own writes).
 pub(crate) async fn source_primary_key_in_txn(
     client: &impl GenericClient,
     source_table: &str,
@@ -954,10 +872,8 @@ pub mod test_hooks {
 /// The record is read in the same statement as the index, so a caller pays
 /// no extra round trip for it.
 ///
-/// Split out for `intake::harness::enumerate_and_append`,
-/// which must enumerate every table a fixture can name — aggregate targets
-/// included — under exactly the key [`pk_key_sql_expr`] renders for that
-/// table everywhere else. It has never type-gated the tables it enumerates.
+/// `intake::harness::enumerate_and_append` reads keys through this, ungated,
+/// to enumerate every table under the key [`pk_key_sql_expr`] renders.
 pub(crate) async fn identity_key_columns(
     client: &impl GenericClient,
     table: &str,
@@ -1089,150 +1005,67 @@ pub(crate) async fn identity_key_columns_over(
         .collect())
 }
 
-/// The separator a composite primary-key identity string joins its column
-/// values on, the one the capture trigger's key expression (`capture::sql`)
-/// uses too (see `staging::append::TRUNCATE_SENTINEL_KEY`'s doc comment for the
-/// same U+001F choice — but, unlike that whole-key sentinel, a *component's own
-/// value* is not simply assumed never to contain it: Postgres `text`/`varchar`
-/// happily stores U+001F, so [`join_pk_key`]/[`pk_key_sql_expr`] escape a
-/// genuine occurrence in a *multi-column* key rather than assuming
-/// it away — a single-column key needs no escape and deliberately gets none,
-/// see [`push_escaped_composite_key_part`]'s "why arity 1 is exempt". See
-/// [`KEY_PART_ESCAPE`] for the escape itself, and [`split_pk_key`]'s doc
-/// comment for what an unescaped real separator would do: a loud
-/// [`DdlError::MalformedCompositeKey`] arity mismatch, not silent corruption,
-/// unlike the silent-NULL-collision counterpart ([`NULL_KEY_SENTINEL`]). Reusing
-/// the identical separator here (not a second one) is what lets a from-side
-/// row's composite key, however it entered the ring — a capture trigger, or a
-/// synthetic [`crate::staging::append::StagedChange::Recompute`] — decode
-/// identically wherever it's
-/// later read back (`staging::apply::live_rows_query`'s live re-fetch,
-/// most notably): both producers, and every consumer, agree on one shape.
+/// The separator a composite key's text joins its column values on, the one
+/// the capture trigger's key expression (`capture::sql`) uses too: every
+/// producer and consumer agrees on one shape. A `text` value can hold
+/// U+001F, so a multi-column key escapes a real one ([`KEY_PART_ESCAPE`]); a
+/// single-column key gets no escape ([`push_escaped_composite_key_part`]).
 ///
 /// # How this composes with [`NULL_KEY_SENTINEL`]
 ///
-/// The two escapes this module runs answer two *independent* questions, and
-/// are applied as two nested layers, never as one combined branch:
+/// The two escapes are two nested layers, decided independently:
 ///
-/// 1. **"Can this column be `NULL`?"** — decided per column from the
-///    catalog ([`PrimaryKeyColumn::nullable`]). A nullable column's value
-///    goes through [`encode_key_part`]/[`null_key_escape_sql`],
-///    which only ever substitutes or doubles U+0001.
-/// 2. **"Does this key have a delimiter to protect?"** — decided by the
-///    key's arity. At arity ≥ 2 every part (nullable or not) then goes
+/// 1. **Inner, per column**: a nullable column
+///    ([`PrimaryKeyColumn::nullable`]) goes through
+///    [`encode_key_part`]/[`null_key_escape_sql`], which only substitutes or
+///    doubles U+0001.
+/// 2. **Outer, per key**: at arity ≥ 2 every part, nullable or not, goes
 ///    through [`push_escaped_composite_key_part`]/
-///    [`composite_key_escape_sql`], which only ever inspects
-///    and inserts U+001E/U+001F.
+///    [`composite_key_escape_sql`], which only reads and inserts
+///    U+001E/U+001F.
 ///
-/// Layer 1 is always the inner one, layer 2 always the outer one, on both
-/// the SQL and the Rust side. They cannot interfere: layer 1 neither reads
-/// nor writes U+001E/U+001F, and layer 2 neither reads nor writes U+0001,
-/// so layer 2's inverse ([`split_composite_key`]) recovers layer 1's output
-/// byte-for-byte before [`decode_key_part`] ever looks at it. A nullable
-/// column in a composite key therefore gets *both* treatments, a not-null
-/// column in a composite key gets only the second, a nullable column in an
-/// arity-1 key gets only the first, and a not-null arity-1 key (a real
-/// single-column `PRIMARY KEY`) gets neither — which is exactly the raw
-/// `col::text` the write path binds as a literal PK value.
+/// The layers touch disjoint characters, so [`split_composite_key`] recovers
+/// layer 1's output byte-for-byte before [`decode_key_part`] reads it. A
+/// not-null arity-1 key gets neither: the raw `col::text` the write path
+/// binds as a primary-key value.
 pub(crate) const COMPOSITE_KEY_SEPARATOR: char = '\u{1f}';
 
-/// The escape introducer [`join_pk_key`]/[`pk_key_sql_expr`] prefix onto a
-/// real, in-value occurrence of [`COMPOSITE_KEY_SEPARATOR`] (or of this very
-/// character) in a *multi-column* key, so [`split_pk_key`] can tell a
-/// genuine field boundary apart from a column value that simply *contains*
-/// U+001F (arity 1 is exempt — see
-/// [`push_escaped_composite_key_part`]). U+001E
-/// (INFORMATION SEPARATOR TWO) — Postgres `text` can hold this too, so, like
-/// [`COMPOSITE_KEY_SEPARATOR`], a real occurrence of *this* character is
-/// escaped (by doubling it) rather than assumed absent, exactly like a real
-/// [`COMPOSITE_KEY_SEPARATOR`] occurrence is escaped by prefixing it with
-/// this character; see [`push_escaped_composite_key_part`].
+/// The escape (U+001E) [`join_pk_key`]/[`pk_key_sql_expr`] prefix onto a
+/// real [`COMPOSITE_KEY_SEPARATOR`], or a real U+001E, inside a value of a
+/// multi-column key, so [`split_pk_key`] can tell a field boundary from a
+/// value that contains U+001F. A bare separator in encoded text is always a
+/// boundary, and every U+001E starts a two-character escape pair.
 ///
 /// # Why not simply double a real [`COMPOSITE_KEY_SEPARATOR`] occurrence
 ///
-/// The [`NULL_KEY_SENTINEL`] escape doubles a real sentinel
-/// occurrence and that is provably safe *there* because a
-/// [`NULL_KEY_SENTINEL`] part is checked as a whole token against exactly
-/// one already-delimited field (delimited by the *different* character
-/// [`COMPOSITE_KEY_SEPARATOR`]) — doubling can never be confused with a
-/// field boundary because the sentinel and the delimiter are different
-/// characters.
-///
-/// [`COMPOSITE_KEY_SEPARATOR`] is itself the delimiter, so doubling *it*
-/// directly is genuinely ambiguous, not merely more complex: consider
-/// joining `"x\u{1f}"` and `"y"` (arity 2) versus joining `"x"` and
-/// `"\u{1f}y"` (arity 2). Naive doubling would render both as
-/// `"x\u{1f}\u{1f}\u{1f}y"` — the same three-separator run either way — and
-/// a decoder given only that run has no way to tell whether the *first* pair
-/// is the escaped literal (leaving the third as the real delimiter) or the
-/// *second* pair is (leaving the first as the real delimiter): both
-/// segmentations are locally consistent with "pairs are escapes, singles are
-/// delimiters." The ambiguity is inherent to using one character as both the
-/// delimiter and its own escape target in a multi-field join, not a
-/// property of any particular decoder implementation.
-///
-/// Introducing a second, distinct escape character avoids this: a bare
-/// [`COMPOSITE_KEY_SEPARATOR`] in the encoded text is *always* a real field
-/// boundary (a genuine one is only ever emitted prefixed by
-/// [`KEY_PART_ESCAPE`], never bare), and [`KEY_PART_ESCAPE`] itself is
-/// escaped by the same rule, so every occurrence of it in the encoded text
-/// is unambiguously the first character of a two-character escape pair. See
-/// [`split_composite_key`] for the decoder this makes possible with no
-/// lookahead ambiguity.
+/// Doubling the delimiter itself is ambiguous: `"x\u{1f}"` joined to `"y"`
+/// and `"x"` joined to `"\u{1f}y"` would both render
+/// `"x\u{1f}\u{1f}\u{1f}y"`. ([`NULL_KEY_SENTINEL`] can double because its
+/// sentinel is not the delimiter.)
 const KEY_PART_ESCAPE: char = '\u{1e}';
 
-/// Escapes `part` onto `out` (appending, not overwriting) the way every
-/// producer of this crate's composite key text must: a real
-/// [`COMPOSITE_KEY_SEPARATOR`] or [`KEY_PART_ESCAPE`] character is prefixed
-/// with [`KEY_PART_ESCAPE`], everything else copied through unchanged. Used
-/// by [`join_pk_key`] for a *multi-part* key only.
-///
-/// This is the **outer** of the two escape layers described in
-/// [`COMPOSITE_KEY_SEPARATOR`]'s "how this composes with
-/// [`NULL_KEY_SENTINEL`]" section: `part` is whatever the caller already
-/// rendered for that column — for a nullable column, that means
-/// [`encode_key_part`]'s output (which may be the bare
-/// [`NULL_KEY_SENTINEL`]), and for a not-null column the raw value. Since
-/// this pass only ever inspects U+001E/U+001F and [`encode_key_part`] only
-/// ever emits U+0001 substitutions, the two are order-independent in effect
-/// but strictly nested in application: null-encode first, escape second,
-/// unescape first, null-decode second.
+/// Appends `part` to `out`, prefixing a real [`COMPOSITE_KEY_SEPARATOR`] or
+/// [`KEY_PART_ESCAPE`] with [`KEY_PART_ESCAPE`]: the outer escape layer
+/// ([`COMPOSITE_KEY_SEPARATOR`]), which [`join_pk_key`] runs for a
+/// multi-part key only. `part` is already null-encoded where its column is
+/// nullable: null-encode, then escape; unescape, then null-decode.
 ///
 /// # Why arity 1 is exempt
 ///
-/// An arity-1 encoded key is not merely an identity string: it doubles as a
-/// real primary-key *value* everywhere this crate writes one.
-/// `staging::apply::apply_target` binds the staged `key` text straight into
-/// the target table's own PK column (`$n::text::{pk_cast}`), and the
-/// delete path filters on it the same way; `defs::backfill`'s initial build
-/// of that same target inserts the source's PK column *raw*
-/// (`insert into target (pk, …) select pk, …`), never through any encoder;
-/// a 1-1 build chunk (`staging::build::one_to_one`) reads the source's
-/// key and writes the target by it. Escaping at arity 1 would
-/// silently desynchronize those: for a PK value that genuinely contains
-/// U+001F, backfill would write the raw value and the incremental apply an
-/// escaped one — two rows for one source row, and a delete that matches
-/// neither. That is exactly the silent-corruption failure mode
-/// [`encode_key_part`]'s own "[`PrimaryKeyColumn::nullable`] selects the
-/// encoding" section describes for the sentinel escape, and it would be
-/// *introduced*, not closed, by escaping here.
+/// An arity-1 key's text doubles as a primary-key value:
+/// `staging::apply::apply_target` binds the staged key into a 1-1 target's
+/// key column and its delete filters on it, while `defs::backfill` and a
+/// 1-1 build chunk write the source's key column raw. Escaping at arity 1
+/// would make those disagree for a value holding U+001F: two rows for one
+/// source row, and a delete that matches neither.
 ///
-/// It is also unnecessary: an arity-1 key has no delimiter to protect, and
-/// [`split_pk_key`] knows the target arity, so it returns a single-column
-/// key whole rather than splitting it. That, not escaping, is what closes
-/// the single-column half (a value containing U+001F would otherwise reach
-/// a loud [`DdlError::MalformedCompositeKey`] arity mismatch, even with no
-/// composite key involved at all). Escaping is only needed where a real
-/// delimiter is actually emitted — arity ≥ 2.
+/// It is also unnecessary: an arity-1 key has no delimiter, and
+/// [`split_pk_key`] takes a single-column key whole.
 ///
-/// Note this exemption is *only* about this separator/escape layer. The
-/// [`NULL_KEY_SENTINEL`] layer has no arity exemption at all: a
-/// nullable arity-1 key (a single-column aggregate `GROUP BY`) still gets
-/// the full [`encode_key_part`] treatment. A 1-1 target keyed by such a
-/// column never stores the encoded text: the write path
-/// decodes it back to the value, `NULL` included ([`split_pk_key`]). The
-/// two decisions are independent — see [`COMPOSITE_KEY_SEPARATOR`]'s
-/// composition section.
+/// The [`NULL_KEY_SENTINEL`] layer has no arity exemption: a nullable
+/// arity-1 key (a single-column `GROUP BY`) is still encoded, and a 1-1
+/// target keyed by one stores the decoded value, `NULL` included
+/// ([`split_pk_key`]).
 fn push_escaped_composite_key_part(out: &mut String, part: &str) {
     for ch in part.chars() {
         if ch == COMPOSITE_KEY_SEPARATOR || ch == KEY_PART_ESCAPE {
@@ -1242,160 +1075,84 @@ fn push_escaped_composite_key_part(out: &mut String, part: &str) {
     }
 }
 
-/// [`push_escaped_composite_key_part`]'s exact SQL twin, wrapping one
-/// column-text expression — [`pk_key_sql_expr`] renders one per key column
-/// of a multi-column key (and none at all at arity 1, see
-/// [`push_escaped_composite_key_part`]'s "why arity 1 is exempt"), *outside*
-/// [`null_key_escape_sql`] where that applies.
-/// Two sequential `replace()` calls,
-/// in this order: first double a real [`KEY_PART_ESCAPE`] (`chr(30)`), then
-/// prefix a real [`COMPOSITE_KEY_SEPARATOR`] (`chr(31)`) with
-/// [`KEY_PART_ESCAPE`]. The order matters — reversing it would re-escape the
-/// [`KEY_PART_ESCAPE`] characters the second step just inserted — but doing
-/// it in *this* order is safe: the first `replace()` only touches
-/// `chr(30)` occurrences, so it can't introduce or remove any `chr(31)`
-/// for the second `replace()` to react to, and the second `replace()` only
-/// touches `chr(31)` occurrences (all of them genuine, since the first step
-/// never produced one), so it can't disturb the `chr(30)` pairs the first
-/// step already produced. The result is byte-identical, for every input, to
-/// [`push_escaped_composite_key_part`]'s single left-to-right pass.
-///
-/// Neither `replace()` here touches `chr(1)`, so wrapping this *around* a
-/// [`null_key_escape_sql`] expression (what [`pk_key_sql_expr`] does for a
-/// nullable column of a multi-column key) leaves that inner layer's output
-/// recoverable exactly — and, because the inner `coalesce` has already
-/// turned a SQL `NULL` into a real `chr(1)` string, this wrapper never sees
-/// `NULL` and so can never re-introduce the `array_to_string` element drop.
+/// [`push_escaped_composite_key_part`]'s SQL twin, wrapping one column-text
+/// expression of a multi-column key, outside [`null_key_escape_sql`] where
+/// that applies. It doubles a real `chr(30)` first, then prefixes a real
+/// `chr(31)` with `chr(30)`: the other order would re-escape the `chr(30)`s
+/// the prefixing inserted. Neither `replace()` touches `chr(1)`, and the
+/// inner `coalesce` has already made a `NULL` a `chr(1)` string, so this
+/// never sees the `NULL` that `array_to_string` would drop.
 pub(crate) fn composite_key_escape_sql(col_text: &str) -> String {
     format!(
         "replace(replace({col_text}, chr(30), chr(30) || chr(30)), chr(31), chr(30) || chr(31))"
     )
 }
 
-/// The per-part text substituted for a `NULL` key/group component wherever
-/// this crate's shared key contract renders one. A `NULL` component can't
-/// render as an empty string (`unwrap_or_default()`/a bare `col::text`, which
-/// is SQL `NULL` and gets dropped by `array_to_string`), indistinguishable
-/// from a genuine `''` value: a `NULL`-keyed group's identity couldn't
-/// round-trip through a chained definition's live re-fetch
-/// (`staging::apply::live_rows_query`), where it would look exactly
-/// like "no row," which is mistaken for a delete.
+/// The text a `NULL` key component renders as. It can't stay SQL `NULL`
+/// (`array_to_string` drops it) or render as `''` (a real value): a
+/// `NULL`-keyed group would read back from a chained definition's live
+/// re-fetch (`staging::apply::live_rows_query`) as "no row", a delete.
 ///
-/// U+0001 (SOH) is used — but, unlike
-/// `staging::append::TRUNCATE_SENTINEL_KEY`/[`COMPOSITE_KEY_SEPARATOR`],
-/// **not** on a bare "no real column value contains this control character"
-/// assumption. A `text`/`varchar` column can perfectly well hold a U+0001,
-/// and a key component that *was* exactly this sentinel would otherwise be
-/// read back as a `NULL` component — folding two genuinely distinct groups
-/// onto one encoded key, which is a strictly worse (silent, data-dependent)
-/// failure than the loud `DdlError::MalformedCompositeKey` an embedded
-/// U+001F produces. [`encode_key_part`] therefore *escapes* a real U+0001 by
-/// doubling it, so an encoded non-`NULL` part only ever contains U+0001 in
-/// even-length runs and can never equal this odd-length-1 sentinel. See that
-/// function for the round-trip argument.
+/// A `text` column can hold U+0001, so [`encode_key_part`] doubles a real
+/// one: an encoded non-`NULL` part never equals this lone sentinel.
 ///
-/// Deliberately *not* U+0000
-/// (NUL), which would otherwise be the more obviously-unambiguous choice
-/// (`TRUNCATE_SENTINEL_KEY`'s doc comment: Postgres `text` is effectively
-/// cstring-based internally and can never store an embedded NUL at all,
-/// unlike an ordinary control character, which it merely happens not to see
-/// in practice). Postgres's own `chr()` builtin unconditionally refuses to
-/// *construct* `chr(0)` in the first place (`ERROR: null character not
-/// permitted`, raised from `oracle_compat.c`) — confirmed the hard way, as a
-/// live-database `SQLSTATE 54000` failure every drain-touching integration
-/// test hit the first time this constant used U+0000 — which would make it
-/// impossible to express identically on the SQL side
-/// ([`pk_key_sql_expr`]'s [`null_key_escape_sql`] twin) even though
-/// the underlying storage guarantee is stronger. U+0001 has no such
-/// restriction and is otherwise unused anywhere else in this crate's key
-/// contract.
+/// Not U+0000: Postgres's `chr()` refuses `chr(0)` (`null character not
+/// permitted`), so the SQL side ([`null_key_escape_sql`]) couldn't render
+/// it.
 ///
-/// Every producer of this crate's composite/single key text must route
-/// every component of a **nullable** key column — `NULL` or not — through
-/// [`encode_key_part`] (Rust side) or the equivalent
-/// [`null_key_escape_sql`] (SQL side, baked into [`pk_key_sql_expr`]) before
-/// joining it in, and every consumer must decode it back through
-/// [`decode_key_part`] (used by [`split_pk_key`]) — so a `NULL` component
-/// agrees byte-for-byte on both sides of the wire, the same "one shape,
-/// every producer and consumer" property [`COMPOSITE_KEY_SEPARATOR`]'s doc
-/// comment describes for the separator. "Every component of that column, not
-/// just the `NULL` ones" is what makes the escape above actually hold: a
-/// producer that skipped the encode for its non-`NULL` parts would emit a
-/// *different* text than one that did, for any value containing a U+0001.
-///
-/// A `NOT NULL` key column takes the *other* encoding — its raw `col::text`,
-/// unchanged — for the reason spelled out in [`encode_key_part`]'s
-/// "[`PrimaryKeyColumn::nullable`] selects the encoding" section. Which of
-/// the two a given column gets is decided per column, from the catalog, by
-/// [`PrimaryKeyColumn::nullable`]; it is never decided by the key's arity.
+/// Every producer routes every component of a **nullable** key column,
+/// `NULL` or not, through [`encode_key_part`] or [`null_key_escape_sql`]
+/// (inside [`pk_key_sql_expr`]), and every consumer decodes through
+/// [`decode_key_part`] ([`split_pk_key`]): a producer that skipped the
+/// encode for a non-`NULL` part would render other text for a value holding
+/// U+0001. A `NOT NULL` column keeps its raw `col::text`
+/// ([`encode_key_part`]). [`PrimaryKeyColumn::nullable`] decides per column,
+/// never the key's arity.
 pub(crate) const NULL_KEY_SENTINEL: &str = "\u{1}";
 
 /// What [`encode_key_part`] rewrites a genuine, in-value U+0001 to: the
 /// sentinel doubled. See [`NULL_KEY_SENTINEL`] and [`encode_key_part`].
 const NULL_KEY_SENTINEL_ESCAPED: &str = "\u{1}\u{1}";
 
-/// [`encode_key_part`]'s exact SQL twin, wrapping one column-text expression
-/// (`<col>::text`) — [`pk_key_sql_expr`] renders one per key column.
-/// `replace(...)` performs the same doubling escape and the outer `coalesce`
-/// the same `NULL` -> sentinel substitution, in that order: `replace(NULL,
-/// ...)` is itself `NULL`, so the `coalesce` still sees a `NULL` input as
-/// `NULL`, and a real value's escape happens before it could ever be confused
-/// with the substituted one.
+/// [`encode_key_part`]'s SQL twin, wrapping one column-text expression
+/// (`<col>::text`). The `replace` doubles a real `chr(1)` and the outer
+/// `coalesce` substitutes the sentinel, in that order: `replace(NULL, ...)`
+/// is `NULL`, so the `coalesce` still sees a `NULL`, and a real value is
+/// escaped before it could be confused with the substitute.
 pub(crate) fn null_key_escape_sql(col_text: &str) -> String {
     format!("coalesce(replace({col_text}, chr(1), chr(1) || chr(1)), chr(1))")
 }
 
-/// The Rust-side counterpart of [`null_key_escape_sql`]: renders one
-/// possibly-`NULL` key/group component as the text a producer should feed
-/// into [`join_pk_key`].
+/// The Rust-side counterpart of [`null_key_escape_sql`]: one possibly-`NULL`
+/// key component as the text a producer feeds into [`join_pk_key`].
 ///
-/// - `None` (a SQL `NULL` component) renders as [`NULL_KEY_SENTINEL`] — a
-///   *single* U+0001.
+/// - `None` (a SQL `NULL`) renders as [`NULL_KEY_SENTINEL`], a single
+///   U+0001.
 /// - `Some(v)` renders `v` with every U+0001 doubled
-///   ([`NULL_KEY_SENTINEL_ESCAPED`]), and is otherwise `v` unchanged (the
-///   borrowed, zero-allocation case every real value takes).
+///   ([`NULL_KEY_SENTINEL_ESCAPED`]).
 ///
-/// That makes the two cases provably disjoint rather than merely
-/// improbably-disjoint, which is the whole point: doubling maps a run of `n`
-/// U+0001s to a run of `2n`, so every U+0001 run in an encoded `Some` part
-/// has *even* length, while the encoded `None` part is a run of length one.
-/// No `Some(v)` can therefore ever encode to the sentinel, and
-/// [`decode_key_part`] recovers `v` exactly. Without this escape a group
-/// whose key column genuinely held a lone U+0001 would silently share one
-/// encoded key with the `NULL` group — two distinct groups folded into one,
-/// a silent-corruption bug.
+/// The two are disjoint: every U+0001 run in an encoded `Some` has even
+/// length, and the encoded `None` is a run of one. So a group whose key
+/// holds a lone U+0001 never shares a key with the `NULL` group, and
+/// [`decode_key_part`] recovers `v` exactly.
 ///
 /// # [`PrimaryKeyColumn::nullable`] selects the encoding
 ///
-/// This encoding is applied to a key component **if and only if that
-/// component's key column is nullable** ([`PrimaryKeyColumn::nullable`]) —
-/// in practice, only an aggregate target's `UNIQUE NULLS NOT DISTINCT`
-/// `GROUP BY` columns ([`create_aggregate_target_table`]), a user table's
-/// `KEY (...)` column on such an index (ADR-0026, which capture encodes the
-/// same way, `capture::sql`), and a 1-1 target's over them
-/// ([`target_table_ddl`]). A
-/// `NOT NULL` key column — every real `PRIMARY KEY`, and the all-`NOT NULL`
-/// `UNIQUE` index [`source_primary_key`] also accepts — keeps its raw
-/// `col::text` instead, with no substitution and no escape.
+/// A key component is encoded **if and only if its key column is nullable**
+/// ([`PrimaryKeyColumn::nullable`]): an aggregate target's `UNIQUE NULLS NOT
+/// DISTINCT` `GROUP BY` columns ([`create_aggregate_target_table`]), a user
+/// table's `KEY (...)` column on such an index (ADR-0026; capture encodes
+/// it the same way, `capture::sql`), and a 1-1 target's over them
+/// ([`target_table_ddl`]). A `NOT NULL` key column keeps its raw
+/// `col::text`.
 ///
-/// That is not an optimization, it is a correctness requirement, and it is
-/// specifically *not* an arity-1 exemption (a single-column nullable `GROUP
-/// BY` is exactly the case this encoding exists for and still gets the full
-/// treatment here). The reason is that a not-null primary key's encoded text
-/// does not stay internal to the ring: for a 1-1 definition,
-/// `staging::apply::apply_target` binds the staged key text *directly* as
-/// the literal stored value of the target table's own primary-key column
-/// (`$n::text::{pk_cast}`), while three other writers/readers of that very
-/// column use the source's raw value instead —
-/// `defs::backfill`'s `insert into {target} select {pk} from {source}`,
-/// a 1-1 build chunk's key join, and the tests' `defs::oracle::render_one_to_one_select_sql`'s `{pk}::text`. An encoding
-/// that changes a real value's text therefore makes those paths disagree,
-/// duplicating or orphaning the target row for exactly the values it
-/// rewrites — empirically reproduced for a `text` primary key holding a
-/// literal U+0001 (see
-/// `trellis/tests/one_to_one/one_to_one_control_char_pk.rs`). Since a
-/// not-null key can never *need* the `NULL` substitution, the only safe
-/// encoding for it is the identity one.
+/// That is a correctness requirement, and not an arity-1 exemption. A
+/// not-null key's text is a stored value: `staging::apply::apply_target`
+/// binds the staged key as a 1-1 target's key column, while
+/// `defs::backfill`, a 1-1 build chunk's key join and the tests' oracle use
+/// the source's raw value. An encoding that rewrote a real value would
+/// duplicate or orphan its target row
+/// (`trellis/tests/one_to_one/one_to_one_control_char_pk.rs`).
 pub(crate) fn encode_key_part(value: Option<&str>) -> Cow<'_, str> {
     match value {
         None => Cow::Borrowed(NULL_KEY_SENTINEL),
@@ -1406,11 +1163,9 @@ pub(crate) fn encode_key_part(value: Option<&str>) -> Cow<'_, str> {
     }
 }
 
-/// [`encode_key_part`]'s exact inverse — the read-side counterpart
-/// [`split_pk_key`] applies to each of a decoded key's parts: `None` when the
-/// part is exactly [`NULL_KEY_SENTINEL`] (which, per that function's doc
-/// comment, no encoded non-`NULL` value can be), and otherwise the part with
-/// each doubled U+0001 collapsed back to one.
+/// [`encode_key_part`]'s exact inverse: `None` when the part is exactly
+/// [`NULL_KEY_SENTINEL`], otherwise the part with each doubled U+0001
+/// collapsed back to one.
 pub(crate) fn decode_key_part(part: &str) -> Option<Cow<'_, str>> {
     if part == NULL_KEY_SENTINEL {
         None
@@ -1423,21 +1178,13 @@ pub(crate) fn decode_key_part(part: &str) -> Option<Cow<'_, str>> {
     }
 }
 
-/// The SQL expression computing one row's composite primary-key identity
-/// text, from `pk`'s columns (in the key's own declared order) — the
-/// multi-column generalization of a bare `{pk}::text`. A single-column key
-/// renders with no separator (nothing to join) and, deliberately, no
-/// [`composite_key_escape_sql`] either — see
-/// [`push_escaped_composite_key_part`]'s "why arity 1 is exempt"; for a
-/// *not-null* single column that makes it byte-identical to the bare
-/// `{pk}::text` form the write path binds as a real PK value, while a
-/// *nullable* single column still gets its [`null_key_escape_sql`] layer
-/// (the `NULL` layer has no arity exemption). A multi-arity key renders
-/// `array_to_string(array[<escaped col0>, <escaped col1>, ...], chr(31))`,
-/// matching
-/// [`COMPOSITE_KEY_SEPARATOR`] via `chr(31)` (U+001F's code point) since SQL
-/// has no literal syntax for an unprintable control character that survives
-/// every driver/encoding path as reliably as the numeric `chr()` form.
+/// The SQL expression for one row's key text, from `pk`'s columns in the
+/// key's declared order. A single-column key renders with no separator and
+/// no [`composite_key_escape_sql`] ([`push_escaped_composite_key_part`]): a
+/// not-null one is the bare `{pk}::text` the write path binds as a key
+/// value, and a nullable one keeps its [`null_key_escape_sql`] layer. A
+/// multi-column key renders
+/// `array_to_string(array[<escaped col0>, <escaped col1>, ...], chr(31))`.
 ///
 /// # A composite key's text is `"C"`
 ///
@@ -1458,41 +1205,29 @@ pub(crate) fn decode_key_part(part: &str) -> Option<Cow<'_, str>> {
 /// composite key text is never indexed). A single column keeps its own
 /// text and collation: its text is the target's key value.
 ///
-/// `alias`, when given, qualifies every column reference (`{alias}."{col}"`
-/// — a bare, unquoted alias, since every real caller passes a fixed SQL
-/// alias literal like `"t"`, never user input) — needed once the surrounding
-/// query joins in a second relation, so an
-/// unqualified column name can't become ambiguous.
+/// `alias`, when given, qualifies every column reference (`{alias}."{col}"`).
+/// It is interpolated unquoted: callers pass a fixed alias literal, never
+/// user input.
 ///
 /// # The declared-order convention
 ///
-/// "In the key's own declared order" above is the whole codebase's single
-/// convention for *which* order a composite key's parts appear in, and it is
-/// load-bearing: a key encoded in one order and decoded in another silently
-/// looks up the wrong row (or, if the parts' types differ, fails the batch).
-/// It means the order the `PRIMARY KEY (...)`/`UNIQUE (...)` constraint
-/// itself lists its columns in — `pg_index.indkey`'s own order, which is what
-/// [`source_primary_key`] sorts by (each key column's position in `i.indkey`) and
-/// therefore the order of the `pk` slice every function here receives. It is
-/// deliberately *not* the table's physical column-declaration order
-/// (`attnum`), which Postgres allows to differ:
+/// A key's parts are in the order of the `pk` slice [`source_primary_key`]
+/// returns: the order the key lists its columns in (`pg_index.indkey`, or a
+/// recorded `KEY (...)`'s), not the table's column order (`attnum`), which
+/// can differ:
 ///
 /// ```sql
 /// create table t (tag text, post int, primary key (post, tag));
 /// -- declared key order: (post, tag); physical order: (tag, post)
 /// ```
 ///
-/// Every producer and consumer must agree on this one order:
-/// [`pk_key_sql_expr`] and [`join_pk_key`] (producers),
-/// [`split_pk_key`] (consumer), and the capture trigger's key expression
-/// (`capture::sql`, a producer that reads the key columns from the
-/// transition tables and so has to follow this order explicitly).
+/// A key encoded in one order and decoded in another looks up the wrong row.
+/// Every producer ([`pk_key_sql_expr`], [`join_pk_key`], the capture
+/// trigger's key expression in `capture::sql`) and consumer
+/// ([`split_pk_key`]) follows this one order.
 pub(crate) fn pk_key_sql_expr(pk: &[PrimaryKeyColumn], alias: Option<&str>) -> String {
-    // The *outer* escape layer runs only where a real delimiter
-    // is actually emitted. Decided once, from the key's arity, and applied
-    // uniformly to every column — independently of each column's own
-    // nullability, which decides the *inner* layer below. See
-    // `COMPOSITE_KEY_SEPARATOR`'s "how this composes with NULL_KEY_SENTINEL".
+    // The outer escape layer, by arity; each column's nullability decides
+    // the inner one (`COMPOSITE_KEY_SEPARATOR`).
     let composite = pk.len() > 1;
     let parts: Vec<String> = pk
         .iter()
@@ -1502,17 +1237,8 @@ pub(crate) fn pk_key_sql_expr(pk: &[PrimaryKeyColumn], alias: Option<&str>) -> S
                 Some(a) => format!("{a}.{ident}::text"),
                 None => format!("{ident}::text"),
             };
-            // A NOT NULL key column (every real PRIMARY KEY) renders as its
-            // raw `col::text`, with no encoding — it can
-            // never produce the NULL component the encoding below exists
-            // for, and its encoded text is not private to the ring: a 1-1
-            // definition's `staging::apply::apply_target` binds it straight
-            // in as the *stored value* of the target's own primary-key
-            // column, where `defs::backfill`/`staging::quarantine`/
-            // `defs::oracle` all use the raw source value. See
-            // `encode_key_part`'s "`PrimaryKeyColumn::nullable` selects the
-            // encoding" section; `encode_key_part` is this branch's Rust
-            // twin (its callers skip it outright for a not-null key).
+            // A NOT NULL key column renders raw: its text is a stored key
+            // value (`encode_key_part`, "selects the encoding").
             if !c.nullable {
                 return if composite {
                     composite_key_escape_sql(&col_text)
@@ -1520,26 +1246,9 @@ pub(crate) fn pk_key_sql_expr(pk: &[PrimaryKeyColumn], alias: Option<&str>) -> S
                     col_text
                 };
             }
-            // A NULL component is coalesced to `chr(1)`
-            // (`NULL_KEY_SENTINEL`; deliberately not `chr(0)` — Postgres's
-            // `chr()` itself refuses to construct a NUL byte, see that
-            // constant's doc comment) rather than left as SQL `NULL`, so it
-            // survives `array_to_string` (which otherwise drops a NULL
-            // array element outright, collapsing a composite key's arity)
-            // and stays distinguishable from a genuine empty string, both
-            // at every arity — and a *real* chr(1) inside the value is
-            // doubled so it can never be read back as that substitution.
-            // `encode_key_part` is this expression's exact Rust-side
-            // counterpart, which every producer of this crate's *other* half
-            // of this same key (`join_pk_key`'s callers) must use so the two
-            // sides render byte-identical text for the same value.
-            //
-            // The separator escape then wraps *around* that, never
-            // inside it: `composite_key_escape_sql` only touches
-            // chr(30)/chr(31) and the `coalesce` has already replaced SQL
-            // NULL with a real chr(1) string, so neither layer can disturb
-            // the other and `split_pk_key` can undo them in the mirror
-            // order (unescape, then `decode_key_part`).
+            // The NULL layer (`NULL_KEY_SENTINEL`), then the separator
+            // escape around it, never inside: `split_pk_key` undoes them in
+            // the mirror order.
             let encoded = null_key_escape_sql(&col_text);
             if composite {
                 composite_key_escape_sql(&encoded)
@@ -1549,12 +1258,8 @@ pub(crate) fn pk_key_sql_expr(pk: &[PrimaryKeyColumn], alias: Option<&str>) -> S
         })
         .collect();
     match parts.len() {
-        // Arity 1: no separator, and no separator escape (already skipped
-        // above) — for a not-null column this is the bare `{pk}::text` whose
-        // result doubles as a real primary-key *value* on the write side
-        // (`staging::apply::apply_target` binds it into the target's own PK
-        // column, and `defs::backfill` inserts that column straight across),
-        // so it must equal the column's own text exactly.
+        // Arity 1: no separator. A not-null column's is the bare
+        // `{pk}::text`, which must equal the column's own text exactly.
         1 => parts.into_iter().next().unwrap(),
         _ => format!(
             "(array_to_string(array[{}], chr(31)) collate \"C\")",
@@ -1563,38 +1268,21 @@ pub(crate) fn pk_key_sql_expr(pk: &[PrimaryKeyColumn], alias: Option<&str>) -> S
     }
 }
 
-/// The Rust-side counterpart of [`pk_key_sql_expr`]: joins already-rendered
-/// per-column text values into one composite primary-key identity string, in
-/// the key's own declared column order (the caller's responsibility — see
-/// [`split_pk_key`]'s doc comment for that convention), and the exact inverse
-/// of [`split_pk_key`]. A single part renders as itself, verbatim —
-/// byte-identical to what [`pk_key_sql_expr`] renders at arity 1, escape and
-/// all (i.e. none): see [`push_escaped_composite_key_part`]'s "why arity 1
-/// is exempt" section. Only a genuinely multi-part key escapes, because only
-/// a multi-part key has a delimiter to protect.
+/// The Rust-side counterpart of [`pk_key_sql_expr`] and the exact inverse of
+/// [`split_pk_key`]: joins per-column text into one key text, in the key's
+/// declared order (the caller's responsibility). A single part renders
+/// verbatim ([`push_escaped_composite_key_part`], "why arity 1 is exempt").
 ///
-/// The `parts` handed in are already whatever their own columns render —
-/// in particular, a nullable column's part must already have been through
-/// [`encode_key_part`] by the caller, since only the caller
-/// knows each column's nullability. This function applies the
-/// separator escape *on top of* that, the same nesting
-/// [`pk_key_sql_expr`] uses on the SQL side.
+/// The caller has already run a nullable column's part through
+/// [`encode_key_part`]: only it knows each column's nullability. This adds
+/// the separator escape on top, as [`pk_key_sql_expr`] does in SQL.
 ///
-/// Every producer of an encoded key this crate has goes through either this
-/// or [`pk_key_sql_expr`] (whichever side of the wire it's on):
-/// the capture trigger's key expression (`capture::sql`, built on
-/// [`composite_key_escape_sql`]) for a captured row, and the SQL form for
-/// everything computed in the database (an aggregate group's
-/// downstream-propagated identity among them) — including
-/// `intake::harness::enumerate_and_append`'s enumeration, which selects its
-/// keys through [`pk_key_sql_expr`]. Keeping them one
-/// function each — rather than a hand-rolled `join` per site — is what makes
-/// the "producers and consumers agree on one shape" claim in
-/// [`COMPOSITE_KEY_SEPARATOR`]'s doc comment checkable by grep.
+/// Every producer of key text goes through this or [`pk_key_sql_expr`]
+/// (the capture trigger through [`composite_key_escape_sql`]), never a
+/// hand-rolled `join`.
 pub(crate) fn join_pk_key<S: AsRef<str>>(parts: impl IntoIterator<Item = S>) -> String {
     let parts: Vec<S> = parts.into_iter().collect();
-    // Arity 1: verbatim, no escape — see
-    // `push_escaped_composite_key_part`'s "why arity 1 is exempt".
+    // Arity 1: verbatim, no escape.
     if parts.len() == 1 {
         return parts[0].as_ref().to_string();
     }
@@ -1625,27 +1313,14 @@ pub(crate) fn encode_pk_key<S: AsRef<str>>(pk: &[PrimaryKeyColumn], parts: &[Opt
     }))
 }
 
-/// Splits `key` into its raw (still-escaped) [`COMPOSITE_KEY_SEPARATOR`]-
-/// delimited fields, then un-escapes each one — the exact inverse of
-/// [`push_escaped_composite_key_part`] applied across the whole joined
-/// string. See [`KEY_PART_ESCAPE`]'s doc comment for why this needs a
-/// dedicated scan rather than a bare `str::split`: a bare split would
-/// misparse a field whose own value contains a real, escaped
-/// [`COMPOSITE_KEY_SEPARATOR`].
+/// Splits `key` on its bare [`COMPOSITE_KEY_SEPARATOR`]s and un-escapes each
+/// field: the inverse of [`push_escaped_composite_key_part`] across the
+/// joined string. Each field is still [`encode_key_part`]-encoded for a
+/// nullable column; [`split_pk_key`] decodes it.
 ///
-/// What comes back is each column's text before the separator escape — still
-/// [`encode_key_part`]-encoded for a nullable column. [`split_pk_key`] runs
-/// [`decode_key_part`] over these, undoing the two layers in the mirror of
-/// the order [`join_pk_key`]/[`pk_key_sql_expr`] applied them.
-///
-/// Fast path: a `key` containing no [`KEY_PART_ESCAPE`] at all can only have
-/// been produced from parts that themselves contained no
-/// [`COMPOSITE_KEY_SEPARATOR`]/[`KEY_PART_ESCAPE`] (any real occurrence
-/// would have forced [`push_escaped_composite_key_part`] to insert one) —
-/// so every remaining [`COMPOSITE_KEY_SEPARATOR`] in `key` is a genuine
-/// field boundary, and a plain `str::split` is both correct and
-/// allocation-free (borrowing straight out of `key`). This covers every
-/// value in practice.
+/// Fast path: a `key` with no [`KEY_PART_ESCAPE`] came from parts holding
+/// neither reserved character, so every separator is a field boundary and a
+/// plain `str::split` borrows from `key`.
 fn split_composite_key(key: &str) -> Vec<Cow<'_, str>> {
     if !key.contains(KEY_PART_ESCAPE) {
         return key
@@ -1659,15 +1334,9 @@ fn split_composite_key(key: &str) -> Vec<Cow<'_, str>> {
     while let Some(ch) = chars.next() {
         match ch {
             KEY_PART_ESCAPE => {
-                // By construction (`push_escaped_composite_key_part`), a
-                // `KEY_PART_ESCAPE` is always immediately followed by the
-                // one real character it escaped — a lone trailing escape
-                // (`chars.next()` returning `None`) can't come from any key
-                // this crate itself produced, but is handled by simply
-                // dropping it rather than panicking on data this module
-                // doesn't fully control the provenance of (matching
-                // `DdlError::MalformedCompositeKey`'s own "stale staged
-                // data" posture).
+                // An escape is always followed by the character it escaped.
+                // A lone trailing one can't come from a key this crate
+                // produced; it is dropped, not a panic on staged data.
                 if let Some(escaped) = chars.next() {
                     current.push(escaped);
                 }
@@ -1680,44 +1349,26 @@ fn split_composite_key(key: &str) -> Vec<Cow<'_, str>> {
     parts
 }
 
-/// Splits a composite primary-key identity string (built by
-/// [`pk_key_sql_expr`]/[`join_pk_key`], or by a capture trigger for a
-/// captured row) back into its per-column parts, in the same
-/// declared order — the read-side counterpart used once a set of already-
-/// identified rows' keys need to be matched back against `pk`'s live
-/// columns (`staging::apply::live_rows_query`). Returns
+/// Splits a key's text (built by [`pk_key_sql_expr`]/[`join_pk_key`], or by
+/// a capture trigger) back into its per-column parts, in the key's declared
+/// order ([`pk_key_sql_expr`]), `None` for a `NULL` part, so a caller
+/// binding them against the live columns
+/// (`staging::apply::live_rows_query`) binds a real SQL `NULL`.
 /// [`DdlError::MalformedCompositeKey`] if `key` doesn't split into exactly
-/// `pk.len()` parts, rather than silently truncating/padding — "the same
-/// declared order" here is [`pk_key_sql_expr`]'s documented declared-order
-/// convention, not the table's physical column order; see that
-/// variant's doc comment for when this can genuinely happen. A genuine,
-/// unescaped [`COMPOSITE_KEY_SEPARATOR`] inside one column's own
-/// value would *also* reach this arity mismatch, at any arity, including a
-/// single-column one. Both are avoided here, by arity:
-/// - **arity 1**: `key` *is* the column's own (possibly
-///   [`encode_key_part`]-encoded) text, never separator-escaped (see
-///   [`push_escaped_composite_key_part`]'s "why arity 1 is exempt"), so it
-///   is taken whole, unsplit — a separator inside it is just data;
-/// - **arity ≥ 2**: [`split_composite_key`] splits only on a *bare*
-///   separator, and an escaped occurrence never contributes a field
-///   boundary, so only a real join produces one.
+/// `pk.len()` parts. A separator inside a value is never a boundary:
+/// - **arity 1**: `key` is the column's own text, taken whole;
+/// - **arity ≥ 2**: [`split_composite_key`] splits only on a bare
+///   separator.
 ///
-/// Each returned part is then run through [`decode_key_part`]: a
-/// part that is exactly [`NULL_KEY_SENTINEL`] decodes to `None` (a real
-/// `NULL` component), not the literal sentinel text, so a caller binding
-/// these back against the live columns (`staging::apply::live_rows_query`)
-/// can bind a genuine SQL `NULL` — and, critically, tell that column apart
-/// from one that merely holds an empty string. That decode is the *inner*
-/// layer, undone after [`split_composite_key`]'s outer one — see
-/// [`COMPOSITE_KEY_SEPARATOR`]'s composition section.
+/// A nullable column's part then goes through [`decode_key_part`], the
+/// inner layer ([`COMPOSITE_KEY_SEPARATOR`]).
 pub(crate) fn split_pk_key<'a>(
     pk: &[PrimaryKeyColumn],
     source_table: &str,
     key: &'a str,
 ) -> Result<Vec<Option<Cow<'a, str>>>, DdlError> {
-    // Arity 1 carries no separator and no separator escape, so the whole
-    // key is that one column's encoded text — splitting it would misread a
-    // separator the column genuinely contains.
+    // Arity 1: the whole key is the column's text; splitting it would
+    // misread a separator the value contains.
     let parts: Vec<Cow<'a, str>> = if pk.len() == 1 {
         vec![Cow::Borrowed(key)]
     } else {
@@ -1732,11 +1383,8 @@ pub(crate) fn split_pk_key<'a>(
         }
         parts
     };
-    // Per column, the exact inverse of what `pk_key_sql_expr`/
-    // `encode_key_part` produced for it: a nullable column's part is
-    // decoded, a NOT NULL column's part is its own raw text (which is all
-    // that was ever encoded for it). See `encode_key_part`'s
-    // "`PrimaryKeyColumn::nullable` selects the encoding" section.
+    // A nullable column's part is decoded; a NOT NULL column's is its raw
+    // text (`encode_key_part`).
     Ok(parts
         .into_iter()
         .zip(pk)
@@ -1745,12 +1393,7 @@ pub(crate) fn split_pk_key<'a>(
                 return Some(part);
             }
             match part {
-                // Borrowed straight out of `key`, so `decode_key_part` can
-                // keep borrowing from `key` for the (overwhelmingly common)
-                // no-sentinel case.
                 Cow::Borrowed(s) => decode_key_part(s),
-                // Already owned by `split_composite_key`'s un-escaping
-                // pass, so the decode has to own its result too.
                 Cow::Owned(s) => decode_key_part(&s).map(|d| Cow::Owned(d.into_owned())),
             }
         })
@@ -1809,35 +1452,21 @@ pub(crate) async fn field_column_pg_types(
         .collect())
 }
 
-/// The neighbor target table's name for `def` — see module docs for why this
-/// is simply `def.target` unchanged. Bare — `def.target` is always the
-/// unqualified table name, even for a definition whose `TRANSFORM` clause
-/// explicitly wrote a `schema.table` spelling (see
-/// [`super::ast::TransformDef`]'s own doc comment for why that dotted
-/// spelling never lands in this field), independent of which schema
-/// [`qualified_target_table`] actually creates it under. Note this is *not*
-/// the same string `transform_definitions.target_table` persists.
-/// The catalog's own identity column holds the fully-qualified
-/// `schema.table` form (built via `intake::qualify`, at
-/// definition-acceptance time — see `catalog::create_definition_inner`), not
-/// this bare name. SQL that names the table uses [`qualified_target_table`]
-/// (no Trellis session has the target schema on its `search_path`); callers
-/// that need the persisted identity string must read
-/// `transform_definitions.target_table` instead, not reconstruct it from
-/// this function.
+/// The target table's name for `def`: `def.target`, always the bare table
+/// name, even when the `TRANSFORM` clause wrote `schema.table`
+/// ([`super::ast::TransformDef`]). It is not the persisted identity:
+/// `transform_definitions.target_table` holds the qualified `schema.table`
+/// (`intake::qualify`), which callers read from the catalog, never rebuild
+/// from this. SQL that names the table uses [`qualified_target_table`].
 pub fn neighbor_table_name(def: &TransformDef) -> &str {
     &def.target
 }
 
-/// The fully schema-qualified name of `def`'s neighbor target table under
-/// `target_schema` (see the module doc comment) — `"{target_schema}"."{def.target}"`,
-/// each component quoted independently via [`quote_ident`]. Built for direct
-/// interpolation into DDL text, not as a persisted-identity string: this
-/// quotes each component separately, whereas `transform_definitions.target_table`
-/// is the plain, unquoted `"schema.table"` form
-/// `intake::qualify` builds — the two are never byte-for-byte
-/// equal, so don't compare or persist this function's output as if it were
-/// that identity.
+/// `def`'s target table under `target_schema`, for interpolation into SQL:
+/// `"{target_schema}"."{def.target}"`, each component quoted
+/// ([`quote_ident`]). Not the persisted identity
+/// (`transform_definitions.target_table` is the unquoted `schema.table`):
+/// don't compare or persist it as one.
 pub fn qualified_target_table(target_schema: &str, def: &TransformDef) -> String {
     format!(
         "{}.{}",
@@ -1846,48 +1475,20 @@ pub fn qualified_target_table(target_schema: &str, def: &TransformDef) -> String
     )
 }
 
-/// The read-side counterpart to [`qualified_target_table`]
-/// (ADR-0011): quotes an already-qualified `"schema.table"` name — as read
-/// back from [`super::model::Definition::source_table`]
-/// (`transform_definitions.source_table`), or freshly resolved by
-/// `catalog::resolve_source_for_install`/`create_definition_inner`'s own
-/// `qualified_source` at definition-acceptance time — for direct
-/// interpolation into DDL/DML text, each component quoted independently via
-/// [`quote_ident`]. This is what every physical SQL-builder that reads a
-/// definition's live source table (backfill, CDC apply, quarantine
-/// recompute) must use in place of a bare `quote_ident(&def.source)`/
-/// `quote_ident(source_key)`, which would otherwise leave the schema to
-/// resolve against the executing session's `search_path` (Trellis's own
-/// schema alone, `pool::search_path_sql`) — exactly the bug class ADR-0011
-/// exists to close.
-///
-/// Splits on the first `.`, matching `intake::qualify`'s sole
-/// construction site for this shape (which rejects a `.` inside either
-/// component, so the first `.` here is always the real separator). Falls
-/// back to quoting `qualified` whole when it carries no `.` at all — not a
-/// shape any production caller produces (every real source is qualified by
-/// the time it reaches here), but keeps this usable by tests/oracles that
-/// hand-build a plan against a bare table name in the connection's own
-/// default schema.
+/// An already-qualified `schema.table` source identity
+/// ([`super::model::Definition::source_table`]) quoted for interpolation
+/// into SQL ([`quote_qualified_ident`]). Every SQL builder that reads a
+/// source table uses this, never a bare `quote_ident(&def.source)`, which
+/// would resolve against the session's `search_path`: Trellis's own schema
+/// alone (ADR-0011).
 pub(crate) fn qualified_source_table(qualified: &str) -> String {
     quote_qualified_ident(qualified)
 }
 
-/// The target-side counterpart to [`qualified_source_table`] — same
-/// component-independent quoting of an already-qualified `"schema.table"`
-/// string, for a definition's *target* identity
-/// ([`super::model::Definition::target_table`]) rather than its source.
-///
-/// The quoted form of a target's qualified name, for the live CDC-apply write
-/// path (`staging::apply`'s `apply_target`/truncate-clears loop, the aggregate
-/// target-write sites, `staging::quarantine`'s column recompute). A `TRANSFORM`
-/// clause can spell an explicit non-default target schema, so binding
-/// `def.def.target` (bare) straight into `quote_ident` would silently
-/// mis-resolve (or simply not find) the target: the connection's pinned
-/// `search_path` lists Trellis's own schema alone. Every such site reads
-/// [`super::model::Definition::target_table`] (or a plan field carrying it
-/// forward, as `source`/`qualified_source` are threaded through) through this
-/// function instead.
+/// [`qualified_source_table`] for a definition's target identity
+/// ([`super::model::Definition::target_table`]). A `TRANSFORM` clause can
+/// name another target schema, so a write path quotes the persisted
+/// identity through this, never the bare `def.target`.
 pub(crate) fn qualified_target_table_ident(qualified: &str) -> String {
     quote_qualified_ident(qualified)
 }
@@ -1895,17 +1496,12 @@ pub(crate) fn qualified_target_table_ident(qualified: &str) -> String {
 /// The text to bind as `pg_catalog.to_regclass($1)`'s argument for `table`,
 /// a table's unquoted `schema.table` identity.
 ///
-/// That unquoted identity is the one name every catalog lookup in this crate
-/// takes: it is what [`crate::intake::qualify`] builds, what
-/// `StagedChange::src_table` and `transform_definitions.source_table`/
-/// `target_table` hold, and what `qualified_from_table()`/
-/// `qualified_to_table()` return. A quoted form exists only for splicing
-/// into SQL text, and is rendered at that site. `to_regclass` parses its
-/// argument as a SQL name, folding unquoted identifiers to lower case, so a
-/// lookup that bound the identity as-is could never find `"Shop"."Orders"`
-/// (it looked for `shop.orders`). Every lookup helper therefore quotes its
-/// argument here, and no caller may pass one already quoted: that would be
-/// quoted twice and find nothing.
+/// The unquoted identity ([`crate::intake::qualify`]) is the one name every
+/// catalog lookup takes. `to_regclass` parses its argument as a SQL name,
+/// folding unquoted identifiers to lower case, so binding the identity
+/// as-is would never find `"Shop"."Orders"`. Every lookup helper quotes its
+/// argument here, and no caller passes one already quoted: quoted twice, it
+/// finds nothing.
 ///
 /// A bare name with no `.` (tests) is quoted whole and resolves through
 /// `search_path`.
@@ -1913,13 +1509,10 @@ pub(crate) fn regclass_arg(table: &str) -> String {
     quote_qualified_ident(table)
 }
 
-/// Shared quoting logic for [`qualified_source_table`]/
-/// [`qualified_target_table_ident`]: splits an already-qualified
-/// `"schema.table"` string on its first `.` and quotes each component
-/// independently, for direct interpolation into DDL/DML text. See
-/// [`qualified_source_table`]'s own doc comment for the fallback/splitting
-/// rationale — identical for both callers, since neither cares whether the
-/// qualified string came from a source or target identity.
+/// Splits a qualified `schema.table` string on its first `.` and quotes
+/// each component. `intake::qualify` refuses a `.` inside a component, so
+/// the first `.` is the separator. A name with no `.` (tests) is quoted
+/// whole.
 fn quote_qualified_ident(qualified: &str) -> String {
     match qualified.split_once('.') {
         Some((schema, table)) => format!("{}.{}", quote_ident(schema), quote_ident(table)),
@@ -1927,32 +1520,14 @@ fn quote_qualified_ident(qualified: &str) -> String {
     }
 }
 
-/// Creates `def`'s neighbor target table keyed by `pk` (a `primary key`, or
-/// `unique nulls not distinct` when a column of `pk` is nullable, see
-/// [`target_table_ddl`]) and one column per calculated field — failing if a relation with that name
-/// already exists (Trellis never adopts a table it didn't
-/// create). Renders the statement with [`target_table_ddl`] and runs it on
-/// its own connection; `catalog::install_definition` instead runs that
-/// rendered statement inside the transaction that records the definition,
-/// so a failed registration leaves no table behind.
+/// Creates `def`'s target table, keyed by `pk` ([`pk_columns_ddl`]) with one
+/// column per calculated field, and its ledger; fails if a relation of that
+/// name exists. For tests: it runs [`target_table_ddl`]'s statement on its
+/// own connection, where `catalog::install_definition` runs it inside the
+/// transaction that records the definition.
 ///
-/// Each calculated field's column is typed per that field's inferred
-/// [`ValueType`] (`numeric`, `text`, or `boolean`). `source_columns` is the
-/// same source-column-to-[`ValueType`] map `def` was validated against — needed here to re-derive each field's
-/// type, since the grammar has no separate "declare a target column's type"
-/// syntax (a field's inferred type *is* its target column's type).
-///
-/// `target_schema` is the schema the table is created under (see
-/// [`qualified_target_table`]) — distinct from the connection's own
-/// Trellis-managed schema, so this is always schema-qualified explicitly
-/// rather than relying on `search_path`.
-///
-/// `source_table` is `def.source`'s fully-qualified `"schema.table"` identity
-/// (ADR-0011) — the caller's own already-resolved
-/// `catalog::resolve_source_for_install` result — used below (via
-/// [`qualified_source_table`]) to introspect a passthrough field's concrete
-/// source column type, rather than the bare `def.source` left to
-/// `search_path`.
+/// `source_columns` is the map `def` was validated against, and
+/// `source_table` its source's qualified `schema.table` identity (ADR-0011).
 #[cfg(any(test, feature = "test-util"))]
 pub async fn create_target_table(
     pool: &Pool,
@@ -2019,23 +1594,11 @@ pub(crate) async fn target_table_ddl(
 ) -> Result<String, DdlError> {
     let field_types = super::validate::infer_field_types(def, source_columns)?;
 
-    // A bare source-column passthrough keeps the source column's
-    // *concrete* Postgres type instead of collapsing through `ValueType` (so a
-    // passthrough of an `integer` FK stays `integer`, not `numeric`, and can
-    // still serve as a `JOIN` key). Only introspect the source
-    // table's column types when at least one such field exists — a definition
-    // with none behaves exactly as before, no extra query.
-    //
-    // Staging (`staging::apply`) still casts every value through its
-    // `ValueType`-based cast (e.g. `::text::numeric`) before the INSERT,
-    // regardless of the narrower concrete column type declared here — it
-    // relies on Postgres's implicit assignment cast (`numeric` -> `integer`,
-    // `text` -> `varchar(n)`, ...) to land the value. That's only safe because
-    // a bare passthrough's value provably originates from this same,
-    // identically-typed source column, so it always satisfies the narrower
-    // column's constraints. If a passthrough field's value could ever diverge
-    // from its source column's type/width, this coupling would need
-    // revisiting (staging would need to cast to the concrete type too).
+    // Staging (`staging::apply`) casts every value through its `ValueType`
+    // cast (`::text::numeric`) and relies on Postgres's assignment cast to
+    // land it in a passthrough's narrower concrete column. That is safe only
+    // because a passthrough's value comes from the identically-typed source
+    // column.
     let client = pool.get().await?;
     let field_pg_types = field_column_pg_types(
         &**client,
@@ -2051,20 +1614,12 @@ pub(crate) async fn target_table_ddl(
         "create table {} (",
         qualified_target_table(target_schema, def),
     );
-    // The key columns keep the source key's collation, so the
-    // target orders its keys as its source does. A Re-derive build's chunk
-    // reads the target by the same `(lo, hi]` range as the source
-    // (`staging::build::one_to_one::chunk_pick`). That range names the
-    // source key's collation explicitly, so it selects the same keys on
-    // both sides whatever the target's collation is; the target's index
-    // serves the chunk through its `= any(keys)` filter either way.
-    // The target's identity is the source's. A source key with
-    // a nullable column (an aggregate or `JOIN` target's `GROUP BY` columns)
-    // keys the target by `unique nulls not distinct`, so a group with a
-    // `NULL` part has its row here too, each key column as nullable as it is
-    // on the source; any other key is a `primary key`. Mirroring each
-    // column's nullability keeps the target's own key text
-    // (`pk_key_sql_expr`, when a definition reads it in turn) the source's.
+    // The key columns keep the source key's collation and nullability
+    // (`pk_columns_ddl`), so the target's own key text (`pk_key_sql_expr`,
+    // when a definition reads it in turn) is the source's. A build chunk's
+    // `(lo, hi]` range names the source key's collation explicitly
+    // (`staging::build::one_to_one::chunk_pick`), so it selects the same
+    // keys on both sides whatever the target's collation.
     let (mut pk_cols, constraint) = pk_columns_ddl(pk);
     for field in &def.fields {
         let pg_type = &field_pg_types[&field.name];
@@ -2085,46 +1640,16 @@ pub(crate) fn one_to_one_ledger_ddl(target_schema: &str, def: &TransformDef) -> 
     ))
 }
 
-/// Creates an [`super::ast::KeySpace::Aggregate`] definition's neighbor
-/// target table (failing if the relation already exists, and rendered by
-/// [`aggregate_target_table_ddl`] — same convention as
-/// [`create_target_table`]),
-/// whose key is the composite tuple of grouping columns rather than a single
-/// column inherited from the source — a `GROUP BY` target has no single
-/// source row to inherit a key from; the group itself is the key.
+/// Creates an [`super::ast::KeySpace::Aggregate`] definition's target table
+/// ([`aggregate_target_table_ddl`]), keyed by its grouping columns; fails
+/// if the relation exists. For tests, as [`create_target_table`].
 ///
-/// The grouping columns are keyed with a `UNIQUE NULLS NOT DISTINCT`
-/// constraint rather than a bare `PRIMARY KEY`: a source
-/// grouping column can itself be `NULL` (Postgres's own `GROUP BY` folds all
-/// `NULL`s in a column into one group, same as any other value), and a
-/// `PRIMARY KEY` forbids `NULL` in any of its columns outright, which made a
-/// NULL-keyed group unrepresentable on the target — backfill silently
-/// dropped it and the live delta path raised a `not-null constraint`
-/// violation that quarantined the row with no way to recover it. `NULLS NOT
-/// DISTINCT` (Postgres 15+, pinned to 17.10 in `.tool-versions`) keeps the
-/// same dedup guarantee `PRIMARY KEY` gave — two grouping tuples that agree
-/// on every column, NULLs included, still collide — while allowing the NULL
-/// tuple to exist at all. `ON CONFLICT (group columns)` (both here and in
-/// the live delta path) still resolves against this constraint exactly as it
-/// did against the old `PRIMARY KEY`: conflict-target inference matches on
-/// the indexed columns, not on the index's nulls-distinctness. Chaining a
-/// further definition off this target still works because
-/// [`source_primary_key`] falls back to a table's unique constraint when it
-/// has no `indisprimary` index.
-///
-/// Each grouping column's type comes from `source_columns` (the same
-/// [`ValueType`]-only map every other column type in this grammar is
-/// derived from — there's no separate exact-Postgres-type introspection for
-/// grouping columns, unlike the 1-1 primary key's [`source_primary_key`]).
-///
-/// A calculated field whose name matches a grouping column (the
-/// `SELECT order_id AS order_id, SUM(amount) AS total` passthrough idiom)
-/// contributes no separate column — it's assumed to be that same grouping
-/// value passed through, already covered by the unique-keyed column above.
-///
-/// `target_schema` is the schema the table is created under — see
-/// [`create_target_table`]'s doc comment on why this is always
-/// schema-qualified explicitly rather than relying on `search_path`.
+/// The key is `UNIQUE NULLS NOT DISTINCT` (Postgres 15+), not a `PRIMARY
+/// KEY`: a grouping column can be `NULL`, Postgres's `GROUP BY` folds its
+/// `NULL`s into one group, and a `PRIMARY KEY` couldn't hold that group's
+/// row. `ON CONFLICT (group columns)` infers this constraint as it would a
+/// primary key, and a definition chained off the target keys it by this
+/// index ([`identity_key_columns`]).
 ///
 /// # Panics
 ///
@@ -2156,9 +1681,8 @@ pub(crate) fn aggregate_target_table_ddl(
         matches!(def.key_space, KeySpace::Aggregate { .. }),
         "aggregate_target_table_ddl called on a non-aggregate definition"
     );
-    // A target on the group basis is a plain table of its declared
-    // columns; its partials live in a hidden table define creates once the
-    // definition has an id.
+    // The target is a plain table of its declared columns; its partials
+    // live in a hidden table define creates once the definition has an id.
     let shape = crate::staging::group_basis::route(def, source_columns).ok_or_else(|| {
         DdlError::UnroutedAggregate {
             target: def.target.clone(),
@@ -2298,17 +1822,11 @@ mod tests {
             .collect()
     }
 
-    /// Every column reference `pk_key_sql_expr` renders is
-    /// [`null_key_escape_sql`]'s wrapper, not a bare `<col>::text` — the
-    /// SQL-side half of the NULL-safe encoding, matching
-    /// [`encode_key_part`]'s Rust-side substitution *and* its doubling
-    /// escape byte-for-byte, so a key's text agrees on both sides of the
-    /// wire regardless of arity. `chr(1)`, not `chr(0)`: Postgres's `chr()`
-    /// itself refuses to construct a NUL byte (`NULL_KEY_SENTINEL`'s doc
-    /// comment) — a live-database regression this exact test would not have
-    /// caught (`pk_key_sql_expr` is pure string rendering), which is why
-    /// every `defs_aggregate_chained_*_group_key.rs` front-door test drives
-    /// this expression against a real Postgres end to end.
+    /// A nullable column renders through [`null_key_escape_sql`], not a bare
+    /// `<col>::text`: the SQL twin of [`encode_key_part`], at any arity.
+    /// This is string rendering only; the
+    /// `defs_aggregate_chained_*_group_key.rs` tests run the expression
+    /// against Postgres.
     #[test]
     fn pk_key_sql_expr_coalesces_a_null_component_to_the_sentinel() {
         assert_eq!(
@@ -2464,17 +1982,10 @@ mod tests {
         }
     }
 
-    /// The other half of that contract, which guards against data corruption
-    /// from encoding a key that must stay raw: a **not-null** key column —
-    /// every real `PRIMARY KEY` — renders as its bare `<col>::text`, with no
-    /// `coalesce` and no `replace`, at either arity. It can never produce a
-    /// `NULL` component to substitute, and its rendered text is not private
-    /// to the ring: `staging::apply::apply_target` binds the staged key
-    /// straight in as a 1-1 target's own literal primary-key value, which
-    /// `defs::backfill`/`staging::quarantine`/`defs::oracle` write and read
-    /// raw. Deliberately *not* an arity-1 exemption — the arity-1 nullable
-    /// case above (a single-column nullable `GROUP BY`) keeps the full
-    /// encoding.
+    /// A **not-null** key column renders as its bare `<col>::text`, with no
+    /// `coalesce` and no `replace`, at either arity: its text is a stored
+    /// key value ([`encode_key_part`]). Not an arity-1 exemption: the
+    /// arity-1 nullable case above keeps the full encoding.
     #[test]
     fn pk_key_sql_expr_renders_a_not_null_key_column_raw() {
         assert_eq!(
@@ -2583,12 +2094,9 @@ mod tests {
         );
     }
 
-    /// A `NULL` key/group component, encoded via
-    /// [`encode_key_part`] the way every real producer
-    /// ([`pk_key_sql_expr`], its SQL-side twin) must, round-trips back to `None` — distinguishable
-    /// from the genuine empty string [`join_pk_key_round_trips_through_split_pk_key`]
-    /// pins above, which is exactly the ambiguity the old
-    /// `unwrap_or_default()`/bare-`col::text` encoding could not resolve.
+    /// A `NULL` key component, encoded via [`encode_key_part`], round-trips
+    /// back to `None`, distinct from the empty string
+    /// [`join_pk_key_round_trips_through_split_pk_key`] pins above.
     #[test]
     fn a_null_component_round_trips_distinct_from_an_empty_string() {
         let key = join_pk_key([encode_key_part(None), encode_key_part(Some("a"))]);
@@ -2684,8 +2192,8 @@ mod tests {
         );
     }
 
-    /// The length-prefixed encoding the old aggregate path used to emit for
-    /// a composite `GROUP BY` is rejected: one part where two were expected.
+    /// A length-prefixed encoding of a composite key is rejected: one part
+    /// where two were expected.
     #[test]
     fn split_pk_key_rejects_a_length_prefixed_encoding() {
         match split_pk_key(&pk(&["warehouse", "sku"]), "stock_totals", "2:w11:a") {
@@ -2712,14 +2220,9 @@ mod tests {
         split_pk_key(pk, "t", key).expect("decodes")
     }
 
-    /// A real, embedded [`COMPOSITE_KEY_SEPARATOR`] inside one
-    /// key component's own value must round-trip through
-    /// [`join_pk_key`]/[`split_pk_key`] instead of being misread as a field
-    /// boundary — the exact failure mode
-    /// `split_pk_key_rejects_a_length_prefixed_encoding` above
-    /// shows the *error path* for (a genuine arity mismatch), except this
-    /// one used to fire on perfectly valid data whenever a real column value
-    /// happened to contain U+001F, at any arity, not only >1.
+    /// A real [`COMPOSITE_KEY_SEPARATOR`] inside one key component's value
+    /// round-trips through [`join_pk_key`]/[`split_pk_key`] instead of being
+    /// misread as a field boundary, at any arity.
     #[test]
     fn a_real_separator_valued_component_survives_the_round_trip() {
         // Arity 1: `split_pk_key` must not split on
@@ -2767,11 +2270,8 @@ mod tests {
         }
     }
 
-    /// A real [`KEY_PART_ESCAPE`] character in a value must itself round-trip
-    /// — it is not a hypothetical: the whole point of introducing a second
-    /// escape character (rather than doubling [`COMPOSITE_KEY_SEPARATOR`]
-    /// directly, per [`KEY_PART_ESCAPE`]'s doc comment) is that it too can
-    /// appear in ordinary column text and must not be assumed absent either.
+    /// A real [`KEY_PART_ESCAPE`] character in a value round-trips too: it
+    /// can appear in ordinary column text.
     #[test]
     fn a_real_escape_valued_component_survives_the_round_trip() {
         let one_col = not_null_pk(&["sku"]);

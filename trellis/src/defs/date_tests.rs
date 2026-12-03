@@ -414,7 +414,7 @@ fn date_function_refusals_name_the_construct_and_the_remedy() {
 
 #[test]
 fn casts_to_timestamp_admit_only_a_date_and_a_timestamp() {
-    // A `timestamp` casts to its own type (#1642).
+    // A `timestamp` casts to its own type.
     assert_type("CAST(ts AS timestamp)", TS);
     for operand in ["i4", "t", "tm"] {
         assert_refused(&format!("CAST({operand} AS timestamp)"), &["timestamp"]);

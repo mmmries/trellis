@@ -1,11 +1,8 @@
 //! Trellis's error type for the connectivity and migration layer.
 //!
-//! Kept as a plain enum implementing [`std::error::Error`] (no `thiserror`/
-//! `anyhow`) per the crate's dependency policy: pull in only what's on the
-//! approved list for this issue. [`Error::code`] additionally reports a
-//! stable [`crate::ErrorCode`] category for this error, alongside the
-//! existing `Display`-driven message — see `docs/decisions/0008-public-api-design.md`,
-//! decision 3.
+//! A plain enum implementing [`std::error::Error`] (no `thiserror`/`anyhow`,
+//! per the crate's dependency policy). [`Error::code`] reports a stable
+//! [`crate::ErrorCode`] category alongside the `Display` message (ADR-0008).
 
 use std::fmt;
 
@@ -78,10 +75,8 @@ pub enum Error {
 }
 
 impl Error {
-    /// This error's stable, coarse [`ErrorCode`] category — see
-    /// `docs/decisions/0008-public-api-design.md`, decision 3. The message itself is still
-    /// only available via `Display`/`to_string()`; this is purely the
-    /// category alongside it.
+    /// This error's stable, coarse [`ErrorCode`] category. The message itself
+    /// is available via `Display`/`to_string()`.
     pub fn code(&self) -> ErrorCode {
         match self {
             // Invalid configuration (DSN, schema name, ...) is a rejected
@@ -248,13 +243,11 @@ impl From<refinery::Error> for Error {
 /// Writes `err`'s message, plus the underlying `DbError` detail if one is
 /// attached.
 ///
-/// `tokio_postgres::Error`'s own `Display` only ever prints its bare
-/// error-kind text (e.g. `"db error"`) — the actual Postgres message
-/// (severity, text, and any `DETAIL`/`HINT`) lives on the `DbError` its
-/// `source()` carries, not in its own `Display`. Every `Display` impl in
-/// this crate that wraps a `tokio_postgres::Error` needs this, or a caller
-/// only ever sees the useless "db error" stand-in instead of what actually
-/// went wrong.
+/// `tokio_postgres::Error`'s own `Display` prints only its bare error-kind
+/// text (e.g. `"db error"`); the actual Postgres message (severity, text,
+/// and any `DETAIL`/`HINT`) lives on the `DbError` its `source()` carries.
+/// Every `Display` impl in this crate that wraps a `tokio_postgres::Error`
+/// needs this.
 pub fn write_pg_error(f: &mut fmt::Formatter<'_>, err: &tokio_postgres::Error) -> fmt::Result {
     write!(f, "{err}")?;
     if let Some(db_err) = err.as_db_error() {
@@ -280,11 +273,10 @@ pub fn write_pg_error(f: &mut fmt::Formatter<'_>, err: &tokio_postgres::Error) -
 ///
 /// `deadpool`'s `PoolError` displays the `tokio_postgres::Error` it carries
 /// (`Backend`, or a `post_create` hook's `HookError::Backend`) with `{}`,
-/// which reads only "db error": a connection the server refused (no such
-/// database or role, a rejected password) lost its `FATAL` text. The
-/// wrapper error types in this crate that hold a pool checkout's [`Error`]
-/// print it through [`Error`]'s `Display`, so this is the one place that
-/// text is restored.
+/// which reads only "db error" and loses the server's `FATAL` text (no such
+/// database or role, a rejected password). The wrapper error types in this
+/// crate print a pool checkout's [`Error`] through its `Display`, so this is
+/// the one place that text is restored.
 fn write_pool_error(f: &mut fmt::Formatter<'_>, err: &deadpool_postgres::PoolError) -> fmt::Result {
     match err {
         deadpool_postgres::PoolError::Backend(err) => {

@@ -1,14 +1,10 @@
 //! `trellis status [--database-url <URL>]` — a one-shot, read-only snapshot
 //! of what's registered against the configured database.
 //!
-//! Unlike `apply`/`run`, this command never calls `.migrate()`. Those two
-//! are already mutating operations (they create/register things), so folding
-//! a schema migration into their connect path doesn't add a new kind of
-//! surprise. `status` is meant to be safe to run at any time, including
-//! against a database an operator doesn't expect to change — so on a
-//! genuinely fresh/unmigrated database, the underlying Postgres "relation
-//! does not exist" error is left to surface as-is rather than papering over
-//! it by migrating on this command's behalf.
+//! This command never calls `.migrate()`: `status` is safe to run at any
+//! time, including against a database an operator doesn't expect to change.
+//! On an unmigrated database the Postgres "relation does not exist" error
+//! surfaces as-is.
 //!
 //! What this prints: every registered transform definition
 //! ([`Trellis::definitions`]) — id, tables, `created_at`, and its whole-
@@ -25,16 +21,12 @@
 //! column of its own that is paused ([`Trellis::quarantined`]): a paused
 //! column leaves the definition `live`, so only that line shows it.
 //!
-//! [`Trellis::poisoned_since`] is surfaced here, called with `UNIX_EPOCH`
-//! as the watermark. Despite its name suggesting a point-in-time delta, the
-//! underlying `poison` table (see the quarantine migration under `trellis/migrations`
-//! and `trellis::staging::quarantine`) is a live marker of which
-//! `(src_table, key)` pairs are *currently* held for which definition, not an append-only
-//! log — rows are deleted on release, not just inserted on poison. So
-//! `poisoned_since(UNIX_EPOCH)` returns exactly today's outstanding
-//! quarantine set, which is precisely the "what's poisoned right now"
-//! snapshot a status command wants; it isn't the unbounded historical log
-//! its watermark-shaped signature might suggest.
+//! [`Trellis::poisoned_since`] is called with `UNIX_EPOCH` as the
+//! watermark. The `poison` table (`trellis::staging::quarantine`) is a live
+//! marker of which `(src_table, key)` pairs are *currently* held for which
+//! definition, not an append-only log: rows are deleted on release. So
+//! `poisoned_since(UNIX_EPOCH)` returns exactly the outstanding quarantine
+//! set.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use trellis::{
@@ -87,13 +79,11 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     }
 }
 
-/// Connects (without migrating — see the module doc comment for why),
-/// prints the definition listing and the quarantined rows, then disconnects.
+/// Connects (without migrating), prints the definition listing and the
+/// quarantined rows, then disconnects.
 ///
-/// `shutdown` is called even if the listing failed, per [`Trellis::shutdown`]'s
-/// "correct lifecycle call" contract — but the earlier error (the one an
-/// operator actually needs to see) takes priority over a shutdown failure
-/// when both occur.
+/// `shutdown` is called even if the listing failed; the earlier error
+/// takes priority over a shutdown failure when both occur.
 pub async fn run(_args: Args, database_url: Option<String>) -> Result<String, String> {
     let config = Config::resolve(database_url).map_err(|err| err.to_string())?;
     let trellis = Trellis::connect(config, TrellisOptions::default())
@@ -564,9 +554,7 @@ fn format_drain_failure(failure: &DrainFailure) -> String {
 
 /// Formats a `created_at`/`poisoned_at`-style timestamp as `YYYY-MM-DD
 /// HH:MM:SS UTC`. Hand-rolled off [`civil_from_days`] rather than pulling in
-/// a date/time crate, matching this workspace's dependency-minimalism
-/// convention — the CLI only ever needs to print a handful of these, never
-/// parse or do arithmetic on them.
+/// a date/time crate.
 fn format_timestamp(time: SystemTime) -> String {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => {
@@ -586,8 +574,7 @@ fn format_timestamp(time: SystemTime) -> String {
 /// Converts a day count since the Unix epoch (1970-01-01) into a
 /// proleptic-Gregorian `(year, month, day)`. This is Howard Hinnant's public
 /// domain `civil_from_days` algorithm (see
-/// <http://howardhinnant.github.io/date_algorithms.html>) — a well-known,
-/// dependency-free way to do this conversion without a date/time crate.
+/// <http://howardhinnant.github.io/date_algorithms.html>).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);

@@ -6,41 +6,29 @@
 //!
 //! ADR-0008 decision 1 names the failure mode the drain role exists to
 //! detect: a fleet where every connection runs `drain_threads: 0` leaves every
-//! transform sitting in `waiting_to_backfill` forever — nothing errors,
-//! nothing looks broken, the pipeline just never starts. [`super::liveness`]
-//! heartbeats *claims* (one row per claimed work item, present only while a
-//! worker is mid-batch), so a worker that's running, healthy, and idle
-//! leaves no trace there — an empty claim table is indistinguishable from an
-//! empty fleet. This module is the fix: [`register_worker`] upserts one row
-//! per process at `Client::start` and again on every handover pass of the
-//! client (`crate::handover`), [`deregister_worker`] removes it on clean
-//! shutdown, and [`has_live_workers`] is the cheap, health-check-shaped read
-//! `Trellis::has_live_drain_workers` sits behind: it counts the rows whose
-//! drain threads run.
+//! transform in `waiting_to_backfill` forever, with no error.
+//! [`super::liveness`] heartbeats *claims*, present only while a worker is
+//! mid-batch, so an idle, healthy worker leaves no trace there: an empty
+//! claim table is indistinguishable from an empty fleet. So
+//! [`register_worker`] upserts one row per process at `Client::start` and on
+//! every handover pass of the client (`crate::handover`),
+//! [`deregister_worker`] removes it on clean shutdown, and
+//! [`has_live_workers`] is the read `Trellis::has_live_drain_workers` sits
+//! behind: it counts the rows whose drain threads run.
 //!
 //! The version and roles are what version handover reads: a process of one
 //! version stands by while a process of another is live. [`claim_staging`]
 //! names the session a process takes the staging-worker lock on, so the
 //! lock's holder can be matched to its row.
 //!
-//! **Reuses the reclaim TTL's notion of liveness rather than inventing a
-//! second one** — the issue's own instruction. [`has_live_workers`] does
-//! *not* run a delete-based reclaim pass first; it compares `last_seen`
-//! against the caller-supplied `ttl` directly in the read query, the exact
-//! threshold [`super::liveness::reclaim_stale`] already compares a claim's
-//! `claimed_at` against (see [`super::liveness::DEFAULT_RECLAIM_TTL`], the
-//! same default value [`crate::client::ClientOptions::default`]'s own
-//! `reclaim_ttl` uses). That makes the health check correct with zero
-//! dependency on some other reclaim task having already run — which matters
-//! because the fleet this feature most needs to get right (every
-//! `drain_threads` at 0, so `Client::run`'s `maintenance_loop` never even
-//! spawns — see that function's own doc comment) is also a fleet where
-//! nothing would ever run a reclaim pass to begin with. A design that needed
-//! reclaim-before-read would be wrong in precisely the case that matters
-//! most. [`reclaim_stale_workers`] still exists — wired into
-//! `maintenance_loop` next to every other table's own sweep — purely for
-//! table hygiene (bounding row growth after an unclean shutdown);
-//! [`has_live_workers`]'s correctness never depends on it having run.
+//! **Liveness is the reclaim TTL, compared at read time.**
+//! [`has_live_workers`] runs no reclaim pass first; it compares `last_seen`
+//! against the caller's `ttl` in the read query
+//! ([`super::liveness::DEFAULT_RECLAIM_TTL`] by default). The fleet this
+//! check most needs to get right (every `drain_threads` at 0, so
+//! `Client::run`'s `maintenance_loop` never spawns) is one where nothing
+//! would run a reclaim pass, so a design that needed reclaim-before-read
+//! would be wrong there. [`reclaim_stale_workers`] is table hygiene only.
 
 use std::time::Duration;
 
@@ -87,9 +75,7 @@ impl<'a> Registration<'a> {
 
 /// Upserts `worker.worker_id`'s row, bumping `last_seen` to now and recording
 /// the version and roles. Called by a client's first handover pass
-/// (registration) and every pass after it (heartbeat) — one call serves both,
-/// the same shape [`super::claim::register_drainers`] already uses for a
-/// different registry.
+/// (registration) and every pass after it (heartbeat).
 pub async fn register_worker(
     client: &impl GenericClient,
     worker: &Registration<'_>,
@@ -151,9 +137,8 @@ pub async fn clear_staging(
     Ok(())
 }
 
-/// Deletes `worker_id`'s row outright — a clean shutdown, called once
-/// `Client::run`'s own shutdown path has joined every task it started.
-/// Scoped by primary key, so it can never touch another worker's row.
+/// Deletes `worker_id`'s row: a clean shutdown, called once `Client::run`'s
+/// shutdown path has joined every task it started.
 pub async fn deregister_worker(
     client: &impl GenericClient,
     worker_id: &str,
@@ -176,11 +161,11 @@ pub(crate) const RECORD_OWNER_SEEN_SQL: &str =
     "update trellis_instance set owner_seen_at = now() where attached_version = $1";
 
 /// Whether at least one drain worker of the owner's version has a `last_seen`
-/// within `ttl` of now (its drain threads run and it doesn't stand by) — the
-/// single, cheap `exists(...)` query (no joins) `Trellis::has_live_drain_workers`
-/// sits behind, meant to run behind an application health check on a timer.
-/// See the module doc comment for why this is a read-time comparison rather
-/// than something that depends on [`reclaim_stale_workers`] having run.
+/// within `ttl` of now (its drain threads run and it doesn't stand by): the
+/// single, cheap `exists(...)` query `Trellis::has_live_drain_workers` sits
+/// behind, meant to run behind an application health check on a timer. A
+/// read-time comparison, independent of [`reclaim_stale_workers`] (see the
+/// module doc).
 pub async fn has_live_workers(
     client: &impl GenericClient,
     ttl: Duration,
@@ -219,10 +204,9 @@ pub(crate) const LIVE_DRAIN_WORKER_SQL: &str = "\
 /// next heartbeat, and the handover check would read its own lock as a
 /// release before 0.2.0's.
 ///
-/// The `WITH ... DELETE` sweep behind [`reclaim_stale_workers`], mirroring
-/// `super::liveness`'s own `RECLAIM_STALE_SQL` shape — including the `for
-/// update skip locked`: a row a concurrent heartbeat is mid-upsert on is not
-/// a dead worker, and this sweep must never block behind one.
+/// The `WITH ... DELETE` sweep behind [`reclaim_stale_workers`]. `for update
+/// skip locked`: a row a concurrent heartbeat is mid-upsert on is not a dead
+/// worker, and this sweep must never block behind one.
 const RECLAIM_STALE_WORKERS_SQL: &str = "\
     with dead as ( \
         select w.worker_id from worker_registry w \
@@ -239,17 +223,13 @@ const RECLAIM_STALE_WORKERS_SQL: &str = "\
     delete from worker_registry where worker_id in (select worker_id from dead)";
 
 /// Runs `RECLAIM_STALE_WORKERS_SQL`: sweeps every worker row whose
-/// `last_seen` is older than `ttl`, returning how many it removed. Purely
-/// table hygiene after an unclean shutdown elsewhere in the fleet (crash,
-/// `kill -9`, a dropped `Client` that never called `shutdown`) — it bounds
-/// the table's growth and nothing more. `maintenance_loop` passes its
-/// `reclaim_ttl`, but never less than [`super::liveness::DEFAULT_RECLAIM_TTL`]
-/// (what `Trellis::has_live_drain_workers` reads), so it never deletes a row
-/// that check still counts as live.
-///
-/// [`has_live_workers`] never depends on this having run — see the module
-/// doc comment for why requiring a reclaim pass before the read would be
-/// wrong in precisely the fleet this feature exists to catch.
+/// `last_seen` is older than `ttl`, returning how many it removed. Table
+/// hygiene after an unclean shutdown (crash, `kill -9`, a dropped `Client`
+/// that never called `shutdown`): it bounds the table's growth and nothing
+/// more. `maintenance_loop` passes its `reclaim_ttl`, but never less than
+/// [`super::liveness::DEFAULT_RECLAIM_TTL`] (what
+/// `Trellis::has_live_drain_workers` reads), so it never deletes a row that
+/// check still counts as live.
 pub async fn reclaim_stale_workers(
     client: &impl GenericClient,
     schema: &str,

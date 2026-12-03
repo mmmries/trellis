@@ -2,56 +2,43 @@
 //! definition.
 //!
 //! Every stored definition records its floor in
-//! `transform_definitions.floor_version`. It is the highest release any
-//! [`Feature`] the definition uses arrived in: the grammar constructs of its
-//! parsed tree, its key space and options, whether a table it reads is
-//! partitioned, the hidden-table layout and per-definition state this
-//! release writes for it, and every argument value, type rule and key type
-//! the validator admitted it by over its columns' types. [`Floors::of`] computes
-//! it, and [`stamp`] writes it wherever Trellis writes the definition
-//! (define, `ALTER TRANSFORM`), recreates its hidden tables (a resume's
-//! rebuild), or sees a column it reads change type while the validator
-//! still admits it. A pause or a read never changes it, and it can go down:
-//! an `ALTER` that removes the only newer feature lowers it, and so can a
-//! retype that changes which type rule admits an expression.
+//! `transform_definitions.floor_version`: the highest release any
+//! [`Feature`] it uses arrived in. [`Floors::of`] computes it, and [`stamp`]
+//! writes it wherever Trellis writes the definition (define, `ALTER
+//! TRANSFORM`), recreates its hidden tables (a resume's rebuild), or sees a
+//! column it reads change type while the validator still admits it
+//! ([`on_retype`]). A pause or a read never changes it, and it can go down.
 //!
-//! Loading a stored definition only parses it, so the tree alone can't tell
-//! an older release that a value or an operand type it would refuse is in
-//! use. The validation can: each value ([`super::registry::ArgValueSpec`])
-//! and each case of a type rule ([`super::registry::TypeRule`]) declares
-//! its release, a rule returns its case as a required part of its result
-//! ([`super::registry::Admitted`]), and reading the result [`record`]s it
-//! while [`validated_features`] runs the validation. A key type is the same:
-//! each `GROUP BY` key type is a [`super::registry::GroupByKeyRule`] case of a
-//! type rule, and each `JOIN ... ON` key type an entry of the join-key
-//! allowlist ([`super::join_key_types::JoinKey`]), recorded where the
-//! validator admits the key. The keys of the tables it reads are admitted
-//! away from the validator, over the live catalog: a primary key's type by
-//! the same allowlist entry ([`super::ddl::admitted_primary_key`]) and a
-//! partition key's by the partition-key type list
-//! ([`super::partition_tree::PartitionTree::key_types`]), both read by
-//! [`live_key_features`], which async code can't record into the collector.
+//! The features come from three places:
 //!
-//! The registry is exhaustive by construction. [`features_used`] matches
-//! every node kind of the tree, and [`Feature::since`] matches every
-//! feature, so a new node kind, key space, option or layout can't compile
-//! without declaring the release it arrived in. A function, typed literal,
-//! `CAST` target or argument value declares it in its own registry entry
-//! ([`super::registry::FunctionSpec::since`],
-//! [`super::typed_literal::TypedLiteralSpec::since`],
-//! [`super::registry::CastTargetSpec::since`],
-//! [`super::registry::ArgValueSpec::since`]), and a type rule's case in
-//! [`super::registry::TypeRule::since`] (a join-key type in
-//! [`super::join_key_types::JoinKey::since`]). Everything that exists when floors
-//! were introduced has floor [`BASELINE`].
+//! - the parsed tree, its key space, options and layouts ([`features_used`]);
+//! - the validation ([`validated_features`]): loading a stored definition
+//!   only parses it, so the tree can't tell an older release that a value or
+//!   operand type it would refuse is in use. Each argument value
+//!   ([`super::registry::ArgValueSpec`]), type-rule case
+//!   ([`super::registry::TypeRule`], returned as a required part of
+//!   [`super::registry::Admitted`]), `GROUP BY` key type
+//!   ([`super::registry::GroupByKeyRule`]) and `JOIN ... ON` key type
+//!   ([`super::join_key_types::JoinKey`]) declares its release and is
+//!   [`record`]ed as the validator admits it;
+//! - the live catalog ([`live_key_features`]): a primary key's type
+//!   ([`super::ddl::admitted_primary_key`]) and a partition key's
+//!   ([`super::partition_tree::PartitionTree::key_types`]), which async code
+//!   can't record into the collector.
+//!
+//! The registry is exhaustive by construction: [`features_used`] matches
+//! every node kind of the tree and [`Feature::since`] every feature, so a new
+//! node kind, key space, option or layout can't compile without declaring
+//! its release. A function, typed literal, `CAST` target, argument value,
+//! type-rule case and join-key type declares it in its own registry entry's
+//! `since`. Everything that predates floors has floor [`BASELINE`].
 //!
 //! A definition above the running release, or written under a grammar newer
 //! than this binary reads, is one this binary can't run ([`Unrunnable`],
 //! ADR-0024 rule 3). [`Floors::unrunnable`] decides it from the stored
-//! columns alone, before anything parses the text: every path that loads a
-//! stored definition skips such a one ([`super::grammar::load_stored`]),
-//! attaching pauses it with [`Unrunnable::reason`], and `RESUME`, `ALTER`
-//! and `DROP` refuse it.
+//! columns alone, before anything parses the text: every load skips such a
+//! one ([`super::grammar::load_stored`]), attaching pauses it with
+//! [`Unrunnable::reason`], and `RESUME`, `ALTER` and `DROP` refuse it.
 
 use crate::staging::pause_message::Reason;
 use std::fmt;

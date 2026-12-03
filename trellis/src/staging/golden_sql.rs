@@ -1,7 +1,7 @@
 //! Golden files of emitted SQL text, for tests that pin a statement
-//! generator's output byte for byte (#1870): a refactor of how a statement
-//! is assembled must leave the text Postgres plans unchanged, and these
-//! tests prove it. Each file is a list of `-- <label>` headers, each
+//! generator's output byte for byte: a refactor of how a statement is
+//! assembled must leave the text Postgres plans unchanged. Each file is a
+//! list of `-- <label>` headers, each
 //! followed by one statement's text (most are one line, so a diff names
 //! the statement).
 //!

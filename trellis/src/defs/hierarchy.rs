@@ -1,4 +1,5 @@
-//! A table in a partition or inheritance hierarchy.
+//! A table in a partition or inheritance hierarchy. [`hierarchy`] is the one
+//! check for it, read from `pg_class` and `pg_inherits`.
 //!
 //! Capture is statement-level triggers, and a statement trigger fires only
 //! for the table a statement names, never for its partitions or children
@@ -15,35 +16,22 @@
 //!   puts them in its own transition tables, staged as if they were its own,
 //!   under a primary key that doesn't span them.
 //!
-//! [`hierarchy`] is the one check for it, read from `pg_class` and
-//! `pg_inherits`:
-//!
-//! - **Defining** a transform refuses such a source:
-//!   `catalog::change_keyed` is a plain table
-//!   with a primary key that [`hierarchy`] finds nothing for. Every resume
-//!   re-runs it.
-//! - **The staging worker's capture pass** pauses every definition that
-//!   reads a captured table [`hierarchy`] finds something for, recording why
-//!   in `capture_failures`, and installs no capture on the table
-//!   (`staging::schema_change::pause_readers_in_hierarchy`). The table can
-//!   join a hierarchy after define: `ATTACH PARTITION`, `INHERIT`, a child
-//!   created `INHERITS` it, or the table dropped and recreated under the
-//!   same name as one of these.
-//! - **`self_check`'s capture audit** reports it
-//!   (`staging::capture_audit::CaptureFault::Hierarchy`).
-//!
+//! Define refuses such a source (`catalog::change_keyed`), and every resume
+//! re-runs the check. The capture pass pauses every definition that reads a
+//! captured table in a hierarchy and installs no capture on it
+//! (`staging::schema_change::pause_readers_in_hierarchy`): a table can join
+//! one after define (`ATTACH PARTITION`, `INHERIT`, a child created
+//! `INHERITS` it, or a drop and recreate under the same name). `self_check`'s
+//! capture audit reports it (`staging::capture_audit::CaptureFault::Hierarchy`).
 //! A table another definition of this instance targets is exempt in all
-//! three, as it is from every capture check: the target-mutation seam feeds
-//! its readers, not a trigger.
+//! three: the target-mutation seam feeds its readers, not a trigger.
 //!
 //! A partitioned root that is itself no partition and in no inheritance
-//! hierarchy is the one supported shape (ADR-0017): an aggregate or a side of
-//! a `JOIN` reads it, with triggers on every node of its tree. Define admits
-//! it by its own rules (`super::partition_tree`), the capture pass
-//! fingerprints its tree instead of running this check
-//! (`capture::partitions`), and the capture audit skips its
-//! [`Hierarchy::Partitioned`] once the pass has recorded it. Every other use
-//! of a partitioned table, a 1-1 source among them, is refused here as above.
+//! hierarchy is the one supported shape (ADR-0017), for an aggregate or a
+//! side of a `JOIN`. Define admits it by its own rules
+//! (`super::partition_tree`), the capture pass fingerprints its tree instead
+//! of running this check (`capture::partitions`), and the capture audit skips
+//! its [`Hierarchy::Partitioned`] once the pass has recorded it.
 //!
 //! These are catalog facts that only DDL naming the hierarchy changes.
 //! `VACUUM FULL`, `CLUSTER`, `REINDEX` and Trellis's own capture DDL leave

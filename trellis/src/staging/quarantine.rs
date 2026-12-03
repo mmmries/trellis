@@ -1,37 +1,20 @@
-//! Quarantine (stage 06's other half): isolate, evict, park,
-//! release. See docs/staging-and-claiming/06-cleanup-and-reclaim.md's
-//! "Quarantine" section (the design this module implements) and
-//! docs/decisions/0003-quarantine-storage-and-api.md (storage shape,
-//! settled, including its "Retry policy" section). [`DEFAULT_DEATH_THRESHOLD`]
-//! is this module's answer for the fuse threshold; issue #862 tracks making it
-//! configurable.
+//! Quarantine: isolate, evict, park, release. The design is
+//! docs/staging-and-claiming/06-cleanup-and-reclaim.md#quarantine-when-a-change-deterministically-kills-its-worker;
+//! storage, fuses, release and retry are ADR-0003.
 //!
-//! **Failure classification** ([`classify`]) is the entry point [`super::apply::drain_once`]
-//! consults on every Phase-3 failure — see
-//! docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md's
-//! "Failure classification" table, which this module's [`FailureClass`]
-//! mirrors one-for-one except for the "ordering artefact" row: see
-//! [`classify`]'s doc comment for why that row folds into [`FailureClass::Transient`]
-//! here rather than getting its own variant.
-//!
-//! **Isolation and eviction** ([`isolate_and_evict`]) is what turns "a
-//! non-transient failure happened" into "this specific key is the cause, in
-//! this definition's apply" — never the other way around. Whole-key poison
-//! is per transform: an evicted key is left out of the apply of the
-//! definition it fails in, and every other definition reading it keeps
-//! applying it. **Parking** ([`park_batch_contribution`]) is what keeps a
-//! poisoned key's *later* changes held for that definition while it's
-//! excluded; it is called from [`super::apply::compute`]/
-//! [`super::apply::apply_and_mark_drained`], not from this module's own
-//! callers, because it must run inside the same Phase-3 transaction as the
-//! rest of the batch's apply. **Release** ([`release_key`]) is the
-//! operator-driven undo.
-//!
-//! **The one sanctioned exception to immutability** ([`purge_dropped_table`])
-//! lives here too: a staged row naming a table Postgres no longer has can
-//! never apply, and unlike every other failure class, retrying or
-//! quarantining it individually cannot help — the fix is schema-shaped, not
-//! key-shaped.
+//! - **Failure classification**: [`classify`] is what [`super::apply::drain_once`]
+//!   consults on every Phase-3 failure. [`FailureClass`] mirrors the table at
+//!   docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#failure-classification,
+//!   except its claim-lost row (see [`is_claim_lost`]).
+//! - **Isolation and eviction**: [`isolate_and_evict`] pins a non-transient
+//!   failure on a key and the definition whose apply it fails in.
+//! - **Parking**: [`park_batch_contribution`] holds a poisoned key's later
+//!   changes for that definition. [`super::apply::compute`] and
+//!   [`super::apply::apply_and_mark_drained`] call it, because it must run in
+//!   the same Phase-3 transaction as the rest of the batch's apply.
+//! - **Release**: [`release_key`] is the operator-driven undo.
+//! - **Purge**: [`purge_dropped_table`] is
+//!   docs/staging-and-claiming/06-cleanup-and-reclaim.md#the-one-sanctioned-exception-to-immutability.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -53,46 +36,34 @@ use super::append::{self, RING_SIZE, StagedChange, ring_table_name};
 use super::apply::{self, ApplyError, DirectFocus};
 use super::fold::FoldedChange;
 
-/// The fuse threshold ADR-0003 left open, decided here: a key evicts once
-/// [`record_key_death`] returns a count at or past this many. `0` disables
-/// eviction entirely (see [`isolate_and_evict`]) — an operator who has set
-/// this to `0` has chosen to let a poisoning key wedge the instance (doc 06,
-/// condition 4: an undrainable batch below the retirement boundary wedges
-/// every candidate), rather than have this module evict silently. Not yet
-/// wired to any per-instance or per-transform setting (`TrellisOptions` has
-/// none for it), so every call site uses this constant directly; issue #862
-/// tracks making it configurable.
+/// The whole-key fuse's threshold: a key evicts once [`record_key_death`]
+/// returns a count at or past this many. `0` disables eviction entirely (see
+/// [`isolate_and_evict`]), so a poisoning key then wedges its batch. No
+/// option sets it (ADR-0003); issue #862 tracks making it configurable.
 pub const DEFAULT_DEATH_THRESHOLD: i32 = 5;
 
-/// The column-fuse's threshold (`docs/decisions/0003-quarantine-storage-and-api.md`'s
-/// "Fuse: per-column, then transform-wide"): a sibling of
-/// [`DEFAULT_DEATH_THRESHOLD`], same value, named separately because the two
-/// fuses count different things and are meant to stay independently
-/// tunable if either is ever wired to real config — [`DEFAULT_DEATH_THRESHOLD`]
-/// counts *repeated attempts against one key*; this counts *distinct
-/// poisoned rows for one `(transform, column)` pair* (see
-/// `column_failures`' migration comment). Fixed count, not a percentage —
-/// same reasoning [`DEFAULT_DEATH_THRESHOLD`] documents, not yet configurable
-/// per transform/column.
+/// The column fuse's threshold
+/// (docs/decisions/0003-quarantine-storage-and-api.md#fuse-per-column-then-transform-wide).
+/// Named separately from [`DEFAULT_DEATH_THRESHOLD`] because it counts
+/// something else: distinct poisoned rows for one `(transform, column)` pair,
+/// not repeated attempts against one key.
 pub const DEFAULT_COLUMN_DEATH_THRESHOLD: i32 = DEFAULT_DEATH_THRESHOLD;
 
-/// The whole-transform fuse's threshold (`docs/decisions/0003-quarantine-storage-and-api.md`'s
-/// "The original transform-wide fuse still exists as a coarser, separate
-/// tier"): another sibling of [`DEFAULT_DEATH_THRESHOLD`] and
-/// [`DEFAULT_COLUMN_DEATH_THRESHOLD`], same value, named separately for the
-/// same independent-tunability reason those two document. This one counts
-/// *distinct keys poisoned for one definition* — see
-/// `quarantine_if_crossed` — rather than repeated attempts
-/// against one key or distinct poisoned rows for one `(transform, column)`
-/// pair.
+/// The transform-wide fuse's threshold
+/// (docs/decisions/0003-quarantine-storage-and-api.md#fuse-per-column-then-transform-wide):
+/// it counts distinct keys poisoned for one definition (see
+/// `quarantine_if_crossed`).
 pub const DEFAULT_TRANSFORM_DEATH_THRESHOLD: i32 = DEFAULT_DEATH_THRESHOLD;
 
 // ---------------------------------------------------------------------
 // Failure classification
 // ---------------------------------------------------------------------
 
-/// Which of doc 05's failure-classification rows an [`ApplyError`] falls
-/// into, decided by [`classify`].
+/// Which row of the table at
+/// docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#failure-classification
+/// an [`ApplyError`] falls into, decided by [`classify`]. The claim-lost row
+/// has no variant: a lost claim classifies [`FailureClass::Isolate`], and
+/// callers check [`is_claim_lost`] first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureClass {
     /// Retry; charge nothing to any key.
@@ -106,22 +77,8 @@ pub enum FailureClass {
     Isolate,
 }
 
-/// Classifies `err` per doc 05's failure-classification table.
-///
-/// **Design decision on "ordering artefact"** (doc 05: "a delta guard
-/// tripped while a lower-numbered batch is still outstanding" — self-heals,
-/// charge only once every predecessor has drained): no concrete mechanism in
-/// this codebase produces that shape today. [`super::apply::apply_target`]'s
-/// ordered pre-lock takes every lock this batch needs inside one statement,
-/// so it cannot itself observe "a predecessor is still outstanding" as a
-/// distinct error — the only failure a lock conflict *can* surface here is a
-/// plain serialization failure or deadlock, already [`FailureClass::Transient`].
-/// Rather than invent a fifth class with no real trigger, this row folds
-/// into [`FailureClass::Transient`]: both share the exact treatment doc 05
-/// specifies for ordering artefacts ("charge nothing"), and both are, by
-/// construction, retried by [`super::apply::drain_once`]'s reload-recompute
-/// loop — which is itself what "once every predecessor has drained" reduces
-/// to when there is no separate signal to wait on.
+/// Classifies `err` per the table at
+/// docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#failure-classification.
 ///
 /// **The innermost [`ApplyError`] decides.** An `ApplyError`
 /// can nest another on its [`std::error::Error::source`] chain, as
@@ -149,21 +106,13 @@ pub fn classify(err: &ApplyError) -> FailureClass {
         // A truncate the drain can't raise a floor for is no key's
         // fault: every page holding it reproduces it.
         ApplyError::TruncateWithoutLsn { .. } => FailureClass::Halting,
-        // Both of these mean "this definition can never work against this
-        // source's real schema" — a structural, schema-shape diagnosis
-        // exactly like the hop bound, not a per-row data problem. By the
-        // time either reaches here, `compute()` has already ruled out "the
-        // table is simply gone" (`drain_once` special-cases
-        // `ApplyError::SourceTableDropped` before classification ever runs)
-        // — what's left is a real primary key shape (no primary key at all)
-        // or type `ddl::source_primary_key` cannot use, which
-        // every key touching that source reproduces identically alone.
-        // Isolating it would charge, and eventually evict, every such key
-        // one at a time for a failure none of them individually caused. A
-        // composite (multi-column) primary key is not one: every 1-1
-        // consumer keys on the source's full primary key.
-        // So is a table whose key define recorded has no index now (#1719),
-        // or only a deferrable primary key (#1742).
+        // A source key the drain can't use: none, a type
+        // `ddl::source_primary_key` can't use, one define recorded that has
+        // no index now, or only a deferrable one. Every key on that source
+        // reproduces it alone, so isolating would charge, and eventually
+        // evict, each of them. "The table is gone" is ruled out earlier:
+        // `drain_once` handles `ApplyError::SourceTableDropped` before it
+        // classifies.
         ApplyError::Ddl(DdlError::NoPrimaryKey { .. })
         | ApplyError::Ddl(DdlError::RecordedKeyMissing { .. })
         | ApplyError::Ddl(DdlError::DeferrablePrimaryKey { .. })
@@ -171,11 +120,8 @@ pub fn classify(err: &ApplyError) -> FailureClass {
         // Postgres refused the drain's role a read or write, for
         // row-level security (every Trellis session runs with `row_security
         // = off`, so a statement the policies would filter raises instead)
-        // or for a missing privilege. Either says something about the role
-        // and a table, never about a row: every key on that table reproduces
-        // it, so isolating would charge, and eventually evict, each of them
-        // for nothing. Halt the definitions it reaches instead
-        // (`staging::halt`).
+        // or for a missing privilege. It is about the role and a table,
+        // never a row, so every key on that table reproduces it.
         _ if is_insufficient_privilege(err) => {
             #[cfg(any(test, feature = "test-util"))]
             crate::plant::reach(crate::plant::Marker::PrivilegeHalts);
@@ -233,35 +179,28 @@ pub(super) fn innermost_apply_error(err: &ApplyError) -> &ApplyError {
 
 /// Whether `err` is a lost claim, bare or wrapped in another [`ApplyError`]:
 /// decided by the innermost one, as [`classify`] decides the class. A lost
-/// claim classifies [`FailureClass::Isolate`], so both callers that must
-/// never isolate one (`apply::classify_and_retry` and [`isolate_and_evict`]'s
-/// probe loop) check this first. If they matched only a bare `ClaimLost`, a
-/// wrapped one would be isolated and every key in the page charged a death
-/// for it. (Nothing in the drain wraps a `ClaimLost` today.)
+/// claim classifies [`FailureClass::Isolate`], so every caller that must
+/// never isolate one checks this first; matching only a bare `ClaimLost`
+/// would isolate a wrapped one and charge every key in the page a death.
 pub(super) fn is_claim_lost(err: &ApplyError) -> bool {
     matches!(innermost_apply_error(err), ApplyError::ClaimLost)
 }
 
 /// Whether `err` is a transient Postgres or pool failure, whichever
-/// [`ApplyError`] variant wraps it. The drain reaches the same
-/// deadlock or dropped connection through `ApplyError::Db`, through a nested
-/// module's error (`StagingError::Db` from `append::append`,
-/// `CatalogError::Db`, `DdlError::Db`, ...), and through a pool checkout
-/// (`ApplyError::Pool`), so this walks the [`std::error::Error::source`]
-/// chain rather than matching one variant. The first
-/// [`tokio_postgres::Error`] on the chain decides: by its SQLSTATE
-/// ([`is_transient_sqlstate`]), or as a lost connection however it was
-/// reported. A dropped connection reaches the caller either with no SQLSTATE
-/// (the socket closed first) or as the server's own `FATAL` (`08xxx`,
-/// `57P01` from `pg_terminate_backend`, `57P02`, `57P03`, `57P05`, `25P03`,
-/// `25P04`), whichever
-/// arrives first, and [`crate::error_code::classify_pg_error`] already maps
-/// both to [`crate::error_code::ErrorCode::Connectivity`]. A pool timeout
-/// (waiting for a free connection, creating one, or recycling one) is
-/// transient too, since it is load or a briefly unreachable server, not
-/// anything a record did. So is [`ApplyError::LedgerEntryCollected`], a
-/// ledger entry lock that lost a key to the tombstone GC, whose
-/// retry finds the key gone and inserts it afresh.
+/// [`ApplyError`] variant wraps it. The same deadlock or dropped connection
+/// arrives through `ApplyError::Db`, a nested module's error or a pool
+/// checkout, so this walks the [`std::error::Error::source`] chain rather
+/// than matching one variant. The first [`tokio_postgres::Error`] on the
+/// chain decides: by its SQLSTATE ([`is_transient_sqlstate`]), or as a lost
+/// connection however it was reported. A dropped connection arrives either
+/// with no SQLSTATE (the socket closed first) or as the server's own `FATAL`
+/// (`08xxx`, `57P01` from `pg_terminate_backend`, `57P02`, `57P03`, `57P05`,
+/// `25P03`, `25P04`), and [`crate::error_code::classify_pg_error`] maps both
+/// to [`crate::error_code::ErrorCode::Connectivity`]. A pool timeout is
+/// transient too: it is load or a briefly unreachable server, not anything a
+/// record did. So is [`ApplyError::LedgerEntryCollected`], a ledger entry
+/// lock that lost a key to the tombstone GC, whose retry finds the key gone
+/// and inserts it afresh.
 fn is_transient(err: &ApplyError) -> bool {
     is_transient_error(err)
 }
@@ -359,11 +298,9 @@ pub(crate) fn sqlstate_of(err: &(dyn std::error::Error + 'static)) -> Option<Str
     None
 }
 
-/// The transient SQLSTATEs doc 05 names (`40001`/`40P01`, lock-not-available,
-/// statement timeout) plus a dropped connection — [`tokio_postgres::Error::code`]
-/// is `None` for a connection-level failure (never reached the server to get
-/// a SQLSTATE at all), which is exactly the "dropped connection" case doc 05
-/// lists alongside the coded ones.
+/// The transient SQLSTATEs (`40001`/`40P01`, lock-not-available, statement
+/// timeout), plus a dropped connection: [`tokio_postgres::Error::code`] is
+/// `None` for a failure that never reached the server.
 ///
 /// Plus class `53` (insufficient resources: `53000`, `53100` `disk_full`,
 /// `53300` `too_many_connections`, `53400`) and `58030` (`io_error`): the
@@ -414,11 +351,9 @@ pub(super) fn is_undefined_table(err: &tokio_postgres::Error) -> bool {
 /// usual. A pair poisoned for no definition is absent from the map.
 ///
 /// **`candidates` must already carry the canonical `src_table` identity**
-/// — `poison` is keyed on it, so a raw bare spelling matches
-/// nothing here and the key it names is re-evaluated (and re-poisoned) despite
-/// already being evicted. [`super::apply::compute`], the only caller, resolves
-/// each distinct source table through [`CanonicalSrcTables`] before building
-/// this list, and looks the returned map up with the same canonical pairs.
+/// ([`CanonicalSrcTables`]): `poison` is keyed on it, so a raw bare spelling
+/// matches nothing here and an evicted key is re-evaluated and re-poisoned.
+/// The caller looks the returned map up with the same canonical pairs.
 pub(super) async fn poisoned_keys_among(
     pool: &Pool,
     candidates: &[(&str, &str)],
@@ -567,10 +502,10 @@ pub(crate) const MERGE_HELD_ROW: &str = "on conflict (transform_id, src_table, k
 /// inserts it, and every later one merges into it ([`MERGE_HELD_ROW`],
 /// [`HeldKey::merge`]), keeping what [`release_key`] stages the key's
 /// `Recompute` from. Must run **inside the same Phase-3 transaction**
-/// as the rest of the batch's apply, before the drained mark — see the
-/// module doc comment's "Parked work... is the source of truth" and doc 06's
-/// matching section: this is what keeps a held key's band blocked for as
-/// long as the definition holds it.
+/// as the rest of the batch's apply, before the drained mark: this is what
+/// keeps a held key's band blocked for as long as the definition holds it
+/// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#quarantine-when-a-change-deterministically-kills-its-worker,
+/// point 4).
 ///
 /// **Lock order (ADR-0002 I5).** The definitions' rows are locked first,
 /// in id order, then each held row in `(transform_id, src_table, key)`
@@ -684,21 +619,17 @@ pub(super) async fn park_batch_contribution(
     Ok(())
 }
 
-/// Clears `key_deaths` for every `(src_table, key)` pair in `keys` — called
-/// from inside a successful apply's own transaction, per doc 06: "a clean
-/// drain clears the counters for the keys it just applied, so a transient
-/// death does not accumulate toward a false eviction."
+/// Clears `key_deaths` for every `(src_table, key)` pair in `keys`, inside a
+/// successful apply's own transaction, so a transient death does not
+/// accumulate toward a false eviction.
 ///
 /// Per transform, a definition the key is poisoned for skipped it, so
 /// its counter is kept: only the definitions the key isn't poisoned for
 /// applied it.
 ///
-/// **`keys` must already carry the canonical `src_table` identity**, for the same
-/// reason [`poisoned_keys_among`]'s candidates must: [`record_key_death`] writes
-/// under it, so clearing by a raw bare spelling would delete nothing and leave a
-/// transient death accumulating toward a false eviction forever.
-/// `ApplyPlan::applied_keys` — this function's only source of `keys` — is built
-/// canonically in [`super::apply::compute`] for that reason.
+/// **`keys` must already carry the canonical `src_table` identity**, as
+/// [`poisoned_keys_among`]'s candidates must: [`record_key_death`] writes
+/// under it, so clearing by a raw bare spelling would delete nothing.
 pub(super) async fn clear_key_deaths(
     txn: &Transaction<'_>,
     keys: &[(String, String)],
@@ -738,10 +669,9 @@ pub(super) async fn clear_key_deaths(
 /// yet for a key's first attributed failure. Per transform: each
 /// definition a key fails for counts its own deaths toward its own eviction.
 ///
-/// `src_table` is the canonical identity, not the ring spelling:
-/// two spellings of one logical source used to maintain two independent
-/// row-level counters for the same physical row, so the row-level fuse took up
-/// to twice as many real failures to fire.
+/// `src_table` is the canonical identity, not the ring spelling: two
+/// spellings of one source would keep two counters for one row, and the fuse
+/// would take up to twice as many failures to fire.
 async fn record_key_death(
     client: &impl GenericClient,
     transform_id: i64,
@@ -766,13 +696,11 @@ async fn record_key_death(
 }
 
 /// One key [`isolate_and_evict`]'s probe loop reproduced an
-/// [`FailureClass::Isolate`] failure for, attributed to one definition,
-/// carrying **both** spellings of its source table
-/// because the two halves of that function need different ones: quarantine's
-/// own counter/marker tables are keyed on `canonical_src_table`, while
-/// matching the key back to the ring row it came from (its parked
-/// contribution) has to use `raw_src_table`, the spelling `folded` actually
-/// holds.
+/// [`FailureClass::Isolate`] failure for, attributed to one definition. It
+/// carries both spellings of its source table: quarantine's counter and
+/// marker tables are keyed on `canonical_src_table`, while matching the key
+/// back to its ring row (its parked contribution) needs `raw_src_table`, the
+/// spelling `folded` holds.
 #[derive(Clone)]
 struct PoisonedProbe {
     /// The ring row's own `src_table`, verbatim.
@@ -804,13 +732,9 @@ struct Culprit {
 
 /// Marks `transform_id`'s `(src_table, key)` poisoned (idempotent — a
 /// re-eviction after release refreshes the marker rather than erroring) and
-/// parks this batch's own folded contribution for it, in one transaction —
-/// the eviction act itself. `contribution` is the one [`FoldedChange`] this
-/// batch folded for the key (if any); a key can in principle cross the
-/// threshold in a batch that folded no record for it at all only via a
-/// race with a concurrent isolate elsewhere, which is not a live path here
-/// since eviction always runs against the same batch that just isolated the
-/// key.
+/// parks this batch's own folded contribution for it, in one transaction.
+/// `contribution` is the one [`FoldedChange`] this batch folded for the key,
+/// if any.
 async fn evict_key(
     txn: &Transaction<'_>,
     floors: &crate::defs::floor::Floors,
@@ -845,13 +769,11 @@ async fn evict_key(
     )
     .await?;
     if let Some(change) = contribution {
-        // `poison_held` is keyed on the same canonical identity as
-        // the `poison` row just written, so the parked contribution is restaged
-        // under `src_table` rather than the ring row's own spelling. Without
-        // this, a bare-staged ring row's held work would be invisible to
-        // `release_key`'s canonical delete — orphaned parked work that
-        // `converge` gates on forever. Replaying it later under the qualified
-        // name is also the ring invariant anyway.
+        // `poison_held` is keyed on the same canonical identity as the
+        // `poison` row just written, so the contribution is parked under it,
+        // not the ring row's own spelling: `release_key`'s canonical delete
+        // would miss a bare-spelled row, and `converge` would gate on that
+        // orphan forever.
         let mut parked = change.clone();
         parked.src_table = probe.canonical_src_table.clone();
         park_batch_contribution(txn, floors, seg_seq, &[(culprit.transform_id, parked)]).await?;
@@ -861,10 +783,9 @@ async fn evict_key(
 
 /// A key [`isolate_and_evict`] reproduced a failure for and charged a death,
 /// but that is still below the row-level death threshold — so it stays in the
-/// batch, un-evicted. Carried out of [`isolate_and_evict`] so the caller can
-/// name it in its log: without it, "isolation pinned this key,
-/// which is `deaths` of `threshold` from eviction" looked identical to
-/// "isolation reproduced nothing".
+/// batch, un-evicted. Carried out of [`isolate_and_evict`] so the caller's
+/// log can tell "pinned this key, `deaths` of `threshold` from eviction"
+/// from "reproduced nothing".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChargedKey {
     /// The bare target of the definition the death was charged to.
@@ -1047,15 +968,13 @@ pub const MAX_ISOLATION_PROBES: usize = 256;
 /// [`IsolationOutcome::TransientStorm`] unless it already pinned a key.
 ///
 /// A probe that hits a lock timeout has waited a whole
-/// [`crate::locks::LOCK_TIMEOUT`] (30 s) first. Before this limit, a lock
-/// storm could run all [`MAX_ISOLATION_PROBES`] probes into it, about 2 hours
-/// on one page. Three bounds it at 90 seconds, the same three lock
-/// timeouts a page's own lock-timeout retries get (`apply`'s
-/// `LOCK_RETRY_BUDGET`), after which the drain surfaces the failure and the
-/// page is retried later. A deadlock or serialization failure fails fast, so
-/// the bound only matters for lock waits. Three in a row is also rare
-/// enough outside a storm not to cut a healthy isolation short: an isolated
-/// transient is followed by a clean or failing probe that resets the count.
+/// [`crate::locks::LOCK_TIMEOUT`] (30 s) first, so without this limit a lock
+/// storm could take all [`MAX_ISOLATION_PROBES`] probes, about 2 hours on
+/// one page. Three bounds it at 90 seconds, the same three lock timeouts a
+/// page's own lock-timeout retries get (`apply`'s `LOCK_RETRY_BUDGET`). A
+/// deadlock or serialization failure fails fast, so the bound only matters
+/// for lock waits. Outside a storm, a clean or failing probe resets the
+/// count.
 ///
 /// One record whose every run hits a transient error (a target row held
 /// locked by a long transaction) also stops the search, since bisection
@@ -1075,7 +994,7 @@ enum ProbeVerdict<E> {
     /// The run failed in a way that says nothing about its records: a
     /// version fence miss. For a run of several records that means "look
     /// closer", the same as [`Self::Failed`]; for a single record it means
-    /// "not reproduced", as it always has.
+    /// "not reproduced".
     Unknown,
     /// The run hit a transient error: handled exactly as [`Self::Unknown`],
     /// except that [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] of these in a row stop
@@ -1142,24 +1061,22 @@ struct Split {
 ///
 /// With `k` records that fail alone, this takes at most about
 /// `2 * k * log2(n)` probes, two per halving on each failing record's path,
-/// against the `n` of probing each record alone. The probes cover `2n`
-/// records in total for one failing record (each halving covers half of what
-/// the one before it did, two runs at a time).
+/// covering `2n` records in total for one failing record.
 ///
 /// **Dead ends.** A failing run whose halves both come back clean fails only
 /// through records on both sides of the split. That is a failure that only
 /// appears in combination, or a record that fails alone masked by a
 /// batch-mate in its own half: an aggregate group's sum, say, where one
 /// record's delta alone crosses a check and a batch-mate's negative delta
-/// cancels it. Bisection alone would miss that record on every drain, where
-/// probing each record alone found it. So at a dead end each
-/// record of both halves is probed alone, within `max_probes`. A dead end
-/// high in a large batch has more records than the probe limit leaves room
-/// for, so those probes start at `dead_end_offset` into the dead end and wrap
-/// around: [`isolate_and_evict`] picks the offset at random on each call, so
-/// across repeated drains of a wedged page every record is eventually probed
-/// alone (in about `len / max_probes` drains), where a fixed start would miss
-/// a masked record past the window on every drain. Everything else runs
+/// cancels it. Bisection can't tell the two apart and would miss the masked
+/// record on every drain, so at a dead end each record of both halves is
+/// probed alone, within `max_probes`. A dead end high in a large batch has
+/// more records than the probe limit leaves room for, so those probes start
+/// at `dead_end_offset` into the dead end and wrap around:
+/// [`isolate_and_evict`] picks the offset at random on each call, so across
+/// repeated drains of a wedged page every record is eventually probed alone
+/// (in about `len / max_probes` drains), where a fixed start would miss a
+/// masked record past the window on every drain. Everything else runs
 /// lowest index first, and [`Bisection::failing`] is in index order however
 /// the records were reached.
 struct Bisector<E> {
@@ -1355,10 +1272,8 @@ async fn probe_records(
     // A probe never commits, so a deferred constraint or constraint
     // trigger an application put on a target would never fire in it, and a
     // page failing at COMMIT would reproduce on no key. Checking every
-    // deferred constraint here, after the apply, as COMMIT would, reproduces
-    // it per key. Constraints that aren't deferred were already checked as
-    // each statement ran, and none of Trellis's own tables declares a
-    // deferrable one, so this changes nothing else.
+    // deferred constraint here, as COMMIT would, reproduces it per key.
+    // None of Trellis's own tables declares a deferrable one.
     let outcome = match outcome {
         Ok(_) => txn
             .batch_execute("set constraints all immediate")
@@ -1371,57 +1286,30 @@ async fn probe_records(
 }
 
 /// Attributes an isolate-eligible failure in `folded` to the specific key(s)
-/// that fail on their own — doc 06's "Isolate before blaming" — and charges
-/// each one death. Every probe computes and applies a run of `folded`'s
-/// records inside a transaction that always rolls back (skipping the drained
-/// mark).
+/// that fail on their own, and charges each one death
+/// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#quarantine-when-a-change-deterministically-kills-its-worker,
+/// point 1). Every probe computes and applies a run of `folded`'s records
+/// inside a transaction that always rolls back (skipping the drained mark).
 ///
-/// **Bisection, not one probe per record.** Probing each record
-/// alone cost one compute and one rollback-only apply per record: minutes for
-/// a few thousand records, hours at the default `drain_batch_cap`, all while
-/// the worker held the page's buckets. [`Bisector`] probes the batch's two
-/// halves and splits only the halves that fail, so one failing key costs
-/// about `2 * log2(n)` probes, over `2n` records in total. A probe of many
-/// records costs about what the page's own compute and apply do, so the
-/// whole isolation costs a few page applies plus a few dozen fixed probe
-/// overheads, against `n` fixed overheads before. Only a single record that
-/// fails alone is ever charged, exactly as before; bisection only decides
-/// which single records get probed. [`MAX_ISOLATION_PROBES`] caps the total.
-///
-/// **Dead ends.** Bisection relies on a run holding a record that fails
-/// alone failing too, and a batch-mate can mask it: in an aggregate group,
-/// one record's delta alone can cross a check that another record's negative
-/// delta in the same half cancels. Then some failing run has two clean
-/// halves, which is also what a failure that only appears in combination
-/// (two records fine alone, failing together) looks like. Bisection can't
-/// tell the two apart, and descending no further would miss the masked key
-/// on every drain, where probing each record alone charged it and so
-/// eventually evicted it. So at a dead end [`Bisector`] probes each record of
-/// both halves alone, within [`MAX_ISOLATION_PROBES`]. A dead end deep in the
-/// search is small and costs a few probes. One high in a large page spends
-/// the rest of the limit on single records (cheap probes) and ends
-/// `ProbeLimitReached` unless a key was pinned. Those probes start at a
-/// random offset into the dead end on each call and wrap around, so a masked
-/// key beyond one call's reach is found on a later drain: after about
-/// `len / MAX_ISOLATION_PROBES` drains on average, each bounded by the limit,
-/// where probing each record alone took one unbounded drain. A
-/// combination-only failure charges nothing either way, as before.
+/// **Bisection.** [`Bisector`] decides which runs are probed, dead ends
+/// included, and [`MAX_ISOLATION_PROBES`] caps the total. Only a single
+/// record that fails alone is ever charged. A dead end high in a large page
+/// spends the rest of the limit on single records and ends
+/// `ProbeLimitReached` unless a key was pinned; a failure that only appears
+/// in combination charges nothing.
 ///
 /// **A transient error or version fence miss inside a probe** says nothing
 /// about the probed records. For a run of several records it is treated like
 /// a failure, so bisection looks inside it rather than skipping a half that
 /// may hold a failing key; for a single record it is not a reproduction and
-/// charges nothing, as before. Probing smaller runs is also what gives a probe
+/// charges nothing. Probing smaller runs is also what gives a probe
 /// that hit lock contention or a statement timeout its best chance of an
 /// answer. A database that keeps failing transiently stops the search after
 /// [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] such probes in a row,
 /// or propagates as `Err` once checking out a connection fails.
 ///
-/// **Logged at start and end**, with the batch's record count
-/// and, at the end, the probes used, the outcome, how many keys it pinned,
-/// whether the search ran to completion, and the time it took. Isolation
-/// holds the page's buckets for as long as it runs, so its cost is worth
-/// seeing on every call, not only when it fails.
+/// **Logged at start and end**: isolation holds the page's buckets for as
+/// long as it runs, so its cost is worth seeing on every call.
 ///
 /// `folded`'s truncates are never probed.
 ///
@@ -1449,29 +1337,23 @@ async fn probe_records(
 ///   exactly as for `NothingReproduced`, but can say which keys it pinned.
 /// - `Ok(Evicted { .. })` if at least one key crossed the death threshold and
 ///   was poisoned for the definition it fails in.
-/// - `Err(_)` if a probe itself hit a [`FailureClass::Halting`] error: this
-///   propagates immediately, unattributed to any key, per doc 06's "What
-///   must never be quarantined" — discovered during isolation is no
-///   different from discovered on the whole batch, so the caller halts on it
-///   the same way (`staging::halt`). Likewise
+/// - `Err(_)` if a probe itself hit a [`FailureClass::Halting`] error: it
+///   propagates immediately, unattributed to any key, and the caller halts
+///   on it as for one on the whole batch (`staging::halt`). Likewise
 ///   `Err(ApplyError::ClaimLost)` if a probe found the claim gone, with
 ///   nothing charged.
 ///
-/// **Accepted trade-off, not a bug — one charge per drain call**: when no key
-/// reaches `threshold`, `apply::classify_and_retry` surfaces the
-/// original failure, which ends that drain call. So a key that fails
-/// deterministically, alone in its batch, is charged exactly once per drain
-/// call and is evicted on the `threshold`-th *separate* drain cycle — each
-/// cycle re-reads the same immutable batch, re-fails, and re-isolates. (A key
-/// that stays below the threshold while another key in the same probe pass is
-/// evicted *is* charged again within the call, since the retry without the
-/// evicted key re-fails on it.) The alternative — retrying within the call
-/// until the key is evicted — would evict faster, but would spend the call's
-/// whole `MAX_APPLY_ATTEMPTS` budget (also 5) on one key; eviction after a
-/// few drain cycles (about a second at the default) is the accepted cost.
-/// Either way a key's death count stays what doc 06 means by it: how many
-/// real, observed attempts have failed for it, cleared by any clean drain
-/// that applies it.
+/// **One charge per drain call**: when no key reaches `threshold`,
+/// `apply::classify_and_retry` surfaces the original failure, which ends
+/// that drain call. So a key that fails deterministically, alone in its
+/// batch, is charged once per drain call and evicted on the `threshold`-th
+/// separate drain cycle. (A key that stays below the threshold while another
+/// key in the same probe pass is evicted is charged again within the call,
+/// since the retry without the evicted key re-fails on it.) Retrying within
+/// the call until the key is evicted would spend the call's whole
+/// `MAX_APPLY_ATTEMPTS` budget (also 5) on one key. Either way a key's death
+/// count is how many observed attempts have failed for it, cleared by any
+/// clean drain that applies it.
 ///
 /// **`skip_frozen`** computes every probe as
 /// `apply::compute_page` does with it: a drain that Postgres refused a read
@@ -1619,13 +1501,10 @@ async fn isolate_and_evict_probing(
     stats: &mut IsolationStats,
 ) -> Result<IsolationOutcome, ApplyError> {
     let seg_seq = at.seg_seq;
-    // Every counter/marker write below lands under the *canonical*
-    // (qualified, where resolvable) identity of the ring row's `src_table`,
-    // never the raw spelling — resolved once per distinct source table here and
-    // threaded through `attribute_column_failure`/`record_key_death`/
-    // `evict_key` alike. The raw spelling is still what this function
-    // *matches ring rows on* (`contribution` below): that compares against
-    // `folded`'s own strings, which are the ring's, not quarantine's.
+    // Every counter and marker write below lands under the canonical
+    // identity of the ring row's `src_table`, resolved once per distinct
+    // source table. The raw spelling is still what ring rows are matched on
+    // (`contribution` below): `folded`'s strings are the ring's.
     let mut canonical_srcs = CanonicalSrcTables::default();
 
     let probeable = |c: &FoldedChange| !c.is_truncate;
@@ -1662,20 +1541,13 @@ async fn isolate_and_evict_probing(
             FailureClass::Halting => return Err(err),
             FailureClass::Isolate => {
                 if let [change] = records {
-                    // ADR-0003, layered alongside (not instead
-                    // of) the row-level charge below: a record that fails
-                    // alone with a data exception is probed field by field
-                    // (`one_to_one_render::failing_fields`), and each field
-                    // that fails is charged toward its `(transform, column)`
-                    // pair's own, independent fuse. See
-                    // [`attribute_column_failure`]'s doc comment for why this
-                    // never changes what gets returned from *this* function
-                    // — the row-level fuse below is completely unmodified by
-                    // this call. Only a single record's failure is
-                    // attributed, since a run's names no one key; and it is
-                    // attributed as each key is pinned, so a column fuse that
-                    // trips mid-isolation pauses the column for the probes
-                    // after it.
+                    // The column fuse (ADR-0003), alongside the row-level
+                    // charge below and never instead of it (see
+                    // `attribute_column_failure`). Only a single record's
+                    // failure is attributed, since a run's names no one key;
+                    // and it is attributed as each key is pinned, so a
+                    // column fuse that trips mid-isolation pauses the column
+                    // for the probes after it.
                     let canonical = canonical_srcs.get(pool, &change.src_table).await?;
                     attribute_column_failure(pool, &canonical, change, &err).await?;
                 }
@@ -1817,9 +1689,8 @@ async fn isolate_and_evict_probing(
         // resumed while isolation probed it, or its key's count was deleted
         // (a release) or cleared (a clean apply) before the eviction locked
         // the definition. The retry recomputes without the frozen or resumed
-        // definitions, and with the released keys, which an operator
-        // releases once their cause is fixed, so the original failure is
-        // likely gone; if not, the next isolation charges it afresh.
+        // definitions, and with the released keys; if the failure is still
+        // there, the next isolation charges it afresh.
         return Ok(IsolationOutcome::ChargedBelowThreshold { charged });
     }
     Ok(IsolationOutcome::Evicted { evicted, charged })
@@ -2330,7 +2201,7 @@ impl Probe<'_> {
 /// failed on must not land after the resume and hold a key of the rebuilt
 /// one. The row lock (`for no key update`, the lock the fuse's own status
 /// write takes) holds off a resume until this transaction ends, and the gate
-/// comes first, as the fuse has always taken it.
+/// comes first, as everywhere the fuse takes it.
 async fn evict_for(
     txn: &Transaction<'_>,
     transform_id: i64,
@@ -2357,46 +2228,22 @@ async fn evict_for(
 
 /// Resolves a ring row's raw `src_table` to the fully-qualified identity
 /// [`catalog::transforms_for_source`]/[`catalog::dependents_of`] require
-/// (ADR-0011: `schema_nodes` keys on qualified identity, so a bare
-/// lookup there silently finds *nothing* rather than erroring) — this
-/// module's counterpart to `super::apply`'s own `qualified_schema_node_key`,
-/// which every `apply.rs` call site already goes through.
+/// (ADR-0011: `schema_nodes` keys on qualified identity, so a bare lookup
+/// there silently finds nothing rather than erroring). The drain never emits
+/// a bare `src_table`, but a hand-staged row can carry one.
 ///
-/// Both of this module's `transforms_for_source` call sites
-/// ([`trip_transform_fuse_if_crossed`] and [`attribute_column_failure`])
-/// resolve through it: passing a bare `src_table` straight through would mean
-/// the whole-transform fuse crossed its threshold and quarantined nothing,
-/// and column failures went unattributed — both entirely silently, since an
-/// unqualified argument is an empty result set, not an error. `apply.rs`
-/// never *emits* a bare `src_table`, but the crate's own integration fixtures
-/// that stage bare `src_table` by hand still reach here.
+/// **An unresolvable name falls through to the raw spelling rather than
+/// erroring**, unlike `apply::qualified_schema_node_key`, which propagates
+/// [`catalog::CatalogError::SourceTableNotFound`]. Every caller here is
+/// diagnosing an already-failed batch: a new `ApplyError` would replace the
+/// failure being quarantined with a secondary one, and could abort the
+/// eviction transaction. The shape that hits it is a ring row naming a
+/// source table dropped since.
 ///
-/// **Unresolvable names fall through to the raw spelling rather than
-/// erroring**, which is the one deliberate difference from
-/// `apply::qualified_schema_node_key` (that one propagates
-/// [`catalog::CatalogError::SourceTableNotFound`] to its caller; this one
-/// instead tolerates exactly that variant and hands back the name
-/// unchanged). Every
-/// caller here is *diagnosing* an already-failed batch: turning a name this
-/// module cannot resolve into a brand-new `ApplyError` would replace the
-/// original failure being quarantined with a confusing secondary one, and
-/// could abort the eviction transaction that is the whole point of the call.
-/// The real shape that hits that branch is a durable ring row naming a
-/// source table that has since been dropped, which reaches
-/// `transforms_for_source` and finds nothing.
-///
-/// **This is also the canonical key every quarantine counter and
-/// marker table is written and read under** — `poison`, `poison_held`,
-/// `key_deaths`, `column_failures` and `transform_fuse_gate`. Were each to
-/// store whatever spelling the ring row happened to carry, one logical
-/// source staged both bare and qualified would accumulate two independent sets
-/// of quarantine state that never combined: two half-threshold fuse budgets
-/// that never tripped, two row-level death counters for one physical row, a
-/// fold exclusion that missed a key poisoned under the other spelling, and a
-/// per-spelling (so non-serializing) `take_fuse_gate` lock row. Every write and
-/// every read goes through this one resolution. An unresolvable spelling is the
-/// deliberate exception: it keeps its raw key, which is self-consistent
-/// (nothing else can resolve it either).
+/// **This is the canonical key every quarantine counter and marker table is
+/// written and read under**: `poison`, `poison_held`, `key_deaths` and
+/// `column_failures` (ADR-0003). An unresolvable spelling keeps its raw key,
+/// which is self-consistent: nothing else can resolve it either.
 pub(super) async fn qualified_src_table(
     pool: &Pool,
     src_table: &str,
@@ -2411,17 +2258,11 @@ pub(super) async fn qualified_src_table(
     }
 }
 
-/// A memo over [`qualified_src_table`] for the two callers that resolve a whole
-/// folded batch's worth of `src_table`s at once ([`isolate_and_evict`] and
-/// [`super::apply::compute`]): a batch routinely carries many
-/// changes per source table, and the resolution is a pure function of the
-/// catalog for the duration of one batch.
-///
-/// Cheap by construction in the common case: an already-qualified spelling —
-/// which is every `src_table` `apply.rs` emits — short
-/// circuits inside [`qualified_src_table`] without touching the database at
-/// all, so this only ever spends a round trip on hand-staged fixtures with a
-/// bare spelling, once each.
+/// A memo over [`qualified_src_table`] for callers that resolve a whole
+/// folded batch's `src_table`s at once: a batch carries many changes per
+/// source table, and the resolution is a pure function of the catalog for
+/// the duration of one batch. An already-qualified spelling costs no round
+/// trip.
 #[derive(Default)]
 pub(super) struct CanonicalSrcTables {
     cache: HashMap<String, String>,
@@ -2440,62 +2281,45 @@ impl CanonicalSrcTables {
     }
 
     /// The already-resolved canonical identity for `src_table`, or `None` if
-    /// [`Self::get`] was never called for it — the borrow-free lookup
-    /// [`super::apply::compute`] uses once it has pre-resolved every source
-    /// table in a batch, so its per-change hot loop takes no `&mut self` and no
-    /// `.await`.
+    /// [`Self::get`] was never called for it: a lookup with no `&mut self`
+    /// and no `.await`, for a per-change hot loop over pre-resolved tables.
     pub(super) fn canonical(&self, src_table: &str) -> Option<&str> {
         self.cache.get(src_table).map(String::as_str)
     }
 }
 
 // ---------------------------------------------------------------------
-// Whole-transform fuse (ADR-0003's original, coarser tier)
+// Whole-transform fuse
+// (docs/decisions/0003-quarantine-storage-and-api.md#fuse-per-column-then-transform-wide)
 // ---------------------------------------------------------------------
 //
-// ADR-0003: "if a failure isn't attributable to one column (e.g. a
-// key-shape/DDL failure that dooms every column's write for that row
-// alike), it trips the whole transform to quarantined exactly as before."
-// Every key [`isolate_and_evict`] evicts is exactly that: a failure that
-// survived a probe run *alone* and still wasn't attributable to a single
-// calculated field (whether or not [`attribute_column_failure`] separately
-// also charged a column fuse alongside it — the two tiers are independent,
-// see that function's own doc comment). Whole-key poison is per transform,
-// so the `poison` rows of one definition *are* the distinct-evicted-key
-// count its fuse needs — no counter table of its own, unlike
-// [`key_deaths`]/`column_deaths`'s incrementally-maintained counters, and a
-// definition is charged for its own evictions only, never for a sibling's on
-// the same source. A resume deletes the definition's rows
-// ([`resume_transform`]), which is what re-arms its fuse.
+// Whole-key poison is per transform, so a definition's `poison` rows are the
+// distinct-evicted-key count its fuse needs: no counter table of its own. A
+// resume deletes the rows ([`resume_transform`]), which re-arms the fuse.
 //
-// What `poison` cannot supply on its own is *serialization* between two
-// concurrent evictions for the same definition: each counts
-// inside its own transaction and cannot see the other's uncommitted insert,
-// so two workers landing the 4th and 5th eviction at once both counted 4 and
-// neither tripped. That is what `transform_fuse_gate`/[`take_fuse_gate`] adds
-// — one row lock per definition, in exactly the shape [`record_key_death`]
-// already uses for `key_deaths`, taken before any counting happens.
+// What `poison` cannot supply is serialization between two concurrent
+// evictions for one definition: each counts inside its own transaction and
+// cannot see the other's uncommitted insert, so two workers landing the 4th
+// and 5th eviction at once would both count 4 and neither trip. That is what
+// `transform_fuse_gate`/[`take_fuse_gate`] adds: one row lock per definition,
+// taken before any counting.
 
 /// Takes `transform_id`'s whole-transform-fuse gate on `txn` and holds it
-/// until that transaction ends: the serialization point
-/// concurrent evictions need. Every eviction transaction that is about to ask "has this
+/// until that transaction ends: every eviction about to ask "has this
 /// definition crossed [`DEFAULT_TRANSFORM_DEATH_THRESHOLD`]?" passes through
 /// this one row first, so two of them for the same definition can never both
 /// answer from a snapshot taken before the other's `poison` insert landed.
 ///
-/// An `INSERT ... ON CONFLICT DO UPDATE`, not a `SELECT ... FOR UPDATE`, for
-/// the same reason [`record_key_death`]/`charge_column_failure` use that
-/// shape for `key_deaths`/`column_deaths`: the gate row may not exist yet
-/// (first-ever eviction for this definition), and `FOR UPDATE` over zero rows
-/// locks nothing at all — two concurrent first evictions would each sail
-/// straight through. `ON CONFLICT` covers both halves: Postgres's speculative
-/// insertion makes the losing *inserter* wait on the winner's transaction,
-/// and `DO UPDATE` (not `DO NOTHING`, which takes no row lock once the row
-/// exists) makes every later caller wait on the row lock.
+/// An `INSERT ... ON CONFLICT DO UPDATE`, not a `SELECT ... FOR UPDATE`: the
+/// gate row may not exist yet, and `FOR UPDATE` over zero rows locks nothing,
+/// so two concurrent first evictions would both pass. `ON CONFLICT` covers
+/// both halves: Postgres's speculative insertion makes the losing inserter
+/// wait on the winner's transaction, and `DO UPDATE` (not `DO NOTHING`, which
+/// takes no row lock once the row exists) makes every later caller wait on
+/// the row lock.
 ///
-/// Deliberately no `RETURNING` and no maintained count: the threshold
-/// decision stays a `count(*)` over the definition's `poison` rows.
-/// The `transform_fuse_gate` table's migration has the full rationale.
+/// No `RETURNING` and no maintained count: the threshold decision stays a
+/// `count(*)` over the definition's `poison` rows.
 async fn take_fuse_gate(txn: &Transaction<'_>, transform_id: i64) -> Result<(), ApplyError> {
     txn.execute(
         "insert into transform_fuse_gate (transform_id, checks, last_checked_at) \
@@ -2514,32 +2338,23 @@ async fn take_fuse_gate(txn: &Transaction<'_>, transform_id: i64) -> Result<(), 
 /// quarantines it if so, in `txn` — the transaction that just poisoned its
 /// key(s), so the count sees them before they commit.
 ///
-/// **Concurrent evictions for one definition are serialized first**
-/// by [`take_fuse_gate`], before the count runs. Reading `poison` from
-/// `txn` is what makes this call see *its own* new rows, but it is also
-/// exactly what made it blind to a *sibling* transaction's concurrent,
-/// not-yet-committed ones: two workers each poisoning a key (say the 4th and
-/// 5th) each counted 4, neither crossed the threshold-of-5, and the transform
-/// stayed live past its fuse point until some later, unrelated eviction
-/// happened to re-run the check. The gate's row lock forces those two into an
-/// order; the second one through does not begin counting until the first has
-/// committed, and — READ COMMITTED, one fresh snapshot per statement — its
-/// count then includes the sibling's rows. Idempotent: the gate is a row lock
-/// the transaction already holds when [`isolate_and_evict`] took it first.
+/// **Concurrent evictions for one definition are serialized first** by
+/// [`take_fuse_gate`], before the count runs. Reading `poison` from `txn`
+/// sees this transaction's own new rows but not a sibling's uncommitted
+/// ones. The gate's row lock orders the two: the second does not begin
+/// counting until the first has committed, and, READ COMMITTED taking a
+/// fresh snapshot per statement, its count then includes the sibling's rows.
 ///
 /// Never relabels a freeze: a definition already frozen
 /// ([`StoredStatus::Quarantined`] or [`StoredStatus::Paused`]) is left
 /// alone (no write, no log line), including when the freeze landed after the
 /// eviction read its candidates (see [`quarantine_if_crossed`]).
 ///
-/// `pub` rather than module-private only so the fuse-gate regression test
-/// (`tests/staging/quarantine.rs`) can drive two genuinely overlapping eviction
-/// transactions through it directly: the race lives in the window between one
-/// transaction's `poison` insert and its commit, which two full
-/// `drain_once`/`isolate_and_evict` pipelines cannot be made to interleave
-/// deterministically from the outside. [`isolate_and_evict`] takes the same
-/// two steps itself, with the definition row's staleness check between them
-/// (`evict_for`).
+/// `pub` only so a test can drive two overlapping eviction transactions
+/// through it: the race is between one transaction's `poison` insert and its
+/// commit, which two full drains can't be made to interleave on.
+/// [`isolate_and_evict`] takes the same two steps itself, with the
+/// definition row's staleness check between them (`evict_for`).
 #[cfg(any(test, feature = "internals"))]
 pub async fn trip_transform_fuse_if_crossed(
     txn: &Transaction<'_>,
@@ -2709,38 +2524,27 @@ async fn quarantine_if_crossed(
 }
 
 // ---------------------------------------------------------------------
-// Column-level fuse (docs/decisions/0003-quarantine-storage-and-api.md's
-// "Fuse: per-column, then transform-wide")
+// Column-level fuse
+// (docs/decisions/0003-quarantine-storage-and-api.md#fuse-per-column-then-transform-wide)
 // ---------------------------------------------------------------------
 //
-// Everything below is a second, independent fuse tier, finer-grained than
-// the row-level one above: it trips per `(transform, column)` instead of
-// per key, so one broken calculated-field formula doesn't force every other
-// healthy column on the same transform into quarantine. It never changes
-// [`isolate_and_evict`]'s own return value or the row-level fuse's
-// behavior — [`attribute_column_failure`] is pure side-effecting bookkeeping
-// called *alongside* the existing per-key charge, and a definition with
-// nothing currently paused pays only one extra small indexed lookup per
-// batch (`paused_columns_for`, called from [`super::apply::compute`]).
+// An independent tier: it never changes [`isolate_and_evict`]'s return value
+// or the row-level fuse. [`attribute_column_failure`] is bookkeeping called
+// alongside the per-key charge, and a definition with nothing paused pays
+// one small indexed lookup per batch (`paused_columns_for`).
 //
-// **Scope, stated up front**: this tier only ever activates for
-// [`crate::defs::ast::KeySpace::OneToOne`] definitions, and for a 1-1
-// `JOIN`'s rows its pages hold (`super::join_one_to_one::held`).
-// [`crate::defs::ast::KeySpace::Aggregate`] fields
-// are never attributed here and can never be paused by the automatic fuse —
-// the group basis (`staging::group_basis`) has no notion of "skip this one
-// column and keep accumulating the others," and inventing one is a materially bigger
-// project than the column fuse. An aggregate transform's overall lifecycle
-// status (the existing whole-transform fuse) is completely unaffected by
-// this scope cut.
+// **Scope**: only [`crate::defs::ast::KeySpace::OneToOne`] definitions, and
+// a 1-1 `JOIN`'s rows its pages hold (`super::join_one_to_one::held`).
+// [`crate::defs::ast::KeySpace::Aggregate`] fields are never attributed here
+// and never paused by the fuse: the group basis (`staging::group_basis`)
+// can't skip one column and keep accumulating the others.
 
 /// Attributes `err`, the failure of `change` (of canonical source
 /// `src_table`) applied alone, to the `(transform, column)` pairs it fails
 /// in and charges each toward that pair's fuse, if `err` is a data exception
 /// (SQLSTATE class 22, `one_to_one_render::is_data_exception`). Anything
-/// else (a DDL/key-shape failure, a constraint on the target) is left
-/// entirely to the existing row-level fuse — this function is a no-op for
-/// it.
+/// else (a DDL/key-shape failure, a constraint on the target) is left to the
+/// row-level fuse.
 ///
 /// The per-field probe names the pairs: each
 /// [`crate::defs::ast::KeySpace::OneToOne`] definition reading `src_table`
@@ -2758,9 +2562,8 @@ async fn attribute_column_failure(
     if !super::one_to_one_render::is_data_exception(err) {
         return Ok(());
     }
-    // Qualify first — a bare `src_table` handed straight to
-    // `transforms_for_source` returns an empty candidate set, so every column
-    // failure on it fell through unattributed. See [`qualified_src_table`].
+    // Qualify first: `transforms_for_source` finds nothing for a bare
+    // `src_table` (`qualified_src_table`).
     let qualified = qualified_src_table(pool, src_table).await?;
     let candidates: Vec<_> = catalog::transforms_for_source(pool, &qualified)
         .await?
@@ -2799,11 +2602,9 @@ async fn attribute_column_failure(
             closure.remove(field);
             explained.extend(closure);
         }
-        // `column_failures` is keyed on the canonical identity, not the
-        // raw ring spelling — its primary key `(transform_table, column_name,
-        // src_table, key)` is what makes `column_deaths` count *distinct*
-        // failing rows, and a split key let one stubborn row charge that
-        // counter twice.
+        // `column_failures` is keyed on the canonical identity: its primary
+        // key is what makes `column_deaths` count distinct failing rows, and
+        // a second spelling would let one row charge the counter twice.
         for (field, error) in failing {
             if explained.contains(&field) {
                 continue;
@@ -2823,12 +2624,9 @@ async fn attribute_column_failure(
 }
 
 /// Every column [`super::apply::compute`] must currently exclude from
-/// evaluation/writes for `transform_table` — the read
-/// [`super::apply::compute`] does once per definition per batch to implement
-/// "freeze at the last successfully computed value" (decision: never null a
-/// paused column out, never keep reattempting its already-fused formula).
-/// Empty (the overwhelmingly common case) for a transform with nothing
-/// paused.
+/// evaluation and writes for `def`'s target, read once per definition per
+/// batch: a paused column freezes at its last computed value (ADR-0003).
+/// Empty for a transform with nothing paused.
 ///
 /// Closed over `def`'s alias readers ([`AliasReaders::close`]):
 /// a field reading a paused field by alias is held out too, so it keeps its
@@ -2838,9 +2636,8 @@ async fn attribute_column_failure(
 /// committed yet ([`pause_column`] writes the paused field's row before its
 /// cascade runs).
 ///
-/// The Re-derive build's chunks need this same exclusion for the same reason
-/// (a (re-)executed chunk must not overwrite a column live CDC has since
-/// paused).
+/// The Re-derive build's chunks need the same exclusion: a (re-)executed
+/// chunk must not overwrite a column paused since.
 pub(crate) async fn paused_columns_for(
     pool: &Pool,
     def: &TransformDef,
@@ -2862,14 +2659,10 @@ pub(crate) async fn paused_columns_for(
 /// Records one distinct poisoned row's failure for `(transform, column)` and
 /// charges its counter — but only if `(src_table, key)` hasn't already been
 /// recorded for this exact pair (`column_failures`' primary key makes the
-/// insert idempotent). This is what makes the column fuse count *distinct
-/// poisoned rows*, not raw retry attempts: a single stubborn key retried
-/// across several `drain_once` attempts (the row-level fuse's own bread and
-/// butter — see `quarantine.rs`'s existing
-/// `repeated_real_failures_cross_the_eviction_threshold_and_the_batch_still_drains`
-/// test) charges this counter exactly once, no matter how many times it's
-/// probed, so it can never cross this fuse's threshold alone — only a real
-/// *breadth* of distinct failing rows can. Trips the fuse
+/// insert idempotent). This is what makes the column fuse count distinct
+/// poisoned rows, not retry attempts: one stubborn key charges this counter
+/// once however often it is probed, so it can never cross the threshold
+/// alone. Trips the fuse
 /// ([`trip_column_fuse`]) once the count reaches
 /// [`DEFAULT_COLUMN_DEATH_THRESHOLD`], and again on a row charged already
 /// while the count is still there, since only a trip that failed leaves it
@@ -2943,17 +2736,11 @@ pub(crate) async fn charge_column_failure(
 /// as opposed to a pause it only inherited via [`cascade_pause`]), resets
 /// its counter, and cascades the pause to every dependent reader.
 ///
-/// Deliberately does **not** clear `column_failures` here (unlike the
-/// row-level fuse's `key_deaths`, which the counter reset above otherwise
-/// mirrors): those rows are [`Trellis::sample_quarantined`]'s data source
-/// for a `transform.column` target, and clearing them at the exact moment
-/// the fuse trips would erase the evidence right when a caller most wants to
-/// see it (diagnosing *why* it paused). Nothing needs them cleared to stay
-/// correct either — once paused, [`super::apply::compute`] excludes this
-/// column from evaluation entirely, so no *new* failure can be attributed to
-/// it while it stays paused. [`resume_column`] is what actually clears
-/// `column_failures`, once the column is live again and eligible to start
-/// accumulating a fresh set.
+/// Does **not** clear `column_failures`: those rows are what
+/// [`Trellis::sample_quarantined`] reads for a `transform.column` target,
+/// the evidence of why it paused. Once paused, [`super::apply::compute`]
+/// leaves the column out, so no new failure is attributed to it;
+/// [`resume_column`] clears them.
 async fn trip_column_fuse(
     pool: &Pool,
     transform: &str,
@@ -3062,18 +2849,13 @@ async fn bump_pause_fence(txn: &impl GenericClient, sources: &[String]) -> Resul
     Ok(())
 }
 
-/// Pauses every direct and transitive dependent of `(transform, column)`
-/// (a transform reading a paused column's output must also
-/// pause, rather than silently consume a frozen/stale value with no
-/// signal), including a field of the same definition that reads it by
-/// alias — a breadth-first walk over
-/// [`crate::defs::catalog::column_dependents`], recorded into
-/// `column_pause_cascades` so [`resume_column`] can later tell a purely
-/// cascaded pause apart from one with its own independent (`local_fuse`)
-/// reason to stay paused. Iterative, not recursive: `docs/transforms.md`'s
-/// "Chaining and cycle detection" guarantees the underlying dependency graph
-/// is acyclic, so a queue-based walk always terminates, without needing
-/// `async fn` self-recursion's `Box::pin` boilerplate.
+/// Pauses every direct and transitive dependent of `(transform, column)`,
+/// including a field of the same definition that reads it by alias, so no
+/// reader silently consumes a frozen value (ADR-0003, "Propagation"). A
+/// breadth-first walk over [`crate::defs::catalog::column_dependents`],
+/// recorded into `column_pause_cascades` so [`resume_column`] can tell a
+/// purely cascaded pause from one with its own (`local_fuse`) reason to stay
+/// paused. The dependency graph is acyclic, so the walk terminates.
 ///
 /// Each dependent's edge and row commit together, fenced against its
 /// definition's writers in flight ([`bump_pause_fence`]), so a pair can wait
@@ -3415,17 +3197,11 @@ async fn walk_marked_pauses(
 /// the whole session lock timeout can't stall sealing for as long.
 pub const CASCADE_COMPLETION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Pauses one calculated column deliberately — the operator-driven trigger
-/// for the same column-pause state [`trip_column_fuse`] reaches automatically,
-/// exposed through the grammar as `PAUSE TRANSFORM <target>.<column>`.
-///
-/// ADR-0014's pause is one freeze with several triggers, and that is as true at
-/// column granularity as at whole-transform granularity: this writes the same
-/// `column_status` row the fuse writes and runs the same [`cascade_pause`]
-/// over dependent readers, so a paused column freezes at its current value, is
-/// skipped by [`super::apply::compute`]'s evaluation, and is recovered by the
-/// same [`resume_column`] (which re-derives it across every existing row).
-/// Nothing here is a second freezing mechanism.
+/// Pauses one calculated column deliberately: the operator-driven trigger
+/// (`PAUSE TRANSFORM <target>.<column>`) for the column-pause state
+/// [`trip_column_fuse`] reaches automatically. One freeze with several
+/// triggers (ADR-0014): it writes the same `column_status` row, runs the
+/// same [`cascade_pause`], and is recovered by the same [`resume_column`].
 ///
 /// **Frozen from the moment it returns**. The transaction that
 /// writes the column's row bumps its definition's source's version fence
@@ -3447,29 +3223,21 @@ pub const CASCADE_COMPLETION_LOCK_TIMEOUT: std::time::Duration = std::time::Dura
 /// and marks the field as owing its cascade, which it walks
 /// once it commits ([`cascade_edit_pauses`]).
 ///
-/// **`local_fuse` is set even though no fuse tripped.** That column records
-/// "this pair has a reason of its own to stay paused", as opposed to a pause
-/// merely inherited via [`cascade_pause`] — which is exactly true of an
-/// operator pause, and is what stops [`resume_column`] on some *upstream*
-/// column from un-pausing this one out from under the operator who paused it.
-/// The trade-off: `column_status.last_error` is left null, so a reader
-/// ([`crate::Trellis::quarantine_status`]) sees this the same way it sees a
-/// cascaded pause — paused, with no error of its own. That matches the
-/// whole-transform pause, which likewise records the frozen state without
-/// recording who asked for it.
+/// **`local_fuse` is set even though no fuse tripped.** It records "this
+/// pair has a reason of its own to stay paused", which stops a
+/// [`resume_column`] of an upstream column from un-pausing this one.
+/// `column_status.last_error` is left null, so a reader
+/// ([`crate::Trellis::quarantine_status`]) sees it as it sees a cascaded
+/// pause: paused, with no error of its own.
 ///
-/// Idempotent, per ADR-0014: pausing an already-paused column (by an earlier
-/// pause, by its own fuse, or purely by cascade) succeeds, upgrading a
-/// cascade-only pause to one with its own reason and re-walking the cascade
-/// (itself idempotent). Pause runs on Trellis's own connections rather than
-/// inside a caller's migration transaction, so a replayed migration has to be
-/// safe to re-run.
+/// Idempotent (ADR-0014): pausing an already-paused column succeeds,
+/// upgrading a cascade-only pause to one with its own reason and re-walking
+/// the cascade. Pause runs on Trellis's own connections, not in a caller's
+/// migration transaction, so a replayed migration has to be safe to re-run.
 ///
-/// Whether `transform` and `column` actually exist is checked by the caller
-/// ([`crate::Trellis::apply`]), which has the catalog reads and the
-/// [`crate::TrellisError`] variants for it — `column_status` has no foreign
-/// key onto either (`column_status` is keyed by transform name), so
-/// this function would otherwise happily park a row naming nothing.
+/// The caller ([`crate::Trellis::apply`]) checks that `transform` and
+/// `column` exist: `column_status` has no foreign key onto either, so this
+/// would write a row naming nothing.
 #[tracing::instrument(
     name = "quarantine.pause_column",
     skip(pool),
@@ -3514,10 +3282,9 @@ pub async fn pause_column(pool: &Pool, transform: &str, column: &str) -> Result<
 /// Resumes a paused column: clears its counter and its `column_status` row
 /// and outgoing cascade edges, starts a field build that rewrites its value
 /// across every existing row, then un-cascades every dependent
-/// this pause reached — but only a dependent with *no other* remaining
-/// reason to stay paused (no `local_fuse` of its own, and no other live
-/// `column_pause_cascades` edge into it — decision: careful not to un-pause
-/// a dependent that has its own independent reason to stay paused). Returns
+/// this pause reached, but only a dependent with no other reason to stay
+/// paused (no `local_fuse` of its own, and no other
+/// `column_pause_cascades` edge into it). Returns
 /// every `(transform, column)` pair actually resumed, `transform`/`column`
 /// itself first, in the order resumed.
 ///
@@ -3555,22 +3322,18 @@ pub async fn pause_column(pool: &Pool, transform: &str, column: &str) -> Result<
 /// (`local_fuse`), leaves the cascade's, and resumes nothing. The resume of
 /// the field it reads releases and rebuilds it.
 ///
-/// Errors with [`ApplyError::DefinitionNotLive`] — with no side effects at
-/// all, checked before any of this function's deletes run — if `transform`
-/// doesn't apply (`super::build::takes_field_build`, a field build's
-/// precondition: `live`, or under a Re-derive build). A paused definition
-/// is the concrete case. The same
-/// check applies per-pair inside the cascade queue below, and a downstream
-/// pair is not an abort of the whole call — by the time it is reached, any
-/// upstream pairs earlier in the queue have already been fully resumed and
-/// committed, so there is nothing left to roll back. A pair whose definition
-/// has not started building (`waiting_to_backfill`) is released by deleting
-/// its row: its build reads the paused set when its chunks run, so it writes
-/// the column without a field build. One whose definition is
-/// frozen can't be released, and the walk has
-/// deleted its edge: it is held as a pause of its own with a reason that says
-/// so ([`hold_orphaned_pause`]), for its `RESUME` once the definition
-/// applies, and logged.
+/// Errors with [`ApplyError::DefinitionNotLive`], with no side effects, if
+/// `transform` doesn't apply (`super::build::takes_field_build`, a field
+/// build's precondition: `live`, or under a Re-derive build), such as a
+/// paused definition. The same check applies per pair in the cascade queue,
+/// where it does not abort the call: the pairs before it are resumed and
+/// committed already. A pair whose definition has not started building
+/// (`waiting_to_backfill`) is released by deleting its row: its build reads
+/// the paused set when its chunks run, so it writes the column without a
+/// field build. One whose definition is frozen can't be released, and the
+/// walk has deleted its edge: it is held as a pause of its own with a reason
+/// that says so ([`hold_orphaned_pause`]), for its `RESUME` once the
+/// definition applies, and logged.
 #[tracing::instrument(
     name = "quarantine.resume_column",
     skip(pool),
@@ -3612,13 +3375,10 @@ pub async fn resume_column(
             Some(false) => {}
         }
 
-        // Gate before any mutation: resuming is all-or-nothing, so a
-        // blocked resume must leave `column_deaths`/`column_failures`/
-        // `column_status` untouched, not partially cleaned up. A missing
-        // definition (a dangling `column_status` row with nothing left in
-        // the catalog) isn't this function's problem to police — fall
-        // through and let the loop below's own lookup handle it the way it
-        // already does.
+        // Gate before any mutation: a blocked resume must leave
+        // `column_deaths`, `column_failures` and `column_status` untouched.
+        // A missing definition (a dangling `column_status` row) falls
+        // through to the walk's own lookup.
         if let Some(def) = catalog::definition_by_target(pool, transform).await? {
             let build: Option<String> = client
                 .query_one(
@@ -3932,27 +3692,21 @@ pub(crate) async fn resume_pairs(
         let status = StoredStatus::from_row(&status_text)?;
         let build: Option<String> = row.get(1);
         // A definition that has not started building has built nothing the
-        // column's pause held out: every build of it, the Re-derive build
-        // and the old path alike, reads the paused set when its chunks run,
-        // after this commit. Releasing the pair is deleting its row; there
-        // is no field build to start and none to wait for.
+        // column's pause held out: its build reads the paused set when its
+        // chunks run, after this commit. Releasing the pair is deleting its
+        // row; there is no field build to start.
         let unbuilt = status == StoredStatus::WaitingToBackfill;
         if !unbuilt && !super::build::takes_field_build(status, build.as_deref()) {
-            // Reached via cascade (the initial pair was already gated above
-            // before any side effects ran, and a definition that left the
-            // state since is caught the same way): a downstream dependent
-            // this pause cascaded onto (`column_dependents`, unlike the
-            // applying-status-filtered lookups CDC apply uses, does not
-            // require the dependent to be applying) can still be mid-build.
-            // Aborting the whole call here would misrepresent what already
-            // happened, since earlier pairs in this queue may already be
-            // fully resumed and committed — instead this pair alone is left
-            // paused, to be resumed on a later call. The walk that reached
-            // it deleted its edge, so it is held as a pause of its own
-            // (`hold_orphaned_pause`) rather than left with a reason that
-            // no longer holds. A build that had already run its chunks
-            // with the column held out can't be told to write it now, and a
-            // field build waits on the definition applying.
+            // A dependent the cascade reached needn't be applying
+            // (`column_dependents` doesn't filter on status), and the first
+            // pair's definition can have left the state since its gate.
+            // Earlier pairs in the queue may be resumed and committed, so
+            // this pair alone is left paused rather than the call aborted.
+            // The walk that reached it deleted its edge, so it is held as a
+            // pause of its own (`hold_orphaned_pause`). A build that already
+            // ran its chunks with the column held out can't be told to
+            // write it now, and a field build waits on the definition
+            // applying.
             txn.rollback().await?;
             crate::instance_log::warn!(
                 transform = %t,
@@ -4198,23 +3952,14 @@ async fn reads_paused_sibling(
     Ok(others.contains(column))
 }
 
-/// Resumes a whole-transform-frozen definition — ADR-0003's coarser,
-/// transform-wide fuse tier, distinct from [`resume_column`]'s per-column
-/// tier (which additionally requires the owning definition to already be
-/// `live`; a frozen definition is, by construction, never that).
+/// Resumes a whole-transform-frozen definition.
 ///
-/// **One resume for both of ADR-0014's pause triggers**.
-/// `target`'s current status must be either [`StoredStatus::Quarantined`]
-/// (the poison fuse tripped it) or [`StoredStatus::Paused`] (an operator
-/// froze it deliberately via `PAUSE TRANSFORM` — see [`crate::Trellis::apply`]) —
-/// [`ApplyError::TransformNotPaused`] otherwise, checked before any
-/// mutation, because resuming a transform that isn't frozen at all is caller
-/// error, not a silent no-op, matching [`resume_column`]'s
-/// [`ApplyError::ColumnNotPaused`] discipline. The recovery is identical for
-/// both triggers and deliberately so (ADR-0014's "Resume reconciles with
-/// source, not by catch-up"): a frozen definition's share of the change
-/// stream is drained for its siblings while it's frozen and is not
-/// recoverable by replay.
+/// **One resume for both pause triggers.** `target`'s status must be
+/// [`StoredStatus::Quarantined`] (the poison fuse tripped it) or
+/// [`StoredStatus::Paused`] (`PAUSE TRANSFORM`, or a pause Trellis made);
+/// otherwise [`ApplyError::TransformNotPaused`], checked before any
+/// mutation. The recovery is the same for both
+/// (docs/decisions/0014-pause-and-drop-a-transform.md#resume-reconciles-with-source-not-by-catch-up).
 ///
 /// This function itself only schedules that reconciliation. It drops the
 /// definition to [`StoredStatus::WaitingToBackfill`], unless a definition
@@ -4234,21 +3979,13 @@ async fn reads_paused_sibling(
 /// again or used to complete the definition
 /// (`defs::chunk_queue::finish_chunk`/`release_chunk`/`reclaim_stale_chunks`).
 ///
-/// **The trip half of this contract** lives in [`isolate_and_evict`]'s
-/// eviction (`quarantine_if_crossed`): when the count of keys poisoned for
-/// a definition crosses [`DEFAULT_TRANSFORM_DEATH_THRESHOLD`], that
-/// definition is quarantined (the count is per definition).
-///
-/// **Releases every key the definition holds**: its own `poison`,
-/// `poison_held` and `key_deaths` rows are deleted in the same transaction,
-/// and the fresh build re-derives every key from the source, so the parked
-/// work is superseded rather than replayed. Every other definition's rows
-/// are untouched: whole-key poison is per transform, so a sibling on the same
-/// source keeps its own held keys. Deleting the rows is also what re-arms
-/// the fuse: the resumed definition starts from a count of zero.
-/// `fuse_rearmed_at` is stamped too, as the resume's epoch: a backfill chunk
-/// of the old build is stale against it, and an eviction
-/// whose attribution read the old one poisons nothing (`evict_for`).
+/// **Releases every key the definition holds**
+/// (docs/decisions/0003-quarantine-storage-and-api.md#resume-releases-the-transforms-held-keys):
+/// its own `poison`, `poison_held` and `key_deaths` rows are deleted in the
+/// same transaction, which also re-arms the fuse. `fuse_rearmed_at` is
+/// stamped as the resume's epoch: a backfill chunk of the old build is stale
+/// against it, and an eviction whose attribution read the old one poisons
+/// nothing (`evict_for`).
 #[tracing::instrument(name = "quarantine.resume_transform", skip(pool), fields(transform = %target))]
 pub async fn resume_transform(pool: &Pool, target: &str) -> Result<(), ApplyError> {
     let mut client = pool.get().await?;
@@ -4615,8 +4352,8 @@ async fn resume_hold(
 
 /// A resume's checks of `definition`, in `txn`, refusing as define would:
 /// a 1-1 target keyed by another key than its source's now is re-keyed in
-/// place (#1746, #1722), and a table whose key changed while the definition
-/// was paused has it re-recorded or refuses (#1719)
+/// place, and a table whose key changed while the definition was paused has
+/// it re-recorded or refuses
 /// ([`crate::defs::recorded_keys::rekey_for_resume`]), so the re-validation
 /// ([`catalog::revalidate`], [`catalog::check_owned_tables`]) and the
 /// rebuild see the key define would key by now. The caller's savepoint
@@ -4836,7 +4573,7 @@ fn retyping_failure<'a>(
 /// Sets definition `id`'s `capture_failure` (kind `capture`), replacing
 /// every reason it has with `error`: what a resume in progress, or one the staging worker couldn't
 /// finish, reports. It drops any upstream resume recorded as the pause's
-/// cause (`caused_by`, #828): the definition has been resumed, by the
+/// cause (`caused_by`): the definition has been resumed, by the
 /// operator or by the capture pass ([`resume_caused_definitions`]), so what
 /// holds it now is its own resume.
 async fn set_capture_failure(
@@ -5006,16 +4743,9 @@ async fn complete_resume(
     // this release's for the definition as it stands.
     crate::defs::floor::stamp(txn, floors, id, &definition.def).await?;
 
-    // The staging worker's next pass starts the rebuild from
-    // `waiting_to_backfill` (`super::build::start_ready_builds`): a 1-1 build
-    // runs over the ledger the freeze left, and its sweep drops the keys
-    // deleted meanwhile; a group-basis aggregate's or a `JOIN`'s plan job
-    // rewrites its groups.
-    // Release every key this definition holds. The fresh build below
-    // re-derives each from the source, so its parked work is superseded, not
-    // replayed, and the key is applied again from the build's start on.
-    // Only this definition's rows: a sibling on the same source keeps its
-    // own. Deleting them is also what gives the resumed definition a fresh
+    // Release every key this definition holds: the rebuild re-derives each
+    // from the source, so its parked work is superseded, not replayed. Only
+    // this definition's rows; deleting them also re-arms its
     // whole-transform fuse.
     for table in ["poison", "poison_held", "key_deaths"] {
         txn.execute(
@@ -5473,11 +5203,11 @@ async fn resume_caused_definition(
 ///   new ones, which the definition, still paused, never reads, and which
 ///   the next resume finds current. The target keeps its rows: for values
 ///   that can't be converted, the message names `DROP TRANSFORM` and define
-///   again as the repair ([`retype_failed_error`], #828).
+///   again as the repair ([`retype_failed_error`]).
 /// - The transaction that re-types the definition's target also records
 ///   which of its columns it re-typed ([`record_retype_causes`]), so the
 ///   pass's pause of a definition chained off the target names this resume
-///   as its cause (#828).
+///   as its cause.
 ///
 /// A request's own failure is logged and doesn't stop the others. Errs only
 /// when the requests can't be read.
@@ -5572,9 +5302,8 @@ async fn finish_requested_resume(
         // re-typed under `ACCESS EXCLUSIVE` that `resume_locked` would then
         // refuse. It re-validates the definition as `resume_locked`'s
         // re-keying leaves it (a 1-1 target re-keyed to its source's key,
-        // #1746, and a key that changed while it was paused, #1719), which
-        // it undoes here: `resume_locked` re-keys it under the definition's
-        // row lock.
+        // and a key that changed while it was paused), which it undoes
+        // here: `resume_locked` re-keys it under the definition's row lock.
         let checked = {
             let rekeyed = txn.savepoint("resume_precheck").await?;
             let checked = rekey_and_revalidate(&rekeyed, schema, floors, &definition).await;
@@ -5596,7 +5325,7 @@ async fn finish_requested_resume(
         let retrying = retyping_failure(&source_table, states.iter().filter(|s| s.drifted()));
         // Each table's statements, with the columns of the definition's
         // target they re-type: what a definition chained off the target
-        // reads (#828).
+        // reads.
         let mut by_table: std::collections::BTreeMap<String, Vec<crate::defs::copies::CopyState>> =
             std::collections::BTreeMap::new();
         for state in states {
@@ -5752,7 +5481,7 @@ fn refused_resume_text(reason: &catalog::CatalogError) -> String {
 /// A column of a definition's target that its resume re-types
 /// ([`finish_requested_resume`]), from `old_type` to `new_type`
 /// (`format_type`): a definition chained off the target that reads it may
-/// pause for it (#828).
+/// pause for it.
 #[derive(Debug, Clone)]
 struct RetypedColumn {
     /// The target, `schema.table`.
@@ -5855,8 +5584,8 @@ async fn lock_column_readers(
 /// rows are locked before the re-type ([`lock_column_readers`]). It
 /// has no cause: the resume of the definition that re-typed the column
 /// doesn't release it, and its own resume refuses until the operator
-/// redefines it. A reader that stays valid is left to #828's cause
-/// mechanism ([`record_retype_causes`]).
+/// redefines it. A reader that stays valid is left to the cause mechanism
+/// ([`record_retype_causes`]).
 async fn pause_refused_readers(
     txn: &Transaction<'_>,
     floors: &crate::defs::floor::Floors,
@@ -5903,8 +5632,8 @@ async fn pause_refused_readers(
 
 /// The `capture_failure` of a definition (bare target `target`) whose
 /// resume couldn't re-type `labels` (`error`, Postgres's) after it re-typed
-/// `retyped`. The definition stays paused and its target keeps its rows
-/// (#828, decision 1): when a value can't be converted, the repair is to
+/// `retyped`. The definition stays paused and its target keeps its rows:
+/// when a value can't be converted, the repair is to
 /// drop the definition and define it again, which builds the target from
 /// empty. Trellis doesn't empty the target itself, because the application
 /// reads it.
@@ -6169,8 +5898,7 @@ async fn end_request(
 ///   CDC change's old image) as its prior image, the state readers last saw;
 /// - the parked changes' earliest `origin_lsn` (unknown if any is) and
 ///   `src_changed`, and their deepest `hop_gen` (0 if any is a source
-///   change), so the key's band stays blocked until the release drains (doc
-///   06), as the replayed changes' own positions used to keep it.
+///   change), so the key's band stays blocked until the release drains.
 ///
 /// A key marked poisoned with nothing parked is re-derived the same way,
 /// with no prior image and an unknown origin.
@@ -6271,14 +5999,12 @@ async fn release_key_as(
     key: &str,
     retry: Option<SystemTime>,
 ) -> Result<usize, ApplyError> {
-    // Quarantine's tables are keyed canonically, but this is an
-    // operator entry point that may be handed either spelling of a source.
-    // Matching the set of both is what keeps a release total either way — a
-    // partial release would leave orphaned parked work `converge` gates on
-    // forever, which is strictly worse than the extra array element. The
-    // `Recompute` is staged under the first held row's own stored
-    // `src_table`, so a held row keyed raw goes back onto the ring as it
-    // left it.
+    // Quarantine's tables are keyed canonically, but an operator may hand
+    // this either spelling of a source. Matching both keeps the release
+    // total: a partial one would leave orphaned parked work `converge`
+    // gates on forever. The `Recompute` is staged under the first held
+    // row's own stored `src_table`, so a held row keyed raw goes back onto
+    // the ring as it left it.
     let names = canonical_and_raw(pool, src_table).await?;
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
@@ -6999,20 +6725,15 @@ pub(crate) fn held_keys_from(
 // The one sanctioned exception to immutability
 // ---------------------------------------------------------------------
 
-/// **The only sanctioned write to a sealed batch's rows** (doc 06). A staged
-/// row naming a table Postgres no longer has can never apply — the apply
-/// raises [`ApplyError::SourceTableDropped`] before writing anything, so the
-/// batch can never drain and, per doc 06's condition 4, wedges the whole
-/// ring below it. The escape hatch: delete `src_table`'s rows from every
-/// ring table and from the quarantine track (a poisoned/held/dying key
-/// naming a table that no longer exists is equally unresolvable by retry or
-/// release). Invoked only from [`super::apply::drain_once`], in response to
-/// a *live* `42P01` from a query against `src_table` itself — not a cached
-/// or stale signal, so there is no separate "reload and check again" step
-/// here: the error that triggers this call already reflects current
-/// database state.
+/// **The only sanctioned write to a sealed batch's rows**
+/// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#the-one-sanctioned-exception-to-immutability):
+/// deletes `src_table`'s rows from every ring table and from the quarantine
+/// track, since a staged row naming a table Postgres no longer has raises
+/// [`ApplyError::SourceTableDropped`] on every apply. Invoked only from
+/// [`super::apply::drain_once`], on a live `42P01` from a query against
+/// `src_table` itself, so there is nothing to reload and check again.
 ///
-/// **Every purge pauses the table's readers** (#2270): each definition that
+/// **Every purge pauses the table's readers**: each definition that
 /// reads it and isn't paused for a capture failure yet
 /// (`staging::schema_change::unpaused_readers`) pauses with the capture pass's
 /// gone-table reason, in the purge's own transaction, so no commit leaves
@@ -7025,29 +6746,22 @@ pub(crate) fn held_keys_from(
 /// paused first keeps its record and gets no second reason of the same text.
 ///
 /// The quarantine deletes match both the canonical identity and the raw ring
-/// spelling, for the same reason [`release_key`]'s do: a leftover
-/// `poison_held` row for a table that no longer exists can never be released or
-/// drained, so a partial purge re-wedges exactly what this call exists to
-/// unwedge. The *ring* deletes stay on the raw spelling alone — `src_table`
-/// there is the string the wedged rows literally hold, which is what
-/// `SourceTableDropped` reported and the only spelling
-/// that can be in the ring for this call to have happened at all. Note that a
-/// dropped table is precisely the case [`qualified_src_table`] cannot resolve,
-/// so for a bare wedged row the canonical name usually *is* the raw one here,
-/// and the array is what covers the case where it *is* still resolvable (the
-/// table is gone but `schema_nodes`/`transform_definitions` still name it) and
-/// the quarantine rows are bare while the ring rows are not.
+/// spelling, as [`release_key`]'s do: a leftover `poison_held` row for a
+/// table that no longer exists can never be released or drained, so a
+/// partial purge re-wedges what this call unwedges. The ring deletes stay on
+/// the raw spelling alone: the string the wedged rows hold, which
+/// `SourceTableDropped` reported. A dropped table is usually one
+/// [`qualified_src_table`] can't resolve, so the canonical name is the raw
+/// one; the array covers a table that is gone but that the catalog still
+/// names, with bare quarantine rows and qualified ring rows.
 ///
-/// **Known residual, deliberately not widened here:** [`canonical_and_raw`]
-/// derives the canonical name *from* the given one, so it never adds the bare
-/// suffix when handed an already-qualified spelling. A bare quarantine
-/// row for a table whose bare suffix is ambiguous across two schemas, or
-/// unresolvable, therefore still survives a purge keyed on the qualified ring spelling —
-/// exactly as before, since that delete is single-spelling too.
-/// Stripping to the bare suffix here would fix that only by reintroducing the
-/// ambiguity ADR-0011 exists to prevent: a purge of `archive.orders` would
-/// delete a bare `orders` row that may belong to `public.orders`. Tracked as its
-/// own question rather than guessed at.
+/// **Residual:** [`canonical_and_raw`] derives the canonical name from the
+/// given one, so it never adds the bare suffix to a qualified spelling. A
+/// bare quarantine row for a table whose bare suffix is ambiguous across two
+/// schemas, or unresolvable, survives a purge keyed on the qualified ring
+/// spelling. Stripping to the bare suffix would bring back the ambiguity
+/// ADR-0011 prevents: a purge of `archive.orders` would delete a bare
+/// `orders` row that may belong to `public.orders`.
 pub async fn purge_dropped_table(pool: &Pool, src_table: &str) -> Result<(), ApplyError> {
     let names = canonical_and_raw(pool, src_table).await?;
     let mut client = pool.get().await?;
@@ -7109,12 +6823,10 @@ async fn pause_readers_of_purged(
     Ok(())
 }
 
-/// `src_table` plus its canonical identity, deduped — the match set the two
-/// whole-key/whole-source *deletes* above use instead of a single spelling.
-/// Only for delete paths that must be total: counting and
-/// charging still key strictly on the canonical identity, which is the entire
-/// point of that issue (two spellings, one budget), and would be re-split by
-/// matching a set here.
+/// `src_table` plus its canonical identity, deduped, canonical first: the
+/// match set for the deletes that must be total (a release, a purge).
+/// Counting and charging key strictly on the canonical identity, so two
+/// spellings share one budget.
 async fn canonical_and_raw(pool: &Pool, src_table: &str) -> Result<Vec<String>, ApplyError> {
     let canonical = qualified_src_table(pool, src_table).await?;
     if canonical == src_table {
@@ -7127,12 +6839,10 @@ async fn canonical_and_raw(pool: &Pool, src_table: &str) -> Result<Vec<String>, 
 // The halting-stop metric
 // ---------------------------------------------------------------------
 
-/// Increments `halting_stops`' single row and records `reason` — the "real
-/// metric (counter + last reason)" doc 05's failure-classification table
-/// calls for on the halting class, so "stopped" and "slow" are
-/// distinguishable from the outside. A plain counter table, matching this
-/// crate's existing convention for small operational state (`drainers`)
-/// rather than a Prometheus-style dependency this crate has none of today.
+/// Increments `halting_stops`' single row and records `reason`: the
+/// halting-stop counter of
+/// docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#failure-classification,
+/// which keeps "halted" and "slow" distinguishable.
 ///
 /// Runs in the transaction that pauses the halt's closure
 /// (`staging::halt::halt_closure`), and only when it paused one, so
@@ -7860,10 +7570,9 @@ mod unit_tests {
         );
     }
 
-    /// A lock or deadlock storm used to split on every transient
-    /// probe and run all [`MAX_ISOLATION_PROBES`], each able to wait out a
-    /// whole `lock_timeout`. [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] in a row
-    /// stop the search, keeping what it already pinned.
+    /// [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] transient probes in a row stop
+    /// the search, keeping what it already pinned, rather than a lock or
+    /// deadlock storm running all [`MAX_ISOLATION_PROBES`].
     #[test]
     fn bisect_stops_after_consecutive_transient_probes() {
         // Every probe transient: it stops after the limit, pinning nothing.
@@ -8106,10 +7815,9 @@ mod unit_tests {
 
     #[test]
     fn classify_finds_a_transient_pg_error_whichever_variant_wraps_it() {
-        // Only `ApplyError::Db` used to be inspected, so the same
-        // dropped connection surfaced through a nested module's error was
-        // `Isolate`, and the drain probed the whole page one record at a time
-        // for a failure no single record could reproduce.
+        // A dropped connection surfaced through a nested module's error
+        // must not be `Isolate`: the drain would probe the whole page for a
+        // failure no single record reproduces.
         use crate::defs::backfill::BackfillError;
         use crate::defs::catalog::CatalogError;
         use crate::intake::IntakeError;
@@ -8285,9 +7993,9 @@ mod unit_tests {
 
     /// A structural halting diagnosis is `Halting` however deeply
     /// another `ApplyError` wraps it. A backfill's downstream propagation
-    /// reports it as `Backfill(Propagation(Box<ApplyError>))`, which used to
-    /// be `Isolate`: isolation would have charged, and eventually evicted,
-    /// every key on the source for a failure none of them caused.
+    /// reports it as `Backfill(Propagation(Box<ApplyError>))`. As `Isolate`,
+    /// isolation would charge, and eventually evict, every key on the source
+    /// for a failure none of them caused.
     #[test]
     fn classify_decides_a_wrapped_apply_error_by_the_innermost_one() {
         use crate::defs::backfill::BackfillError;
@@ -8360,7 +8068,7 @@ mod unit_tests {
 
     /// `53300` (too many connections) is the server refusing a
     /// connection, not anything a record did. It reaches the drain as a pool
-    /// checkout's `PoolError::Backend`, and used to classify `Isolate`. This
+    /// checkout's `PoolError::Backend`. This
     /// takes the real error from a real checkout, against a role whose
     /// connection limit is zero (superusers are exempt from connection
     /// limits, so the test role isn't one).

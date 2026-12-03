@@ -109,7 +109,7 @@ async fn try_record(
 ) -> Result<(), ApplyError> {
     // One statement per segment, in `seg_seq` order: the order a page's
     // completion takes the same claims in (ADR-0028 I5; the exception is in
-    // stage 05's lock-order table).
+    // docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap).
     debug_assert!(steps.windows(2).all(|w| w[0].seg_seq < w[1].seg_seq));
     let tables = page_tables(pool, folded).await?;
     let error = err.to_string();

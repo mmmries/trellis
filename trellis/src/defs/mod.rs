@@ -1,30 +1,19 @@
 //! Transform-definition grammar and parser.
 //!
-//! Parses the concrete syntax documented in [`parser`] into the typed
-//! [`ast::TransformDef`] the validator and the SQL renderer
-//! consume. Per ADR-0004, only constructs the renderer can express in
-//! Postgres SQL are accepted:
+//! [`parse_statement`] parses the concrete syntax documented in [`parser`]
+//! into an [`ast::Statement`]; a `TRANSFORM` definition is the typed
+//! [`ast::TransformDef`] the validator ([`validate::validate`]) and the SQL
+//! renderer consume. Its key space is 1-1 ([`ast::KeySpace::OneToOne`]),
+//! aggregate ([`ast::KeySpace::Aggregate`], a `GROUP BY <cols>` clause), a
+//! `JOIN` aggregate ([`ast::KeySpace::Join`], ADR-0019), or a `JOIN` with no
+//! `GROUP BY` ([`ast::KeySpace::JoinOneToOne`], ADR-0021). Operators and
+//! functions resolve through the shared [`registry`]; a typed literal
+//! ([`typed_literal`]) is the one way an expression produces an
+//! [`ast::ValueType::Other`] value rather than pass one through.
 //!
-//! - **Key-space**: 1-1 ([`ast::KeySpace::OneToOne`]), aggregate
-//!   ([`ast::KeySpace::Aggregate`], a `GROUP BY <cols>` clause), or a `JOIN`
-//!   aggregate ([`ast::KeySpace::Join`], ADR-0019), or a `JOIN` with no
-//!   `GROUP BY` ([`ast::KeySpace::JoinOneToOne`], ADR-0021).
-//! - **Calculated fields**: column references, numeric and string literals,
-//!   the `+` operator (Numeric-only), the `>` comparison operator
-//!   (`Numeric, Numeric -> Boolean`), and `name(args)` function calls,
-//!   all via the shared [`registry`]. Values carry a [`ast::ValueType`]
-//!   (`Numeric`/`Text`/`Boolean`). General
-//!   function-call syntax comes with four Text-argument functions
-//!   (`strpos`, `octet_length`, `char_length`, `regexp_count`). In an
-//!   aggregate definition, a non-grouping-key column must be wrapped in
-//!   exactly one of `SUM`/`MIN`/`MAX`/`AVG` (Numeric-only), or a field may be
-//!   the row-counting `COUNT(*)` (no column argument; `COUNT(<column>)` is
-//!   not implemented). **Typed literals** — `DATE
-//!   '2024-01-01'` / `CAST('2024-01-01' AS date)` — are the one way an
-//!   expression can *produce* a [`ast::ValueType::Other`] value rather than
-//!   merely pass one through; see [`typed_literal`].
-//! - **Partial-data predicate**: a trivially-true predicate only.
-//!
+//! Only constructs the renderer can express in Postgres SQL are accepted
+//! (ADR-0004), in a subset of Postgres's expression grammar (ADR-0022):
+//! `docs/transforms.md#statements`, `docs/expressions.md#calculated-fields`.
 //! Everything else is rejected at parse time with an error naming the
 //! specific unsupported construct (see [`error::ParseError`]).
 
@@ -868,13 +857,10 @@ mod tests {
         );
     }
 
-    /// Permanent regression pin for real operator precedence
-    /// (see [`registry::OPERATORS`]'s doc comment): `a > b + c` must parse as
+    /// Operator precedence ([`registry::OPERATORS`]): `a > b + c` parses as
     /// `a > (b + c)`, since `+` ([`registry::precedence::ADDITIVE`]) binds
-    /// tighter than `>` ([`registry::precedence::COMPARISON`]), matching
-    /// Postgres's own grouping — not a flat left-to-right parse that
-    /// would build `(a > b) + c` here. With real precedence, the types line
-    /// up correctly by construction and `validate` accepts the expression.
+    /// tighter than `>` ([`registry::precedence::COMPARISON`]), as in
+    /// Postgres. The types then line up and `validate` accepts the expression.
     #[test]
     fn mixed_operators_respect_precedence() {
         let def = parse("TRANSFORM t FROM s SELECT a > b + c AS result").unwrap();
@@ -904,12 +890,7 @@ mod tests {
 
     /// Same operators as [`mixed_operators_respect_precedence`], reordered
     /// so the additive operator comes first: `a + b > c` groups as
-    /// `(a + b) > c` under real precedence too (`+` still binds tighter
-    /// than `>`, and there's only one way to slot a comparison around an
-    /// already-complete additive expression). This happens to be the same
-    /// tree the old flat left-to-right parser also produced for this
-    /// particular ordering — but now for the right reason, not by
-    /// coincidence of parse order.
+    /// `(a + b) > c` (`+` still binds tighter than `>`).
     #[test]
     fn additive_before_comparison_still_binds_additive_first() {
         let def = parse("TRANSFORM t FROM s SELECT a + b > c AS result").unwrap();
@@ -962,8 +943,7 @@ mod tests {
         );
     }
 
-    /// A same-precedence chain (`+`, `+`) stays left-associative under real
-    /// precedence, exactly as it did under the old flat parser: `a + b + c`
+    /// A same-precedence chain (`+`, `+`) is left-associative: `a + b + c`
     /// parses as `(a + b) + c`, not `a + (b + c)`.
     #[test]
     fn same_precedence_chain_is_left_associative() {
@@ -1311,9 +1291,8 @@ mod statement_grammar_tests {
 
     // --- the defining form still routes through the unified entry point -----
 
-    /// `apply`ing a definition must produce exactly what `define` used to
-    /// parse, so folding dispatch inside the parser can't have changed what a
-    /// `TRANSFORM` statement means.
+    /// A `TRANSFORM` statement parses, through `parse_statement`, to exactly
+    /// what `parse` gives for the same text.
     #[test]
     fn a_transform_statement_parses_to_the_same_def_parse_produces() {
         let text = "TRANSFORM reporting.order_totals FROM sales.orders SELECT a + b AS total";

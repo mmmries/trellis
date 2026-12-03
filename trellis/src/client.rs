@@ -1,14 +1,12 @@
-//! The Client runtime: the one thing an
-//! embedder starts to get a live Trellis pipeline — capture-trigger
-//! installation, ring maintenance (seal/recover/reclaim), and N
-//! application workers draining sealed batches into target tables.
+//! The Client runtime: the one thing an embedder starts to get a live
+//! Trellis pipeline — capture-trigger installation, ring maintenance
+//! (seal/recover/reclaim), and N application workers draining sealed
+//! batches into target tables.
 //!
 //! [`Client::start`] spawns one dedicated `std::thread` owning its own
-//! `tokio` runtime; everything else described above runs as tasks inside
-//! that runtime. This keeps the calling thread free of any tokio-runtime
-//! requirement of its own (an embedder that isn't itself async can still
-//! call `Client::start`) while giving every task here one shared runtime to
-//! communicate through (the shutdown signal, the pool).
+//! `tokio` runtime; everything else runs as tasks inside that runtime. The
+//! calling thread needs no runtime of its own, and every task here shares
+//! one runtime (the shutdown signal, the pool).
 //!
 //! Two independent knobs, per the constructor contract:
 //!
@@ -36,16 +34,10 @@
 //!
 //! **Wake channel**: [`ClientOptions::wake_channel`], by default
 //! [`default_wake_channel`] of the catalog schema, is the one Postgres
-//! `LISTEN/NOTIFY` channel
-//! a seal actually completing
-//! (`staging::seal_if_active_nonempty`/`staging::recover_stuck_seals`, issue
-//! The transition that makes a batch claimable, as opposed to the
-//! others in this list, which fire when rows merely land in the *active*
-//! segment), and [`super::staging::apply::drain_once`]'s own
-//! downstream-propagation `pg_notify` all wake — and the same name every
-//! app-worker task `LISTEN`s on while idle. One name, one channel, shared
-//! by construction rather than by convention. Each instance in a database
-//! has its own default channel, so it never wakes another instance's workers.
+//! `LISTEN/NOTIFY` channel a completed seal and apply's downstream
+//! propagation notify, and the one every idle app-worker task `LISTEN`s on.
+//! Each instance in a database has its own default channel, so it never
+//! wakes another instance's workers.
 
 use std::fmt;
 use std::sync::Arc;
@@ -116,12 +108,13 @@ pub struct ClientOptions {
     /// How often the maintenance loop ticks. Every tick seals; the rest of
     /// its work runs every [`Self::housekeeping_interval`].
     pub maintenance_interval: Duration,
-    /// How often the maintenance loop runs its housekeeping (#273): stuck-seal
+    /// How often the maintenance loop runs its housekeeping: stuck-seal
     /// recovery, the stale-claim, stale-worker and stale-drainer reclaims,
     /// segment retirement, tombstone collection and the segment-state gauge.
     /// Sealing stays on every `maintenance_interval` tick, because a write
-    /// waits on it; none of these does. What the interval adds, at most: a stuck seal is recovered
-    /// `housekeeping_interval` later than its age gate, a dead worker's claim
+    /// waits on it; none of these does. What the interval adds, at most: a
+    /// stuck seal is recovered `housekeeping_interval` later than its age
+    /// gate, a dead worker's claim
     /// is reclaimed that much later than `reclaim_ttl`, and a tombstone, a
     /// drained segment's ring slot and the gauge lag by that much. A full ring
     /// does not wait for it: a refused seal retires drained segments itself,
@@ -164,8 +157,8 @@ pub struct ClientOptions {
     /// delivery, and the only wake source while the listener connection is
     /// down: the worker reopens it in the background with backoff).
     pub poll_interval: Duration,
-    /// The longest an idle app-worker task sits between looks at the queue
-    /// (#273). A worker that finds nothing claimable, and nothing building,
+    /// The longest an idle app-worker task sits between looks at the queue.
+    /// A worker that finds nothing claimable, and nothing building,
     /// doubles its wait from [`Self::poll_interval`] up to this, because every
     /// change that makes work claimable wakes it: a seal and an
     /// apply `NOTIFY` the wake channel, and the database announces build work
@@ -287,12 +280,9 @@ pub fn default_wake_channel(schema: &str) -> String {
 /// ([`crate::TrellisOptions::worker_threads`]), so one option bounds both.
 ///
 /// `Some(0)` is rejected here rather than passed through: `tokio`'s
-/// `Builder::worker_threads` *panics* on zero, and that panic would fire on
-/// the background thread we just spawned, leaving the caller to report a
-/// generic thread-exited-before-ready error alongside a stray panic on
-/// stderr. An FFI caller handing us an integer straight from Elixir or Ruby
-/// can easily pass zero, so turn it into an ordinary error the caller can
-/// read instead.
+/// `Builder::worker_threads` *panics* on zero, on the background thread,
+/// and an FFI caller handing us an integer straight from Elixir or Ruby
+/// can easily pass zero. It becomes an ordinary error instead.
 ///
 /// Its worker and blocking-pool threads carry the engine clock of the thread
 /// that builds it (`crate::clock`).
@@ -366,11 +356,9 @@ fn validate_options(options: &ClientOptions) -> Result<(), ClientError> {
 // ---------------------------------------------------------------------
 
 /// Failure modes for [`Client::start`] and [`Client::shutdown`]. Composes
-/// the crate's other error types via `From`, matching
-/// [`StagingError`]/[`IntakeError`]/[`ApplyError`]/[`crate::error::Error`]'s
-/// own hand-rolled-enum convention. [`ClientError::code`] reports a stable,
-/// coarse [`ErrorCode`] category for this error alongside its `Display`
-/// message — see `docs/decisions/0008-public-api-design.md`, decision 3.
+/// the crate's other error types via `From`. [`ClientError::code`] reports a
+/// stable, coarse [`ErrorCode`] category for this error alongside its
+/// `Display` message (ADR-0008).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ClientError {
@@ -409,10 +397,8 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// This error's stable, coarse [`ErrorCode`] category (`docs/decisions/0008-public-api-design.md`,
-    /// decision 3). Delegates to the wrapped error's own `code()` wherever
-    /// one nests here, so the mapping composes rather than re-deriving a
-    /// category this crate already has one for.
+    /// This error's stable, coarse [`ErrorCode`] category (ADR-0008).
+    /// Delegates to the wrapped error's own `code()` wherever one nests here.
     pub fn code(&self) -> ErrorCode {
         match self {
             ClientError::HeartbeatNotUnderReclaimTtl { .. } => ErrorCode::Validation,
@@ -579,31 +565,11 @@ impl Client {
         Self::start_with_config(Config::from_dsn(dsn.into())?, options)
     }
 
-    /// [`Client::start`]'s instance-aware form: starts a client
-    /// against an already-resolved [`Config`], so the client runs in *that*
-    /// config's schema (`docs/instance-identity.md`) rather than whatever a
-    /// process-global `TRELLIS_SCHEMA` happens to say.
-    ///
-    /// # Why this exists
-    ///
-    /// [`Client::start`] used to take only a DSN and resolve its own `Config`
-    /// from the process environment. That made the instance schema a property
-    /// of the *process*, not of the client, with two consequences:
-    ///
-    /// * [`crate::Trellis`] is constructed from an explicit `Config` and
-    ///   handed its own `config.dsn()` to `Client::start` — so a `Trellis`
-    ///   built with `Config::with_schema(dsn, "some_schema")` silently ran
-    ///   its background client in `TRELLIS_SCHEMA`/`crate::config::DEFAULT_SCHEMA`
-    ///   instead, against a different instance's staging ring entirely. The
-    ///   schema was accepted, validated, and then dropped on the floor.
-    /// * Two Trellis instances could not coexist *in one process* at all,
-    ///   even though `docs/instance-identity.md` describes exactly that
-    ///   topology for one cluster — one process-global environment variable
-    ///   cannot carry two different schemas.
-    ///
-    /// Found by `generative/tests/two_instance_noise.rs` (the
-    /// two-instance side-by-side property), which is also its regression
-    /// coverage.
+    /// [`Client::start`]'s instance-aware form: starts a client against an
+    /// already-resolved [`Config`], so the client runs in *that* config's
+    /// schema (`docs/instance-identity.md`) rather than whatever a
+    /// process-global `TRELLIS_SCHEMA` says. The schema is a property of the
+    /// client, not the process, so two instances can run in one process.
     ///
     /// Blocks (synchronously) until the background thread has finished setup
     /// and every worker task is spawned, or until setup fails — same
@@ -835,10 +801,8 @@ mod client_runtime_tests {
 /// for shutdown before stopping them.
 async fn run(
     dsn: String,
-    // Resolved by the caller ([`Client::start_with_config`]) and
-    // passed in, rather than re-resolved from the process environment here —
-    // see that constructor's doc comment for the two bugs the old
-    // `Config::from_dsn(dsn)` on this line caused.
+    // Resolved by the caller (`Client::start_with_config`), never re-resolved
+    // from the process environment here.
     config: Config,
     options: ClientOptions,
     cannot_migrate: CannotMigrate,
@@ -882,18 +846,17 @@ async fn run(
     // before it does anything else, a staging-only one included, so a health
     // check racing `Client::start` sees it as soon as it is real, and so the
     // first pass decides whether it stages, drains and builds at all, claims
-    // the instance, or stands by while another version owns it. Deliberately one row per
+    // the instance, or stands by while another version owns it. One row per
     // `Client` (keyed by `client_id`, not per app-worker task's own
-    // `claimed_by`): the question `Trellis::has_live_drain_workers` answers is
-    // "does a live process exist to drain work," not "how many worker tasks
-    // does it run." The handover task below keeps the row fresh from here on.
+    // `claimed_by`): `Trellis::has_live_drain_workers` asks whether a live
+    // process exists to drain work, not how many worker tasks it runs. The
+    // handover task below keeps the row fresh from here on.
     let mut handover_log = HandoverLog::default();
     let active = if background {
         let first = handover_pass(&process, options.application_threads > 0).await;
-        // A staging worker's start fails when the database can't be reached,
-        // as it did before this pass existed (`setup_staging` below would hit
-        // the same fault); a drain-only process starts regardless and retries
-        // at its next pass.
+        // A staging worker's start fails when the database can't be reached
+        // (`setup_staging` below would hit the same fault); a drain-only
+        // process starts regardless and retries at its next pass.
         let first = match first {
             Err(err) if options.staging_worker => {
                 let _ = ready_tx.send(Err(err.into()));
@@ -1092,10 +1055,8 @@ async fn run(
     ));
 
     if ready_tx.send(Ok(())).is_err() {
-        // The calling thread gave up waiting (e.g. it never actually reads
-        // the channel because `Client::start` itself was dropped mid-call,
-        // which cannot happen from this crate's own API, but a defensive
-        // shutdown here costs nothing).
+        // The calling thread gave up waiting. That cannot happen from this
+        // crate's own API, but a defensive shutdown costs nothing.
     }
 
     // Cooperative tasks (maintenance, app workers) watch the shutdown
@@ -1121,15 +1082,11 @@ async fn run(
     }
 
     // Clean-shutdown removal, once every task this process registered under
-    // `client_id` has actually stopped — the
-    // counterpart to the registration above. An unclean shutdown (a crash,
-    // `kill -9`, or a dropped `Client` that never reaches this point at all)
-    // leaves the row behind; that's expected, not a bug — see
-    // `staging::worker_registry`'s doc comment for how `has_live_workers`
-    // and `reclaim_stale_workers` handle that case via the reused reclaim
-    // TTL rather than requiring this line to have run.
-    // The owner's last heartbeat goes on the marker first, so the owner's
-    // silence (ADR-0023, rule 6) runs from this shutdown.
+    // `client_id` has stopped. An unclean shutdown (a crash, `kill -9`, a
+    // dropped `Client`) leaves the row behind, which the reclaim TTL handles
+    // (`staging::worker_registry`). The owner's last heartbeat goes on the
+    // marker first, so the owner's silence (ADR-0023, rule 6) runs from this
+    // shutdown.
     if background && let Ok(conn) = pool.get().await {
         let _ = crate::fence::execute(
             &conn,
@@ -1164,9 +1121,8 @@ async fn gauge_refresh_loop(interval: Duration, mut shutdown_rx: watch::Receiver
 /// `claimed_by`, and each page's claim check and completion `delete` match on
 /// it, as do the chunk queue's `ClaimFence` and `finish_chunk`. Two workers
 /// sharing an id both drain the same buckets and both pass every check, so a
-/// stale page (a truncate's clear, say) can commit over a newer one. The id
-/// used to be the calling thread's `ThreadId`, which only numbers threads
-/// within one process: every replica's first `Client` came out the same.
+/// stale page (a truncate's clear, say) can commit over a newer one. A
+/// thread id is not enough: it only numbers threads within one process.
 ///
 /// The host and pid only make the id readable in logs and in the claim
 /// tables; the random part alone carries the uniqueness.
@@ -1216,10 +1172,9 @@ fn worker_id(host: Option<&str>, pid: u32, random: u64) -> String {
 mod worker_id_tests {
     use super::*;
 
-    /// The old id was a function of the calling thread alone, so
-    /// two processes starting a `Client` from the same-numbered thread got
-    /// the same one. Two ids minted on one thread stand in for them: they
-    /// must differ, and so must every `claimed_by` derived from them.
+    /// Two processes starting a `Client` from the same-numbered thread must
+    /// not get the same id. Two ids minted on one thread stand in for them:
+    /// they must differ, and so must every `claimed_by` derived from them.
     #[test]
     fn ids_minted_on_the_same_thread_differ() {
         let a = new_worker_id();
@@ -1422,12 +1377,10 @@ struct MaintenanceConfig {
 }
 
 /// Runs seal-on-demand, stuck-seal recovery, stale-claim reclaim,
-/// drained-segment retirement, and — on its own,
-/// coarser cadence — capture/backfill re-reconciliation on a
-/// fixed tick until shutdown. Rides only with the staging worker (see the
-/// module doc comment) — application-only clients never run this, since
-/// sealing/recovery/reclaim/retirement/reconciliation are ring-wide
-/// operations that must not be duplicated across every client in a fleet.
+/// drained-segment retirement, and — on its own, coarser cadence —
+/// capture/backfill re-reconciliation on a fixed tick until shutdown. Rides
+/// only with the staging worker: these are ring-wide operations that must
+/// not be duplicated across every client in a fleet.
 ///
 /// Holds one dedicated connection across ticks (reconnecting lazily on error)
 /// rather than opening a fresh one every tick. That connection is a
@@ -1649,10 +1602,9 @@ struct Leader {
     /// Whether the last tombstone collection may have stopped at its
     /// per-ledger cap ([`staging::retire::may_leave_backlog`]).
     tombstone_backlog: bool,
-    /// Due immediately on the very first tick rather than waiting a full
-    /// `reconcile_interval` after startup — `setup_staging` already ran one
-    /// reconciliation pass at that point, but this makes the loop's own
-    /// cadence not depend on when it happens to first observe `Instant::now()`.
+    /// Due immediately on the very first tick rather than a full
+    /// `reconcile_interval` after startup, so the loop's cadence doesn't
+    /// depend on when it first observes the clock.
     next_reconcile: Instant,
     backoff: crate::refused_steps::StepBackoff,
     limiter: crate::refused_steps::LogLimiter,
@@ -1822,9 +1774,9 @@ impl Leader {
             }
             None => {}
         }
-        // Issue #273: everything but the seal runs on the housekeeping
-        // cadence, not every tick. See [`HousekeepingSchedule`] for what each
-        // step's added latency is.
+        // Everything but the seal runs on the housekeeping cadence, not
+        // every tick. See [`HousekeepingSchedule`] for what each step's
+        // added latency is.
         if !failed && self.housekeeping.due(crate::clock::now()) {
             let (reclaim_ttl, drainer_window) =
                 (self.config.reclaim_ttl, self.config.drainer_window);
@@ -1858,13 +1810,10 @@ impl Leader {
                 );
             }
             if !failed {
-                // Table hygiene for `worker_registry` after an
-                // unclean shutdown elsewhere in the fleet — a crashed
-                // drain-only client's row would otherwise sit forever.
-                // `staging::has_live_workers` never depends on this having
-                // run (see `staging::worker_registry`'s doc comment); this
-                // is purely about bounding the table's size over time. Kept
-                // at least `DEFAULT_RECLAIM_TTL`, the TTL
+                // Table hygiene for `worker_registry` after an unclean
+                // shutdown elsewhere in the fleet: it only bounds the
+                // table's size (`staging::has_live_workers` never depends
+                // on it). Kept at least `DEFAULT_RECLAIM_TTL`, the TTL
                 // `has_live_drain_workers` reads: a peer with the default
                 // `reclaim_ttl` refreshes its row only every third of that
                 // (`upkeep_interval`), so this client's shorter `reclaim_ttl`
@@ -1978,8 +1927,7 @@ impl Leader {
             self.housekeeping.finished(crate::clock::now(), !failed);
         } else if !failed && self.tombstone_backlog {
             // A pass capped per ledger keeps collecting every tick until
-            // it runs dry, so a delete-heavy workload's tombstones are
-            // collected at the rate they were before the cadence, not
+            // it runs dry, so a delete-heavy workload's tombstones aren't
             // capped at one pass per housekeeping interval.
             if let Some(n) = step!(
                 "collect_tombstones",
@@ -2185,15 +2133,15 @@ fn housekeeping_interval(configured: Duration, reclaim_ttl: Duration) -> Duratio
     configured.min(reclaim_ttl / 6)
 }
 
-/// When [`maintenance_loop`] next runs its housekeeping (#273): recovery of
+/// When [`maintenance_loop`] next runs its housekeeping: recovery of
 /// stuck seals, the four reclaims, retirement, tombstone collection and the
 /// segment gauge. Pure over an injected `now`, so the schedule is tested
 /// without a database or a clock.
 ///
 /// Due on the first tick. A pass that completes ([`Self::finished`]) pushes
 /// the next one a whole interval out; a pass that failed leaves it due, so
-/// the next tick retries. Worst case, a step runs `interval` plus one tick after
-/// its condition arose, where it used to run one tick after.
+/// the next tick retries. Worst case, a step runs `interval` plus one tick
+/// after its condition arose.
 struct HousekeepingSchedule {
     interval: Duration,
     next: Option<Instant>,
@@ -2222,14 +2170,13 @@ impl HousekeepingSchedule {
 /// failing tick after tick. The ticks in between log at `debug`.
 const STEP_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Reports [`maintenance_loop`]'s step failures, which it used
-/// to discard. Every step is retried, so a failure is worth a `warn` but not
-/// a flood of them: the loop ticks every `maintenance_interval` (300ms by
-/// default), and a database outage fails the connect on every one. So each
-/// step warns on its first failure and then at most once per
-/// [`STEP_FAILURE_WARN_INTERVAL`] while it keeps failing, logging the
-/// attempts in between at `debug`, and the step's next success logs one
-/// `info` that it has recovered.
+/// Reports [`maintenance_loop`]'s step failures. Every step is retried, so a
+/// failure is worth a `warn` but not a flood of them: the loop ticks every
+/// `maintenance_interval` (300ms by default), and a database outage fails
+/// the connect on every one. So each step warns on its first failure and
+/// then at most once per [`STEP_FAILURE_WARN_INTERVAL`] while it keeps
+/// failing, logging the attempts in between at `debug`, and the step's next
+/// success logs one `info` that it has recovered.
 ///
 /// Tracked per step, and only by the step's own outcome: a tick on which a
 /// step didn't run (skipped after an earlier step failed, or not due yet,
@@ -2349,9 +2296,8 @@ impl RingFullLog {
 /// keeps recurring. The occurrences in between log at `debug`.
 const DRAIN_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Reports [`app_worker_loop`]'s failed drain calls, which it
-/// used to release and retry without a word. A drain error is worth a
-/// `warn`, but a wedged segment fails the same way on every tick (the
+/// Reports [`app_worker_loop`]'s failed drain calls. A drain error is worth
+/// a `warn`, but a wedged segment fails the same way on every tick (the
 /// 200ms poll floor by default), and a drain that can't get a connection
 /// fails on every tick too. So each distinct error, by its text, warns the
 /// first time and then at most once per [`DRAIN_FAILURE_WARN_INTERVAL`]
@@ -2470,12 +2416,9 @@ fn released_buckets(released: &[(i64, i16)]) -> String {
     out
 }
 
-/// Failure modes [`reconcile_source_tables`] composes, purely so its `?`
-/// call sites don't have to hand-unwrap two unrelated error enums
-/// ([`CatalogError`] from the desired-table-set query, [`IntakeError`] from
-/// the reconcile/backfill calls themselves) — [`maintenance_loop`] only
-/// needs to know it failed and to log it, so this never needs to be more
-/// than that.
+/// Failure modes [`reconcile_source_tables`] composes, so its `?` call
+/// sites don't hand-unwrap unrelated error enums. [`maintenance_loop`] only
+/// needs to know it failed and to log it.
 #[derive(Debug)]
 enum ReconcileError {
     Catalog(CatalogError),
@@ -2546,8 +2489,8 @@ impl From<IntakeError> for ReconcileError {
 ///
 /// The capture pass runs before the build starts, on the same connection, so
 /// a definition is never started before the install or widen its columns
-/// need (see `capture::install`'s "Widening and the capture gate"). Only the
-/// definitions the pass found ready are started.
+/// need (docs/staging-and-claiming/01-capture-by-triggers.md#which-definitions-may-start-a-build).
+/// Only the definitions the pass found ready are started.
 ///
 /// The pass gives locked tables [`RECONCILE_DDL_BUDGET`] in all, then leaves
 /// them for the next pass, which comes one `reconcile_interval` later.
@@ -2624,10 +2567,8 @@ async fn connect_plain(
 // Application worker loop: claim / fold / apply
 // ---------------------------------------------------------------------
 
-/// Everything one [`app_worker_loop`] task needs — bundled into a struct
-/// rather than passed as separate arguments purely to keep the function
-/// signature within clippy's argument-count lint; there's no other reason
-/// these fields are grouped.
+/// Everything one [`app_worker_loop`] task needs, bundled to keep the
+/// function signature within clippy's argument-count lint.
 struct AppWorkerConfig {
     pool: Pool,
     claimed_by: String,
@@ -2644,10 +2585,8 @@ struct AppWorkerConfig {
     idle_wake_cap: Duration,
     /// How long a backfill-chunk claim may sit unrefreshed before it's swept
     /// as stale — the same value [`MaintenanceConfig::reclaim_ttl`] uses for
-    /// the ring's own claims. Passed here too (issue: chunk-reclaim sweep
-    /// availability) so this sweep runs at the fleet's one configured TTL
-    /// regardless of whether this particular client also happens to run the
-    /// staging worker.
+    /// the ring's own claims, so the sweep runs at the fleet's one configured
+    /// TTL whether or not this client also runs the staging worker.
     reclaim_ttl: Duration,
     /// Held for as long as this worker loop runs and dropped when it ends,
     /// however it ends (a panic included): the gate on
@@ -2740,10 +2679,8 @@ where
 /// the drainer registration task, not by the loop itself): runs an
 /// out-of-band heartbeat daemon for its ring-segment claims, then loops
 /// claiming and draining sealed batches *and* claiming and executing pending
-/// build jobs and chunks (ADR-0002) until
-/// shutdown — both kinds of claimable work share this one loop/worker pool,
-/// per `docs/decisions/0008-public-api-design.md`'s decision 1 ("it's `application_threads`
-/// that finishes transform work, backfill included").
+/// build jobs and chunks (ADR-0002) until shutdown. Both kinds of claimable
+/// work share this one worker pool (ADR-0008 decision 1).
 ///
 /// On a non-retryable error from [`staging::drain_once`] (anything
 /// `drain_once` itself gave up retrying — a fence miss and a serialization
@@ -2948,7 +2885,7 @@ async fn build_step(
     build_options: &staging::build::WorkerOptions,
     failures: &mut StepFailures,
 ) -> BuildStep {
-    // One probe when there is nothing to do (#273): the step below would look
+    // One probe when there is nothing to do: the step below would look
     // on every idle wake. An error is not "nothing": run the step, which
     // reports its own.
     if let Ok(probe) = staging::build::work_probe(pool).await
@@ -2983,7 +2920,7 @@ async fn fan_out_step(pool: &Pool, failures: &mut StepFailures) -> bool {
         .is_ok_and(|step| step.progressed())
 }
 
-/// How an idle drain worker's wait grows (#273): from the poll floor, doubling
+/// How an idle drain worker's wait grows: from the poll floor, doubling
 /// for each wait that ended with nothing to do, up to the cap, and back to the
 /// floor on a wake, on work, and whenever the wake listener is down (a
 /// notification sent while it is down is lost, so only the floor is safe).
@@ -4022,7 +3959,7 @@ struct WakeHub {
 struct WakeListener {
     wake: Arc<tokio::sync::Notify>,
     /// Whether a `LISTEN` is in place right now. An idle worker lengthens its
-    /// wait only while it is (#273): a notification sent while it is down is
+    /// wait only while it is: a notification sent while it is down is
     /// lost.
     up: watch::Receiver<bool>,
     _hub: Arc<HubTask>,
@@ -4693,12 +4630,12 @@ pub(crate) mod log_capture {
 
 #[cfg(test)]
 mod maintenance_failure_tests {
-    //! [`maintenance_loop`] used to drop every step's error.
+    //! [`maintenance_loop`] logs every step's error.
 
     use super::log_capture::{CapturedEvent, install_capture};
     use super::*;
 
-    /// Issue #273: housekeeping runs on the first tick, then once per
+    /// Housekeeping runs on the first tick, then once per
     /// interval, and a failed pass is retried on the next tick.
     #[test]
     fn housekeeping_runs_first_then_once_per_interval_and_retries_a_failed_pass() {
@@ -4729,7 +4666,7 @@ mod maintenance_failure_tests {
         assert!(!schedule.due(at + tick * 2));
     }
 
-    /// Issue #273: the interval is clamped under the claim TTL, so the added
+    /// The interval is clamped under the claim TTL, so the added
     /// reclaim latency stays a fixed fraction of it (a sixth) whatever the
     /// TTL, and the default 5 s stands under the default 30 s TTL.
     #[test]
@@ -4754,7 +4691,7 @@ mod maintenance_failure_tests {
         }
     }
 
-    /// Issue #273: for each housekeeping task, the added latency over what the
+    /// For each housekeeping task, the added latency over what the
     /// task's own contract allows is at most one housekeeping interval plus
     /// one tick, and the interval is a sixth of the claim TTL at most. A task
     /// is due once per interval, so its worst wait is the schedule's.
@@ -4890,7 +4827,7 @@ mod maintenance_failure_tests {
             .collect()
     }
 
-    /// Issue #2156: a drain worker's fan-out and re-derive build steps fail
+    /// A drain worker's fan-out and re-derive build steps fail
     /// on every pass while the database is down, and warn once each, not
     /// once a pass.
     #[tokio::test]
@@ -4919,7 +4856,7 @@ mod maintenance_failure_tests {
         );
     }
 
-    /// Issue #2156: the `self_check` task's step fails on every pass while
+    /// The `self_check` task's step fails on every pass while
     /// the database is down, and warns once.
     #[tokio::test]
     async fn repeated_self_check_step_failures_warn_once() {
@@ -4946,7 +4883,7 @@ mod maintenance_failure_tests {
         );
     }
 
-    /// Issue #2156: a full ring logs at `debug` until it has stayed full for
+    /// A full ring logs at `debug` until it has stayed full for
     /// [`RING_FULL_WARN_AFTER`], then warns once per interval, and its
     /// clearing logs one `info`. A ring that fills and clears before then
     /// says nothing above `debug`.
@@ -5400,8 +5337,8 @@ mod maintenance_failure_tests {
 
 #[cfg(test)]
 mod drain_failure_tests {
-    //! [`app_worker_loop`] used to release and retry a failed
-    //! drain without logging it.
+    //! [`app_worker_loop`] logs a failed drain it releases and
+    //! retries.
 
     use super::log_capture::{CapturedEvent, install_capture};
     use super::*;
@@ -5675,11 +5612,10 @@ mod option_validation_tests {
         assert!(validate_options(&ClientOptions::default()).is_ok());
     }
 
-    /// The configuration behind the `client_e2e` flake this check exists
-    /// for: a 200ms `reclaim_ttl` with the default 5s heartbeat. Chunk
-    /// claims then went stale 200ms into every chunk run, and a chunk that
-    /// took longer than that was reclaimed and re-run by the peer worker
-    /// indefinitely.
+    /// The configuration this check exists for: a 200ms `reclaim_ttl` with
+    /// the default 5s heartbeat. Chunk claims go stale 200ms into every
+    /// chunk run, and a chunk that takes longer than that is reclaimed and
+    /// re-run by the peer worker indefinitely.
     #[test]
     fn a_reclaim_ttl_shorter_than_the_heartbeat_interval_is_rejected() {
         let err = validate_options(&options_with(
@@ -6018,7 +5954,7 @@ mod wake_channel_tests {
 mod work_channel_tests {
     use super::*;
 
-    /// Issue #273: the listener hears the database's work channel
+    /// The listener hears the database's work channel
     /// (`work_wake_channel()`) as well as the engine's wake channel, and
     /// reports itself up once both `LISTEN`s are in place.
     #[tokio::test]
@@ -6177,12 +6113,9 @@ mod runtime_tests {
         );
     }
 
-    /// The client's own runtime honors
-    /// [`ClientOptions::worker_threads`]. Before, `Client::start_with_config`
-    /// built it with `tokio`'s per-core default whatever the caller set, so a
-    /// handle's cap bound only the blocking wrapper's runtime and N handles
-    /// took N x cores worker threads. This builds the runtime exactly as the
-    /// client's thread does, without a database.
+    /// The client's own runtime honors [`ClientOptions::worker_threads`], so
+    /// N handles don't take N x cores worker threads. This builds the runtime
+    /// exactly as the client's thread does, without a database.
     #[test]
     fn client_runtime_is_built_with_the_configured_worker_threads() {
         for n in [1, 2, 3] {
@@ -6378,8 +6311,7 @@ mod worker_upkeep_tests {
     }
 
     /// The startup handover pass can't read the database: a staging worker's
-    /// start fails then (it did before the pass existed, through
-    /// `setup_staging`), where a process that only drains starts and retries.
+    /// start fails then, where a process that only drains starts and retries.
     #[tokio::test]
     async fn a_staging_worker_start_fails_when_the_database_is_unreachable() {
         let dsn = "host=/nonexistent-trellis-start port=1 dbname=trellis";
@@ -6406,8 +6338,7 @@ mod worker_upkeep_tests {
     }
 
     /// A server that refuses the connection says why, and a staging worker's
-    /// failed start carries that, as the staging session's own connect did
-    /// before the handover pass came first.
+    /// failed start carries that.
     #[tokio::test]
     async fn a_staging_worker_start_names_the_servers_refusal() {
         let cluster = testkit::TestCluster::start();
@@ -6487,7 +6418,7 @@ mod worker_upkeep_tests {
 
 #[cfg(test)]
 mod drainer_registration_tests {
-    //! #273: the drain threads' `drainers` rows are refreshed by one task on a
+    //! The drain threads' `drainers` rows are refreshed by one task on a
     //! cadence derived from `drainer_window`, not by each thread on every wake.
     //! The cadence is stepped with a paused clock and the pass is called
     //! directly, so none of this waits for a tick. The tests that start
@@ -6901,7 +6832,7 @@ mod restore_gate_tests {
     }
 
     /// After a `rollback`'s wipe, a drain worker of a process standing by
-    /// runs no restore check against the missing catalog (#2350); once
+    /// runs no restore check against the missing catalog; once
     /// active, it checks, and that check fails and is logged. Shutdown ends
     /// the stand-by.
     #[tokio::test]
@@ -6981,7 +6912,7 @@ mod restore_gate_tests {
     }
 
     /// A process standing by under a `rollback` hold, its catalog wiped,
-    /// reads no ring gauges: the ring is gone (#2350).
+    /// reads no ring gauges: the ring is gone.
     #[tokio::test]
     async fn a_pass_under_the_rollback_hold_reads_no_ring_gauges() {
         const VERSION: &str = "9.9.9-held";
@@ -7036,7 +6967,7 @@ mod restore_gate_tests {
 
 #[cfg(test)]
 mod restore_gate_standby_tests {
-    //! A process standing by never runs the restore check (#2350). No
+    //! A process standing by never runs the restore check. No
     //! Postgres.
 
     use std::sync::Arc;

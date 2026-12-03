@@ -198,7 +198,8 @@ async fn dump(
 }
 
 /// Refuses `pg_dump`'s output when it holds another Trellis instance's
-/// schema, recognised by its identity marker (`docs/instance-identity.md`):
+/// schema, recognised by its identity marker
+/// (`docs/instance-identity.md#detecting-a-foreign-or-incompatible-schema`):
 /// the dump leaves out only this instance's schema and capture triggers, so
 /// a database loaded from it would hold the other instance's tables without
 /// their rows, and every write to its source tables would fail in its

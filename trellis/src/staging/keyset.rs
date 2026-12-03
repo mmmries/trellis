@@ -7,33 +7,24 @@
 //! # One arm per `NULL` pattern
 //!
 //! Within an arm a `NULL` part is matched with `col is null` and the others
-//! with `=`, so every arm probes the key's index. Matching a whole batch with
-//! `is not distinct from` on a column one of its keys binds a `NULL` for is
-//! correct but can't use the index: on a 500k-group aggregate target, a
-//! 500-key batch with one `NULL` group took 8.5 s against 0.4 ms.
+//! with `=`, so every arm probes the key's index. `is not distinct from`
+//! over a whole batch is correct but can't use the index: on a 500k-group
+//! aggregate target, a 500-key batch with one `NULL` group took 8.5 s
+//! against 0.4 ms.
 //!
 //! # The single-column bound
 //!
 //! A single-column key's non-`NULL` arm also restricts the column to its own
 //! array (`t.<col> = any(<array>)`, [`ArmSql::bounded_matches`]), which the
-//! match already implies. It caps the table's side of whatever join the
-//! planner picks at the batch: a table analyzed while small and grown since
-//! is otherwise read in full. For 5,000 keys against a source analyzed at
-//! 100 rows:
-//!
-//! - Neither the bound nor `super::ledger::ENTRY_PLAN_SETTINGS` (no
-//!   sequential scan): a hash join over a sequential scan, 100 ms at 1.15M
-//!   rows on PostgreSQL 16 and 17 (a target at 1M: 102 ms against 31 ms).
-//! - The bound alone: still a sequential scan on PostgreSQL 16, which prices
-//!   an index scan for thousands of `= any` values far above 17's estimate
-//!   (28 ms at 1.15M rows, 41 ms at 2M). PostgreSQL 17 reads the index:
-//!   10–15 ms.
-//! - The settings alone: a scan of the key's whole index, 31 ms.
-//! - Both: 15–19 ms on PostgreSQL 16, 10–15 ms on 17.
-//!
-//! So each statement that takes the bound runs under the settings, as does
-//! the 1-1 apply's single-column lock and delete (`= any($1)` alone, the
-//! simplest form, which PostgreSQL 16 also scanned a 400k-row target for).
+//! match already implies. It caps the table's side of the join at the batch:
+//! a table analyzed while small and grown since is otherwise read in full
+//! (5,000 keys, analyzed at 100 rows, 1.15M now: 100 ms unbounded). The
+//! bound alone is not enough on PostgreSQL 16, which prices an index scan
+//! for thousands of `= any` values far above 17's estimate and still scans
+//! sequentially (28 ms). So each statement that takes the bound also runs
+//! under `super::ledger::ENTRY_PLAN_SETTINGS` (no sequential scan): 15–19 ms
+//! on PostgreSQL 16, 10–15 ms on 17. The settings alone scan the key's whole
+//! index (31 ms).
 //!
 //! # A composite key is never bounded
 //!
@@ -41,22 +32,18 @@
 //! were independent, but each column of a composite key is nearly as
 //! selective as the whole key. It expects a row or two, then compares every
 //! bounded row with every key, quadratic in the batch, fresh statistics or
-//! not: 5,000 keys took 2.3 s to lock (25 ms unbounded) and 1,474 ms to read
-//! (13 ms) at 1M rows with a four-column key, and 1.8 s to lock at 20M rows
-//! with a two-column key (19 ms). A leading-column bound alone reads a whole
-//! tenant when that column has few values (84 ms against 4 ms for 500 keys
-//! over 1,000 tenants).
+//! not: 5,000 keys of a four-column key at 1M rows took 2.3 s to lock (25 ms
+//! unbounded). A leading-column bound alone reads a whole tenant when that
+//! column has few values.
 //!
 //! Unbounded, a composite key is probed once per key while its statistics
-//! are fresh. While they lag, the join hashed the keys against a sequential
-//! scan (133–167 ms for a two-column key at 1M rows analyzed at 100, on
-//! PostgreSQL 16 and 17), unless the statement runs under the settings
-//! (12–16 ms). A composite key is always the full key of a primary key or
-//! unique index (`ddl::identity_key_columns`), so the settings always have an
-//! index to probe. The 1-1 apply's composite delete runs without them: its
-//! `exists` probed the index once per key for 5,000 keys of a two-column key
-//! analyzed at 100 rows and grown to 1M or 3M, and of a four-column one grown
-//! to 1M, on PostgreSQL 16, 17 and 18.
+//! are fresh; while they lag, the join hashes the keys against a sequential
+//! scan unless the statement runs under the settings (133–167 ms against
+//! 12–16 ms). A composite key is always the full key of a primary key or
+//! unique index (`ddl::identity_key_columns`), so the settings always have
+//! an index to probe. The 1-1 apply's composite delete runs without them:
+//! its `exists` probes the index once per key even on lagging statistics
+//! (PostgreSQL 16, 17 and 18).
 
 use std::collections::BTreeMap;
 

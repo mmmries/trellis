@@ -7,6 +7,11 @@
 //! pg_current_xact_id()`) is the source commit's `xid8`: invariant I0,
 //! exact identity, which staging relies on from its first ledger write.
 //!
+//! What a ring row holds, per-key order and nested writes are
+//! `docs/staging-and-claiming/01-capture-by-triggers.md#the-capture-function`;
+//! every key, op and image a trigger writes must equal the golden fixture
+//! `tests/capture/capture_parity.rs` checks.
+//!
 //! This module is built in parts:
 //!
 //! - [`columns`] decides which columns a table's triggers image, from the
@@ -14,40 +19,16 @@
 //! - [`sql`] generates the functions and triggers for one table.
 //! - [`install`] installs, widens, narrows and uninstalls them under
 //!   `locks::DdlRetry`, and reads back what is installed from the catalog.
+//! - [`gate`] is the WAL position an install or widen records, which holds
+//!   back the builds that would meet a row the old functions staged.
 //! - [`reconcile`] is the staging worker's pass that calls it for every
 //!   table, and decides which waiting definitions' builds may start.
-//!
-//! # What the images must equal
-//!
-//! Every key, op and image a trigger writes must equal the
-//! golden fixture `tests/capture/capture_parity.rs` checks. Of note:
-//!
-//! - **Narrow images.** A trigger images only the primary key and the
-//!   columns some reader needs ([`columns`]).
-//! - **Whole images.** A transition table carries the whole row, so an image
-//!   always has every column it names, TOASTed or not.
-//! - **A key move is a delete plus an insert.** A statement trigger sees an
-//!   update's old and new rows as two sets, which [`sql`] pairs by primary
-//!   key. A row whose key changed has no partner, so it becomes a delete of
-//!   the old key and an insert of the new one.
-//! - **`lsn` and `origin_lsn`** are `pg_current_wal_insert_lsn()` when the
-//!   trigger runs, not the commit LSN. Per-key order stays `(lsn,
-//!   change_id)`. A second writer of the same key runs its trigger only
-//!   after the first commits, because it waits on the row lock.
-//! - **`src_changed`** is `clock_timestamp()` when the statement's trigger
-//!   runs, which is change time, not commit time.
-//!
-//! # Nested writes to the same key
-//!
-//! Suppose an application `AFTER ROW` trigger, or a self-referencing cascade,
-//! rewrites a row its own statement wrote. The nested statement's capture
-//! runs first, so the outer statement's ring row has the higher `lsn`. That
-//! row re-reads the live row, so its `new_image` carries the final values a
-//! 1-1 target needs. Where the live row isn't the statement's
-//! own transition row, the row also records the transition images in
-//! `transition_images`, which a reader summing `f(new) − f(old)` uses so
-//! every transition row counts once ([`sql`]'s "Every transition row
-//! counts once").
+//! - [`triggers`] and [`baseline`] record what an install made and what the
+//!   read columns looked like, and pause or rebuild the readers of a table
+//!   whose capture or columns changed outside Trellis.
+//! - [`partitions`] and [`complement`] detect a partitioned source's
+//!   maintenance and queue its corrections (ADR-0017).
+//! - [`restore`] answers a logical restore of the database.
 
 pub(crate) mod baseline;
 pub mod columns;

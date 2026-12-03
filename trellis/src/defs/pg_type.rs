@@ -1,28 +1,15 @@
-//! The PG-OID → [`ValueType`] registry.
+//! The PG-OID → [`ValueType`] registry. A column is classified by its
+//! `pg_attribute.atttypid`, never by `format_type`'s rendered text
+//! (ADR-0020): `numeric(10,2)` and `numeric` share one OID.
 //!
-//! Before this module, a column's [`ValueType`] was inferred from
-//! [`pg_catalog.format_type`]'s *rendered text* (`"character varying(255)"`,
-//! `"numeric(10,2)"`), matched against a handful of hardcoded strings after
-//! stripping any `(...)` modifier — two independent, drifting copies of that
-//! logic lived in `catalog.rs` and `staging::apply`. Anything the match
-//! missed silently fell through to `ValueType::Text`, so a `jsonb` or
-//! `timestamptz` column was indistinguishable from an actual `text` column
-//! by the time it reached the renderer.
+//! [`value_type_for_oid`] is the entry point. [`PgType`] names the families
+//! with no first-class [`ValueType`] variant. Classifying a family here
+//! gives it no role: `docs/type-support.md#matrix` says which roles each
+//! one holds.
 //!
-//! This registry instead keys off the column's `pg_attribute.atttypid` —
-//! the raw, stable Postgres type OID — which sidesteps the modifier-stripping
-//! entirely (`numeric(10,2)` and `numeric` share one OID; only `atttypmod`
-//! differs) and gives every well-known builtin type an honest classification
-//! instead of a lie. Per `docs/type-support.md`'s matrix, most of these
-//! families ([`PgType`]'s variants) are still passthrough-only here — no
-//! operators, casts, key, or aggregate role — that's deliberately left to
-//! each family's own promotion; this registry only labels them honestly,
-//! it does not promote them.
-//!
-//! OIDs below are Postgres's own fixed `pg_type.oid` catalog constants
-//! (identical across every supported server version — see
-//! `src/include/catalog/pg_type.dat` upstream), not something that can
-//! drift with a server upgrade.
+//! The OIDs are Postgres's fixed `pg_type.oid` catalog constants
+//! (`src/include/catalog/pg_type.dat` upstream), identical across every
+//! supported server version.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -34,33 +21,20 @@ use super::ast::ValueType;
 use crate::float::FloatWidth;
 use crate::integer::IntWidth;
 
-/// A recognized Postgres type family that doesn't (yet) have its own
-/// first-class [`ValueType`] variant. Carried inside [`ValueType::Other`] so passthrough/ingest
-/// can tag a column with its real type instead of collapsing it into
-/// `Text`, while filtering/keys/casts/aggregates for it stay gated until the
-/// matching epic child ([`docs/type-support.md`]) lands.
-///
-/// Deliberately a unit-variant-only enum (no OID/name payload) so
-/// [`ValueType`]'s `Other` case can stay cheap and `Copy`-friendly like every
-/// other bucket.
+/// A recognized Postgres type family with no first-class [`ValueType`]
+/// variant. Carried inside [`ValueType::Other`] so a column keeps its real
+/// type instead of collapsing into `Text`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PgType {
-    /// `oid` — an *unsigned* 32-bit row/object identifier.
+    /// `oid`: an *unsigned* 32-bit row/object identifier.
     ///
-    /// It does **not** join [`ValueType::Integer`]'s
-    /// family (see [`crate::integer`]'s module doc): Postgres gives `oid` no
-    /// arithmetic operators at all — `pg_operator` carries only the
-    /// comparison family for it, there is no `oidpl` — and its range is
-    /// unsigned, so modelling it as a signed, addable `IntWidth` would
-    /// invent semantics the oracle doesn't have.
+    /// Not a [`ValueType::Integer`] (see [`crate::integer`]): Postgres gives
+    /// `oid` no arithmetic operators (`pg_operator` carries only its
+    /// comparisons; there is no `oidpl`) and its range is unsigned.
     ///
-    /// It stays a passthrough [`PgType`] and gains only the roles it can
-    /// honestly hold. Its text rendering *is* canonical (unsigned decimal,
-    /// no sign, no leading zeros), so unlike every other family here it is
-    /// genuinely text-stable: it is admitted as a `JOIN` key, a
-    /// primary key (`join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`), a `GROUP BY` key
-    /// (`validate`'s key gate) and a typed literal
-    /// (`typed_literal::TYPED_LITERALS`).
+    /// Its text rendering is canonical unsigned decimal, so it is a `JOIN`
+    /// and primary key (`join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`), a
+    /// `GROUP BY` key and a typed literal (`typed_literal::TYPED_LITERALS`).
     Oid,
     Bytea,
     Date,
@@ -81,72 +55,48 @@ pub enum PgType {
     Xml,
     TsVector,
     TsQuery,
-    /// `text[]` — the result type of `ARRAY_AGG` over a `text` argument.
-    /// It is never read off a source column: introspection
-    /// classifies an array column as [`PgType::Unrecognized`], so this
-    /// family exists only as an aggregate target's declared type.
+    /// `text[]`: the result type of `ARRAY_AGG` over a `text` argument.
+    /// Never read off a source column (introspection classifies an array
+    /// column as [`PgType::Unrecognized`]); only an aggregate target's
+    /// declared type.
     TextArray,
-    /// A user-defined enum type (`CREATE TYPE ... AS ENUM (...)`)
-    /// — the one variant here that is not a single, universal
-    /// Postgres family. Every other [`PgType`] variant names exactly one
-    /// fixed builtin type across every Postgres installation (`bytea` is
-    /// always OID 17); `CREATE TYPE` instead mints an arbitrary, per-schema
-    /// type with a dynamically-assigned OID, and a database can hold
-    /// arbitrarily many of them (`status_enum`, `priority_enum`, ...) that
-    /// must never be conflated with one another — two different enum
-    /// columns are no more comparable than a `bytea` column and a `uuid`
-    /// one. Deliberately breaks this enum's own "unit-variant-only" module
-    /// doc invariant for that reason: unlike every family above, "enum-ness"
-    /// alone is not enough identity to carry.
+    /// A user-defined enum type (`CREATE TYPE ... AS ENUM (...)`). The one
+    /// variant that is not a single builtin type: a database holds many enum
+    /// types with dynamically assigned OIDs, and two of them are no more
+    /// comparable than a `bytea` column and a `uuid` one, so the variant
+    /// carries which type it is.
     ///
-    /// The payload is an **interned** (see [`intern_enum_token`]) copy of
-    /// this type's *own persisted token* (`"enum:<schema>.<typname>"`,
-    /// [`Self::name`]'s exact return value for this variant) — not the raw
+    /// The payload is the interned ([`intern_enum_token`]) persisted token
+    /// `"enum:<schema>.<typname>"`, [`Self::name`]'s return value, not the
     /// OID. The token is the rendering Trellis casts the column's values by,
-    /// and what a definition, which has no connection, carries for the
-    /// type. The type's identity is its OID (ADR-0020): each definition records
-    /// it beside the token (`definition_types`, `defs::key_types::record_types`),
-    /// and the staging worker's capture pass follows a rename by that OID,
-    /// rewriting the token in place (`capture::baseline::follow_renamed_types`).
+    /// and what a definition, which has no connection, carries for the type.
+    /// The type's identity is its OID (ADR-0020): each definition records it
+    /// beside the token (`definition_types`,
+    /// `defs::key_types::record_types`), and the staging worker's capture
+    /// pass follows a rename by that OID, rewriting the token in place
+    /// (`capture::baseline::follow_renamed_types`).
     ///
-    /// Interning keeps this variant, and therefore [`PgType`] and
-    /// [`ValueType`], `Copy` — the same cheap-by-value shape every sibling
-    /// variant already has — at the cost of leaking one small string the
-    /// first time this process ever classifies a given enum type. That is
-    /// bounded by the number of *distinct* enum types this process
-    /// classifies over its lifetime (typically a handful, stable across a
-    /// long-running service), never by the number of rows or classification
-    /// calls.
+    /// Interning keeps [`PgType`] and [`ValueType`] `Copy`, at the cost of
+    /// leaking one small string per distinct enum type this process
+    /// classifies.
     Enum(&'static str),
-    /// Any OID the registry doesn't specifically recognize: arrays, ranges,
-    /// composite/row types, geometric types, domains, and extension types
-    /// (e.g. `citext`). `docs/type-support.md` defers these (#122); until
-    /// then this is strictly more honest than the old `_ => Text`
-    /// fallthrough even though it's *operationally* still passthrough-only,
-    /// same as every other variant here.
+    /// Any OID the registry doesn't recognize: arrays, ranges, composite
+    /// types, geometric types, domains and extension types such as `citext`
+    /// (`docs/type-support.md#unreferenceable-types`).
     Unrecognized,
 }
 
-/// The persisted-token prefix that marks [`PgType::Enum`]'s namespace within
-/// the shared token space [`Self::name`]/[`Self::from_name`] share with
-/// every other [`PgType`] variant and with [`ValueType`]'s own tokens
-/// (`catalog::encode_value_type`/`decode_value_type`). No fixed keyword
-/// used by any other variant contains a `:` (or a `.`, for that matter), so
-/// this can never collide with one — but the prefix is checked explicitly
-/// in [`PgType::from_name`] rather than relying on that alone, so a
-/// genuinely corrupt/future-version token still decodes to `None` (a named
-/// `CatalogError::UnknownValueType`) instead of being silently misparsed as
-/// an enum reference.
+/// The persisted-token prefix of [`PgType::Enum`], within the token space
+/// [`PgType::name`] shares with [`ValueType`]'s own tokens
+/// (`catalog::encode_value_type`/`decode_value_type`). No other token
+/// contains a `:`. [`PgType::from_name`] checks the prefix explicitly, so a
+/// corrupt or newer-version token still decodes to `None` (a named
+/// `CatalogError::UnknownValueType`) instead of being misparsed as an enum.
 const ENUM_TOKEN_PREFIX: &str = "enum:";
 
-/// Interns `qualified_name` (a `"schema.typname"` string with no embedded
-/// `.` in either component — see [`intake::qualify`]) as this
-/// process's single, shared `&'static str` for that enum type's persisted
-/// token, deduplicating repeat classifications of the same type so this
-/// process never leaks more than one string per *distinct* enum type it
-/// ever sees (see [`PgType::Enum`]'s own doc comment for why interning was
-/// chosen over threading an owned `String` through, which would cost
-/// [`PgType`]/[`ValueType`] their `Copy`-ness).
+/// Interns `qualified_name` (`"schema.typname"`, see `intake::qualify`) as
+/// this process's one `&'static str` persisted token for that enum type, so
+/// the process leaks at most one string per distinct enum type it sees.
 fn intern_enum_token(qualified_name: &str) -> &'static str {
     static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let token = format!("{ENUM_TOKEN_PREFIX}{qualified_name}");
@@ -193,19 +143,15 @@ impl PgType {
             PgType::TsVector => "tsvector",
             PgType::TsQuery => "tsquery",
             PgType::TextArray => "text[]",
-            // Already the exact persisted token — see
-            // `PgType::Enum`'s own doc comment and `ENUM_TOKEN_PREFIX`.
+            // Already the persisted token.
             PgType::Enum(token) => token,
             PgType::Unrecognized => "unrecognized",
         }
     }
 
-    /// The bare, schema-qualified name this enum type was introspected
-    /// under (`"public.status_enum"`, no `enum:` prefix) — `None` for every
-    /// other variant. A cheap slice of the already-interned
-    /// [`Self::name`] token (`ENUM_TOKEN_PREFIX`'s own length is fixed and
-    /// ASCII, so this can never land mid-character), not a fresh
-    /// allocation.
+    /// The schema-qualified name this enum type was introspected under
+    /// (`"public.status_enum"`, no `enum:` prefix); `None` for every other
+    /// variant.
     pub fn enum_qualified_name(self) -> Option<&'static str> {
         match self {
             PgType::Enum(token) => Some(&token[ENUM_TOKEN_PREFIX.len()..]),
@@ -215,40 +161,23 @@ impl PgType {
 
     /// Builds a [`PgType::Enum`] for the schema-qualified enum type name
     /// `qualified_name` (`"schema.typname"`, as returned by
-    /// [`lookup_enum_qualified_name`]) — the sole constructor for that
-    /// variant, so every [`PgType::Enum`] in this process is guaranteed to
-    /// hold an [`intern_enum_token`]-interned token.
+    /// [`lookup_enum_qualified_name`]). The sole constructor for that
+    /// variant, so every [`PgType::Enum`] holds an interned token.
     pub(crate) fn for_enum(qualified_name: &str) -> PgType {
         PgType::Enum(intern_enum_token(qualified_name))
     }
 
-    /// The Postgres type keyword this family renders as in generated SQL —
-    /// a target-table column's declared type (`super::ddl::pg_type_name`)
-    /// and the cast that turns a staged text value back into its native
-    /// type (`staging::apply`'s `field_pg_types`, `$n::text::<name>`).
+    /// The Postgres type name this family renders as in generated SQL: a
+    /// target column's declared type (`super::ddl::pg_type_name`) and the
+    /// cast that turns a staged text value back into its native type
+    /// (`staging::apply`'s `field_pg_types`, `$n::text::<name>`).
     ///
-    /// Identical to [`Self::name`] for every *recognized* family except
-    /// [`Self::Enum`] — each fixed-keyword family's token *is* a real
-    /// `pg_type.typname`, so `'...'::<name>` always parses without
-    /// quoting. [`Self::Unrecognized`] is the first exception: `"unrecognized"`
-    /// is not a Postgres type at all, and interpolating it produced a raw
-    /// `type "unrecognized" does not exist` (SQLSTATE 42704) out of `create
-    /// table`/`insert`; it renders as `text` instead,
-    /// the same classification a `_ => ValueType::Text` fallthrough would give
-    /// these types.
-    ///
-    /// [`Self::Enum`] is the second, newer exception: its bare
-    /// [`Self::enum_qualified_name`] (`public.status_enum`) is *usually* a
-    /// valid bare identifier pair, but nothing about a `CREATE TYPE ... AS
-    /// ENUM` name guarantees that — an operator can quote arbitrary
-    /// characters (case, whitespace, a reserved word) into either the
-    /// schema or the type name at creation time — so this quotes both
-    /// components (`crate::pool::quote_ident`) rather than assume the
-    /// common case, the same "quote every identifier this crate didn't
-    /// choose itself" discipline every DDL site in this crate already
-    /// follows. Unlike every other variant, this allocates: an enum's
-    /// rendering is a function of *which* enum type this is, not a fixed
-    /// `&'static str` the way a builtin keyword is.
+    /// [`Self::name`] for every family but three. [`Self::Unrecognized`]
+    /// renders as `text`: `"unrecognized"` is not a Postgres type, and
+    /// interpolating it fails with SQLSTATE 42704. [`Self::Enum`] renders
+    /// its schema and type name quoted (`crate::pool::quote_ident`), because
+    /// a `CREATE TYPE` name can hold any characters; it is the only arm that
+    /// allocates. [`Self::Bit`] is explained below.
     pub fn sql_type_name(self) -> std::borrow::Cow<'static, str> {
         match self {
             PgType::Unrecognized => std::borrow::Cow::Borrowed("text"),
@@ -274,15 +203,11 @@ impl PgType {
     }
 
     /// The inverse of [`Self::name`], for decoding a persisted
-    /// `source_columns` entry back into a [`PgType`]. `None` for a token
-    /// this build doesn't recognize (a forward-compat guard, same as
-    /// [`ValueType`]'s own decode sites — a newer writer's token reaching an
-    /// older reader should be a named [`super::catalog::CatalogError::UnknownValueType`],
-    /// not a silent misparse). A token carrying
-    /// [`ENUM_TOKEN_PREFIX`] decodes to [`PgType::Enum`] rather than falling
-    /// through to `None` — see that prefix's own doc comment for why this
-    /// stays a forward-compat-safe, unambiguous check rather than "anything
-    /// unrecognized must be an enum".
+    /// `source_columns` entry. `None` for a token this build doesn't
+    /// recognize, so a newer writer's token reaching an older reader is a
+    /// named [`super::catalog::CatalogError::UnknownValueType`], not a
+    /// silent misparse. A token carrying [`ENUM_TOKEN_PREFIX`] decodes to
+    /// [`PgType::Enum`].
     pub fn from_name(text: &str) -> Option<PgType> {
         if let Some(qualified) = text.strip_prefix(ENUM_TOKEN_PREFIX) {
             return Some(PgType::Enum(intern_enum_token(qualified)));
@@ -342,9 +267,8 @@ pub(crate) fn columns_pair(
         && (left_oid == right_oid || (is_string_oid(left_oid) && is_string_oid(right_oid)))
 }
 
-// Well-known builtin `pg_type.oid` values this registry classifies. Every
-// one of these is a fixed Postgres catalog constant (`src/include/catalog/pg_type.dat`
-// upstream), not something that varies by server version or installation.
+// Builtin `pg_type.oid` values this registry classifies: fixed Postgres
+// catalog constants (`src/include/catalog/pg_type.dat` upstream).
 pub(crate) mod oid {
     pub const BOOL: u32 = 16;
     pub const BYTEA: u32 = 17;
@@ -380,30 +304,17 @@ pub(crate) mod oid {
     pub const JSONB: u32 = 3802;
 }
 
-/// Classifies a column's raw `pg_attribute.atttypid` into a
-/// [`ValueType`], for every *fixed builtin* family — the OID-based
-/// replacement for the old `format_type`-text-matching `value_type_from_pg`
-/// helpers duplicated in `catalog.rs` and `staging::apply`. Pure and
-/// DB-less: every OID below is a fixed Postgres catalog constant, so no
-/// live lookup is ever needed to classify one.
+/// Classifies a column's `pg_attribute.atttypid` into a [`ValueType`] for
+/// every fixed builtin family, without a query.
 ///
-/// Anything not recognized below (an array/range/composite/geometric type,
-/// a dynamically-OID'd enum, a domain, or an extension type like `citext`)
-/// becomes [`ValueType::Other(PgType::Unrecognized)`] rather than silently
-/// becoming `Text` — still passthrough-only in practice today, but no longer
-/// a lie about what the column actually is. [`value_type_for_oid`] is the
-/// public, DB-aware entry point every real caller uses — it falls back to
-/// this function first and only reaches for a connection when `type_oid`
-/// isn't one of the fixed constants here, to also recognize
-/// enum types before giving up and calling something `Unrecognized`.
+/// Anything else (an array, range, composite or geometric type, an enum, a
+/// domain, an extension type like `citext`) is
+/// `ValueType::Other(PgType::Unrecognized)`, never `Text`.
+/// [`value_type_for_oid`] also recognizes enum types.
 fn value_type_for_builtin_oid(type_oid: u32) -> ValueType {
     match type_oid {
         oid::BOOL => ValueType::Boolean,
         oid::UUID => ValueType::Uuid,
-        // The six types that used to share one
-        // `ValueType::Numeric` bucket are now three families. `numeric` —
-        // and only `numeric` — is the arbitrary-precision decimal the
-        // bucket was always named after.
         oid::INT2 => ValueType::Integer(IntWidth::Int2),
         oid::INT4 => ValueType::Integer(IntWidth::Int4),
         oid::INT8 => ValueType::Integer(IntWidth::Int8),
@@ -435,37 +346,19 @@ fn value_type_for_builtin_oid(type_oid: u32) -> ValueType {
     }
 }
 
-/// Classifies a column's raw `pg_attribute.atttypid` into a
-/// [`ValueType`] — [`value_type_for_builtin_oid`], widened to
-/// also recognize a user-defined enum type rather than collapsing it into
-/// [`PgType::Unrecognized`] the way every other unrecognized OID still does.
+/// Classifies a column's `pg_attribute.atttypid` into a [`ValueType`]:
+/// [`value_type_for_builtin_oid`], plus user-defined enum types.
 ///
-/// Every fixed builtin OID resolves with **no query at all** — the common
-/// case, and the only case before this issue existed. Only an OID this
-/// process hasn't seen classified as a builtin reaches for `client`, to ask
-/// `pg_catalog` directly whether it names a live enum type
-/// (`pg_type.typtype = 'e'`) and, if so, what its schema-qualified name is —
-/// the identity [`PgType::for_enum`] interns. A `DROP TYPE`'d OID, an array/
-/// range/composite/domain/extension type, or any other OID this registry
-/// still doesn't place resolves to [`PgType::Unrecognized`] exactly as
-/// before this issue, unchanged: this crate has no existing precedent for
-/// treating "a referenced type disappeared" specially for any other
-/// [`PgType`] family (there is no live mechanism that notices a `bytea`
-/// column's table got dropped out from under a still-live definition
-/// either), so this issue doesn't invent one for enums specifically — see
-/// `docs/type-support.md`'s enum section.
+/// A fixed builtin OID resolves with no query. Any other OID asks
+/// `pg_catalog` whether it names a live enum type (`pg_type.typtype = 'e'`)
+/// and for its schema-qualified name, which [`PgType::for_enum`] interns. A
+/// dropped type's OID, or any type the registry doesn't place, is
+/// [`PgType::Unrecognized`] (`docs/type-support.md#enums`).
 ///
-/// Generic over [`GenericClient`] (the `ALTER TRANSFORM` type-change
-/// refusal) rather than pinned to a pooled [`crate::pool::PooledClient`): that
-/// refusal's authoritative recheck runs under `alter_transform`'s own
-/// row-locking transaction, and taking a *second* pooled connection while
-/// already mid-transaction is the "classic pool-exhaustion deadlock"
-/// `ddl::source_primary_key_in_txn`'s own doc comment warns against —
-/// classifying straight off the transaction's own `&tokio_postgres::Transaction`
-/// avoids that entirely. Every other, pre-existing caller still passes a
-/// pooled client (`&**client`, the same double-deref
-/// `catalog::check_no_column_dependents_via`'s call site already uses to
-/// reach the same trait from a `deadpool_postgres::Client`).
+/// Generic over [`GenericClient`] so the `ALTER TRANSFORM` type-change
+/// recheck can classify on its own row-locking transaction: taking a second
+/// pooled connection mid-transaction risks a pool-exhaustion deadlock (see
+/// `ddl::source_primary_key_in_txn`). Other callers pass a pooled client.
 pub async fn value_type_for_oid(
     client: &impl GenericClient,
     type_oid: u32,
@@ -498,22 +391,13 @@ pub(crate) fn value_type_for_read_type(
     }
 }
 
-/// Looks up `type_oid` in `pg_catalog` and returns its schema-qualified name
-/// (`"schema.typname"`, [`intake::qualify`]'s joining
-/// convention) iff it names a live enum type (`pg_type.typtype = 'e'`) —
-/// `None` for anything else (a non-enum type, or an OID pointing at nothing
-/// live at all, e.g. a since-`DROP TYPE`'d one).
+/// Returns the schema-qualified name of `type_oid` (`"schema.typname"`,
+/// joined by `intake::qualify`) iff it names a live enum type
+/// (`pg_type.typtype = 'e'`); `None` for a non-enum type or an OID naming
+/// nothing live.
 ///
-/// `n.nspname`/`t.typname` are read straight off `pg_catalog`, which never
-/// stores an embedded `.` in either an identifier's raw (unquoted) name —
-/// unlike a value, a Postgres identifier component is inherently `.`-free
-/// (a literal `.` in one requires double-quoting *and* is vanishingly rare
-/// in practice); [`intake::qualify`]'s own dot-rejection guard
-/// exists for exactly this same class of identifier and is reused here
-/// rather than hand-joining with `format!("{schema}.{typname}")`, so this
-/// stays the single place that decides what "qualified" means. A
-/// hypothetical dotted schema/type name degrades to [`PgType::Unrecognized`]
-/// (via [`value_type_for_oid`]'s caller) rather than panicking or silently
+/// `intake::qualify` refuses a `.` inside either component, so a dotted
+/// schema or type name degrades to [`PgType::Unrecognized`] instead of
 /// mis-joining.
 async fn lookup_enum_qualified_name(
     client: &impl GenericClient,
@@ -558,8 +442,6 @@ mod tests {
             ValueType::Integer(IntWidth::Int8)
         );
         assert_eq!(value_type_for_builtin_oid(oid::NUMERIC), ValueType::Numeric);
-        // `real`/`double precision` are their own family now,
-        // no longer aliases of the arbitrary-precision decimal.
         assert_eq!(
             value_type_for_builtin_oid(oid::FLOAT4),
             ValueType::Float(FloatWidth::Float4)

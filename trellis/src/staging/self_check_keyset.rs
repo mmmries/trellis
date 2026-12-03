@@ -1,42 +1,31 @@
-//! Typed keyset paging for a `self_check` walk (ADR-0013 "How a walk
-//! pages").
+//! Typed keyset paging for a `self_check` walk. The rules are ADR-0013's
+//! `docs/decisions/0013-self-check-production-recompute-audit.md#a-walk-pages-by-the-keys-own-columns`.
 //!
-//! A page selects its keys by a comparison on the key's raw columns,
-//! `(k1, …, kn) > (c1, …, cn) order by k1, …, kn limit L`, on both sides of
-//! the comparison, so an index that leads with those columns serves the page
-//! with a range scan, and a walk reads each table about once, not once per
-//! page. The encoded key text ([`ddl::pk_key_sql_expr`]) stays the identity a
-//! divergence is reported by and the walk cursor's persisted form
-//! ([`SelfCheckScope::after`](super::self_check::SelfCheckScope)); it orders
-//! and bounds no page. [`Keyset::set_cursor`] decodes a cursor back into
-//! its columns' values.
+//! - [`Keyset::resolve`] and [`Keyset::resolve_columns`] build a key's
+//!   columns and collations; [`Keyset::set_cursor`] decodes a walk's cursor
+//!   ([`SelfCheckScope::after`](super::self_check::SelfCheckScope), the
+//!   encoded key text of [`ddl::pk_key_sql_expr`]) into its columns' values.
+//! - [`Keyset::side`] is one side's page: the first `limit` rows past the
+//!   cursor, by a comparison on the key's raw columns.
+//! - [`Keyset::ranked`] and [`Keyset::ranked_by_value`] end the page and
+//!   match the sides' keys.
 //!
 //! **Order.** Both sides order by the same expressions: each column
-//! ascending, `NULL` last (the default a btree index holds), and each
-//! collatable column under one collation named in the statement, so a source
-//! and a target whose columns are collated differently still page in one
-//! order. The collation is the key column's own when that is deterministic
+//! ascending, `NULL` last, each collatable column under one collation named
+//! in the statement. That is the key column's own when it is deterministic
 //! (so its index serves the page) and `"C"` when it is not: under a
 //! nondeterministic one two distinct keys could compare equal and a page's
-//! `limit` could cut between them. The column is the target's for a 1-1
-//! target, an aggregate and a `JOIN`'s target part, and the hidden table's for
-//! `P`, `M` and `J`. Each keeps the collation define made it with (a 1-1
-//! target key gets the source key's) when the source is re-collated, so a walk
-//! that straddles that pages in one order throughout. A 1-1 walk still casts
-//! its cursor by the source key's columns and types.
+//! `limit` could cut between them.
 //!
-//! **Trimming.** Each side is `limit`ed separately, so whenever the sides'
-//! key sets differ their pages end at different keys. A page ends at the
-//! lowest last key of the sides that filled the limit, and keys past it are
-//! left for the next page. The sides' keys are ranked together
-//! ([`Keyset::ranked`]): a dense rank over the typed order, in the one
-//! statement, so "past the end" is an integer comparison however the key
-//! sorts, and the end's key text is read off the row that ranks last.
+//! **Trimming.** Each side is `limit`ed separately, so a page ends at the
+//! lowest last key of the sides that filled the limit. The sides' keys are
+//! ranked together, a dense rank over the typed order in the one statement,
+//! so "past the end" is an integer comparison however the key sorts, and the
+//! end's key text is read off the row that ranks last.
 //!
-//! **Matching.** A 1-1 page matches the sides' keys by their text, as a 1-1
-//! target holds its source's exact text. An aggregate's and a `JOIN`'s page
-//! matches them by the rank ([`Keyset::ranked_by_value`]), so keys that are
-//! equal values are one key whatever their text (ADR-0020).
+//! **Matching.** A 1-1 page matches the sides' keys by their text; an
+//! aggregate's and a `JOIN`'s page by the rank, so keys that are equal values
+//! are one key whatever their text (ADR-0020).
 
 use std::fmt::Write as _;
 
@@ -257,12 +246,11 @@ impl Keyset {
     }
 
     /// Runs a page's statement `sql` with `limit` for `$1`. `steer` says an
-    /// index orders the source's page: the planner then costs a grouped page
-    /// by the groups it counts in the weighted union of the source and its
-    /// ring rows, which it can't estimate (a default 200), and picks a hash
-    /// aggregate of the whole source over the index scan that ends after a
-    /// page of groups. So the statement runs without hash aggregation, which
-    /// leaves the ordered `GroupAggregate`.
+    /// index orders the source's page: the planner can't estimate the groups
+    /// of the weighted union of the source and its ring rows (a default 200),
+    /// and picks a hash aggregate of the whole source over the index scan
+    /// that ends after a page of groups. So the statement runs without hash
+    /// aggregation, which leaves the ordered `GroupAggregate`.
     pub(super) async fn run(
         client: &mut tokio_postgres::Client,
         sql: &str,
@@ -302,12 +290,10 @@ impl Keyset {
     ///
     /// A key none of whose columns can be `NULL` is one row comparison. With
     /// a nullable column the rows past the cursor are no single range: `NULL`
-    /// sorts last, so `k > c` leaves out the rows with `k` `NULL` that come
-    /// after it. They are a branch of their own, which is still a range of an
-    /// index on the key, whereas one condition covering both
-    /// (`k > c or k is null`) is none. The branches are disjoint, one for
-    /// each way a row can first differ from the cursor, in a column, and a
-    /// page unions them and orders the union.
+    /// sorts last, so `k > c` leaves out the `NULL` rows after it, and
+    /// `k > c or k is null` is no index range. The branches are disjoint, one
+    /// for each way a row can first differ from the cursor, each a range of
+    /// an index on the key.
     fn branches(&self, refs: &[String]) -> Vec<String> {
         let Some(cursor) = &self.cursor else {
             return vec!["true".to_string()];
@@ -523,14 +509,13 @@ enum Match {
 ///
 /// A source column re-collated after define, between deterministic
 /// collations, pauses nothing (byte equality is unchanged), but a check's
-/// own comparison of it with its `JOIN` pair, or with its copy in a hidden
+/// comparison of it with its `JOIN` pair, or with its copy in a hidden
 /// table, then meets two implicit collations, and Postgres chooses neither.
-/// Reading the `from` column under the joined one's resolves the pair,
-/// keeps an index on the joined column serviceable and leaves a pair that
-/// was never re-collated as it was. A move onto a nondeterministic
-/// collation pauses the definition on the staging worker's next pass; until
-/// then the pair compares by its bytes, as Trellis matches keys, so the
-/// check reports no difference that collation's `=` would make.
+/// Reading the `from` column under the joined one's resolves the pair and
+/// keeps an index on the joined column serviceable. A move onto a
+/// nondeterministic collation pauses the definition on the staging worker's
+/// next pass; until then the pair compares by its bytes, as Trellis matches
+/// keys.
 pub(super) async fn recollated_pairs(
     client: &tokio_postgres::Client,
     from: (&str, &[String]),

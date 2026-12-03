@@ -5,15 +5,11 @@ use std::collections::HashMap;
 
 use super::ast::{TransformDef, ValueType};
 
-/// A transform definition as stored in the catalog: the parsed AST — source
-/// table, target table name, and calculated fields are all on
-/// [`TransformDef`] already — plus the catalog-assigned id, the source
-/// table's version at the moment this definition was created (the value
-/// stage 05's version fence will read), and the source-column type map `def`
-/// was validated against (persisted so the
-/// physical apply path can render non-Numeric fields the same way
-/// [`super::catalog::create_definition`] validated them, rather than
-/// re-deriving or defaulting to Numeric).
+/// A transform definition as stored in the catalog: the parsed
+/// [`TransformDef`], the catalog-assigned id, the source table's version
+/// when the definition was created, and the source-column type map `def`
+/// was validated against, persisted so the apply path renders each field as
+/// [`super::catalog::create_definition`] validated it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Definition {
     pub id: i64,
@@ -24,32 +20,22 @@ pub struct Definition {
     /// [`TransformStatus`].
     pub status: StoredStatus,
     /// The persisted, fully-qualified `"schema.table"` form of `def.source`
-    /// — `transform_definitions.source_table` read back verbatim (it is
-    /// resolved once, at acceptance time, through
-    /// `catalog::bare_name_schemas` for a bare `FROM`, or trusted outright for an explicit `FROM <schema>.<source>`;
-    /// see `catalog::create_definition_inner`'s `qualified_source`).
+    /// (`transform_definitions.source_table`), resolved once, at acceptance
+    /// (ADR-0011).
     ///
-    /// **This is the identity every physical SQL-builder that reads the live
-    /// source table at backfill/CDC-apply/quarantine-recompute time must use**
-    /// (ADR-0011) — never `def.source` alone, which is always bare (see
-    /// [`super::ast::TransformDef`]'s own doc comment) and, left unqualified
-    /// in emitted SQL, would resolve against the executing session's pinned
-    /// `search_path` (`Config::schema` alone — see `pool::search_path_sql`),
-    /// not the schema this definition actually resolved against at creation
-    /// time. `defs::ddl::qualified_source_table`
-    /// turns this into a directly-interpolatable, independently-quoted DDL/DML
-    /// fragment; a `to_regclass($1)`-style introspection query can bind this
-    /// string as-is.
+    /// Every SQL builder that reads the live source table must use this,
+    /// never the bare `def.source`, which would resolve against the
+    /// session's pinned `search_path` (`pool::search_path_sql`) instead of
+    /// the schema the definition resolved against.
+    /// `defs::ddl::qualified_source_table` quotes it for DDL/DML; a
+    /// `to_regclass($1)` query binds it as is.
     pub source_table: String,
     /// The persisted, fully-qualified `"schema.table"` form of `def.target`
-    /// — `transform_definitions.target_table` read back verbatim (it is
-    /// resolved once, at acceptance time, mirroring `source_table` above;
-    /// it is also the exact identity `schema_nodes`'
-    /// target-side node is keyed on, so it is the key to use to re-enter
-    /// the `schema_nodes`/`schema_edges` graph from a definition — never
-    /// resolve the bare `def.target` by name for that, which searches the
-    /// schema list and can land on an unrelated table; see
-    /// `staging::apply::compute`'s downstream-reader check).
+    /// (`transform_definitions.target_table`), resolved once, at
+    /// acceptance. It is the identity `schema_nodes`' target-side node is
+    /// keyed on: use it to re-enter the `schema_nodes`/`schema_edges` graph,
+    /// never the bare `def.target`, which searches the schema list and can
+    /// land on an unrelated table.
     pub target_table: String,
 }
 
@@ -90,11 +76,10 @@ pub fn applying_sql(alias: &str) -> String {
 /// [`StoredStatus::reported`] and never stored, so this type has no such
 /// variant.
 ///
-/// [`StoredStatus::Quarantined`] and [`StoredStatus::Paused`] are the
-/// two triggers of ADR-0014's one freeze with several triggers: the poison fuse trips
-/// the first, an operator [`PAUSE`](crate::Trellis::apply) sets the
-/// second, and nothing else distinguishes them — neither is applying, which
-/// is the one gate the claim-time fold has ever honored (the status
+/// [`StoredStatus::Quarantined`] and [`StoredStatus::Paused`] are the two
+/// triggers of ADR-0014's one freeze: the poison fuse trips the first, an
+/// operator [`PAUSE`](crate::Trellis::apply) sets the second. Neither is
+/// applying, which is the gate the claim-time fold honors (the status
 /// predicate in `super::catalog::dependents_of`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoredStatus {
@@ -102,19 +87,17 @@ pub enum StoredStatus {
     Backfilling,
     Live,
     Quarantined,
-    /// Deliberately frozen by an operator (ADR-0014) — the same
-    /// freeze [`StoredStatus::Quarantined`] is, reached by the other of
-    /// the two triggers the ADR names. The target holds its current,
-    /// now-stale value until
+    /// Deliberately frozen by an operator (ADR-0014): the same freeze
+    /// [`StoredStatus::Quarantined`] is, by its other trigger. The target
+    /// holds its current, now-stale value until
     /// `crate::staging::quarantine::resume_transform` rebuilds it by a
     /// fresh backfill; meanwhile its share of the change stream is drained
     /// for its siblings and is not recoverable by replay, so a paused
     /// definition never pins the staging ring.
     ///
-    /// Kept a distinct persisted word from `quarantined` only so the
-    /// *trigger* stays legible: [`crate::Trellis::quarantined`] reports
-    /// poison incidents, and an operator pause taken to stage a schema
-    /// change is not one.
+    /// A distinct persisted word from `quarantined` only so the trigger
+    /// stays legible: [`crate::Trellis::quarantined`] reports poison
+    /// incidents, and an operator pause is not one.
     Paused,
 }
 
@@ -148,15 +131,14 @@ impl From<StoredStatus> for TransformStatus {
 }
 
 impl StoredStatus {
-    /// Every variant, once — the list the engine derives the
-    /// chunk queue's positive allowlist from, so that gate can never drift
-    /// out of step with this enum the way a hand-written `status <> 'paused'`
-    /// denylist did.
+    /// Every variant, once: the list the chunk queue's positive allowlist
+    /// is derived from ([`Self::dispatchable`]), so that gate can't drift
+    /// from this enum.
     ///
-    /// Adding a variant means adding it here as well as to [`Self::as_str`]
-    /// and [`Self::from_persisted`] (both of which the compiler will already
-    /// stop you on) and to `transform_definitions.status`' `check`
-    /// constraint; `every_variant_is_listed_in_all` below is the reminder.
+    /// Adding a variant means adding it here, to [`Self::as_str`] and
+    /// [`Self::from_persisted`] (the compiler stops you on both) and to
+    /// `transform_definitions.status`' `check` constraint; the
+    /// `every_variant_is_listed_in_all` test is the reminder.
     pub const ALL: [StoredStatus; 5] = [
         StoredStatus::WaitingToBackfill,
         StoredStatus::Backfilling,
@@ -165,16 +147,13 @@ impl StoredStatus {
         StoredStatus::Paused,
     ];
 
-    /// ADR-0014's single **frozen** state, both of its triggers — the one
-    /// predicate every pause/resume/drop precondition and every dispatch gate
-    /// in this crate asks, rather than each naming `paused` (or `paused` and
-    /// `quarantined`) for itself.
+    /// ADR-0014's single **frozen** state, both of its triggers: the one
+    /// predicate every pause/resume/drop precondition and every dispatch
+    /// gate asks.
     ///
-    /// A frozen definition is not being maintained: the claim-time fold does
-    /// not write to its target, and `super::chunk_queue::claim_chunks` does
-    /// not hand out its backfill chunks. Both follow from this one method, so
-    /// a future third frozen state closes both gates by being named here and
-    /// nowhere else.
+    /// A frozen definition is not maintained: the claim-time fold does not
+    /// write to its target, and `super::chunk_queue::claim_chunks` does not
+    /// hand out its backfill chunks.
     pub fn is_frozen(self) -> bool {
         matches!(self, StoredStatus::Paused | StoredStatus::Quarantined)
     }
@@ -198,16 +177,12 @@ impl StoredStatus {
     }
 
     /// The persisted words of every status a definition may still be handed
-    /// *new* work in — i.e. every non-[`Self::is_frozen`] variant, derived
-    /// from [`Self::ALL`] rather than spelled out.
+    /// *new* work in: every non-[`Self::is_frozen`] variant, derived from
+    /// [`Self::ALL`].
     ///
-    /// Deliberately an allowlist, and deliberately wider than `live`: a
-    /// definition's durable backfill chunks exist precisely while it is
-    /// `waiting_to_backfill`/`backfilling`, so "only dispatch to a live
-    /// definition" would be wrong for the chunk queue. "Dispatch to anything
-    /// that is not frozen" is the real rule, and stating it positively means a
-    /// status added later has to be *chosen* into dispatch instead of falling
-    /// into it.
+    /// An allowlist, and wider than `live`: a definition's backfill chunks
+    /// exist while it is `waiting_to_backfill`/`backfilling`. Stated
+    /// positively, so a status added later has to be chosen into dispatch.
     pub(crate) fn dispatchable() -> Vec<&'static str> {
         StoredStatus::ALL
             .iter()
@@ -229,14 +204,11 @@ impl StoredStatus {
     }
 
     /// Parses [`Self::as_str`]'s persisted form back, or `None` for any
-    /// other text — including `catching_up`, which is reported and never
-    /// stored — meaning the row was written by something other than this
-    /// module's own writers. Most callers treat `None` as an internal error
+    /// other text, `catching_up` included, which is reported and never
+    /// stored. Most callers treat `None` as an internal error
     /// ([`Self::from_row`]); the two frozen checks (a cause's reader in
     /// `staging::schema_change`, a pending resume in `staging::quarantine`)
-    /// read it as "not frozen". Named `from_persisted` because this isn't `std::str::FromStr` (no
-    /// matching `Err` type worth inventing for a value that should only ever
-    /// come from this table's own writers).
+    /// read it as "not frozen".
     pub fn from_persisted(text: &str) -> Option<Self> {
         match text {
             "waiting_to_backfill" => Some(StoredStatus::WaitingToBackfill),
@@ -322,41 +294,30 @@ impl TransformStatus {
     }
 }
 
-/// Which role [`super::catalog::resolve_node`] is being asked to establish for
-/// a table: a **source** table is one Trellis captures changes from, and
-/// beyond installing its capture triggers (ADR-0002) issues no DDL against
-/// (ADR-0005); a **target** table is one a transform declares and creates. These aren't mutually exclusive on a
-/// table over its lifetime — a transform's target is a completely ordinary
-/// table a *later* transform can subscribe to as its source (chained/multi-hop
-/// transforms, exercised by `trellis/tests/staging/apply.rs`'s two-hop propagation
-/// tests), so the same physical table ends up resolved under both roles.
-/// [`SchemaNode`] tracks that as two independent flags rather than one
-/// exclusive kind.
+/// Which role [`super::catalog::resolve_node`] establishes for a table. A
+/// **source** is one Trellis captures changes from and, beyond installing
+/// its capture triggers (ADR-0002), issues no DDL against (ADR-0005); a
+/// **target** is one a transform declares and creates. Not exclusive: a
+/// later transform can read a target as its source, so [`SchemaNode`]
+/// tracks two independent flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     Source,
     Target,
 }
 
-/// A first-class identity for a table Trellis knows about — as a source, a
-/// target, or (via chained transforms) both — that transforms resolve their
-/// endpoints against instead of
-/// a bare table-name string. One row per physical table: `is_source`/
-/// `is_target` each start `false` and are only ever set to `true` by
-/// [`super::catalog::resolve_node`], never back to `false`. Only identity is
-/// persisted ([`super::catalog`]'s `schema_nodes` table); a node's columns
-/// and types are introspected live from `pg_catalog`/`information_schema`
-/// rather than cached here, per ADR-0005.
+/// The identity of a table Trellis knows about, as a source, a target or
+/// both. One row per physical table: `is_source`/`is_target` start `false`
+/// and are only ever set to `true`, by [`super::catalog::resolve_node`].
+/// Only identity is persisted (`schema_nodes`); a node's columns and types
+/// are introspected live (ADR-0005).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaNode {
     pub id: i64,
     /// The fully-qualified `"schema.table"` identity this node is keyed on
-    /// (ADR-0011). `public.posts` and `archive.posts` are
-    /// distinct rows with independent `is_source`/`is_target` flags and
-    /// independent `schema_edges`, so same-named tables in different schemas
-    /// never collide into one node; every caller must pass (and compare
-    /// against) the qualified form, never re-deriving it here (same resolve-once
-    /// discipline as `transform_definitions.source_table`/`target_table`).
+    /// (ADR-0011): `public.posts` and `archive.posts` are distinct nodes
+    /// with independent flags and edges. Callers pass and compare the
+    /// qualified form.
     pub table_name: String,
     pub is_source: bool,
     pub is_target: bool,

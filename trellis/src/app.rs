@@ -3,60 +3,36 @@
 //!
 //! Everything an embedder needs to stand up and run a Trellis instance hangs
 //! off [`Trellis`]: apply migrations, register transform definitions, list
-//! what's registered, request an ad-hoc backfill, and run the live CDC/apply
-//! pipeline. It composes the lower-level building blocks
-//! (`defs`, `client`, `intake`, `staging`) into one coherent surface so
-//! callers never have to stitch those together themselves — and, critically,
-//! never accidentally pick the wrong path: definition registration always
-//! goes through [`defs::install_definition`], which creates the target and
-//! leaves the build to the staging worker's capture pass (ADR-0002),
-//! rather than the lower-level primitives it's built from.
-//!
-//! The individual `defs::*`/`intake::*`/`staging::*` items remain public for
-//! internal harnesses (the benchmark and generative-test crates use them as
-//! an oracle/testbench), but embedders should treat [`Trellis`] as *the*
-//! interface and reach past it only when they genuinely need a primitive it
-//! doesn't expose.
-//!
-//! [`TrellisError::code`] reports a stable, coarse [`ErrorCode`] category
-//! for any failure this facade can return, on top of the existing `Display`
-//! message — settled ahead of FFI embedding so a host
-//! language on the other side of that boundary has something stable to
-//! match on instead of every internal Rust error variant (`docs/decisions/0008-public-api-design.md`,
-//! decision 3).
+//! what's registered, request an ad-hoc backfill, and run the live pipeline.
+//! It composes the engine (`defs`, `client`, `intake`, `staging`) into one
+//! surface so callers never stitch those together themselves.
+//! [`TrellisError::code`] reports a stable, coarse [`ErrorCode`] category for
+//! any failure this facade can return (ADR-0008).
 //!
 //! **Every definition-changing operation goes through one entrypoint.**
 //! [`Trellis::apply`] takes a single statement of Trellis's own grammar — the
 //! same grammar the CLI speaks — and the parse decides which operation runs:
-//! define a transform, alter, pause, resume, drop (ADR-0012,
-//! ADR-0014). There is deliberately no typed method per operation,
-//! so adding one is a grammar addition rather than new surface every
-//! host-language binding has to mirror. Read paths (status, `self_check`,
-//! quarantine sampling, convergence-await) are unaffected — they stay typed;
-//! only the mutation surface unifies.
+//! define a transform, alter, pause, resume, drop (ADR-0012, ADR-0014). Read
+//! paths (status, `self_check`, quarantine sampling, convergence-await) stay
+//! typed.
 //!
-//! **[`apply`](Trellis::apply)ing a definition doesn't block on backfill.** Per
-//! `docs/decisions/0008-public-api-design.md`'s decision 1 and
-//! [ADR-0002](../../docs/decisions/0002-async-data-flow.md#a-build-is-re-derive-over-chunks-and-applies-from-its-first-chunk),
-//! a transform's initial backfill runs in the background:
+//! **[`apply`](Trellis::apply)ing a definition doesn't block on backfill.**
 //! `apply()` returns once the definition is registered, with
-//! [`TransformStatus::WaitingToBackfill`], having read no source rows. The
-//! staging worker's capture pass then starts the build, and running
-//! drain (`application_threads`) workers execute it — anywhere in the fleet, not necessarily on the connection that called
-//! `apply()`. Callers that need the target actually populated poll
-//! [`Trellis::status`] until it reports [`TransformStatus::Live`] — which
-//! requires a staging worker and *some* client in the fleet running with
-//! `drain_threads > 0` (a define-only connection, with no such client
-//! anywhere, leaves the transform queued indefinitely) — then take a
+//! [`TransformStatus::WaitingToBackfill`], having read no source rows
+//! ([ADR-0002](../../docs/decisions/0002-async-data-flow.md#a-build-is-re-derive-over-chunks-and-applies-from-its-first-chunk)).
+//! The staging worker's capture pass then starts the build, and running
+//! drain workers execute it, anywhere in the fleet. Callers that need the
+//! target populated poll [`Trellis::status`] until it reports
+//! [`TransformStatus::Live`] — which requires a staging worker and *some*
+//! client in the fleet running with `drain_threads > 0` — then take a
 //! [`Trellis::watermark_token`] and [`Trellis::await_converged`] on it.
-//!
 //! Nor does an edit block on its rebuild: an `ALTER
 //! TRANSFORM` that adds or changes fields, and a column `RESUME`, register a
 //! background field build and return, the definition reading
 //! [`TransformStatus::Backfilling`] until it is done. The statements that
 //! pause, resume and drop write only the catalog.
 //!
-//! **Every call returns within a deadline** (issue #599, `crate::deadline`):
+//! **Every call returns within a deadline** (`crate::deadline`):
 //! 30 seconds ([`DEFAULT_CALL_BUDGET`](crate::deadline::DEFAULT_CALL_BUDGET)) from when
 //! the call is made, a wait for a pooled connection included. What it started
 //! on the server is stopped by the server's own `statement_timeout`, not
@@ -129,23 +105,21 @@ use crate::staging::{DEFAULT_RECLAIM_TTL, StagingError, converge, worker_registr
 
 /// Options a client sets when it [`connect`](Trellis::connect)s.
 ///
-/// `staging`/`drain_threads` mirror [`ClientOptions`]'s core contract (see
-/// its doc comment): whether this connection owns capture + ring
+/// `staging`/`drain_threads` say whether this connection owns capture + ring
 /// maintenance, and how many drain (application) workers it runs. A
 /// connection that only defines transforms leaves both at their defaults
 /// (nothing background starts); a connection that runs the live pipeline
-/// sets `staging` and a non-zero `drain_threads`. `worker_threads` is
-/// unrelated to either — see its own doc comment.
+/// sets `staging` and a non-zero `drain_threads`.
 #[derive(Debug, Clone)]
 pub struct TrellisOptions {
     /// Whether this connection runs capture reconciliation and ring
     /// maintenance (the staging worker). Any number of connections may set
     /// this: one takes the producer lock and leads, the rest stand by and take
-    /// over when the leader goes away (see `docs/embedding.md`, "Rolling
-    /// deploys"). When set, the leader installs capture
-    /// triggers on whatever tables the registered definitions read, straight
-    /// from the catalog, and picks up definitions registered later on its
-    /// next reconcile pass; none need be registered before it starts.
+    /// over when the leader goes away (`docs/embedding.md#rolling-deploys`).
+    /// When set, the leader installs capture triggers on whatever tables the
+    /// registered definitions read, straight from the catalog, and picks up
+    /// definitions registered later on its next reconcile pass; none need be
+    /// registered before it starts.
     pub staging: bool,
     /// How many drain (application) worker threads this connection runs. Zero
     /// (the default) runs none. Each is a task on the background client's
@@ -153,7 +127,7 @@ pub struct TrellisOptions {
     /// up to `2n + 6` connections (`2n + 5` without `staging`), each thread
     /// holding at most two at once; they share one `LISTEN` connection and one
     /// claim keep-alive, and a paged drain opens a session of its own.
-    /// `docs/embedding.md`, "What a handle uses", adds up a handle's
+    /// `docs/embedding.md#what-a-handle-uses` adds up a handle's
     /// connections, threads and memory.
     pub drain_threads: usize,
     /// Caps the worker-thread count of each `tokio` runtime this connection
@@ -266,8 +240,7 @@ pub struct Trellis {
     /// The name this handle's log events carry as `trellis_instance`: its
     /// database and catalog schema (see [`crate::instance_log::name_of`]).
     instance: std::sync::Arc<str>,
-    /// How long each public call has to finish (issue #599,
-    /// `crate::deadline`).
+    /// How long each public call has to finish (`crate::deadline`).
     call_budget: Duration,
     /// [`TrellisOptions::held_key_retry`], which `status` and
     /// `sample_quarantined` read the next retry time under.
@@ -317,7 +290,7 @@ impl Trellis {
     }
 
     /// Runs one public call: under this instance's name in the log, and
-    /// within its deadline (issue #599, `crate::deadline`). The wrapper of
+    /// within its deadline (`crate::deadline`). The wrapper of
     /// every public method that touches the database except the one
     /// documented on [`Trellis::shutdown`].
     fn call<'a, T: 'a>(
@@ -381,11 +354,8 @@ impl Trellis {
     /// ```
     ///
     /// The registry itself is process-wide, not scoped to this particular
-    /// connection (see `trellis::metrics`'s module doc comment) — this
-    /// method exists so callers reach it through the same facade as
-    /// everything else, matching `docs/observability.md`'s
-    /// `trellis.metrics().render_prometheus()` sketch, rather than because
-    /// `self` is actually consulted.
+    /// connection; this method exists so callers reach it through the same
+    /// facade as everything else.
     pub fn metrics(&self) -> crate::metrics::Metrics {
         crate::metrics::Metrics::new()
     }
@@ -524,12 +494,9 @@ impl Trellis {
     ///
     /// Parsing decides the operation, so this signature does not change as
     /// operations are added — a new operation is a grammar addition and a new
-    /// [`Applied`] variant, not a new method every binding has to mirror. That
-    /// is the whole point: text is the simplest thing to carry across an FFI
-    /// boundary (one string in, plain data out), which is why the typed
-    /// `define`/`pause_transform`/`resume_transform`/`resume_column`/
-    /// `drop_transform` methods this replaces are gone rather than kept
-    /// alongside it.
+    /// [`Applied`] variant, not a new method every binding has to mirror. Text
+    /// is the simplest thing to carry across an FFI boundary (one string in,
+    /// plain data out).
     ///
     /// A caller that accepts only some forms (a binding's `define` takes only
     /// `TRANSFORM`) asks [`crate::statement_kind`] first: it parses the text
@@ -560,13 +527,12 @@ impl Trellis {
     ///
     /// # What each statement does
     ///
-    /// `TRANSFORM` registers a definition, as the retired `define` did —
-    /// including that **a transform
-    /// returns before its backfill starts** (see this module's doc comment):
-    /// the new transform's status is
-    /// [`TransformStatus::WaitingToBackfill`] and the target is populated in
-    /// the background, whatever the transform's shape. Poll
-    /// [`Trellis::status`] with the bare table name for [`TransformStatus::Live`].
+    /// `TRANSFORM` registers a definition. **A transform returns before its
+    /// backfill starts** (see this module's doc comment): the new transform's
+    /// status is [`TransformStatus::WaitingToBackfill`] and the target is
+    /// populated in the background, whatever the transform's shape. Poll
+    /// [`Trellis::status`] with the bare table name for
+    /// [`TransformStatus::Live`].
     ///
     /// `PAUSE` freezes a definition at its current value (ADR-0014's
     /// operator-driven half of the pause state whose other half is the poison
@@ -597,8 +563,7 @@ impl Trellis {
     /// **idempotent** — dropping something already gone succeeds.
     ///
     /// `DROP TRANSFORM <target>.<column>` is not a form: dropping one
-    /// calculated field is an `ALTER TRANSFORM ... DROP <field>`, tracked
-    /// separately, not a `DROP`.
+    /// calculated field is an `ALTER TRANSFORM ... DROP <field>`.
     pub async fn apply(&self, statement_text: &str) -> Result<Applied, TrellisError> {
         self.call(async {
             let statement = defs::parse_statement(statement_text)?;
@@ -644,7 +609,7 @@ impl Trellis {
 
     /// Refuses a `PAUSE`, `RESUME`, `DROP` or `ALTER TRANSFORM` whose
     /// address names no transform while one differing from it only in case
-    /// exists (#1508): the address folded to lower case, and the statement
+    /// exists: the address folded to lower case, and the statement
     /// acts only on the exact name, so it names the quoted spelling instead
     /// of acting on nothing (a `DROP` would otherwise succeed as a drop of
     /// nothing).
@@ -867,11 +832,8 @@ impl Trellis {
     }
 
     /// [`Statement::AlterTransform`](defs::Statement::AlterTransform)'s half
-    /// of [`apply`](Trellis::apply) (ADR-0015) — a thin
-    /// facade wrapper over [`defs::alter_transform`], which does the actual
-    /// work (idempotency, validation, DDL, registering the field build,
-    /// version fencing); see that function's own doc comment for the full
-    /// contract.
+    /// of [`apply`](Trellis::apply) (ADR-0015): a thin wrapper over
+    /// [`defs::alter_transform`], which does the work.
     async fn apply_alter(&self, alter: &defs::AlterTransform) -> Result<Applied, TrellisError> {
         let outcome = defs::alter_transform(&self.pool, alter)
             .await
@@ -1212,10 +1174,8 @@ impl Trellis {
     }
 
     /// One registered transform definition's current [`TransformStatus`],
-    /// by target table name — the read a host-language embedder
-    /// polls after [`apply`](Trellis::apply) registers a definition, per
-    /// `docs/decisions/0008-public-api-design.md`'s decision 1 ("define, then poll status
-    /// until live").
+    /// by target table name — the read a host-language embedder polls after
+    /// [`apply`](Trellis::apply) registers a definition.
     ///
     /// [`TransformStatus::Live`] means the transform is in its steady state
     /// (ADR-0002, "What `live` promises"): from then on, a
@@ -1254,7 +1214,7 @@ impl Trellis {
             // One connection for the whole call, as in `definitions`.
             let mut client = self.pool.get().await?;
             // A role that can't read the migration history still reads the
-            // status, as it did before `migrations_pending` existed.
+            // status.
             let pending = self.migrations_pending_now(&client).await.ok().flatten();
             match (self.read_status(&mut client, target_table).await, pending) {
                 (Ok(status), pending) => Ok(status.map(|mut status| {
@@ -1719,28 +1679,20 @@ impl Trellis {
         .await
     }
 
-    /// Every currently paused/quarantined target, across every transform —
-    /// `docs/decisions/0003-quarantine-storage-and-api.md`'s "The client API
-    /// is three reads, separated by cost, and one release," read 1. Cheap:
-    /// reads `transform_definitions`' lifecycle status plus the small, sparse
-    /// `column_status` table, no join against poisoned-row detail. The read a
-    /// dashboard/health-check polls.
+    /// Every currently paused/quarantined target, across every transform:
+    /// read 1 of ADR-0003's three reads. Cheap: reads `transform_definitions`'
+    /// lifecycle status plus the small, sparse `column_status` table, no join
+    /// against poisoned-row detail. The read a dashboard/health-check polls.
     pub async fn quarantined(&self) -> Result<Vec<QuarantineEntry>, TrellisError> {
         self.call(async {
             let client = self.pool.get().await?;
             let mut entries = Vec::new();
 
             // Read back the bare table-name suffix, not the persisted
-            // fully-qualified `target_table` — `QuarantineTarget::Transform`
-            // round-trips through
-            // `docs/decisions/0003-quarantine-storage-and-api.md`'s
-            // `transform.column` addressing scheme elsewhere in this API
-            // (`quarantine_status`, `resume_column`, `sample_quarantined`, all
-            // keyed on the bare name the grammar accepts back), which parses an
-            // address on its first `.` — handing it a qualified
-            // `"schema.table"` spelling here would make every entry in this
-            // list misparse as a column address the moment a target table
-            // lived outside the default schema.
+            // fully-qualified `target_table`: the `transform.column`
+            // addressing (ADR-0003) parses an address on its first `.`, so a
+            // qualified `"schema.table"` spelling would misparse as a column
+            // address for a target outside the default schema.
             let quarantined_transforms = client
                 .query(
                     "select split_part(target_table, '.', 2) from transform_definitions \
@@ -1782,12 +1734,9 @@ impl Trellis {
     /// per ADR-0003's addressing scheme) — read 2. Errors with
     /// [`TrellisError::TransformNotFound`] if the named transform doesn't
     /// exist at all; a `transform.column` address for a real transform whose
-    /// named column simply isn't paused reports [`QuarantineState::Live`],
-    /// not an error (this call doesn't validate that the column name is one
-    /// of the transform's actual fields — a paused column always is one, by
-    /// construction, but a live one is reported the same way regardless of
-    /// whether the name is real, matching "no rows here means live" for
-    /// every column not individually tracked).
+    /// named column isn't paused reports [`QuarantineState::Live`], not an
+    /// error. The column name isn't validated: no row means live, whether or
+    /// not the name is one of the transform's fields.
     ///
     /// The transform is named qualified (`schema.table`, as `apply` returns it) or
     /// bare; `transform.column` takes the bare transform.
@@ -1798,10 +1747,9 @@ impl Trellis {
             match &target {
                 QuarantineTarget::Transform(t) => {
                     // `t` is the bare name `QuarantineTarget::parse`
-                    // extracted from the caller's address — match against
-                    // `target_table`'s bare table-name suffix, not the persisted
-                    // qualified column (see `status`'s own call site for the
-                    // same reasoning).
+                    // extracted from the caller's address: match
+                    // `target_table`'s bare table-name suffix, not the
+                    // persisted qualified column.
                     let row = client
                         .query_opt(
                             "select status, id from transform_definitions \
@@ -1869,14 +1817,11 @@ impl Trellis {
     /// previous page); `None` starts from the beginning. Ordered by
     /// `(src_table, key)`.
     ///
-    /// For a `transform.column` target, pulls from `column_failures` — the
-    /// column fuse's own per-row bookkeeping (see
-    /// `staging::quarantine`'s module doc comment for why that's a
-    /// dedicated table rather than reusing `poison`: a column-level failure
-    /// never evicts the row, so it can't live in the same table whose row
-    /// presence means "left out of the definition's apply"). For a whole
-    /// `transform` target, pulls from `poison` filtered to that transform's
-    /// own rows — the coarser, whole-key fuse's own detail.
+    /// For a `transform.column` target, pulls from `column_failures`, the
+    /// column fuse's own per-row bookkeeping (a column-level failure never
+    /// evicts the row, so it can't live in `poison`, whose row presence
+    /// means "left out of the definition's apply"). For a whole `transform`
+    /// target, pulls from `poison` filtered to that transform's own rows.
     pub async fn sample_quarantined(
         &self,
         target: &str,
@@ -1981,8 +1926,8 @@ impl Trellis {
     }
 
     /// Releases one key `transform` holds in quarantine
-    /// (`docs/decisions/0003-quarantine-storage-and-api.md`, "Releasing held
-    /// keys"), once its cause is fixed: `source_table` and `key` as
+    /// (`docs/decisions/0003-quarantine-storage-and-api.md#releasing-held-keys`),
+    /// once its cause is fixed: `source_table` and `key` as
     /// [`Trellis::sample_quarantined`] and [`Trellis::poisoned_since`] report
     /// them, the table in either spelling, `schema.table` or bare, and
     /// `transform` the target table, bare or qualified, as [`Trellis::status`] takes it.
@@ -2036,7 +1981,7 @@ impl Trellis {
     /// drain workers) and waits for it to exit cleanly. A no-op for a
     /// connection that started none.
     ///
-    /// Outside the call deadline (issue #599): it ends background work rather
+    /// Outside the call deadline: it ends background work rather
     /// than serving a request, and each worker's own lock waits are bounded by
     /// the lock timeout.
     pub async fn shutdown(self) -> Result<(), TrellisError> {
@@ -2051,10 +1996,10 @@ impl Trellis {
 
     /// Whether at least one live drain worker (a connection running with
     /// `drain_threads > 0` whose drain threads run, and that doesn't stand by
-    /// for another Trellis version) is registered anywhere in this fleet right now
-    /// (`docs/decisions/0010-embeddable-clients.md`, decision 3). A single, cheap `exists(...)`
-    /// query with no joins — meant to sit behind an application health check
-    /// that runs on a timer, not just be called once at boot.
+    /// for another Trellis version) is registered anywhere in this fleet
+    /// right now (ADR-0010 decision 3). A single, cheap `exists(...)` query
+    /// with no joins — meant to sit behind an application health check that
+    /// runs on a timer, not just be called once at boot.
     ///
     /// **What this detects.** The recommended embedded-deployment shape runs
     /// web/migration processes at `drain_threads: 0` and a dedicated worker
@@ -2067,23 +2012,15 @@ impl Trellis {
     /// workers only: a fleet missing its staging worker stalls the same way
     /// and passes this check, which is what
     /// [`Trellis::has_live_staging_worker`] is for. See
-    /// `docs/embedding.md`'s health-check section for a worked Phoenix/Rails
-    /// example.
+    /// `docs/embedding.md#wiring-it-into-a-host-health-check` for a worked
+    /// Phoenix/Rails example.
     ///
-    /// **"Live" reuses the reclaim TTL's own notion of liveness** rather
-    /// than inventing a second one, per the issue's explicit instruction:
-    /// this compares each worker's last heartbeat against
-    /// `DEFAULT_RECLAIM_TTL` — the exact threshold
-    /// `crate::staging::liveness::reclaim_stale` already uses to decide a
-    /// *claim* is dead, and the same value [`ClientOptions::default`]'s own
-    /// `reclaim_ttl` carries (this facade never exposes a way to override
-    /// it — every [`Trellis::connect`] call already gets this one value
-    /// today, background `Client` or not). See
-    /// `crate::staging::worker_registry`'s doc comment for why this is a
-    /// read-time comparison rather than something that needs a reclaim pass
-    /// to have already run — a design that did would be wrong precisely in
-    /// the all-`drain_threads: 0` fleet this method exists to catch, since
-    /// nothing in such a fleet would ever run one.
+    /// **"Live" reuses the reclaim TTL's notion of liveness**: this compares
+    /// each worker's last heartbeat against `DEFAULT_RECLAIM_TTL`, the
+    /// threshold `crate::staging::liveness::reclaim_stale` uses to decide a
+    /// *claim* is dead. It is a read-time comparison, not something a reclaim
+    /// pass must have run for: in the all-`drain_threads: 0` fleet this
+    /// method exists to catch, nothing would ever run one.
     ///
     /// **Only the owner's processes count** (ADR-0023): a worker of another
     /// version stands by, and one killed just after a claim drains nothing,
@@ -2132,17 +2069,15 @@ impl Trellis {
         .await
     }
 
-    /// A read-your-writes watermark: `pg_current_wal_insert_lsn()`,
-    /// read on a freshly acquired pool connection — see
-    /// `crate::staging::converge::watermark_token` for the exact
-    /// semantics.
+    /// A read-your-writes watermark: `pg_current_wal_insert_lsn()`, read on a
+    /// freshly acquired pool connection.
     ///
     /// **Call this after the write you want reflected has committed.**
     /// Taken any earlier, the token bounds the write from *below* instead of
     /// above, and [`Trellis::await_converged`] could then return before the
     /// write is actually applied to its target(s)
-    /// (docs/staging-and-claiming/07-convergence-and-await.md, "Watermark
-    /// tokens"). The write itself doesn't need to go through this same
+    /// (`docs/staging-and-claiming/07-convergence-and-await.md#watermark-tokens`).
+    /// The write itself doesn't need to go through this same
     /// connection or even through [`Trellis`] at all — any connection works,
     /// as long as this call happens after the write's commit returns:
     /// `pg_current_wal_insert_lsn()` reports the server's current WAL insert
@@ -2179,9 +2114,7 @@ impl Trellis {
     /// reaches for after writing to a source table and needing to see that
     /// write's effects in a transform's target table.
     ///
-    /// A thin facade over `crate::staging::converge::await_converged` (see
-    /// its doc comment for the polling/backoff shape and exactly what
-    /// "reflected" means). Errors with
+    /// Errors with
     /// [`TrellisError::Staging`]`(`[`StagingError::ConvergenceTimeout`]`)`
     /// on timeout — a named, matchable condition rather than a generic
     /// failure, whose [`TrellisError::code`] is [`ErrorCode::Timeout`].
@@ -2206,9 +2139,9 @@ impl Trellis {
     /// reads `backfilling` from the call's return, so polling for `live`
     /// first waits out the rebuild.
     ///
-    /// Like every call, this lasts at most the call's deadline (30 seconds,
-    /// issue #599): a longer `timeout` is cut to what is left of it, and a
-    /// caller that wants to wait longer calls again.
+    /// Like every call, this lasts at most the call's deadline (30 seconds):
+    /// a longer `timeout` is cut to what is left of it, and a caller that
+    /// wants to wait longer calls again.
     ///
     /// Holds one pooled connection for the whole call (it polls on it), so a
     /// long `timeout` on a small `max_call_pool_size` is a real, if bounded, draw
@@ -2221,7 +2154,7 @@ impl Trellis {
     ) -> Result<(), TrellisError> {
         self.call(async {
             let client = self.pool.get().await?;
-            // A call lasts at most its deadline (issue #599), so a longer wait
+            // A call lasts at most its deadline, so a longer wait
             // is capped to what is left of it. A caller that wants to wait
             // longer calls again: each call is one bounded wait.
             let timeout = match crate::deadline::current() {
@@ -2257,11 +2190,10 @@ impl Trellis {
     /// survive a re-check behind a fresh await before it's reported) or
     /// [`SelfCheckMode::Strict`] (skips the re-check — sound only once the
     /// caller has itself stopped writes to the audited tables). `timeout`
-    /// (at most an hour) bounds each convergence await a page of the job makes (one per page
-    /// under [`SelfCheckMode::Strict`], up to two under
-    /// [`SelfCheckMode::Standard`]) — see [`Trellis::await_converged`]'s own
-    /// doc comment for how to size it; a target that's merely still
-    /// catching up reports
+    /// (at most an hour) bounds each convergence await a page of the job
+    /// makes (one per page under [`SelfCheckMode::Strict`], up to two under
+    /// [`SelfCheckMode::Standard`]); a target that's merely still catching up
+    /// reports
     /// [`crate::staging::self_check::SelfCheckOutcome::NotCaughtUp`], never a
     /// divergence.
     ///
@@ -2337,11 +2269,9 @@ impl Trellis {
     /// catalog itself, so an empty catalog is fine.
     fn start_client(config: &Config, options: &TrellisOptions) -> Result<Client, TrellisError> {
         let client_options = Self::client_options(options);
-        // `start_with_config`, not `start(config.dsn(), ..)` —
-        // the latter threw this `Config`'s schema away and re-resolved one
-        // from the process environment, so a `Trellis` explicitly configured
-        // into a named schema ran its background client against the *default*
-        // instance's staging ring instead. See `Client::start_with_config`.
+        // `start_with_config`, not `start(config.dsn(), ..)`, which would
+        // re-resolve the schema from the process environment and run the
+        // background client against the *default* instance's staging ring.
         Client::start_with_config(config.clone(), client_options).map_err(TrellisError::Client)
     }
 
@@ -2349,21 +2279,17 @@ impl Trellis {
     /// validator, the same `information_schema` read
     /// [`defs::install_definition`] expects its caller to supply.
     ///
-    /// This is the very first thing [`Trellis::apply`] does with a parsed
+    /// This is the first thing [`Trellis::apply`] does with a parsed
     /// definition, and it returns [`TrellisError::SourceTableNotFound`]
-    /// eagerly on an empty result, so it must accept both an
-    /// explicitly-qualified `FROM <schema>.<table>` naming a table outside
-    /// the schemas a bare name resolves through and a bare `FROM <table>` chaining off
-    /// another definition's target explicitly qualified into a non-default
-    /// schema, before `install_definition`'s own resolution
-    /// (`resolve_source_for_install`) is reached. It resolves the source
-    /// the same way `resolve_source_for_install` does — an explicit schema
-    /// names that exact relation directly, a bare name goes through
-    /// [`defs::catalog::resolve_graph_identity`]'s two-step (physical
+    /// eagerly on an empty result, so it resolves the source the way
+    /// `install_definition`'s own `resolve_source_for_install` does: an
+    /// explicit schema names that exact relation, and a bare name goes
+    /// through [`defs::catalog::resolve_graph_identity`]'s two-step (physical
     /// lookup over [`defs::catalog::bare_name_schemas`], falling back to a
-    /// live definition's own bare target-suffix) — then queries
-    /// `information_schema.columns` by the resolved `table_schema`/`table_name`
-    /// pair directly, rather than resolving the bare name a second time.
+    /// live definition's own bare target-suffix). It then queries
+    /// `information_schema.columns` by the resolved
+    /// `table_schema`/`table_name` pair, rather than resolving the bare name
+    /// a second time.
     ///
     /// The same read finds the source's virtual generated columns, and a
     /// definition that isn't a `JOIN` is refused here if it reads one
@@ -2604,13 +2530,13 @@ pub struct DefinitionStatus {
     pub backfill_failure: Option<BackfillFailure>,
     /// Set while the definition waits on capture, because the staging worker
     /// can't yet take the lock it needs to install or widen the capture
-    /// triggers on its source or a `JOIN`'s joined table. It
-    /// clears on its own once the lock holder lets go. A definition waits on capture while it is `waiting_to_backfill`,
-    /// or while an `ALTER TRANSFORM` field it gained is paused until the
-    /// capture images the column it reads (it is `backfilling` then, its
-    /// field build waiting to start).
-    /// One a schema change paused doesn't: it waits for the resume its
-    /// `capture_failure` asks for. The staging worker's latest pass records it in the catalog
+    /// triggers on its source or a `JOIN`'s joined table. It clears on its
+    /// own once the lock holder lets go. A definition waits on capture while
+    /// it is `waiting_to_backfill`, or while an `ALTER TRANSFORM` field it
+    /// gained is paused until the capture images the column it reads (it is
+    /// `backfilling` then, its field build waiting to start). One a schema
+    /// change paused doesn't: it waits for the resume its `capture_failure`
+    /// asks for. The staging worker's latest pass records it in the catalog
     /// (`capture_holdups`), so every process reports it, wherever the worker
     /// runs.
     pub capture_wait: Option<CaptureWait>,
@@ -2720,7 +2646,8 @@ pub struct DefinitionStatus {
     /// reaches a group's extreme) scans the group's rows instead of reading
     /// one index entry (the whole source, when the `GROUP BY` index of
     /// [`Self::source_index_gaps`] is missing too). The staging worker pauses
-    /// the definition once the index has been missing for 5 minutes. [`ExtremeIndexGap::fix`] is a `create index` to run; Trellis never
+    /// the definition once the index has been missing for 5 minutes.
+    /// [`ExtremeIndexGap::fix`] is a `create index` to run; Trellis never
     /// creates one. Read live on each call; it clears once the index
     /// exists. Empty for every definition with no `MIN` or `MAX`.
     pub extreme_index_gaps: Vec<ExtremeIndexGap>,
@@ -2797,7 +2724,7 @@ pub struct DefinitionStatus {
     /// `ALTER TRANSFORM`) or rebuilds it on a resume; a pause never changes
     /// it. Before rolling back to an earlier release, drop each definition
     /// whose floor is above it, under this release
-    /// (`docs/upgrading.md`, rolling back).
+    /// (`docs/upgrading.md#rolling-back`).
     pub floor: String,
     /// The definition's `WHERE`, as definition text, when it is other than
     /// `TRUE`: the target holds only the source rows it is `TRUE` for.
@@ -2806,7 +2733,8 @@ pub struct DefinitionStatus {
     pub filter: Option<String>,
 }
 
-/// Why capture of a table a definition reads is broken; see [`DefinitionStatus::capture_failure`].
+/// Why capture of a table a definition reads is broken; see
+/// [`DefinitionStatus::capture_failure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CaptureFailure {
@@ -2999,11 +2927,10 @@ pub struct DefinitionSummary {
 /// `(transform, column)` pairs for a column resume, and nothing at all for a
 /// pause or a drop.
 ///
-/// `#[non_exhaustive]`, for the same reason [`ErrorCode`] is: this is a type
-/// the caller is *meant* to match on from outside — eventually from outside
-/// Rust — while the set of operations behind `apply` keeps growing (`AMEND`
-/// next, once it has its own ADR). A match on it has
-/// to tolerate a variant it doesn't know rather than assume the set is closed.
+/// `#[non_exhaustive]`, for the same reason [`ErrorCode`] is: the caller
+/// matches on it from outside this crate while the set of operations behind
+/// `apply` keeps growing, so a match has to tolerate a variant it doesn't
+/// know.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Applied {
@@ -3027,9 +2954,9 @@ pub enum Applied {
     /// which ADR-0014 makes the same success.
     Dropped,
     /// An `ALTER TRANSFORM ...` statement edited its subject's calculated
-    /// fields (ADR-0015). `target_table` is the edited
-    /// transform's schema-qualified target table; `added`/`dropped`/`altered` name exactly the
-    /// fields this call actually changed, excluding any clause that turned
+    /// fields (ADR-0015). `target_table` is the edited transform's
+    /// schema-qualified target table; `added`/`dropped`/`altered` name exactly
+    /// the fields this call actually changed, excluding any clause that turned
     /// out to be an idempotent no-op (re-adding an existing field with the
     /// same formula, re-altering to the formula it already had, dropping an
     /// already-absent field) — all three lists are empty for a statement
@@ -3047,10 +2974,9 @@ impl Applied {
     /// for any other outcome.
     ///
     /// For the common case where the caller wrote the statement itself and so
-    /// already knows which form it was: `apply(...)?.into_transform().expect(...)`
-    /// reads better than a `match` with an unreachable arm — and much better
-    /// than the `let ... else` that an `#[non_exhaustive]` enum otherwise
-    /// forces on every such call site.
+    /// already knows which form it was:
+    /// `apply(...)?.into_transform().expect(...)` reads better than a `match`
+    /// on a `#[non_exhaustive]` enum.
     pub fn into_transform(self) -> Option<String> {
         match self {
             Applied::TransformDefined(target_table) => Some(target_table),
@@ -3071,12 +2997,10 @@ pub struct PoisonEntry {
     pub poisoned_at: SystemTime,
 }
 
-/// A quarantine/status address (`docs/decisions/0003-quarantine-storage-and-api.md`'s
-/// "The client API is three reads, separated by cost, and one release"): either a whole transform (its whole keyspace,
-/// from the transform-wide lifecycle/fuse) or one of its columns (from the
-/// column-status table). Reuses the `table.column` shape the grammar already
-/// has elsewhere for qualified column references, rather than inventing a
-/// new addressing idiom.
+/// A quarantine/status address (ADR-0003): either a whole transform (its
+/// whole keyspace, from the transform-wide lifecycle/fuse) or one of its
+/// columns (from the column-status table), in the `table.column` shape the
+/// grammar has for qualified column references.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QuarantineTarget {
@@ -3129,12 +3053,12 @@ impl fmt::Display for QuarantineTarget {
     }
 }
 
-/// A target's current state, as [`Trellis::quarantined`]/[`Trellis::quarantine_status`]
-/// report it — [`TransformStatus`]'s four lifecycle states for a
+/// A target's current state, as
+/// [`Trellis::quarantined`]/[`Trellis::quarantine_status`] report it:
+/// [`TransformStatus`]'s lifecycle states for a
 /// [`QuarantineTarget::Transform`] address, plus [`QuarantineState::Paused`]
-/// for a [`QuarantineTarget::Column`] address (a state [`TransformStatus`]
-/// has no equivalent of, since column pausing doesn't touch a transform's
-/// overall lifecycle status at all).
+/// for a [`QuarantineTarget::Column`] address (column pausing doesn't touch
+/// a transform's overall lifecycle status).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QuarantineState {
@@ -3150,11 +3074,9 @@ pub enum QuarantineState {
     /// Frozen without a whole-keyspace fuse having tripped.
     ///
     /// At **column** granularity: one column's own fuse has tripped, or it's
-    /// paused only because an upstream column it reads is (the
-    /// cascade) — both look the same from this read; see
-    /// [`Trellis::quarantine_status`] for whether a caller needs to
-    /// distinguish them (today, [`QuarantineEntry::last_error`] is `None` for
-    /// a purely cascaded pause, since it never itself failed).
+    /// paused only because an upstream column it reads is (the cascade).
+    /// [`QuarantineEntry::last_error`] is `None` for a purely cascaded pause,
+    /// since it never itself failed.
     ///
     /// At **whole-transform** granularity: an operator
     /// deliberately froze it via `PAUSE TRANSFORM` ([`Trellis::apply`]), mirroring
@@ -3167,9 +3089,9 @@ pub enum QuarantineState {
 impl QuarantineState {
     /// Every variant, once — the closed set an embedding binding allocates
     /// its host-side names (Elixir atoms, Ruby symbols) from at load time
-    /// (`docs/decisions/0010-embeddable-clients.md`, decision 4), so it never
-    /// has to hard-code the set itself. A new variant fails
-    /// `every_variant_is_listed_in_all` below until it is added here too.
+    /// (ADR-0010 decision 4), so it never has to hard-code the set itself. A
+    /// new variant fails `every_variant_is_listed_in_all` below until it is
+    /// added here too.
     pub const ALL: [QuarantineState; 6] = [
         QuarantineState::Live,
         QuarantineState::WaitingToBackfill,
@@ -3245,10 +3167,9 @@ pub struct PoisonSample {
 }
 
 /// Why a [`Trellis`] operation failed. Composes the crate's lower-level error
-/// types via `From`, matching the hand-rolled-enum convention the rest of the
-/// crate uses. [`TrellisError::code`] reports a stable, coarse [`ErrorCode`]
-/// category for this error alongside its `Display` message — see
-/// `docs/decisions/0008-public-api-design.md`, decision 3.
+/// types via `From`. [`TrellisError::code`] reports a stable, coarse
+/// [`ErrorCode`] category for this error alongside its `Display` message
+/// (ADR-0008).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TrellisError {
@@ -3338,7 +3259,7 @@ pub enum TrellisError {
     /// reporting a divergence, which is a successful audit) — see
     /// [`SelfCheckError`].
     SelfCheck(SelfCheckError),
-    /// The call did not finish within its deadline (issue #599): 30 seconds
+    /// The call did not finish within its deadline: 30 seconds
     /// from when it was submitted, queueing and the wait for a pooled
     /// connection included. Whatever the call had running on the server was
     /// stopped by the server's own `statement_timeout`, and its transaction
@@ -3382,14 +3303,11 @@ pub enum TrellisError {
 }
 
 impl TrellisError {
-    /// This error's stable, coarse [`ErrorCode`] category
-    /// (`docs/decisions/0008-public-api-design.md`, decision 3). Delegates to the wrapped
-    /// error's own `code()` wherever one nests here
+    /// This error's stable, coarse [`ErrorCode`] category (ADR-0008).
+    /// Delegates to the wrapped error's own `code()` wherever one nests here
     /// ([`TrellisError::Parse`], [`TrellisError::Catalog`],
     /// [`TrellisError::Client`], [`TrellisError::Engine`]) rather than
-    /// hardcoding one category for a whole variant, so the mapping composes
-    /// through nesting instead of re-deriving a category this crate already
-    /// has one for.
+    /// hardcoding one category for a whole variant.
     pub fn code(&self) -> ErrorCode {
         match self {
             TrellisError::Parse(err) => err.code(),
@@ -3675,9 +3593,8 @@ mod capture_failure_kind_tests {
 mod client_options_tests {
     use super::*;
 
-    /// A connection's `worker_threads` reaches the background
-    /// client's runtime. It used to stop at the blocking wrapper, so the
-    /// client thread built its own per-core runtime whatever the caller set.
+    /// A connection's `worker_threads` reaches the background client's
+    /// runtime, not only the blocking wrapper's.
     #[test]
     fn worker_threads_reaches_the_client_options() {
         let options = TrellisOptions {
@@ -3828,8 +3745,7 @@ mod error_code_tests {
     }
 
     /// [`TrellisError::Catalog`] must delegate to [`CatalogError::code`]
-    /// rather than hardcoding a category — the exact composition-through-
-    /// nesting case `docs/decisions/0008-public-api-design.md`'s decision 3 calls out.
+    /// rather than hardcoding a category (ADR-0008 decision 3).
     #[test]
     fn catalog_delegates_to_the_wrapped_catalog_error() {
         let inner = CatalogError::SourceTableNotFound("orders".to_string());

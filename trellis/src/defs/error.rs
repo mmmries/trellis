@@ -27,15 +27,12 @@ pub enum ParseError {
     /// A function call other than one in `super::registry::FUNCTIONS`.
     UnsupportedFunction { name: String },
     /// `DISTINCT`, `ALL`, `ORDER BY` or `FILTER` in an aggregate call: Postgres
-    /// parses them, Trellis supports none (#1739).
+    /// parses them, Trellis supports none.
     UnsupportedAggregateModifier {
         function: String,
         modifier: &'static str,
     },
-    /// A registered function called with the wrong number of arguments
-    /// — a structural check the parser can make directly from
-    /// `super::registry::FunctionSpec::arg_types`'s length, without
-    /// needing argument type information (that's the validator's job).
+    /// A registered function called with the wrong number of arguments.
     FunctionArityMismatch {
         name: String,
         expected: usize,

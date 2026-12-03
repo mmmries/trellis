@@ -1,25 +1,17 @@
-//! Claim liveness (stage 04's third piece): keeping a claim
-//! alive across a drain, two of the ways a claim comes back (release on
-//! error, reclaim on TTL), and the loop's own backoff on consecutive fence
-//! misses. See docs/staging-and-claiming/04-claiming-and-the-fold.md,
-//! "Keeping a claim alive" and "Three ways a claim comes back" — this module
-//! implements those in that order below. The third, a claim of the instance
-//! freeing another version's claims, is `crate::handover::release_other_versions`.
+//! Claim liveness: two of the ways a claim comes back ([`release`] on
+//! error, [`reclaim_stale`] on TTL;
+//! docs/staging-and-claiming/04-claiming-and-the-fold.md#three-ways-a-claim-comes-back),
+//! the loop's own backoff on consecutive fence misses
+//! ([`FenceMissBackoff`]), and keeping a claim alive across a drain
+//! ([`HeartbeatDaemon`];
+//! docs/staging-and-claiming/04-claiming-and-the-fold.md#keeping-a-claim-alive).
+//! The third way back, a claim of the instance freeing another version's
+//! claims, is `crate::handover::release_other_versions`.
 //!
-//! The fleet-wide pause lease that once lived here (`acquire_pause_lease`,
-//! `heartbeat_pause_lease`, `release_pause_lease`, `claiming_is_paused`,
-//! `claim_unless_paused`) was deleted: its sole documented
-//! consumer, a self-check auditor's quiescent read, shipped as
-//! `Trellis::self_check` (ADR-0013) and deliberately gets quiescence from a
-//! watermark-await + snapshot + re-check instead, never pausing claiming
-//! fleet-wide. `heartbeat_inline` (zero callers anywhere) was deleted in
-//! the same change.
-//!
-//! No claim-epoch column exists anywhere here. `seg_claims` row identity
-//! *is* the epoch: [`release`] and [`reclaim_stale`] both work by deleting
-//! the claim row, so a stale claimant's later completion attempt
-//! (scoped `claimed_by = me`) simply matches zero rows once the row is
-//! gone. Deleting is the epoch bump.
+//! No claim-epoch column exists. `seg_claims` row identity *is* the epoch:
+//! [`release`] and [`reclaim_stale`] both delete the claim row, so a stale
+//! claimant's later completion attempt (scoped `claimed_by = me`) matches
+//! zero rows. Deleting is the epoch bump.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,21 +29,18 @@ use super::error::StagingError;
 // Release on error
 // ---------------------------------------------------------------------
 
-/// Releases a claim immediately (doc 04, "Three ways a claim comes back" —
-/// released), called by the worker itself on **any** drain error. Nothing
-/// was applied: a fold error precedes every write and an apply error rolls
-/// back, so the claim being released covers work that never happened. This
-/// is what makes a fence miss — the routine, immediately-retryable failure
-/// every definition change trips on any worker whose loaded schema
-/// predates it — instantly re-claimable instead of parked behind the
-/// reclaim TTL for up to 30 s.
+/// Releases a claim immediately, called by the worker itself on **any**
+/// drain error. Nothing was applied: a fold error precedes every write and
+/// an apply error rolls back, so the claim covers work that never happened.
+/// This makes a fence miss, which every definition change trips on a worker
+/// whose loaded schema predates it, instantly re-claimable instead of parked
+/// behind the reclaim TTL.
 ///
 /// Scoped `claimed_by = $2`, so a claim already reclaimed by the TTL sweep
 /// or taken over by another worker is left untouched: a caller that lost
-/// its claim out from under itself must not delete the *new* claimant's
-/// row. Returns the number of rows deleted (0 or 1) so the caller can tell
-/// "I released my own claim" from "I no longer held it, someone else does
-/// now" — the latter should retry in place rather than re-claim.
+/// its claim must not delete the *new* claimant's row. Returns the number of
+/// rows deleted, so the caller can tell "I released my own claim" from "I no
+/// longer held it"; the latter should retry in place rather than re-claim.
 pub async fn release(
     client: &impl GenericClient,
     seg_seq: i64,
@@ -69,8 +58,7 @@ pub async fn release(
 /// [`release`] across every segment in `seg_seqs` in one statement, handing
 /// back the `(seg_seq, bucket)` claims it deleted, ordered. The worker loop
 /// releases this way after a failed drain so its log line can name the
-/// buckets it held when the drain failed, which only the drain
-/// itself knew until now.
+/// buckets it held.
 pub async fn release_segments(
     client: &impl GenericClient,
     seg_seqs: &[i64],
@@ -94,23 +82,18 @@ pub async fn release_segments(
 // Reclaim on TTL
 // ---------------------------------------------------------------------
 
-/// Sweeps every claim whose `claimed_at` is older than `ttl` (doc 04, "Three
-/// ways a claim comes back" — reclaimed): the backstop for a worker that
-/// *died* and could never release. A `WITH ... DELETE` so the row selection
-/// and the delete are one statement (matching [`super::claim::CLAIM_SQL`]'s
-/// convention of never splitting a claim-table mutation across
-/// statements): the `for update skip locked` on the `dead` CTE is the
-/// mirror image of the reason [`HeartbeatDaemon`]'s own refresh takes the
-/// same lock mode — a row locked by its own claimant's in-flight apply
-/// transaction is not a dead claimant, and the sweep must never block
-/// behind one. It simply skips that row this pass; it will be swept later
-/// once the apply either commits (heartbeat already refreshed it) or the
-/// worker really did die (the lock releases with the crashed connection).
+/// Sweeps every claim whose `claimed_at` is older than `ttl`: the backstop
+/// for a worker that *died* and could never release. A `WITH ... DELETE` so
+/// the row selection and the delete are one statement. The `dead` CTE takes
+/// its rows `for update skip locked`, as [`HeartbeatDaemon`]'s refresh does:
+/// a row locked by its own claimant's in-flight apply transaction is not a
+/// dead claimant, and the sweep must never block behind one. It skips that
+/// row this pass; a later pass sweeps it if the worker really died (the
+/// lock releases with the crashed connection).
 ///
-/// Deleting a stale claim only frees its buckets — the batch itself stays
-/// `draining` (this never touches `segments`), and the existing
-/// [`claim`](super::claim::claim) call re-picks the freed buckets normally
-/// on its next invocation.
+/// Deleting a stale claim only frees its buckets: the batch stays
+/// `draining` (this never touches `segments`), and the next
+/// [`claim`](super::claim::claim) re-picks the freed buckets.
 const RECLAIM_STALE_SQL: &str = "\
     with dead as ( \
         select ctid from seg_claims \
@@ -123,12 +106,8 @@ const RECLAIM_STALE_SQL: &str = "\
 /// a [`super::worker_registry`] row) may go unrefreshed before it's treated
 /// as dead. [`crate::client::ClientOptions::default`] uses this for its own
 /// `reclaim_ttl` field; [`crate::app::Trellis::has_live_drain_workers`] uses
-/// it directly, since [`crate::app::TrellisOptions`] has no knob of its own
-/// to override it with — every `Trellis::connect` call already gets this
-/// same value today, whether or not that particular connection starts a
-/// background `Client`. Kept here, one constant, rather than the literal
-/// `30` duplicated at each call site, so the fleet has one notion of
-/// liveness rather than a second one.
+/// it directly, since [`crate::app::TrellisOptions`] has no knob to override
+/// it with. One constant, so the fleet has one notion of liveness.
 pub const DEFAULT_RECLAIM_TTL: Duration = Duration::from_secs(30);
 
 /// Runs [`RECLAIM_STALE_SQL`] and returns how many claims it reclaimed.
@@ -149,13 +128,12 @@ pub async fn reclaim_stale(
 // Consecutive-fence-miss backoff
 // ---------------------------------------------------------------------
 
-/// The first *non-zero* delay in the backoff — the wait after the second
-/// consecutive miss. The very first miss waits `0` (that zero comes from
-/// [`FenceMissBackoff::next_delay`]'s `None` branch, not this constant), so
-/// read-your-writes stays fast on an isolated miss; only a run of misses
-/// throttles (doc 04, "Three ways a claim comes back": release removing the
-/// TTL's accidental rate-limiter role means the loop must throttle *itself*
-/// on consecutive misses).
+/// The first *non-zero* delay in the backoff: the wait after the second
+/// consecutive miss. The very first miss waits `0`
+/// ([`FenceMissBackoff::next_delay`]'s `None` branch), so read-your-writes
+/// stays fast on an isolated miss. Only a run of misses throttles: release
+/// removes the TTL's accidental rate-limiter role, so the loop must throttle
+/// *itself*.
 pub const FENCE_MISS_INITIAL_DELAY: Duration = Duration::from_millis(10);
 
 /// The ceiling [`FenceMissBackoff::next_delay`] never exceeds, so a
@@ -163,11 +141,10 @@ pub const FENCE_MISS_INITIAL_DELAY: Duration = Duration::from_millis(10);
 /// instead of hot-looping.
 pub const FENCE_MISS_MAX_DELAY: Duration = Duration::from_secs(1);
 
-/// Pure, no-DB backoff state for a drain loop's own fence-miss retries
-/// (doc 04, "Three ways a claim comes back"). `0` on the first miss, then
-/// doubling from [`FENCE_MISS_INITIAL_DELAY`] up to [`FENCE_MISS_MAX_DELAY`],
-/// reset by any clean drain. The drain's retry path (`staging::apply`)
-/// keeps one.
+/// Pure, no-DB backoff state for a drain loop's own fence-miss retries.
+/// `0` on the first miss, then doubling from [`FENCE_MISS_INITIAL_DELAY`] up
+/// to [`FENCE_MISS_MAX_DELAY`], reset by any clean drain. The drain's retry
+/// path (`staging::apply`) keeps one.
 #[derive(Debug, Clone)]
 pub struct FenceMissBackoff {
     /// The delay `next_delay` will return *after* the one it's about to
@@ -188,10 +165,7 @@ impl FenceMissBackoff {
     }
 
     /// Returns the delay to wait before the next retry, then advances the
-    /// sequence for the call after that. First call (or the first call
-    /// after [`Self::reset`]) returns [`Duration::ZERO`]; every call after
-    /// that doubles the previous non-zero delay, starting from
-    /// [`FENCE_MISS_INITIAL_DELAY`] and capped at [`FENCE_MISS_MAX_DELAY`].
+    /// sequence (see the type's doc).
     pub fn next_delay(&mut self) -> Duration {
         match self.pending {
             None => {
@@ -251,12 +225,11 @@ mod fence_miss_backoff_tests {
 // ---------------------------------------------------------------------
 
 /// Refreshes `claimed_at` for every registered `(seg_seq, claimed_by)` pair
-/// in one statement (doc 04, "Keeping a claim alive" — the out-of-band
-/// half). `targets` unnests the two parallel arrays bound as `$1`/`$2` into
-/// rows, `locked` takes them `for update skip locked` for the same
-/// mirror-image reason [`RECLAIM_STALE_SQL`] does — a row an in-flight
-/// apply holds is yielded on, not waited for — and the outer `update ...
-/// from locked` only touches the rows that lock actually won.
+/// in one statement. `targets` unnests the two parallel arrays bound as
+/// `$1`/`$2` into rows, `locked` takes them `for update skip locked` as
+/// [`RECLAIM_STALE_SQL`] does (a row an in-flight apply holds is yielded on,
+/// not waited for), and the outer `update ... from locked` only touches the
+/// rows that lock won.
 const DAEMON_REFRESH_SQL: &str = "\
     with targets(seg_seq, claimed_by) as ( \
         select * from unnest($1::bigint[], $2::text[]) \
@@ -284,13 +257,13 @@ const DAEMON_DRAINER_REFRESH_SQL: &str = "\
     select distinct d, now() from unnest($1::text[]) as d \
     on conflict (drainer_id) do update set last_seen = excluded.last_seen";
 
-/// [`HeartbeatDaemon`] tuning. Defaults match doc 04's numbers (5 s
-/// interval, "exits after a minute idle"); tests use much shorter windows
-/// so they run fast against a real cluster.
+/// [`HeartbeatDaemon`] tuning. Defaults are a 5 s interval and a minute
+/// idle; tests use much shorter windows.
 #[derive(Debug, Clone)]
 pub struct HeartbeatDaemonConfig {
     /// How often the daemon refreshes every registered claim in one
-    /// statement. Must be ≪ the reclaim TTL — the doc's invariant.
+    /// statement. Must be ≪ the reclaim TTL
+    /// (docs/staging-and-claiming/04-claiming-and-the-fold.md#keeping-a-claim-alive).
     pub interval: Duration,
     /// How long the daemon may sit with an empty registry before it closes
     /// its connection. The daemon keeps ticking (so a later `register`
@@ -312,29 +285,22 @@ type Registry = Arc<AsyncMutex<HashSet<(i64, String)>>>;
 
 /// A process-wide daemon, on its own dedicated connection, that keeps every
 /// registered claim's `claimed_at` fresh against wall-clock time rather
-/// than against how much work any one drain is doing (doc 04, "Keeping a
-/// claim alive" — this is why the bulk shape doesn't livelock the reclaim
-/// sweep). On the same tick it keeps each registered claimant's
-/// `drainers.last_seen` fresh too (`DAEMON_DRAINER_REFRESH_SQL`), so a
-/// worker stays counted as live for as long as a drain holds its claims.
+/// than against how much work any one drain is doing, which is why the bulk
+/// shape doesn't livelock the reclaim sweep. On the same tick it keeps each
+/// registered claimant's `drainers.last_seen` fresh too
+/// (`DAEMON_DRAINER_REFRESH_SQL`), so a worker stays counted as live for as
+/// long as a drain holds its claims.
 ///
-/// Cheap and safe by construction, not by a special case: the daemon's
-/// background task only inspects its registry once per `interval`, on a
-/// plain timer tick. A claim that's registered and deregistered *between*
-/// two ticks is never observed mid-interval, so it never causes a
-/// connection to open — "no connection until a claim has been registered
-/// for a full interval" falls out of tick-sampling for free, rather than
-/// needing separate bookkeeping to detect it. Symmetrically, once the
-/// registry has been empty across enough consecutive ticks to exceed
-/// `idle_timeout`, the daemon drops its connection (observable via
-/// [`HeartbeatDaemon::is_connected`]) — but keeps ticking indefinitely, so a
-/// claim registered much later still gets picked up and reopens one.
+/// The background task inspects its registry once per `interval`, on a
+/// plain timer tick. A claim registered and deregistered *between* two ticks
+/// is never observed, so it never opens a connection. Once the registry has
+/// been empty for `idle_timeout`, the daemon drops its connection
+/// (observable via [`HeartbeatDaemon::is_connected`]) but keeps ticking, so
+/// a claim registered later reopens one.
 pub struct HeartbeatDaemon {
     registry: Registry,
     // Read only by `connections_opened`/`is_connected`, which exist for
-    // `tests/client_app/liveness.rs`'s lazy-connect and idle-exit assertions. The
-    // spawned task keeps its own `Arc` clones, so a build without the
-    // `internals` feature simply doesn't carry these handles.
+    // tests. The spawned task keeps its own `Arc` clones.
     #[cfg(any(test, feature = "internals"))]
     connections_opened: Arc<AtomicU64>,
     #[cfg(any(test, feature = "internals"))]
@@ -344,10 +310,8 @@ pub struct HeartbeatDaemon {
 
 impl HeartbeatDaemon {
     /// Spawns the background task against `dsn`, with `search_path` pinned
-    /// to `schema` on the connection it opens (mirroring
-    /// [`super::session::ProducerSession::connect`]) — connecting lazily,
-    /// the first time a tick observes a non-empty registry, per this
-    /// struct's own doc comment.
+    /// to `schema` on the connection it opens, connecting lazily, the first
+    /// time a tick observes a non-empty registry.
     pub fn spawn(
         dsn: impl Into<String>,
         schema: impl Into<String>,
@@ -384,9 +348,8 @@ impl HeartbeatDaemon {
             .insert((seg_seq, claimed_by.into()));
     }
 
-    /// Stops the daemon refreshing a claim — called once a drain releases
-    /// or completes it, so the daemon doesn't keep refreshing a claim
-    /// nothing owns anymore.
+    /// Stops the daemon refreshing a claim, once a drain releases or
+    /// completes it.
     pub async fn deregister(&self, seg_seq: i64, claimed_by: &str) {
         self.registry
             .lock()
@@ -497,18 +460,13 @@ async fn run_daemon(
         if let Some(c) = &client {
             let seg_seqs: Vec<i64> = snapshot.iter().map(|(s, _)| *s).collect();
             let claimed_bys: Vec<String> = snapshot.iter().map(|(_, w)| w.clone()).collect();
-            // A *missed* refresh (transient) costs one interval of staleness,
-            // not correctness — the reclaim TTL is deliberately far above the
-            // interval, so one dropped refresh is not itself fatal. But a
-            // *dead* connection (PG failover, network blip, idle server-side
-            // kill) fails every subsequent refresh forever while claims stay
-            // registered, letting `claimed_at` go stale until the reclaim
-            // sweep takes a live claim — the exact bulk-drain livelock this
-            // daemon exists to prevent, and one the idle-timeout reset path
-            // never clears because the registry is non-empty. So on any
-            // execute error we drop the connection and flip `connected`
-            // false; the next tick reopens against the still-non-empty
-            // registry (bumping `connections_opened`) and resumes refreshing.
+            // A *missed* refresh costs one interval of staleness, not
+            // correctness: the reclaim TTL is far above the interval. But a
+            // *dead* connection (failover, network blip, server-side kill)
+            // fails every later refresh while claims stay registered, until
+            // the reclaim sweep takes a live claim, and the idle-timeout path
+            // never clears it because the registry is non-empty. So any
+            // execute error drops the connection; the next tick reopens it.
             // Each refresh is a fenced write of the owner's (`crate::fence`):
             // a process that no longer owns the instance refreshes nothing,
             // and its claims age out to the owner's reclaim.

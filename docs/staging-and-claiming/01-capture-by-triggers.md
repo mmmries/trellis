@@ -154,6 +154,9 @@ catalog needs, on every reconcile pass, before it starts builds
 | The last reader of the table is dropped, or every reader is paused or quarantined and the table is no partition (whose triggers may be its root's) | uninstall: drop the triggers and functions | `ACCESS EXCLUSIVE` |
 | The table is gone from its name and its readers are paused | uninstall, from the tables that carry the triggers now | `ACCESS EXCLUSIVE` on those tables |
 
+`migrate` re-creates out-of-date functions that already image what their
+readers need, under the widen's lock. It installs, widens and drops nothing.
+
 Every locking attempt waits at most 50 ms for the table, so an application
 writer never queues behind one for longer (ADR-0002 I6), and is retried. A
 pass spends at most one second on locked tables in all; the first attempt on

@@ -1,6 +1,4 @@
-//! The `WHERE` predicate's parse, floor, validation and read set (#1991
-//! step A): everything up to the key spaces' apply paths, which refuse a
-//! filter until their own step lands.
+//! The `WHERE` predicate's parse, floor, validation and read set.
 
 use std::collections::HashMap;
 
@@ -208,7 +206,7 @@ fn a_predicate_that_can_raise_is_refused_by_name() {
     ));
 }
 
-/// Every key space applies a filter (#1991): define admits one on each, after
+/// Every key space applies a filter: define admits one on each, after
 /// the predicate's own checks.
 #[test]
 fn every_key_space_admits_a_filter() {

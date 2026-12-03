@@ -1,7 +1,6 @@
-//! The 30-second call contract (issue #599): every public [`crate::Trellis`]
-//! and [`crate::BlockingTrellis`] call returns within a deadline, and the
-//! work it started on the server is killed at that deadline rather than
-//! abandoned.
+//! The 30-second call contract: every public [`crate::Trellis`] and
+//! [`crate::BlockingTrellis`] call returns within a deadline, and the work it
+//! started on the server is killed at that deadline rather than abandoned.
 //!
 //! A call's deadline is a task-local ([`CallDeadline`]) installed by
 //! [`bounded`], once, at the facade. Nothing between the facade and the

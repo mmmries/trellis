@@ -1,90 +1,43 @@
 //! Disruption of a captured table's capture that Trellis didn't make, and
-//! the cases where a captured table is gone.
+//! the cases where a captured table is gone. The pass pauses the table's
+//! readers and reinstalls or rebuilds nothing on its own; which changes
+//! pause, and why, is
+//! `docs/staging-and-claiming/capture-drift.md#capture-changed-outside-trellis`.
 //!
-//! A statement trigger only captures what it sees. An operator who removes,
-//! swaps, disables or recreates Trellis's capture triggers, or replaces a
-//! capture function by hand, leaves writes uncaptured that Trellis can't
-//! recover from the table's current state, and a repair the pass makes by
-//! itself would hide that. So the pass pauses every definition that reads
-//! the table, with a `capture_failure` naming what it found, and waits for a
-//! `RESUME`, which re-validates the definition against the table now at that
-//! name, reinstalls capture, re-records it and rebuilds. Nothing here
-//! reinstalls or rebuilds on its own.
+//! # Entry points
 //!
-//! # What is recorded
+//! - [`record`]: `capture_triggers` keeps, for each of a table's five capture
+//!   triggers (a partitioned source's: of every node, by `node_oid`; a plain
+//!   table's rows keep 0, because the table at a name is judged by its
+//!   name), its `pg_trigger` oid, `xmin` and enabled mode. An install
+//!   ([`Mode::Overwrite`]) writes the rows in its own transaction, with the
+//!   triggers, so a crash mid-install leaves both or neither; a widen or
+//!   narrow ([`Mode::IfAbsent`]) changes no trigger, so it keeps the rows it
+//!   finds and never absorbs a disruption it didn't see.
+//! - [`check`]: the pass compares the live triggers and functions with the
+//!   record ([`findings`], and `tree_findings` per node of a partitioned
+//!   source) and pauses the readers on a difference. A table captured with
+//!   no rows (restored from a dump, which leaves the rows out) gets them
+//!   from the next pass.
+//! - [`pause_readers_of_gone_table`]: the table is gone from its name, or a
+//!   partitioned root isn't the recorded one.
+//! - [`forget`], [`forget_node`], [`forget_as_nodes`]: an uninstall's side.
 //!
-//! `capture_triggers` keeps, for each of a plain table's five capture
-//! triggers (a partitioned source's: of every node), its `pg_trigger` oid,
-//! `xmin` and enabled mode, and each
-//! capture function's comment keeps a hash of the source Trellis generated
-//! (`sql::comment_text`). An install ([`Mode::Overwrite`]) writes the
-//! trigger rows in its own transaction, with the triggers, so a crash
-//! mid-install leaves both or neither; a widen or narrow ([`Mode::IfAbsent`])
-//! changes no trigger, so it keeps the rows it finds and never absorbs a
-//! disruption it didn't see. A table captured with no rows (its capture
-//! restored from a dump; the rows are runtime state a dump leaves out) gets
-//! them from the next pass.
+//! A capture function whose source differs from the hash its own comment
+//! records (`sql::comment_text`) was replaced by hand: that pauses. One that
+//! still matches its hash but isn't what this build generates is a function
+//! an older Trellis left; the ordinary widen replaces it, with no pause.
 //!
-//! # What pauses
-//!
-//! The pass compares the live triggers and functions with the record
-//! ([`findings`]) and pauses on any of:
-//!
-//! - **the table is gone** at that name: dropped, renamed away, moved to
-//!   another schema ([`pause_readers_of_gone_table`]);
-//! - **a recorded trigger is gone** from the table at that name: a swap, a
-//!   drop and recreate, the triggers dropped;
-//! - **a trigger's oid changed**: recreated by hand or by a schema tool;
-//! - **a trigger isn't `ENABLE ALWAYS`**: disabled, `ORIGIN` (what
-//!   `ENABLE TRIGGER ALL|USER` leaves) or `REPLICA`;
-//! - **a trigger's `xmin` moved** with the same oid: altered by name;
-//! - **a capture function's source differs from the hash its own comment
-//!   records**: replaced by hand. A source that still matches its hash but
-//!   isn't what this build generates is a function an older Trellis left; the
-//!   ordinary widen replaces it, with no pause.
-//!
-//! The record of an upgraded database is re-recorded instead. `pg_upgrade`
-//! recreates every trigger under a new oid, so the rows say which they are:
-//! the cluster's `system_identifier` and the oid of `capture_triggers`
-//! itself, both written with each row. A stored `system_identifier` that
-//! differs from the live one, under the same oid, means the rows came from
-//! another cluster's upgrade, and the pass forgets them. New trigger oids
-//! under the same values mean the triggers were recreated in this one: that
-//! pauses. A stored `catalog_oid` that differs is a logical dump restored,
-//! which [`super::restore`] answers before any table is checked, by pausing
-//! every definition.
-//!
-//! # A partitioned source
-//!
-//! A partitioned root's tree has a set of five triggers on every node, and the
-//! rows say which node each sits on (`node_oid`; a plain table's rows keep 0,
-//! because the table at a name is judged by its name). Each install operation
-//! (`capture::install`) records the nodes it installed in its own transaction:
-//! a tree of fewer than `SINGLE_TRANSACTION_TABLES` nodes in one, a larger one
-//! root first and then node by node, so a pass that stops between two of them
-//! leaves a record for exactly the nodes that carry triggers.
-//!
-//! The pass checks each recorded node that is still in the tree, with the
-//! rules above, and the root's capture functions once. Partition maintenance
-//! pauses nothing, because it never changes a recorded node: a leaf that is
-//! attached, created (`DEFAULT` and `HASH` re-splits included), detached or
-//! dropped is not one the record holds, or no longer is in the tree
-//! ([`partitions`](super::partitions) owns the tree and its corrections). The
-//! pass forgets the rows of a node that left the tree, installs capture on a
-//! node new to it, which records it, and records a node that comes back
-//! carrying all five triggers `ENABLE ALWAYS` as it finds it. An uninstall
-//! that drops the triggers of a table detached from the tree forgets any row
-//! that still names it as a node ([`forget_as_nodes`]), and leaves a table
-//! attached to a captured root again before it took its lock as it is
-//! (`capture::install`). A recorded node
-//! that is still in the tree and lacks its triggers is a disruption, as is a
-//! root's.
+//! Each row carries the cluster's `system_identifier` and the oid of
+//! `capture_triggers` itself. A stored identifier that differs under the
+//! same oid is `pg_upgrade`, which recreates every trigger under a new oid:
+//! the pass forgets the rows. New trigger oids under the same values are a
+//! recreation in this cluster: that pauses. A stored `catalog_oid` that
+//! differs is a logical restore, which [`super::restore`] answers first.
 //!
 //! A name held by the other kind of table than the rows were recorded for
-//! (a plain table's rows, a partitioned root now, or the reverse) is a table
-//! dropped and created again, since no `ALTER` turns one into the other: it
-//! pauses like any other disruption. Rows from another cluster are forgotten
-//! instead.
+//! (plain, or a partitioned root) is a table dropped and created again,
+//! since no `ALTER` turns one into the other: it pauses.
 
 use std::collections::BTreeMap;
 
@@ -128,7 +81,7 @@ async fn oid_of(client: &impl GenericClient, name: &str) -> Result<Option<u32>, 
 }
 
 /// Records `table`'s capture triggers as they are now, in the caller's
-/// transaction (see the module doc), on the tables `covers` names. A table
+/// transaction, on the tables `covers` names. A table
 /// that is neither a plain table nor a partitioned root gets no rows, and
 /// loses any it had.
 pub(crate) async fn record(
@@ -522,8 +475,8 @@ async fn pause_readers(
 /// exists at that name as a table (plain or partitioned), and, for a
 /// partitioned source the pass has recorded, is still the root it recorded.
 /// When it doesn't, pauses every definition that reads it and isn't paused
-/// yet and returns `true`, and the caller leaves the table
-/// alone: its capture can't be installed, and a table swapped in meanwhile is
+/// yet and returns `true`, and the caller leaves the table alone: its
+/// capture can't be installed, and a table swapped in meanwhile is
 /// for a resume to re-validate. A view, materialized view or foreign table put
 /// at the name (a table renamed away behind a compatibility view, say) is no
 /// table: the table is gone from the name all the same.
@@ -731,7 +684,7 @@ async fn live_functions(
 }
 
 /// The capture pass's check of `table`'s capture against what Trellis
-/// recorded (see the module doc). Returns whether it found a disruption, in
+/// recorded. Returns whether it found a disruption, in
 /// which case it has paused the table's readers and the caller installs
 /// nothing on the table.
 ///

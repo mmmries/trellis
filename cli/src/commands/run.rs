@@ -20,20 +20,12 @@
 //!
 //! ## `--prometheus-bind`
 //!
-//! An operator running `trellis run` as a single conceptual client (even
-//! though it houses a staging worker and drain threads, each with their own
-//! Postgres connections) can optionally serve that same process's metrics
-//! registry as a Prometheus scrape target, alongside the pipeline, by
-//! passing `--prometheus-bind <ADDR>`. This replaces the old standalone
-//! `trellis prometheus` subcommand (removed): that subcommand ran in its own
-//! process, so the registry it served was always empty — nothing in that
-//! process ever called into `trellis::staging`/`trellis::client` to record an
-//! observation. Serving it from inside `run` instead means the registry
-//! `render_prometheus()` reads is the *same* one this process's pipeline is
-//! actually populating.
+//! `--prometheus-bind <ADDR>` serves this process's metrics registry as a
+//! Prometheus scrape target. It is served from inside `run` because the
+//! registry is per process: a separate process's registry would be empty.
 //!
-//! There's deliberately no real HTTP parsing, matching the old standalone
-//! command's approach — see [`handle_metrics_connection`]'s doc comment.
+//! There's deliberately no real HTTP parsing: see
+//! [`handle_metrics_connection`].
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -304,10 +296,7 @@ fn init_logging() {
 }
 
 /// Blocks until Ctrl-C. If `listener` is `Some`, also accepts and serves
-/// metrics connections on it (each in its own spawned task) concurrently,
-/// exactly like the old standalone `trellis prometheus` subcommand's serve
-/// loop — the only difference is this loop shares the process with the
-/// pipeline `run` above is already running.
+/// metrics connections on it (each in its own spawned task) concurrently.
 async fn wait_for_shutdown_signal(listener: Option<TcpListener>) -> Result<(), String> {
     let Some(listener) = listener else {
         return tokio::signal::ctrl_c()
@@ -366,12 +355,12 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
 /// — the caller logs and moves on rather than propagating anything that
 /// would affect other connections.
 ///
-/// There's deliberately no real HTTP parsing, matching the old standalone
-/// `trellis prometheus` command's approach: a Prometheus scraper (or `curl`)
-/// sends a bare `GET / HTTP/1.1` with a handful of headers and nothing else
-/// worth reading, so this only drains enough to know the client is done
-/// sending (or gives up under [`MAX_REQUEST_BYTES`]/[`READ_TIMEOUT`]) before
-/// writing back a fixed-status, rendered-body response.
+/// There's deliberately no real HTTP parsing: a Prometheus scraper (or
+/// `curl`) sends a bare `GET / HTTP/1.1` with a handful of headers and
+/// nothing else worth reading, so this only drains enough to know the
+/// client is done sending (or gives up under
+/// [`MAX_REQUEST_BYTES`]/[`READ_TIMEOUT`]) before writing back a
+/// fixed-status, rendered-body response.
 async fn handle_metrics_connection(mut stream: TcpStream) -> Result<(), String> {
     read_metrics_request(&mut stream).await?;
     let body = Metrics::new().render_prometheus();
@@ -400,9 +389,6 @@ async fn handle_metrics_connection(mut stream: TcpStream) -> Result<(), String> 
 /// Reads off `stream` until the request headers look complete (a
 /// `\r\n\r\n` terminator has appeared), the client closes its write side, or
 /// [`MAX_REQUEST_BYTES`]/[`READ_TIMEOUT`] is hit — whichever comes first.
-/// There's no real HTTP parsing here (see [`handle_metrics_connection`]'s
-/// doc comment): this only needs to avoid hanging on, or being wedged open
-/// by, a client that never finishes sending.
 async fn read_metrics_request(stream: &mut TcpStream) -> Result<(), String> {
     let drain = async {
         let mut buf = Vec::new();
