@@ -566,3 +566,46 @@ async fn a_chunk_lock_holds_every_key_it_names_at_every_position() {
     assert_eq!(locked, 10_000);
     txn.rollback().await.unwrap();
 }
+
+/// #1909: each key's probe matches every column of its group, so a key
+/// sharing a column with others locks its own row and no other, and keys
+/// equal by value (`1.0`, `1.00`; `-0`, `0`) lock their one row once.
+#[tokio::test]
+async fn the_lock_takes_exactly_the_rows_its_keys_name() {
+    let (_cluster, mut client, dsn) = database().await;
+    client
+        .batch_execute(&format!(
+            "insert into {J} (position, p1_cust, p1_tenant) \
+                 values (1, 7, 1), (1, 7, 2), (1, 7, 3), (1, 8, 2); \
+             insert into {J} (position, p2_region) values (2, 0), (2, 1), (2, 2)"
+        ))
+        .await
+        .expect("fill J");
+    let positions = positions();
+    let first = keys(&[&["7", "2"], &["7", "3"]]);
+    let second = keys(&[&["1.0"], &["1.00"], &["-0"]]);
+    let statements = star_statements(&positions, &first, &second);
+    let txn = crate::fence::begin(&mut client).await.unwrap();
+    let locked = txn
+        .query(&statements.lock, &params(&statements))
+        .await
+        .expect("lock")
+        .len();
+    assert_eq!(locked, 4);
+    let other = connect(&dsn).await;
+    let free: Vec<String> = other
+        .query(
+            &format!(
+                "select concat_ws(',', position, p1_cust, p1_tenant, p2_region) from {J} \
+                 order by position, p1_cust, p1_tenant, p2_region for update skip locked"
+            ),
+            &[],
+        )
+        .await
+        .expect("the rows the lock left free")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(free, ["1,7,1", "1,8,2", "2,2"]);
+    txn.rollback().await.unwrap();
+}
