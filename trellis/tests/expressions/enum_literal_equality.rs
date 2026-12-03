@@ -1,6 +1,7 @@
-//! An enum column `=`, `<>` or `IS [NOT] DISTINCT FROM` a string literal (#2037, #2077): Postgres reads the literal as
-//! a value of the enum, define refuses a label the enum lacks, and a
-//! relabelled value fails the definition at its next `RESUME`.
+//! An enum column `=`, `<>` or `IS [NOT] DISTINCT FROM` a string literal:
+//! Postgres reads the literal as a value of the enum, define refuses a label
+//! the enum lacks, and a relabelled value fails the definition at its next
+//! `RESUME`.
 //!
 //! Each running test compares the target with the same query written by hand
 //! (ADR-0013) and then runs `self_check` in strict mode, which renders the
@@ -189,7 +190,12 @@ async fn an_enum_differs_from_a_label_in_a_field_and_a_where() {
     let trellis = connect_trellis(db.dsn(), true).await;
     wait_live::wait_for_live(&trellis, "t").await;
     wait_live::wait_for_live(&trellis, "w").await;
-    for sql in &WORKLOAD[1..] {
+    // The workload leaves no `NULL` state, so set some last: one by update,
+    // one by insert.
+    for sql in WORKLOAD[1..].iter().chain(&[
+        "update s set state = null where id = 6",
+        "insert into s values (7, null, 1)",
+    ]) {
         raw.execute(*sql, &[])
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
