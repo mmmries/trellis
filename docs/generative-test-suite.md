@@ -914,18 +914,24 @@ concurrency.
 
 ## 5. Comparison semantics: exactness is a per-type decision
 
-- **Exact equality** for integers, text, dates, timestamps, UUIDs, booleans.
-- **Exact decimals compared by value, ignoring scale** (`2.50 ≡ 2.5`), and
-  `NaN ≡ NaN` as Postgres's `=` has it for `numeric`. Byte-level rendering is
-  pinned in a separate test.
-- **Floats by value**, exactly, with Postgres's equality (`NaN ≡ NaN`,
-  `-0 ≡ 0`); a `real` read as one. Every float is Postgres's own value or an
-  exact sum rounded once, so the bits agree.
-- **An aggregate's `interval` by value**, as Postgres's `=` compares it (a month
-  is 30 days, a day 24 hours): `26:00:00 ≡ 1 day 02:00:00`. An aggregate holds an
-  equal value (ADR-0020): `MIN`/`MAX` keep one of a tie's spellings, and a
-  `SUM`/`AVG` moving to an equal value (`30 days` to `1 mon`) keeps its old
-  one. A 1-1 field's `interval` stays exact text.
+- **A 1-1 target, plain or `JOIN`, compares every cell as exact text**
+  ([ADR-0020](decisions/0020-type-identity.md): a copy holds its source's
+  text). `10.00` against `10.0`, or `-0` against `0`, is a divergence.
+- **An aggregate holds an equal value** (ADR-0020), so its cells compare per
+  type:
+  - integers, text, dates, timestamps, UUIDs and booleans exactly;
+  - decimals by value, ignoring scale (`2.50 ≡ 2.5`), and `NaN ≡ NaN` as
+    Postgres's `=` has it; a `numeric` group key matches its group by value
+    too;
+  - floats by value, exactly, with Postgres's equality (`NaN ≡ NaN`,
+    `-0 ≡ 0`); a `real` read as one. Every float is Postgres's own value or
+    an exact sum rounded once, so the bits agree;
+  - `interval` by value, as Postgres's `=` compares it (a month is 30 days, a
+    day 24 hours): `MIN`/`MAX` keep one of a tie's spellings, and a
+    `SUM`/`AVG` moving to an equal value (`30 days` to `1 mon`) keeps its old
+    one.
+- **A `JOIN` aggregate compares exactly**, except a float or `interval`
+  `SUM`/`AVG` by value as above: its `numeric` sums carry Postgres's own scale.
 - **A column present on one side and absent on the other is a divergence,** not a
   missing-key skip — this is how an unwritten derived cell surfaces.
 

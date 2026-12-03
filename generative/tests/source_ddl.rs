@@ -1201,6 +1201,37 @@ async fn a_narrower_scale_is_reread() {
     assert!(is_resumed(&verdicts[1][1]), "{verdicts:?}");
 }
 
+/// A narrower `numeric` scale without `USING`, of both columns `total` adds,
+/// changes no value (every drawn value is whole), only text: `11.00` becomes
+/// `11.0`. The 1-1 is a copy, so the re-read rewrites `total` to the new text
+/// (ADR-0020); a stale `11.00` would be equal by value only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrower_scale_that_only_re_renders_rewrites_the_one_to_one_text() {
+    let program = one_to_one_and_aggregate_program();
+    let narrower = SqlType::Numeric {
+        precision: 14,
+        scale: 1,
+    };
+    let narrow = |op, column: String| {
+        event(
+            &program,
+            op,
+            retype(&column, narrower, false, RetypeShape::Narrow),
+            1,
+            false,
+        )
+    };
+    let plan = SourceDdlPlan {
+        lanes: 1,
+        lead: 0,
+        race_pass: false,
+        events: vec![narrow(1, c1(&program)), narrow(3, c2(&program))],
+    };
+    for verdicts in run_plan(&program, plan).await {
+        assert_eq!(verdicts, [Verdict::Exact, Verdict::Exact]);
+    }
+}
+
 /// `numeric` to `integer` changes the type both definitions evaluate `c1`
 /// as, so both pause, and `RESUME` re-types and rebuilds them. Then `integer`
 /// to `bigint` (and, in the second case, with `USING`) outgrows the
