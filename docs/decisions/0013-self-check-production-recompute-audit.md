@@ -210,19 +210,19 @@ and the target may not have applied it yet. Two comparisons handle that lag:
   hidden table's truncate floor, or seen by the basis of the group or cell it lands
   in, whose absolute write already counted it. A JOIN's target partials are the
   definition's own `JOIN … GROUP BY` over both tables' weighted rows. A 1-1
-  target's expected row for a key with unapplied changes is the old image of its
-  earliest one (no row, for an insert), and the live source row for any other
-  key. A change its page would refuse is no unapplied change there: at or below
+  target's expected row for a key with unapplied changes is the row before them,
+  read off their transition rows (no row, if there was none), and the live source
+  row for any other key. A change its page would refuse is no unapplied change there: at or below
   the target's truncate floor, at or below its key's applied `lsn` (a later batch
   of the key drained first), or seen by its key's basis. The comparison is exact for every key and group with no lag window, except a
-  key with no ledger entry whose earliest unapplied change has an old image, so a
+  key with no ledger entry that had a row before its unapplied changes, so a
   divergence is reported from one pass.
 - **Otherwise a divergence is re-checked.** A divergence is reported as real only if it
   **survives a re-check after a fresh await** — a genuine divergence is stable; a
   convergence race resolves. This applies to a divergence on a key or group the
   subtraction can't vouch for: one an unapplied change with no usable image (a `Recompute`) may touch, a held key
-  whose parked origin is unknown, or a key with no ledger entry whose earliest unapplied
-  change has an old image (a build read the source past it). An unapplied op of the source that touches every
+  whose parked origin is unknown, or a key with no ledger entry that had a row before its
+  unapplied changes (a build read the source past them). An unapplied op of the source that touches every
   key or group (a `TRUNCATE`, a partition's truncate, a schema change) makes the whole
   page re-check, as does any image-less unapplied change of either table for a JOIN's
   target part.
