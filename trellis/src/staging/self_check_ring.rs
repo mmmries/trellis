@@ -1,26 +1,16 @@
 //! The ring rows a 1-1, group-basis or `JOIN` target hasn't applied yet, as
-//! `self_check` subtracts them (ADR-0013 "Quiescence").
+//! `self_check` subtracts them. The rule is ADR-0013's
+//! `docs/decisions/0013-self-check-production-recompute-audit.md#quiescence-distinguish-diverged-from-not-yet-caught-up`.
 //!
-//! Capture writes a change's ring row in the change's own transaction, so
-//! under one snapshot a source's current rows are exactly what its target
-//! has applied plus the changes its ring still holds unapplied. A page of
-//! [`super::self_check_groups`] or [`super::self_check_joins`] reads the
-//! source as *weighted rows* ([`Ring::weighted_sql`]): every current row at
-//! weight `+1`, and each unapplied change's images at the opposite of their
-//! sign (its old image `+1`, its new image `-1`). Their aggregates are what
-//! the target has applied, in the same statement that reads the target, so
-//! a correct target compares equal whatever the ring holds.
-//!
-//! A 1-1 page ([`super::self_check`]) reads no weighted rows: a row's
-//! target holds the row *before its key's unapplied changes*
-//! ([`Ring::one_to_one_ctes`]), or no row if there was none, and the live
-//! row when the key has none. A change its page would refuse is not counted:
-//! at or below the truncate floor, at or below its key's ledger entry's
-//! `applied_lsn`, or seen by that entry's `basis`. A key with no ledger entry
-//! that had a row before its unapplied changes is uncertain
-//! ([`Ring::uncertain_keys_sql`]): a build read the source past that change.
-//! Under a `WHERE`, only an old image that is a member row makes it so: a
-//! failing row has no entry and no target row.
+//! - [`Ring::weighted_sql`]: the source as *weighted rows*, for a page of
+//!   [`super::self_check_groups`] or [`super::self_check_joins`]: every
+//!   current row at `+1`, each unapplied change's images at the opposite of
+//!   their sign. Their aggregates are what the target has applied.
+//! - [`Ring::one_to_one_ctes`]: for a 1-1 page ([`super::self_check`]), the
+//!   row before each key's unapplied changes, which is what its target holds.
+//! - [`Ring::uncertain_keys_sql`], [`Ring::uncertain_images_sql`] and
+//!   [`Ring::global_sql`]: the unapplied rows that can't be subtracted, whose
+//!   keys, groups or whole page fall back to the re-check.
 //!
 //! "Unapplied" is a ring row of the source that
 //!
@@ -30,28 +20,17 @@
 //!   row's `origin_lsn` and later: once a key is held, every change to it
 //!   parks until its release, which recomputes its groups).
 //!
-//! Of those, an image is subtracted only where its page would apply it:
-//! above the truncate floor of the hidden table it applies to, and not seen
-//! by the basis of the group or cell it lands in (a basis's absolute write
-//! already counted it, and the page will refuse it).
+//! Of those, an image is subtracted only where its page would apply it
+//! ([`Lands`]): above its hidden table's truncate floor, and not seen by the
+//! basis of the group or cell it lands in.
 //!
-//! A ring slot whose rows are all applied is not read ([`ring_slot_applied_sql`],
-//! one condition per slot, evaluated once per statement), unless the
-//! definition holds keys of the source: their parked rows count wherever they
-//! sit. A page then reads the slots with undrained segments, not every row
-//! the ring still holds.
-//!
-//! Some unapplied rows can't be subtracted, and say only where the target may
-//! still differ ([`Ring::uncertain_images_sql`]): an image-less change (a
-//! `Recompute`, or a change missing an image its op needs) and the changes of
-//! a held key whose parked origin is unknown. Their groups fall back to the
-//! re-check. Any other unapplied op of the source (a `TRUNCATE`, a
-//! partition's truncate, a schema change) touches every group, and the whole
-//! page falls back ([`Ring::global_sql`]).
+//! A ring slot whose rows are all applied is not read ([`ring_slot_applied_sql`]),
+//! unless the definition holds keys of the source: their parked rows count
+//! wherever they sit.
 //!
 //! Every image is read as the audited definition's columns of the source
-//! ([`super::ImageColumns`]) and then evaluated by the audit's own renderer, never by the apply path's
-//! staging SQL (ADR-0013's independence).
+//! ([`super::ImageColumns`]) and evaluated by the audit's own renderer, never
+//! by the apply path's staging SQL.
 
 use crate::defs::ddl::{self, PrimaryKeyColumn};
 use crate::defs::ledger as ledger_schema;
@@ -93,11 +72,10 @@ pub(super) struct Lands<'a> {
     /// applies to nothing.
     pub(super) filter: String,
     /// Whether the basis is probed in [`Ring::weighted_sql`], after the
-    /// page's own conditions on the weighted rows have kept only the images
-    /// in its key range, rather than once per unapplied image in the CTEs. A
-    /// page whose key range bounds its weighted rows wants it: it probes a
-    /// page's images, not every page's. One that reads every weighted row,
-    /// several times over (`JOIN`'s target part), doesn't.
+    /// page's own conditions have kept only the images in its key range,
+    /// rather than once per unapplied image in the CTEs. A page whose key
+    /// range bounds its weighted rows wants it; one that reads every weighted
+    /// row several times over (`JOIN`'s target part) doesn't.
     pub(super) late_probe: bool,
 }
 

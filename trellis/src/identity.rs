@@ -1,45 +1,26 @@
 //! Instance identity: deciding, before any migration touches a schema,
 //! whether attaching to it is safe.
 //!
-//! Because several independent Trellis instances can share one database
-//! cluster — even one database — differing only in `config.schema()` (see
-//! `docs/instance-identity.md`), attaching to a schema needs to distinguish
-//! three cases:
+//! Several instances can share one database, differing only in
+//! `config.schema()`, so an attach distinguishes a fresh schema (or ours,
+//! crashed mid-migration: a ledger but no marker), the same instance (its
+//! `trellis_instance` marker names this schema), and someone else's, which
+//! is refused with [`Error::IncompatibleInstance`]
+//! (`docs/instance-identity.md#detecting-a-foreign-or-incompatible-schema`).
 //!
-//! 1. **Fresh (or mid-migration on our own behalf).** The schema doesn't
-//!    exist yet, exists but is empty, or exists with Trellis's own
-//!    migration ledger (`refinery_schema_history`) but no marker yet — the
-//!    last of these is a crash between the runner creating the marker table and
-//!    [`seed_marker`] committing, and must be exactly as attachable as a
-//!    fresh schema, or a crashed first-ever migrate would permanently lock
-//!    itself out. Ours to take/resume.
-//! 2. **Same instance.** The schema already carries our marker
-//!    (`trellis_instance`) recording this exact schema name — a clean,
-//!    idempotent re-attach.
-//! 3. **Someone else's.** The marker records a *different* schema name (a
-//!    marker was copied/restored under the wrong name), or the schema
-//!    pre-existed with foreign objects and neither a marker nor a Trellis
-//!    migration ledger (not ours, don't clobber it). Both are refused with
-//!    [`Error::IncompatibleInstance`].
+//! [`prepare_attach`] decides before [`crate::migrate::migrate`] hands off
+//! to the refinery runner, and also refuses a catalog schema that collides
+//! with another instance's
+//! (`docs/instance-identity.md#a-catalog-schema-that-belongs-to-another-instance`).
+//! [`seed_marker`] runs after the runner, unconditionally. The whole attach
+//! (check, runner, marker write) runs under one database-wide
+//! [`AttachLock`], so the check never reads a marker another attach is about
+//! to write.
 //!
 //! Whether this binary can read the catalog at all is the catalog floor's
 //! question (`crate::catalog_floor`), not the marker's. The marker's
 //! `instance_format_version` is 2 from migration V11 on, which releases before
 //! 0.2.0 refuse; no later release reads or writes it.
-//!
-//! [`prepare_attach`] runs this decision *before* [`crate::migrate::migrate`]
-//! hands off to the refinery runner, and [`seed_marker`] runs after the
-//! runner *unconditionally* (an idempotent upsert, not gated on a "fresh"
-//! flag) — see both functions' docs for why that matters for crash recovery
-//! and for two instances racing a first-ever attach.
-//!
-//! Before any of that, [`prepare_attach`] also refuses a catalog schema that
-//! belongs to, or collides with, *another* instance sharing the database
-//! (see [`prepare_attach`] for the four rules). A
-//! second client of the *same* instance is not "another instance": its
-//! marker matches, so it attaches as always. The whole attach (check, runner,
-//! marker write) runs under one database-wide [`AttachLock`], so the check
-//! never reads a marker another attach is about to write.
 
 use crate::config::Config;
 use crate::error::Error;
@@ -48,13 +29,10 @@ use crate::pool::quote_ident;
 /// Ensures `config.schema()` exists and is safe to attach to, refusing it
 /// otherwise (see the module docs for the three cases).
 ///
-/// Deliberately does *not* return a "fresh vs. re-attach" flag: an earlier
-/// version of this function did, and gated [`seed_marker`] on it, which
-/// meant a process death between the runner creating `trellis_instance` and
-/// the (then-conditional) seed insert committing left a schema with our
-/// ledger and tables but no marker — a state this same function would then
-/// refuse to touch again, permanently. Marker seeding is unconditional now
-/// (see [`seed_marker`]), so no flag is needed here.
+/// It returns no "fresh vs. re-attach" flag, and [`seed_marker`] must not
+/// be gated on one: a process death between the runner creating
+/// `trellis_instance` and a conditional seed committing would leave a
+/// schema with our ledger and tables but no marker.
 ///
 /// Before anything is created, four rules keep one instance's catalog away
 /// from another's. Each refusal is an
@@ -106,17 +84,11 @@ pub(crate) async fn prepare_attach(
             Ok(())
         }
         None => {
-            // No marker yet doesn't necessarily mean "foreign": it's also
-            // the state of a schema that's ours but mid-migration (crashed
-            // between the runner creating the marker table and `seed_marker`
-            // committing — or, before that migration ran, between an earlier
-            // migration committing and the crash). `refinery_schema_history`
-            // is refinery's own ledger table, created by the very first
-            // migration it applies, so its presence is a reliable signal
-            // that this schema is (or was becoming) a Trellis instance
-            // rather than something foreign. Only refuse when the schema
-            // pre-existed, has at least one table, AND has neither marker
-            // nor ledger — genuinely foreign, nothing of ours to resume.
+            // No marker yet is also the state of a schema that's ours but
+            // crashed mid-migration. `refinery_schema_history` is created by
+            // the first migration refinery applies, so its presence marks a
+            // Trellis instance. Only refuse when the schema pre-existed, has
+            // at least one table, AND has neither marker nor ledger.
             if existed_before
                 && schema_has_any_tables(client, schema).await?
                 && !schema_has_refinery_ledger(client, schema).await?
@@ -142,18 +114,10 @@ pub(crate) async fn prepare_attach(
 ///
 /// - **Crash recovery.** If a prior attach crashed after the runner created
 ///   `trellis_instance` but before this insert committed, the table exists
-///   but is empty; this call fills it in, exactly as if this were the first
-///   successful attach. Running it on every `migrate()` call (not just
-///   "fresh" ones, per the old, now-removed flag) means there's no separate
-///   "did we already seed this" state to get wrong.
-/// - **Concurrent first attach.** Two processes racing to migrate the same
-///   brand-new schema both reach this point; `singleton`'s primary key
-///   would turn a second plain insert into a `Error::Connect` (a unique
-///   violation), when the right outcome is a no-op for the loser. Its row
-///   already matches (same schema) since they're attaching
-///   to the same config. ([`AttachLock`] serializes the attaches now, so the
-///   loser finds the row there already; the upsert stays the one statement
-///   that covers every case.)
+///   but is empty; this call fills it in. Running it on every `migrate()`
+///   call means there's no separate "did we already seed this" state.
+/// - **A second client of the same instance.** A plain insert would fail on
+///   `singleton`'s primary key where the right outcome is a no-op.
 /// - **A changed target schema.** The target schema is configuration that can
 ///   change between deploys, so the marker's `target_schema` follows the
 ///   config; the update is skipped when it and `attached_version` match.
@@ -416,12 +380,9 @@ async fn schema_has_any_tables(
 }
 
 /// Whether `schema` contains refinery's own migration ledger
-/// (`refinery_schema_history`). That table is created by the very first
-/// migration refinery ever applies in a schema, so finding it — even
-/// without a `trellis_instance` marker — means this schema is a Trellis
-/// instance that crashed partway through its first-ever migrate, not a
-/// foreign schema. Schema-qualified explicitly rather than relying on
-/// `search_path`, matching [`read_marker`].
+/// (`refinery_schema_history`), which marks a Trellis instance even without
+/// a `trellis_instance` marker. Schema-qualified explicitly rather than
+/// relying on `search_path`, matching [`read_marker`].
 async fn schema_has_refinery_ledger(
     client: &tokio_postgres::Client,
     schema: &str,
@@ -439,12 +400,8 @@ async fn schema_has_refinery_ledger(
 /// Reads the identity marker from `schema`, if its `trellis_instance` table
 /// exists yet *and has a row*. Both "table doesn't exist" (every fresh
 /// attach) and "table exists but is empty" (a crash between the runner
-/// creating it and [`seed_marker`] committing) read as `None` — a schema
-/// we're safe to (re)seed, not an error — so this uses `query_opt`, not
-/// `query_one`, on both the existence probe's absence and the row lookup:
-/// a `query_one` against a zero-row `trellis_instance` would surface as an
-/// opaque `Error::Connect` rather than the "no marker yet" case it actually
-/// is.
+/// creating it and [`seed_marker`] committing) read as `None`, a schema
+/// we're safe to (re)seed, so both lookups use `query_opt`.
 async fn read_marker(
     client: &tokio_postgres::Client,
     schema: &str,

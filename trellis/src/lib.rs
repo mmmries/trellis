@@ -3,89 +3,53 @@
 //!
 //! [`Trellis`] is the embedder's entry point — one facade covering the
 //! whole lifecycle: apply migrations, register transform definitions, list
-//! them, request backfills, and run the live pipeline
-//! (capture, ring maintenance, and N application workers). It composes
-//! everything below into one interface so callers never stitch the
-//! primitives together themselves; [`Client`] is the runtime it
-//! starts, still public for embedders that want to drive it directly.
-//! [`BlockingTrellis`] wraps the same facade for callers that
-//! can't assume a `tokio` runtime on their own thread (the FFI
-//! bindings). Those three are tier 1 in
-//! `docs/decisions/0012-curate-public-api-demote-engine-modules.md` — the
-//! only front doors.
+//! them, request backfills, and run the live pipeline. [`Client`] is the
+//! runtime it starts, public for embedders that want to drive it directly.
+//! [`BlockingTrellis`] wraps the same facade for callers that can't assume a
+//! `tokio` runtime on their own thread (the FFI bindings). Those three are
+//! the only front doors (tier 1 of ADR-0012).
 //!
 //! Every public name is re-exported at the crate root; the modules that
 //! define them are private (`otel`, behind the `otlp` feature, is the one
-//! public module). Tier 2 is the small set of composable primitives
-//! an embedder may reach for directly instead of going through the facade:
+//! public module). Tier 2 is the small set of composable primitives an
+//! embedder may reach for directly:
 //!
 //! - [`Config`] resolves from CLI args + environment (`Config::resolve`) or
 //!   from a DSN.
 //! - [`migrate()`] applies Trellis's embedded SQL migrations, after checking
-//!   that the configured schema is safe to attach to — see
-//!   `docs/instance-identity.md`.
+//!   that the configured schema is safe to attach to
+//!   (`docs/instance-identity.md`).
 //! - [`ErrorCode`] is a small, stable taxonomy every error type in this
-//!   crate can report via a `code()` method, independent of its own (freely
-//!   growing) internal variants — see
-//!   `docs/decisions/0008-public-api-design.md`, decision 3.
+//!   crate reports via a `code()` method (ADR-0008).
 //! - [`statement_kind`] names which form a statement is ([`StatementKind`])
-//!   without applying it, using `apply`'s own parser — the check a binding
-//!   makes before handing a statement to `apply`.
+//!   without applying it, using `apply`'s own parser.
 //! - [`target_select_sql`] renders a stored definition as the `SELECT` that
 //!   computes its whole target, for a test that runs with Trellis off.
-//! - [`Metrics`] is a facade over the `metrics`/`metrics-exporter-prometheus`
-//!   in-process registry and its Prometheus text
-//!   exposition ([`Trellis::metrics`]) — see
-//!   `docs/observability.md` and
-//!   `docs/decisions/0009-observability-decisions.md`.
-//! - Logs/traces flow through the plain `tracing`
-//!   facade — spans modeling the propagation path (source commit → hop →
-//!   hop → apply, ADR-0009 decision 3) and events at operationally
-//!   meaningful points, in `capture` and `staging` directly, not a
-//!   separate module of their own. `otel` (behind the optional `otlp`
-//!   Cargo feature, off by default) is the OTLP export layer an embedder can
-//!   add to their own subscriber; with the feature off, or with no
-//!   subscriber installed at all, spans/events cost only `tracing`'s own
-//!   near-zero no-subscriber overhead.
+//! - [`Metrics`] is the in-process metrics registry and its Prometheus text
+//!   exposition ([`Trellis::metrics`]); see `docs/observability.md`.
+//! - Logs and traces flow through the plain `tracing` facade. `otel` (behind
+//!   the optional `otlp` Cargo feature) is the OTLP export layer an embedder
+//!   can add to their own subscriber.
 //!
 //! Trellis's connection pool is not among them: an embedder reads targets and
 //! its own tables on its own connections, schema-qualifying target names
 //! (`docs/embedding.md`).
 //!
-//! Tier 3 is the engine — `defs` (parses, validates, and catalogs transform
-//! definitions), `capture` (the triggers that stage each source-table change
-//! into the durable staging ring in its writer's transaction), `intake` (the
-//! rebuild of a table's readers), and `staging`
-//! (the ring, sealing, claim-time fold, and the exactly-once apply path) —
-//! together with everything beneath them. They are `pub(crate)`: machinery
-//! the facade composes, not names an embedder can write. See
-//! `docs/staging-and-claiming/README.md` and
-//! `docs/decisions/0004-transform-definition-grammar.md` for what they do,
-//! and ADR-0012 for why they aren't API. `dev` (behind the off-by-default
-//! `test-util` feature) is the one curated, uncommitted door onto them, for
-//! the generative suite's independent SQL oracle and the benchmark's scenario
-//! oracle.
+//! The engine (tier 3: `defs`, `capture`, `intake`, `staging` and everything
+//! beneath them) is `pub(crate)`: machinery the facade composes, not API.
 //!
 //! Trellis maintains target tables incrementally from source tables. A
-//! definition is one of three shapes: a 1-1 transform (one target row per
-//! source row), an aggregate (`GROUP BY` with invertible functions), or a
-//! `JOIN` transform; `docs/transforms.md` is the grammar reference and lists
-//! the supported sources and targets. Triggers on each source table stage
-//! every change into a durable ring in its writer's transaction; application
-//! workers claim sealed segments, fold them, and apply them to the targets
-//! exactly once. A definition that can no longer be maintained correctly is
-//! stopped with a reason rather than left to drift, and rows a transform
-//! cannot produce are quarantined; `docs/operations.md` describes both and
-//! how to repair them. `docs/data-flow.md` and `docs/staging-and-claiming/`
-//! describe the pipeline, and `docs/known-correctness-gaps.md` lists the
-//! ways a target can go stale or wrong without Trellis repairing it.
-//!
-//! The ring has a fixed `staging::RING_SIZE` of 4 slots; a `drained`
-//! segment's slot is freed for reuse by retirement
-//! (`docs/staging-and-claiming/06-cleanup-and-reclaim.md`), run in the
-//! maintenance loop's housekeeping
-//! ([`ClientOptions::housekeeping_interval`]) and as the
-//! one-retry-on-`RingFull` step of sealing.
+//! definition is a 1-1 transform (one target row per source row), an
+//! aggregate (`GROUP BY` with invertible functions), or a `JOIN` transform;
+//! `docs/transforms.md` is the grammar reference. Triggers on each source
+//! table stage every change into a durable ring in its writer's transaction;
+//! application workers claim sealed segments, fold them, and apply them to
+//! the targets exactly once. A definition that can no longer be maintained
+//! correctly is stopped with a reason rather than left to drift, and rows a
+//! transform cannot produce are quarantined (`docs/operations.md`).
+//! `docs/data-flow.md` describes the pipeline, and
+//! `docs/known-correctness-gaps.md` lists the ways a target can go stale or
+//! wrong without Trellis repairing it.
 
 // Tier 1 (the facade) and tier 2 (composable primitives) — see ADR-0012.
 #[cfg(not(feature = "internals"))]
@@ -156,16 +120,13 @@ pub(crate) mod release_version;
 pub(crate) mod takeover;
 pub(crate) mod tls;
 
-// Tier 3 (the engine) — see ADR-0012. Crate-private: no external crate names
-// `trellis::defs::*`, `trellis::staging::*`, or `trellis::intake::*`. The
-// curated crate-root re-exports below are the boundary, not a suggestion
-// layered over reachable internals.
+// Tier 3 (the engine) — see ADR-0012. Crate-private: the curated crate-root
+// re-exports below are the boundary.
 //
 // `internals` (off by default, never on a production dependency edge) opens
 // them back up for this crate's *own* `tests/` targets, which are separate
 // compilation units and so cannot see `pub(crate)` — see `Cargo.toml`. It is
-// not the ADR's sanctioned exception, and it is not API; see `dev` below for
-// the sibling crates' curated, equally uncommitted surface.
+// not API; see `dev` below for the sibling crates' curated surface.
 //
 // `capture` generates the statement triggers that append
 // source changes to the ring inside the writer's transaction (ADR-0002).
@@ -198,26 +159,19 @@ pub mod fence;
 pub(crate) mod locks;
 #[cfg(feature = "internals")]
 pub mod locks;
-// `temporal` sits with tier 3 rather than beside `float`/
-// `integer` in tier 2 for one concrete reason: its public signatures name
-// `defs::pg_type::PgType`, which is itself crate-private above. The temporal
-// families have no `ValueType` variant of their own, unlike
-// integers and floats (see that module's doc comment), so there
-// is no tier-2-visible type to hang them off.
+// `temporal` sits with tier 3 rather than beside `float`/`integer` in tier 2
+// because its public signatures name `defs::pg_type::PgType`, which is
+// crate-private above.
 #[cfg(not(feature = "internals"))]
 pub(crate) mod temporal;
 #[cfg(feature = "internals")]
 pub mod temporal;
-// `netaddr` sits here for the same reason `temporal` does: its
-// public signatures name `defs::pg_type::PgType`, itself crate-private
-// above.
+// `netaddr` sits here for the same reason `temporal` does.
 #[cfg(not(feature = "internals"))]
 pub(crate) mod netaddr;
 #[cfg(feature = "internals")]
 pub mod netaddr;
-// `jsonb` sits here for the same reason `temporal`/`netaddr`
-// do: its public signatures name `defs::pg_type::PgType`, itself
-// crate-private above.
+// `jsonb` sits here for the same reason `temporal` does.
 #[cfg(not(feature = "internals"))]
 pub(crate) mod jsonb;
 #[cfg(feature = "internals")]

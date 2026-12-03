@@ -16,13 +16,10 @@ const SHORT_FLAG: &str = "-d";
 /// Scans `args` for `--database-url`/`-d <URL>` and removes it (and its
 /// value) if found, returning the value.
 ///
-/// Deliberately position-independent — it finds the flag wherever it sits in
-/// `args` — rather than only recognizing it before or only after the
-/// subcommand name. That gives an operator the same result whether they
-/// write `trellis --database-url <URL> apply <GRAMMAR>` or
-/// `trellis apply --database-url <URL> <GRAMMAR>`, without this crate
-/// needing a general per-subcommand flag-parsing framework: callers just run
-/// this once, on the full argv, before splitting off the subcommand name.
+/// Position-independent: `trellis --database-url <URL> apply <GRAMMAR>` and
+/// `trellis apply --database-url <URL> <GRAMMAR>` give the same result.
+/// Callers run this once, on the full argv, before splitting off the
+/// subcommand name.
 ///
 /// Returns `Ok(None)` if the flag isn't present at all (callers then fall
 /// back to `trellis::Config::resolve`'s own env-var chain). Errors if the flag

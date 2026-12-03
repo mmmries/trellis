@@ -5,7 +5,7 @@
 //! module reads the TLS options out of the DSN first ([`split_dsn`]), hands
 //! the rest to that parser, and builds a rustls connector from them
 //! ([`TlsSpec::connector`]). The options and their rules are documented for
-//! users in `docs/embedding.md` (the "TLS" section).
+//! users in `docs/embedding.md#tls-to-postgres`.
 //!
 //! Nothing here puts a secret in an error: the messages are fixed text plus
 //! file paths, never a DSN fragment or file contents.

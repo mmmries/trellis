@@ -63,7 +63,7 @@ fn columns() -> HashMap<String, ValueType> {
         ("round", ValueType::Numeric),
         ("abs", ValueType::Integer(IntWidth::Int4)),
         ("castx", ValueType::Integer(IntWidth::Int4)),
-        // Type-name aliases that are also valid column names (#1455).
+        // Type-name aliases that are also valid column names.
         ("int", ValueType::Integer(IntWidth::Int2)),
         ("int4", ValueType::Integer(IntWidth::Int2)),
         ("int8", ValueType::Integer(IntWidth::Int2)),
@@ -336,7 +336,7 @@ fn a_cast_to_any_other_type_or_with_a_modifier_is_refused_by_name() {
         "int2",
         "bigserial",
         "float8",
-        // Postgres's `dec` is a `numeric` alias #1455 did not admit.
+        // Postgres's `dec` is a `numeric` alias this grammar does not admit.
         "dec",
         "text",
         "real",
@@ -420,7 +420,7 @@ fn every_operator_row_has_the_postgres_result_type() {
     assert_type("CAST(i4 AS numeric)", N);
     assert_type("CAST(i8 AS numeric)", N);
     assert_type("CAST(5 AS bigint)", I8);
-    // A cast to the operand's own type is the identity (#1642).
+    // A cast to the operand's own type is the identity.
     assert_type("CAST(i4 AS integer)", I4);
     assert_type("CAST(i4 AS int4)", I4);
     assert_type("CAST(i8 AS bigint)", I8);
@@ -431,7 +431,7 @@ fn every_operator_row_has_the_postgres_result_type() {
 }
 
 /// A correct `SUM(CAST(c AS bigint))` keeps defining after `c` widens from
-/// `integer` to `bigint`, which makes the cast an identity (#1642).
+/// `integer` to `bigint`, which makes the cast an identity.
 #[test]
 fn an_aggregate_over_an_identity_cast_defines() {
     let mut columns = columns();

@@ -1,112 +1,49 @@
-//! Row-level security that applies to the Trellis role.
+//! Row-level security that applies to a role Trellis runs as
+//! (`docs/transforms.md#row-level-security-on-a-role-trellis-runs-as`).
 //!
-//! Trellis doesn't support a table whose row-level security policies apply
-//! to its own role. Capture still sees every changed row, because transition
-//! tables ignore RLS, but every path that *reads* a table runs as the Trellis
-//! role, and the policies filter those reads: a build never sees a hidden
-//! row, a per-key Re-derive reads a hidden key as gone and deletes its target
-//! row, and `self_check`'s
+//! Capture still sees every changed row, because transition tables ignore
+//! RLS, but every path that *reads* a table runs as the Trellis role and the
+//! policies filter it: a build never sees a hidden row, a per-key Re-derive
+//! reads a hidden key as gone and deletes its target row, and `self_check`'s
 //! recompute agrees with the wrong answer. So does a capture function's
-//! re-read of the live row, which runs as the function's owner,
-//! the role that owns the ring.
+//! re-read of the live row, which runs as the ring's owner. Whether a policy
+//! hides a row depends on the row, so the check is whether policies *apply*
+//! at all: `USING (true)` is refused like any other.
 //!
-//! Whether a policy actually hides a row depends on the row, so the check is
-//! whether policies *apply* at all. A policy that applies but hides nothing
-//! (`USING (true)`) is refused like any other; exempt the role instead.
+//! [`applying`] reads Postgres's own rule (`check_enable_rls`) from catalog
+//! columns any role can read, for the roles [`Readers`] names:
 //!
-//! # When policies apply to a role
-//!
-//! Postgres's own rule (`check_enable_rls`), read from the catalog for each
-//! role that reads (see [`Readers`]):
-//!
-//! 1. The table has RLS enabled (`pg_class.relrowsecurity`). If not, nothing
+//! 1. The table has RLS enabled (`pg_class.relrowsecurity`), or nothing
 //!    applies.
-//! 2. A superuser, or a role with `BYPASSRLS` (`pg_roles.rolbypassrls`, its
-//!    own attribute: a role doesn't inherit it from roles it is a member of),
-//!    bypasses RLS, `FORCE` or not.
-//! 3. The table's owner bypasses it unless `FORCE ROW LEVEL SECURITY` is set
-//!    (`relforcerowsecurity`). Ownership is `has_privs_of_role`: the owner
-//!    itself, or a role that inherits the owner's privileges through
-//!    membership, which is what `pg_has_role(..., 'USAGE')` answers. A member
-//!    without `INHERIT` isn't the owner here.
+//! 2. A superuser, or a role with `BYPASSRLS` (its own attribute: a role
+//!    doesn't inherit it from roles it is a member of), bypasses RLS, `FORCE`
+//!    or not.
+//! 3. The table's owner bypasses it unless `relforcerowsecurity` is set.
+//!    Ownership is `has_privs_of_role`, which `pg_has_role(..., 'USAGE')`
+//!    answers: a member without `INHERIT` isn't the owner here.
 //! 4. Anyone else gets the policies.
 //!
-//! Every input is a catalog column any role can read, so the check needs no
-//! privilege beyond connecting.
+//! Define refuses with [`super::catalog::CatalogError::RowSecurityApplies`],
+//! for the ring's owner and not the session's role (registration reads no
+//! source rows, so a process that only defines needn't be able to);
+//! the capture pass pauses the readers
+//! (`staging::schema_change::pause_readers_of_unsupported`), since RLS, the
+//! owner, `BYPASSRLS` or a membership can change after define; `self_check`'s
+//! capture audit reports it (`staging::capture_audit::CaptureFault::RowSecurity`).
 //!
-//! # Where it is checked
+//! Drain threads in another process, as another login role, aren't seen from
+//! here. Behind the checks every Trellis connection sets `row_security = off`
+//! ([`crate::pool::ROW_SECURITY_OFF`]), so a filtered statement fails with
+//! `42501`, which the drain classifies as halting
+//! (`staging::quarantine::classify`) and pauses what it reaches, reading the
+//! refused tables with [`applying`] as its own role (`staging::halt`).
 //!
-//! - **Defining** a transform refuses its source, and a `JOIN`'s joined
-//!   table, when the policies apply to the ring's owner
-//!   ([`super::catalog::CatalogError::RowSecurityApplies`]). Not the
-//!   session's role: registration reads no source rows, and a process that
-//!   only defines transforms needn't run as a role that could.
-//!   `ALTER TRANSFORM` adds no table to read. A source that is another
-//!   definition's target is checked for the session's role alone
-//!   ([`Readers::Session`]).
-//!   No capture function reads it, so the ring's owner never does.
-//! - **The staging worker's capture pass** pauses every definition that
-//!   reads a table whose policies now apply to the ring's owner or to the
-//!   worker's own role, recording why in `capture_failures`
-//!   (`staging::schema_change::pause_readers_of_unsupported`): each
-//!   captured table, and each table another definition's target is, which
-//!   the target-mutation seam feeds, for the worker's own role alone
-//!   ([`Readers::Session`]). RLS can be enabled or forced, a table
-//!   handed to another owner, or a role's `BYPASSRLS` or membership taken
-//!   away, after define.
-//! - **`self_check`'s capture audit** reports it for the ring's owner or the
-//!   caller's role, whose recompute it would filter, or the caller's role
-//!   alone for a seam-fed table
-//!   (`staging::capture_audit::CaptureFault::RowSecurity`).
-//!
-//! Drain threads in another process, running as another login role, aren't
-//! seen from here: a deployment runs every worker as the Trellis role or a
-//! member of it.
-//!
-//! # `row_security = off`
-//!
-//! The checks above are the friendly half. Behind them, every connection
-//! Trellis opens sets `row_security = off` ([`crate::pool::ROW_SECURITY_OFF`]),
-//! so a statement the policies would filter, as whatever role it runs as,
-//! fails with `42501` instead of reading or writing the wrong rows. The drain
-//! classifies that as halting (`staging::quarantine::classify`) and pauses
-//! what it reaches, reading the refused tables off the catalog with
-//! [`applying`] as its own role (`staging::halt`). That is what covers the
-//! drain threads above.
-//!
-//! # A definition's target
-//!
-//! Trellis also *writes* each definition's target, and policies that apply
-//! to the writer filter those writes: an `UPDATE` or `DELETE` skips the rows
-//! they hide, leaving them as they were, and an `INSERT` fails their `WITH
-//! CHECK`, raising in the drain. So the same rule applies to a target, for
-//! the role that writes it ([`Readers::Target`]).
-//!
-//! **Which role writes.** Every target write (apply's, a build's, a
-//! rebuild's orphan delete) is plain SQL on a Trellis connection, so it runs
-//! as that connection's login role: the drain thread's or the worker's. No
-//! capture function is involved (targets aren't captured), and nothing
-//! switches role. So the ring's owner isn't checked for a target: in a
-//! deployment whose workers log in as a member of it, the target belongs to
-//! the role that defined it, the ring's owner may own nothing of it, and
-//! checking it would refuse a target the workers write as its owner.
-//!
-//! **When it can fire.** Registration always creates the target, as the
-//! session's role (Trellis never adopts a table), with row-level
-//! security off. So the policies only come to apply to its writer if
-//! someone enables RLS and the writer doesn't own the table (another owner,
-//! or a membership taken away), forces RLS on it, or takes away the
-//! writer's `BYPASSRLS`. Enabling RLS on a target the writer owns, for the
-//! application's roles that read it, fires nothing.
-//!
-//! - **Defining** checks the new target for the session's role right after
-//!   creating it, which only fires when an event trigger turns RLS on for
-//!   new tables and forces it, or hands the table to another owner.
-//! - **The capture pass** checks each target for the worker's own role and
-//!   pauses the definition that writes it. Its readers are checked as for
-//!   any table another definition targets, above.
-//! - **`self_check`'s capture audit** checks the definition's target for the
-//!   caller's role, which reads it to compare.
+//! Policies that apply to a target's writer filter its writes: an `UPDATE` or
+//! `DELETE` skips the rows they hide and an `INSERT` fails their `WITH
+//! CHECK`. [`Readers::Target`] says which role is checked: not the ring's
+//! owner, which may own nothing of a target the workers write as its owner.
+//! Enabling RLS on a target the writer owns, for the application's roles
+//! that read it, fires nothing.
 
 use std::fmt;
 

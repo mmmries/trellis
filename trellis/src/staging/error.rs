@@ -1,10 +1,8 @@
 //! Errors the staging ring's append path and session guards can produce.
 //!
 //! A staging-local enum, plain `Display` + `std::error::Error`, no
-//! `thiserror`/`anyhow` — matching [`crate::error::Error`]'s convention
-//! (see that module's doc comment) and [`crate::defs::catalog::CatalogError`]
-//! for the pattern of a module-local error that composes with the crate's
-//! via `From`.
+//! `thiserror`/`anyhow`, matching [`crate::error::Error`]'s convention. It
+//! composes with the crate's error via `From`.
 
 use std::fmt;
 use std::time::Duration;
@@ -47,14 +45,13 @@ pub enum StagingError {
     /// phases. Failing loud here (rather than admitting or excluding every
     /// row) is what turns that window into a stall instead of a silent
     /// double-apply or data loss; see
-    /// docs/staging-and-claiming/03-sealing-and-the-fence.md ("A
-    /// deliberately-skipped case").
+    /// docs/staging-and-claiming/03-sealing-and-the-fence.md#a-deliberately-skipped-case.
     UnfencedSealedSegment { seg_seq: i64 },
     /// `super::converge::await_converged` exhausted its timeout budget
     /// without `converged_through(token)` ever returning true. Named rather
     /// than a generic "values not stabilizing" message
-    /// (docs/staging-and-claiming/07-convergence-and-await.md, "What the
-    /// await waits for"): that framing implies a schema cycle, which is not what
+    /// (docs/staging-and-claiming/07-convergence-and-await.md#what-the-await-waits-for):
+    /// that framing implies a schema cycle, which is not what
     /// this is — it just means the token hasn't cleared yet, and the caller
     /// should widen its budget or investigate the drain, not the schema.
     ConvergenceTimeout { token: PgLsn, waited: Duration },

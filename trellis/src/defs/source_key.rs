@@ -1,22 +1,13 @@
-//! The key a definition keys each table it reads by (ADR-0026, #1745).
+//! The key a definition keys each table it reads by (ADR-0026): its primary
+//! key, or the `KEY (<column>, ...)` the definition names, never a unique
+//! index Trellis picked itself.
 //!
-//! A user table is keyed by its primary key, unless the definition names
-//! another key with `KEY (<column>, ...)` directly after the table. Neither
-//! may be deferrable ([`DdlError::DeferrablePrimaryKey`], [`backing`]). With
-//! neither, define refuses ([`DdlError::NoPrimaryKey`]): Trellis never keys a
-//! user table by a unique index it picked itself. A `KEY` must be backed by a
-//! unique index over exactly its columns ([`backing`]), matched by shape,
-//! never by an index's name or oid, so the user may replace that index with
-//! an equivalent one at any time. Another transform's target is keyed by the
-//! key Trellis gave it, and a `KEY` on one is refused
-//! ([`DdlError::KeyOnTrellisTarget`]). A table is keyed one way for every
-//! transform that reads it ([`check_one_key`]).
-//!
-//! Define and `RESUME` both resolve the key here ([`admitted_key`], through
-//! `catalog::validate_live_schema`), so a `RESUME` re-validates what define
-//! validated against the table as it is now. From define on, the key is the
-//! table's record (`definition_keys`, [`super::recorded_keys`]), which every
-//! other read of the table's identity keeps to.
+//! Define and `RESUME` both resolve the key through [`admitted_key`], so a
+//! `RESUME` re-validates what define validated against the table as it is
+//! now. [`backing`] matches a `KEY`'s unique index by shape, and
+//! [`check_one_key`] keeps a table keyed one way for every transform that
+//! reads it. From define on, the key is the table's record
+//! (`definition_keys`, [`super::recorded_keys`]).
 
 use tokio_postgres::GenericClient;
 use tokio_postgres::types::Type;
@@ -80,9 +71,9 @@ pub(crate) fn declared_by_reader<'a, T: AsRef<str>>(
 /// and it is valid, immediate, not partial and over no expression, every
 /// key column is under its type's default operator class and its own
 /// collation, and every key column is a validated `NOT NULL` or the index is
-/// `NULLS NOT DISTINCT`. Any such
-/// index does: the match is by shape, never by the index's name or oid, so
-/// one built to replace it serves as well. One statement, so one snapshot.
+/// `NULLS NOT DISTINCT`. Any such index does: the match is by shape, never
+/// by the index's name or oid, so one built to replace it serves as well.
+/// One statement, so one snapshot.
 pub(crate) async fn backing(
     client: &impl GenericClient,
     table: &str,
@@ -273,8 +264,8 @@ pub(crate) async fn admitted_key(
             });
         };
         // A record that renders a key column raw that can hold `NULL` now
-        // can't key a new reader: its `NULL`s would render as empty parts
-        // (#2147). A resume records the key again first, so it passes.
+        // can't key a new reader: its `NULL`s would render as empty parts.
+        // A resume records the key again first, so it passes.
         let raw = super::recorded_keys::raw_now_nullable(client, table).await?;
         if !raw.is_empty() {
             return Err(DdlError::RawKeyNowNullable {

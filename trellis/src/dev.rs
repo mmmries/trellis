@@ -1,35 +1,21 @@
 //! Dev-only, uncommitted surface — ADR-0012's one sanctioned exception.
 //!
 //! **This is not API.** Nothing here carries a public-API or semver
-//! commitment; anything reached through it may change without notice. It is
-//! compiled only under `cfg(test)` or the off-by-default `test-util` cargo
-//! feature, which no production dependency edge may ever enable — see
-//! `Cargo.toml`'s `test-util` comment for the workspace feature-unification
-//! rule and the `strings` check that enforces it.
+//! commitment. It is compiled only under `cfg(test)` or the off-by-default
+//! `test-util` cargo feature, which no production dependency edge may ever
+//! enable — see `Cargo.toml`'s `test-util` comment.
 //!
-//! ADR-0012 puts `defs`, `staging`, and `intake` behind `pub(crate)`: the
-//! sibling crates drive the system through the facade and verify against
-//! Postgres, not by calling engine functions. The exception the ADR sanctions
-//! is the generative fuzz suite's SQL oracle, which renders a definition back to
-//! a `SELECT` and must stay independent of the shipped `self_check` audit
-//! (ADR-0013), so it cannot become a public method. This module is the
-//! oracle's reach into the engine: the small set of type and registry lookups
-//! its correctness assertions need. `benchmark`'s scenario oracle, which renders
-//! the engine's own `SELECT` for a definition and compares a persisted target
-//! against it, is the same shape of consumer.
+//! The sibling crates drive the system through the facade and verify against
+//! Postgres. This module is the reach into the engine their oracles need: the
+//! generative suite's SQL oracle, which must stay independent of the shipped
+//! `self_check` audit (ADR-0013), and `benchmark`'s scenario oracle. The
+//! paths mirror the engine's own (`trellis::dev::defs::ast::TransformDef`).
 //!
-//! The paths here mirror the engine's own, so a consumer writes
-//! `trellis::dev::defs::ast::TransformDef` where it used to write
-//! `trellis::defs::ast::TransformDef`.
+//! Adding to this module is a deliberate, visible act. To *drive the engine
+//! into a state*, go through `Trellis`/`Client` instead (ADR-0012).
 //!
-//! Adding to this module is a deliberate, visible act. If you are reaching
-//! for something here in order to *drive the engine into a state*, that is
-//! the thing ADR-0012 says to do through `Trellis`/`Client` instead.
-//!
-//! This is **not** the door this crate's own `tests/` targets use — those are
-//! separate compilation units exercising the engine directly by design, and
-//! they see `defs`/`staging`/`intake` through the `internals` feature
-//! instead. See `Cargo.toml`.
+//! This crate's own `tests/` targets don't use this door: they see
+//! `defs`/`staging`/`intake` through the `internals` feature.
 
 /// The default instance schema name, for harnesses that build a `Config` or
 /// name Trellis's own tables without resolving one.
@@ -53,9 +39,8 @@ pub mod metrics {
 
 /// The engine items `generative` and `benchmark` reach for under `defs`.
 pub mod defs {
-    /// The parsed definition AST. The fuzz generator emits definition *text*
-    /// and installs it through the public path (ADR-0012), but its oracle and
-    /// coverage tracker still need to name the shapes it generated.
+    /// The parsed definition AST, for the fuzz suite's oracle and coverage
+    /// tracker to name the shapes it generated.
     pub use crate::defs::ast;
     /// The SQL renderers `benchmark`'s scenario oracle compares a persisted
     /// target against.
@@ -63,11 +48,9 @@ pub mod defs {
     /// Function/operator/aggregate registries: the source of truth the oracle
     /// consults instead of hardcoding the engine's accepted spellings.
     pub use crate::defs::registry;
-    /// The typed-literal allowlist and its shared SQL renderer. The
-    /// suite's own `render_expr` has to spell an `Expr::TypedLiteral` back
-    /// out — both as definition source text and as oracle SQL — and must do
-    /// it from the engine's table rather than a second, drifting copy, for
-    /// the same reason `registry` is reachable here.
+    /// The typed-literal allowlist and its shared SQL renderer, so the
+    /// suite's own `render_expr` spells an `Expr::TypedLiteral` from the
+    /// engine's table rather than a second, drifting copy.
     pub use crate::defs::typed_literal;
 
     /// The 1-1 JOIN's fan-out chunk and fan-out warning threshold
@@ -128,7 +111,7 @@ pub mod staging {
     pub use crate::staging::claim::MIN_ROWS_TO_SPLIT;
     /// Lowers the split threshold for this process, so the star tier's
     /// small batches split across workers and a root row's pages at two
-    /// positions drain side by side (#1817).
+    /// positions drain side by side.
     pub use crate::staging::claim::set_min_rows_to_split;
 
     /// The split threshold batches seal with in this process:
@@ -144,9 +127,7 @@ pub mod staging {
     pub use crate::client::reconcile_pass;
     /// `seal_phase1`/`seal_phase2` force a seal boundary at a deterministic
     /// point so two changes land in distinct segments instead of depending on
-    /// a maintenance tick's timing. There is no facade equivalent — "seal
-    /// now" is an internal cadence concern, not a user capability — so this
-    /// stays a gated reach rather than a new public method.
+    /// a maintenance tick's timing.
     /// `retire_drained_segments` rides along because a forced seal must
     /// answer `RingFull` the same way the engine's own seal-on-demand does:
     /// retire what's retirable, then retry.
@@ -177,7 +158,7 @@ pub mod staging {
     pub use crate::staging::group_basis::explain_whole_source_reads;
     /// A 1-1 `JOIN` definition's `R`, `M`, `J`, target and sources as
     /// applied, read under one snapshot, for the 1-1 `JOIN` tier's in-run
-    /// invariant (#1709).
+    /// invariant.
     pub use crate::staging::one_to_one_join_snapshot;
     /// One page of a `self_check` walk, for `benchmark`'s `self-check-walk`:
     /// it walks a JOIN target's `P` and `M` parts alone, from the

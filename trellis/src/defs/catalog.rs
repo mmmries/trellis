@@ -1,84 +1,39 @@
 //! Postgres-backed catalog for transform definitions.
 //!
-//! **Schema choice**: a definition is stored as its original source text
-//! (`transform_definitions.definition_text`) rather than a serialized AST.
-//! Reading it back re-parses via [`super::parse`], reusing the grammar's
-//! own parser instead of standing up a second, independently-drifting
-//! serialization format for the same information. The tradeoff is a
-//! re-parse on every read; given definitions are small and read
-//! infrequently relative to the source-row volume they govern, that's the
-//! right side to take the cost on.
+//! Entry points: [`install_definition`] (define; `create_definition` is the
+//! test fixture), [`alter_transform`] (`ALTER TRANSFORM`), `revalidate` (a
+//! resume's re-check of define's rules), and the reads
+//! [`definition_by_target`], `dependents_of` and [`transforms_for_source`].
+//! Pause and drop are in `super::lifecycle`. Every failure is a
+//! [`CatalogError`]; `docs/errors.md` owns each condition and its remedy.
 //!
-//! Every source table has exactly one monotonically increasing version, in
+//! **Storage.** A definition is stored as its source text
+//! (`transform_definitions.definition_text`), not a serialized AST: a read
+//! re-parses it via [`super::parse`], so there is no second format to drift
+//! from the grammar.
+//!
+//! Every source table has one monotonically increasing version, in
 //! `source_table_versions`, that definition creation bumps in the same
-//! transaction as the insert. That version lives in a real, lockable row
-//! (not a computed value) so stage 05's version fence can `FOR SHARE`/
-//! `FOR UPDATE` it directly.
+//! transaction as the insert. It is a real, lockable row (not a computed
+//! value) so the version fence can `FOR SHARE`/`FOR UPDATE` it.
 //!
-//! v1 definitions are immutable: this module only exposes creation and
-//! read, no update/delete.
+//! **Names are qualified (ADR-0011).** `transform_definitions.source_table`/
+//! `target_table`, `source_table_versions.source_table` and
+//! `schema_nodes`/`schema_edges` hold `schema.table`, resolved once at
+//! definition-acceptance time. Every later read treats the value as already
+//! qualified and must not re-resolve it: see
+//! [`resolve_source_schema_in_txn`] for why that fails, and
+//! [`resolve_graph_identity_in_txn`] for how a bare `def.source` is
+//! qualified before the graph sees it.
 //!
-//! **Source and target identity are both fully-qualified
-//! (ADR-0011).** `transform_definitions.source_table`/`target_table` and
-//! `source_table_versions.source_table` hold `def.source`/`def.target`
-//! resolved to their `schema.table` identity exactly once, at
-//! definition-acceptance time (`create_definition_inner`'s
-//! [`resolve_source_schema_in_txn`] call for the source side,
-//! `Config::target_schema`/`intake::qualify` for the target
-//! side), never the bare spelling the grammar parsed. Every read of any of
-//! these columns downstream must treat the value as already-qualified and
-//! must not re-resolve it — see [`resolve_source_schema_in_txn`]'s own doc
-//! comment for exactly why re-resolving a qualified value fails outright
-//! rather than merely being redundant. A handful of read sites deliberately
-//! stay bare regardless — `column_dependents`, `definition_by_target`, and
-//! every `app.rs` read reachable through
-//! `docs/decisions/0003-quarantine-storage-and-api.md`'s
-//! `transform.column` addressing scheme — because their callers only ever
-//! have the bare name that addressing scheme itself accepts (the *grammar*
-//! has an explicit `schema.table` spelling for `TRANSFORM`/
-//! `FROM`, but `transform.column` quarantine addressing is a separate,
-//! unrelated syntax this module's own read sites still speak, and it hasn't
-//! grown qualified-target syntax of its own) or because re-exposing the
-//! qualified spelling through that addressing scheme would misparse a real
-//! transform address as a column one (see each function's own doc comment);
-//! these match
-//! `target_table`'s bare table-name suffix via `split_part` rather than the
-//! qualified column directly.
-//!
-//! **`schema_nodes`/`schema_edges` key on qualified identity too
-//! (ADR-0011).** `public.posts` and `archive.posts` are distinct nodes
-//! with independent edges — `resolve_node_in_txn`/`resolve_node` and
-//! `reject_if_table_cycle` all require an already-qualified `table_name`
-//! now (see [`resolve_graph_identity_in_txn`]'s doc comment for how a bare
-//! `def.source` gets there before either is ever called).
-//!
-//! **Bare target-table suffixes are still enforced globally unique, just no
-//! longer by `target_table`'s own `unique` constraint.** Qualifying
-//! `target_table` narrowed that constraint to the qualified spelling
-//! only, which would otherwise let e.g. `public.foo` and `custom.foo`
-//! coexist as two live definitions — exactly the ambiguity every
-//! `split_part`-based bare-suffix read site above assumes can't happen.
-//! `create_definition_inner` re-closes that gap itself, at write time,
-//! rejecting a new definition with [`CatalogError::TargetTableSuffixCollision`]
-//! if its qualified target would collide with another live definition's
-//! bare suffix under a different schema — see that check's own comment for
-//! why this stays provisional even with the explicit
-//! `schema.table` grammar and the graph qualification:
-//! every bare-suffix reader above is still bare-keyed, so the guard
-//! still applies uniformly regardless of whether a colliding target arrived
-//! via explicit qualification or bare resolution. This is now double-enforced,
-//! not merely application-level: `transform_definitions_target_suffix_idx`
-//! is a real Postgres
-//! expression unique index on `split_part(target_table, '.', 2)`, the same
-//! DB-level backstop `target_table`'s own `unique` constraint already is for
-//! exact-qualified-name collisions — it closes the race two concurrent
-//! `create_definition` calls could otherwise win against each other's
-//! same-transaction-invisible, still-uncommitted inserts. The app-level
-//! check stays the primary path (a typed, name-carrying error beats a raw
-//! constraint violation for the common, non-racing case); the rare
-//! insert-time failure that check can't see is caught and translated back
-//! into the same [`CatalogError::TargetTableSuffixCollision`] rather than
-//! surfacing as an opaque [`CatalogError::Db`].
+//! **Bare target names are unique across schemas.** `transform.column`
+//! addressing (ADR-0003) and the reads behind it (`definition_by_target`,
+//! `column_dependents`) take a bare target name and match
+//! `split_part(target_table, '.', 2)`. `create_definition_inner` refuses a
+//! second target with the same bare name
+//! ([`CatalogError::TargetTableSuffixCollision`]), and the unique index
+//! `transform_definitions_target_suffix_idx` backs that check against two
+//! concurrent defines, which can't see each other's uncommitted inserts.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -123,11 +78,9 @@ pub enum CatalogError {
     Db(tokio_postgres::Error),
     /// Acquiring a connection from the pool failed.
     Pool(crate::error::Error),
-    /// A definition's persisted `source_columns` jsonb held a value other
-    /// than `"numeric"`/`"text"`/`"boolean"`/`"uuid"` for some column —
-    /// meaning the row was written by something other than
-    /// `create_definition_inner`, the only writer, which only ever encodes
-    /// `ValueType`'s variants.
+    /// A definition's persisted `source_columns` jsonb held a type token
+    /// this binary doesn't decode: the row was written by something other
+    /// than this module, the only writer.
     UnknownValueType { column: String, text: String },
     /// An intake step failed: resolving a qualified table name, rebuilding
     /// the readers of a table, or checking that a source is change-keyed.
@@ -164,8 +117,7 @@ pub enum CatalogError {
     /// A resume's re-keying of a 1-1 target to its source's key now
     /// (`defs::recorded_keys::repair_target_key`) would drop `column`, a
     /// former key column the definition doesn't create, and `dependents` (a
-    /// user's view, index, ...) depend on it. The repair is to drop them, or
-    /// to drop the definition and define it again.
+    /// user's view, index, ...) depend on it.
     KeyRepairBlocked {
         table: String,
         column: String,
@@ -173,8 +125,7 @@ pub enum CatalogError {
     },
     /// A resume's re-keying of a 1-1 target to its source's key now would
     /// replace its key constraint `constraint`, and `dependents` (a user's
-    /// foreign key or view) depend on it. The repair is to drop them, or to
-    /// drop the definition and define it again.
+    /// foreign key or view) depend on it.
     KeyConstraintBlocked {
         table: String,
         constraint: String,
@@ -183,10 +134,7 @@ pub enum CatalogError {
     /// A resume's re-keying of a 1-1 target would add `column`, a column of
     /// `source_table`'s key now, as a key column, and the target has a column
     /// of that name that isn't a copy of it: the definition's field of that
-    /// name (`field`), or a column the user added. The repair is to drop or
-    /// rename the user's column; for a field, which no `ALTER TRANSFORM` of
-    /// the paused transform can rename, to restore the key first; or to drop
-    /// the definition and define it again.
+    /// name (`field`), or a column the user added.
     KeyColumnTaken {
         table: String,
         column: String,
@@ -195,8 +143,7 @@ pub enum CatalogError {
     },
     /// A 1-1 definition's target is keyed by another key than its source's,
     /// and a resume found no key constraint over the target's recorded key
-    /// to re-key in place (`defs::recorded_keys::target_repair`). `revalidate`
-    /// refuses it; the repair is to drop the definition and define it again.
+    /// to re-key in place (`defs::recorded_keys::target_repair`).
     SourceKeyChanged {
         source_table: String,
         /// The target's key columns: the source key define found.
@@ -208,11 +155,9 @@ pub enum CatalogError {
     /// (...) VIRTUAL`, PostgreSQL 18), which Trellis can't capture: a
     /// statement trigger's transition table has no value for it, so a
     /// capture function imaging it fails the inserts and deletes on the
-    /// table, and images it as `NULL` in an update. Refused
-    /// by define, `ALTER TRANSFORM` and a resume (`revalidate`), for every
-    /// column the definition's capture would image from either table it
-    /// reads. The remedy is to write the column's expression in the
-    /// definition, or to make the column `STORED`.
+    /// table, and images it as `NULL` in an update. Refused by define,
+    /// `ALTER TRANSFORM` and a resume (`revalidate`), for every column the
+    /// definition's capture would image from either table it reads.
     VirtualGeneratedColumn {
         /// `schema.table`.
         table: String,
@@ -224,8 +169,7 @@ pub enum CatalogError {
     /// A `GROUP BY` or `JOIN` target's source lacks the index its `self_check`
     /// walk pages by (`super::source_index`). Refused by define and by
     /// a whole-transform resume, unless the definition says `WITHOUT SOURCE
-    /// INDEX`; `self_check` refuses it later too. The message names each
-    /// table and columns and a `create index` to run.
+    /// INDEX`; `self_check` refuses it later too.
     SourceIndexMissing {
         target: String,
         missing: Vec<super::source_index::SourceIndex>,
@@ -247,22 +191,16 @@ pub enum CatalogError {
     /// it: the probe that re-reads a group's extreme reads the source.
     ExtremeSourceNotReadable { table: String, role: String },
     /// A definition's ledger table doesn't exist, though define creates one
-    /// for every 1-1 definition. Only Trellis writes its
-    /// tables, so an operator dropped it; the build's `start` reads it and
-    /// fails, and the apply writes into it. `check_ledger_table` refuses it,
-    /// and Trellis doesn't re-create the table: the repair is to drop the
-    /// definition and define it again.
+    /// for every 1-1 definition. The build's `start` reads it and the apply
+    /// writes into it; Trellis doesn't re-create it (`check_ledger_table`).
     LedgerTableMissing {
         target: String,
         /// The table, schema-qualified.
         ledger_table: String,
     },
     /// A definition's target table doesn't exist, though define creates it.
-    /// Only Trellis writes its targets, so an operator dropped it; the
-    /// rebuild a resume starts writes into it and would fail. A whole-transform
-    /// resume refuses it (`check_target_table`), and Trellis doesn't
-    /// re-create the table: the repair is to drop the definition and define
-    /// it again.
+    /// The rebuild a resume starts writes into it, so a whole-transform
+    /// resume refuses (`check_target_table`); Trellis doesn't re-create it.
     TargetTableMissing { target: String },
     /// A definition's target schema is a Trellis catalog schema: this
     /// instance's own (`own`), which target tables stay out of so they can't
@@ -272,9 +210,7 @@ pub enum CatalogError {
     /// schema ... cascade`) would drop them, and a dump of one instance's
     /// schema would carry the other's data. Refused by define, and by a
     /// resume (`revalidate`) of a definition whose target schema has since
-    /// become one. The repair is a target in an ordinary schema: `TRANSFORM
-    /// <schema>.<target>` with such a schema, after a `DROP TRANSFORM` for a
-    /// definition a resume refused.
+    /// become one.
     TargetInCatalogSchema {
         /// The definition's target, `schema.table`.
         target: String,
@@ -284,70 +220,26 @@ pub enum CatalogError {
         /// another instance's.
         own: bool,
     },
-    /// This definition's resolved, qualified target (`{target_schema}.{def.target}`)
-    /// shares a bare table-name suffix with a *different* qualified target
-    /// some other still-persisted definition already uses — e.g.
-    /// `public.foo` alongside `custom.foo`, most plausibly from
-    /// `Config::target_schema` changing between deploys and a `TRANSFORM
-    /// ... TARGET foo` being redeclared under it.
-    /// `transform_definitions.target_table` stores the qualified spelling, so
-    /// `target_table text not null unique` (the catalog migration)
-    /// only enforces uniqueness of *that* spelling, not the bare suffix
-    /// — checked and rejected here, in
-    /// `create_definition_inner`, rather than at any individual read site,
-    /// because every `split_part(target_table, '.', 2)`-keyed reader
-    /// (`definition_by_target`, `app.rs`'s status/quarantine polls,
-    /// `generative`'s `unsettled_definitions`) assumes that suffix is
-    /// globally unique and has no way to safely cope with two definitions
-    /// colliding under it — see this variant's `Display` message for the
-    /// operator-facing explanation. (`dependents_of` joins on the qualified
-    /// name, so it's not in this list.)
+    /// This definition's qualified target shares its bare table name with
+    /// another definition's target in a different schema (`public.foo`
+    /// alongside `custom.foo`). Every bare-name read
+    /// (`split_part(target_table, '.', 2)`: `definition_by_target`, the
+    /// status and quarantine addressing) assumes a bare target name is
+    /// unique, so define refuses the second one, however its schema was
+    /// spelled.
     ///
-    /// Double-enforced: this
-    /// application-level pre-check is the primary path (it reports a
-    /// clean, typed error naming both spellings — see
-    /// `docs/decisions/0008-public-api-design.md` on why that beats a raw
-    /// Postgres unique-violation for callers), but it only ever sees its own
-    /// transaction's snapshot, so two concurrent `create_definition` calls
-    /// resolving different-schema targets for the same bare suffix could
-    /// each pass it and both commit. `transform_definitions_target_suffix_idx`
-    /// is the real
-    /// DB-level guard that closes that race; `create_definition_inner`
-    /// catches the rare insert-time unique-violation against it and
-    /// translates it into this same variant (with `existing: None` — see the
-    /// field's own doc comment) rather than letting it surface as a raw
-    /// [`CatalogError::Db`].
-    ///
-    /// Still provisional even with the grammar's
-    /// explicit `schema.table` spelling: an operator *can* now write
-    /// `TRANSFORM custom.foo FROM ...` to unambiguously address `custom.foo`
-    /// as distinct from `public.foo`, but every bare-suffix reader named
-    /// above is still bare-suffix-keyed — so this variant is still raised
-    /// for an explicitly-qualified target exactly as it is for a
-    /// resolved-bare one (the check it backs has no branch on how the target
-    /// was qualified, only on the final qualified string and bare suffix);
-    /// only a different addressing scheme can relax this.
-    ///
-    /// Raised from two different places, both folding into this one variant
-    /// since callers only need one type to match on: `create_definition_inner`'s
-    /// pre-check (`existing: Some(_)`, the common case — the colliding row is
-    /// still visible in this transaction's own snapshot, so its qualified
-    /// spelling can be reported) and a genuine insert-time race against
-    /// `transform_definitions_target_suffix_idx`
-    /// (`existing: None`
-    /// — a concurrent transaction's insert that the pre-check's snapshot
-    /// couldn't see committed first, so by the time this transaction's own
-    /// insert fails on the index, it has no further query available inside
-    /// its now-aborted transaction to learn what it lost to).
+    /// Raised by `create_definition_inner`'s pre-check (`existing: Some(_)`)
+    /// and, for two concurrent defines that can't see each other's
+    /// uncommitted rows, from the insert's violation of the unique index
+    /// `transform_definitions_target_suffix_idx` (`existing: None`).
     TargetTableSuffixCollision {
         /// The bare table-name suffix both spellings share.
         target: String,
         /// The qualified spelling this rejected definition resolved to.
         requested: String,
-        /// The qualified spelling already persisted by another live
-        /// definition under the same bare suffix, when known. `None` only
-        /// for the insert-time race path above, where the aborted
-        /// transaction has no way left to look it up.
+        /// The qualified spelling already persisted by another definition
+        /// under the same bare name. `None` on the insert-time race path:
+        /// the aborted transaction can't look it up.
         existing: Option<String>,
     },
     /// Registering this definition would create its target table, but a
@@ -386,13 +278,11 @@ pub enum CatalogError {
         /// What refused it; its `code()` names the property.
         refusal: super::adopt::NotAdoptable,
     },
-    /// The definition's source would be captured by triggers,
-    /// but they can't key that table's changes (see `change_keyed`): it
-    /// has no primary key, or isn't a plain table (a partitioned table, say).
-    /// The case that motivated this is another Trellis instance's aggregate
-    /// target: this instance's own targets are exempt, since their writes
-    /// reach their readers in the writing transaction rather than through
-    /// capture.
+    /// The definition's source would be captured by triggers, but they
+    /// can't key that table's changes (see `change_keyed`): it has no
+    /// primary key, or isn't a plain table (a partitioned table, say). This
+    /// instance's own targets are exempt: their writes reach their readers
+    /// in the writing transaction, not through capture.
     SourceNotChangeKeyed { source_table: String },
     /// ADR-0017: a partitioned root can't be read as the definition asks
     /// (`super::partition_tree::PartitionRefusal`; every message names the
@@ -418,15 +308,12 @@ pub enum CatalogError {
     /// build.
     DirectBackfill(BackfillError),
     /// `super::lifecycle::pause_transform` was asked to pause a target with
-    /// no corresponding `transform_definitions` row at all. Its
-    /// sibling verb, `drop`, deliberately treats the same situation as an
-    /// idempotent success instead — see
-    /// `super::lifecycle::drop_transform`'s doc comment for why the two
-    /// differ.
+    /// no `transform_definitions` row. `super::lifecycle::drop_transform`
+    /// treats the same situation as an idempotent success instead.
     TransformNotFound { transform: String },
     /// A name that found nothing (a transform an addressing statement
     /// named, or a table, schema or column a definition reads) while a name
-    /// differing from it only in case exists (#1508). An unquoted name folds
+    /// differing from it only in case exists. An unquoted name folds
     /// to lower case, so the other one is written quoted. `error` is the
     /// miss as it would otherwise be reported, with its `code`, and `found`
     /// the quoted spelling of the match.
@@ -436,12 +323,10 @@ pub enum CatalogError {
         found: String,
     },
     /// `super::lifecycle::drop_transform` was asked to drop a definition
-    /// that is not frozen (ADR-0014). There is no direct
-    /// live-to-gone edge in the lifecycle: quiescing through a pause is a
-    /// precondition, so the removal never has to reason about a claim-time
-    /// fold still dispatching to the target. Carries the status it actually
-    /// found, so the caller knows whether to pause first or to wait out a
-    /// backfill.
+    /// that is not frozen (ADR-0014): there is no direct live-to-gone edge,
+    /// so the removal never has to reason about a claim-time fold still
+    /// dispatching to the target. Carries the status it found, so the
+    /// caller knows whether to pause first or to wait out a backfill.
     TransformNotPaused {
         transform: String,
         status: TransformStatus,
@@ -450,8 +335,7 @@ pub enum CatalogError {
     /// whose floor, the oldest Trellis release that can run it, is above
     /// the running release (ADR-0024 rule 5). Only a release that meets the
     /// floor knows everything the definition owns, so the drop changes
-    /// nothing; the remedy is to roll forward to the floor or later and
-    /// drop it there.
+    /// nothing.
     AboveRunningRelease {
         transform: String,
         /// The definition's stored floor.
@@ -464,7 +348,7 @@ pub enum CatalogError {
     /// written under a grammar newer than this binary reads. Such a
     /// definition is paused and never parsed, so `RESUME` and `ALTER
     /// TRANSFORM` of it refuse, and so does a statement whose check would
-    /// have to read it. Nothing changes; the remedy is to roll forward.
+    /// have to read it. Nothing changes.
     CannotRun {
         /// What the statement would have done.
         action: String,
@@ -472,30 +356,27 @@ pub enum CatalogError {
         /// reason its pause records.
         reason: String,
     },
-    /// A still-live definition depends on the definition being dropped
-    /// (ADR-0014's "Drops go in reverse dependency order — no
-    /// cascade"). Trellis refuses rather than cascading, and names the
-    /// blockers so the order to retire them in is explicit rather than
-    /// something the operator has to reconstruct.
+    /// A still-live definition depends on the definition being dropped.
+    /// Trellis refuses rather than cascading (ADR-0014), and names the
+    /// blockers so the order to retire them in is explicit.
     DependentsBlockDrop {
         /// What the caller asked to drop: a bare transform name, or
         /// `target.column` for an `ALTER TRANSFORM ... DROP <field>`.
         subject: String,
         /// The bare target names of the live definitions standing in the way.
         dependents: Vec<String>,
-        /// For every blocker whose exact reference resolved to
-        /// one specific column of the subject (column-granularity
-        /// dependency edges — `column_dependents`), a human-readable
+        /// For every blocker whose reference resolved to one column of the
+        /// subject (`column_dependents`), a
         /// `"<dependent>.<field> reads <subject>.<column>"` detail line.
-        /// This is strictly additive precision over `dependents` alone, not
-        /// a replacement. Empty whenever no blocker's reference could be
+        /// Adds to `dependents`, never replaces it; empty when no reference
         /// resolved this precisely.
         column_detail: Vec<String>,
     },
     /// A statement's DDL on a target, or a `RESUME`'s emptying of it, failed
     /// because objects outside Trellis depend on it: another table's foreign
-    /// key, or a view over the table or a column. Trellis never cascades (ADR-0014; what a user adds to a
-    /// target is the user's), so the statement rolls back whole.
+    /// key, or a view over the table or a column. Trellis never cascades
+    /// (ADR-0014; what a user adds to a target is the user's), so the
+    /// statement rolls back whole.
     OutsideDependentsBlock {
         /// What the statement acts on: the target, or `target.column`.
         subject: String,
@@ -516,29 +397,24 @@ pub enum CatalogError {
         status: TransformStatus,
     },
     /// `alter_transform` was asked to `ALTER <field> AS <expr>` a field
-    /// that isn't one of the target's declared calculated fields — unlike
-    /// `DROP`ping an absent field (idempotent success) or `ADD`ing one that
-    /// already exists (idempotent iff the formula matches), there is no
-    /// reading under which altering a field that was never there is a
-    /// no-op: there is nothing to replace.
+    /// that isn't one of the target's declared calculated fields. Unlike
+    /// `DROP`ping an absent field or `ADD`ing an existing one with the same
+    /// formula (both idempotent successes), there is nothing to replace.
     AlterFieldNotFound {
         transform: String,
         field: String,
         declared: Vec<String>,
     },
     /// `alter_transform` was asked to `ADD <expr> AS <field>` a field name
-    /// that already exists with a *different* formula than `<expr>` —
-    /// distinct from the idempotent case (same formula, a no-op success):
-    /// `ADD` only ever introduces a field, so re-adding an existing name
-    /// under a new formula is ambiguous with `ALTER` and refused rather than
-    /// silently reinterpreted as one.
+    /// that already exists with a *different* formula than `<expr>` (the
+    /// same formula is a no-op success). Re-adding a name under a new
+    /// formula is ambiguous with `ALTER`, so it is refused rather than
+    /// reinterpreted as one.
     AlterFieldAlreadyExists { transform: String, field: String },
-    /// `ALTER TRANSFORM` was asked to edit a target/expression shape outside
-    /// this release's scope — see `alter_transform`'s own doc comment for
-    /// exactly what's covered. Not a rejection of the definition's *shape* in
-    /// the way [`CatalogError::Validate`] is (the edit would very likely be
-    /// accepted by `define`); it's this operation's own, narrower coverage
-    /// declining, with a message that says so.
+    /// `ALTER TRANSFORM` was asked for an edit outside what `alter_transform`
+    /// covers. Not a rejection of the definition's shape the way
+    /// [`CatalogError::Validate`] is: `define` would very likely accept the
+    /// edited definition.
     UnsupportedAlter(String),
     /// A define, `ALTER TRANSFORM` or `DROP TRANSFORM` waited for the
     /// column-pause lock (`crate::locks::lock_column_pauses`) past its
@@ -610,11 +486,8 @@ impl CatalogError {
     }
 
     /// This error's stable, coarse [`ErrorCode`] category (`docs/decisions/0008-public-api-design.md`,
-    /// decision 3). Delegates to the wrapped error's own `code()` wherever
-    /// one nests here ([`CatalogError::Parse`], [`CatalogError::Validate`],
-    /// [`CatalogError::Pool`], [`CatalogError::Backfill`], [`CatalogError::Ddl`],
-    /// [`CatalogError::DirectBackfill`]) rather than hardcoding one category
-    /// for a whole variant.
+    /// decision 3). A variant that wraps another error reports that error's
+    /// category.
     pub fn code(&self) -> ErrorCode {
         match self {
             CatalogError::Parse(err) => err.code(),
@@ -661,24 +534,20 @@ impl CatalogError {
             CatalogError::DirectBackfill(err) => err.code(),
             CatalogError::TransformNotFound { .. } => ErrorCode::NotFound,
             CatalogError::NameCaseMismatch { code, .. } => *code,
-            // Both are "the world isn't in the state this operation needs",
-            // not a rejection of the request's own shape — the same category
-            // `ApplyError::TransformNotPaused` reports for its own
-            // precondition.
+            // "The world isn't in the state this operation needs", not a
+            // rejection of the request's own shape: the category
+            // `ApplyError::TransformNotPaused` reports too.
             CatalogError::TransformNotPaused { .. } => ErrorCode::Conflict,
             CatalogError::DependentsBlockDrop { .. } => ErrorCode::Conflict,
             CatalogError::OutsideDependentsBlock { .. } => ErrorCode::Conflict,
             // Only another version gets past it, like a catalog floor.
             CatalogError::AboveRunningRelease { .. } => ErrorCode::VersionFloor,
             CatalogError::CannotRun { .. } => ErrorCode::VersionFloor,
-            // Same "the world isn't in the state this operation needs"
-            // category as `TransformNotPaused` above.
+            // The same category as `TransformNotPaused` above.
             CatalogError::TransformNotLive { .. } => ErrorCode::Conflict,
             CatalogError::AlterFieldNotFound { .. } => ErrorCode::NotFound,
             CatalogError::AlterFieldAlreadyExists { .. } => ErrorCode::Conflict,
             CatalogError::UnsupportedAlter(_) => ErrorCode::Validation,
-            // The statement itself is under-specified — the fix is to
-            // rewrite it with a schema qualifier, not to change any state.
             // A wait that ran out, not a fault: the call changed nothing.
             CatalogError::ColumnPauseLockTimeout(_) => ErrorCode::Timeout,
         }
@@ -1281,18 +1150,14 @@ impl From<crate::intake::IntakeError> for CatalogError {
 /// registers every one (`waiting_to_backfill`, no source read), then stands
 /// in for its build in-call: it enumerates the source into the ring as
 /// image-less `Recompute` rows and flips the definition `live` in one
-/// transaction. `source_columns` maps the
-/// source table's known columns to their [`ValueType`] (see
-/// [`super::validate::validate`]).
+/// transaction. `source_columns` maps the source table's known columns to
+/// their [`ValueType`] (see [`super::validate::validate`]).
 ///
 /// No production path calls this: registration never reads the source. It
 /// waits for no writer, so the caller must be the only writer of the source.
-/// The target table must already exist (see this module's doc comment).
-///
-/// `pool.target_schema()`, not a parameter of this function's own: this entry
-/// point never runs target-table DDL itself, so there is no
-/// sibling DDL call for a separately-threaded `target_schema` argument to
-/// drift from. See [`crate::pool::Pool::target_schema`]'s own doc comment.
+/// The target table must already exist: this entry point runs no
+/// target-table DDL, and takes its target schema from
+/// [`crate::pool::Pool::target_schema`].
 #[cfg(any(test, feature = "internals"))]
 pub async fn create_definition(
     pool: &Pool,
@@ -1335,9 +1200,6 @@ pub async fn create_definition_without_backfill(
     source_columns: &HashMap<String, ValueType>,
 ) -> Result<Definition, CatalogError> {
     refuse_join_fixture(source_text);
-    // `pool.target_schema()` — see [`create_definition`]'s own doc comment
-    // for why this entry point reads it off `pool` rather than taking its own
-    // `target_schema` parameter.
     create_definition_inner(
         pool,
         source_text,
@@ -1566,40 +1428,31 @@ pub(crate) async fn install_definition_restoring(
 ) -> Result<Definition, CatalogError> {
     let def: TransformDef = parse_for_define(source_text, restoring)?;
 
-    // ADR-0011: an explicit schema on either
-    // side is trusted outright rather than resolved — checked here, before
-    // any DDL work runs, so a bogus explicit spelling fails fast with a
-    // friendly `ValidationError` instead of surfacing as a confusing DDL
-    // failure partway through this function, or as the key read
+    // ADR-0011: an explicit schema is trusted, not resolved. Checked here,
+    // before any DDL, so a bogus spelling fails fast with a
+    // `ValidationError` rather than as a DDL failure, or as the key read
     // below reporting the missing table as one with no primary key.
-    // `create_definition_inner` (below) repeats both checks inside its own
-    // transaction; that repeat is the *authoritative* one — it's the only
-    // check the test-fixture entry points ([`create_definition`]/
-    // [`create_definition_without_backfill`], which never call this
-    // function) ever run. This one is a pure fail-fast nicety for the far
-    // more common `install_definition` path, redundant-but-harmless on the
-    // path that also reaches `create_definition_inner`.
+    // `create_definition_inner` repeats the check inside its transaction;
+    // that repeat is the authoritative one, and the only one the
+    // test-fixture entry points run.
     if let Some(schema) = &def.explicit_source_schema {
         confirm_qualified_source(&**pool.get().await?, schema, &def.source).await?;
     }
 
-    // Validate *before* any DDL is generated or executed, for every key-space.
-    // DDL generation type-infers each target column from the same
-    // expressions the validator checks, so an invalid definition reaching DDL
-    // first surfaces whatever incidental error inference happens to hit —
-    // masking the real validation error — and, worse, can leave a target table
-    // behind for a definition that is then rejected. This pass exists to
-    // render that DDL outside the transaction, so it can't fold into
-    // `create_definition_inner`: its refusals come in their own order (an
-    // unkeyed source before a table cycle), which that transaction's
-    // authoritative repeats keep.
+    // Validate before any DDL is generated or executed, for every key-space.
+    // DDL generation type-infers each target column from the expressions
+    // the validator checks, so an invalid definition reaching DDL first
+    // surfaces whatever error inference happens to hit, masking the real
+    // one. This pass renders that DDL outside the transaction, so it can't
+    // fold into `create_definition_inner`: its refusals come in their own
+    // order (an unkeyed source before a table cycle), which that
+    // transaction's authoritative repeats keep.
     //
-    // A 1-1 field named after a source primary key column is
-    // refused ahead of `validate`, so it gets that error rather than
+    // A 1-1 field named after a source primary key column is refused ahead
+    // of `validate`, so it gets that error rather than
     // `CalculatedFieldShadowsSourceColumn`'s "make it a bare passthrough".
-    // The same gate as the helper's own, checked first so that a definition
-    // with no field named like a source column doesn't resolve its source
-    // here at all.
+    // The helper's own gate is checked first, so a definition with no field
+    // named like a source column doesn't resolve its source here at all.
     if let KeySpace::OneToOne = def.key_space
         && def
             .fields
@@ -1619,24 +1472,20 @@ pub(crate) async fn install_definition_restoring(
     }
     let join_sides = validate_for_define(pool, &def, source_columns).await?;
 
-    // An explicit `TRANSFORM <schema>.<target>` spelling overrides
-    // `target_schema` (`Config::target_schema`, or this function's own
-    // caller-supplied override) outright for the remainder of this call:
-    // every DDL/backfill step below, and `create_definition_inner`'s
-    // own persistence, all thread this (possibly-overridden) binding through
-    // rather than the original parameter — so the physical target table this
-    // function's DDL step is about to create and the qualified identity
-    // `create_definition_inner` persists can never name different schemas.
+    // An explicit `TRANSFORM <schema>.<target>` overrides `target_schema`
+    // for the rest of this call: the DDL below and
+    // `create_definition_inner`'s persistence both take this binding, so
+    // the table created and the identity persisted can't name different
+    // schemas.
     //
-    // No matching existence check on the target here: registration is about
-    // to *create* it, and `create_definition_inner` refuses one that already
-    // exists inside the transaction that creates it.
+    // No existence check on the target here: `create_definition_inner`
+    // refuses one that already exists inside the transaction that creates
+    // it.
     let target_schema = effective_target_schema(&def, target_schema);
 
-    // ADR-0011: resolved once, here, and threaded through every
-    // DDL step below — see [`resolve_source_for_install`]'s own
-    // doc comment for why this function needs its own copy rather than
-    // waiting for `create_definition_inner`'s later, authoritative one.
+    // ADR-0011: resolved once, here, for the DDL below. See
+    // [`resolve_source_for_install`] for why this pass resolves its own
+    // rather than waiting for `create_definition_inner`'s authoritative one.
     let qualified_source = resolve_source_to_define(pool, &def).await?;
     // Fail fast, before any DDL, on a source that is another
     // definition's target mid-build (see `reject_upstream_mid_build`).
@@ -1647,9 +1496,8 @@ pub(crate) async fn install_definition_restoring(
     // authoritative check.
     //
     // Only *rendered* here: rendering reads source column types through
-    // `pool`, but the statement itself runs inside
-    // `create_definition_inner`'s transaction, so the table
-    // commits or rolls back together with the catalog row.
+    // `pool`, but the statement runs inside `create_definition_inner`'s
+    // transaction, so the table commits or rolls back with the catalog row.
     // ADR-0014: what define creates for the target, and all an adopting
     // define (`ADOPT EXISTING TABLE`) lets the table it adopts be
     // (`super::adopt`).
@@ -1711,11 +1559,8 @@ pub(crate) async fn install_definition_restoring(
             )?
         }
         KeySpace::OneToOne => {
-            // The 1-1 target table's own primary key mirrors the
-            // source's in full — at whatever arity the source declares it —
-            // rather than narrowing to a single column. `target_table_ddl`
-            // renders a composite `pk` as a real, multi-column `primary key
-            // (...)` constraint.
+            // The 1-1 target's primary key mirrors the source's in full, at
+            // whatever arity the source declares it.
             let pk = super::source_key::admitted_key(
                 &**pool.get().await?,
                 &qualified_source,
@@ -1764,10 +1609,9 @@ pub(crate) async fn install_definition_restoring(
     // ADR-0002: registration reads no source rows. The
     // definition waits for the staging worker's pass, which starts its build.
     //
-    // `target_schema` — the exact value the DDL above was rendered under — is
-    // threaded straight through rather than re-derived from `pool` (the
-    // persisted qualification must never drift from what the DDL
-    // builds).
+    // `target_schema` is the value the DDL above was rendered under, not
+    // re-derived from `pool`: the persisted qualification must never drift
+    // from what the DDL builds.
     create_definition_inner(
         pool,
         source_text,
@@ -1875,11 +1719,9 @@ fn tables_read_by(qualified_source: String, joined: Vec<String>) -> Vec<String> 
 ///
 /// Derived when read, not stored. A stored transition would have to follow
 /// every status change of every upstream (pause, resume, quarantine, drop,
-/// each build's completion) down the chain, under locks, and a reader's own
-/// completion would have to check its upstreams as well. The derivation needs only the
-/// catalog: one read of the definitions. The
-/// reported status changes nothing else: the definition keeps applying, as
-/// `catching_up` always does.
+/// each build's completion) down the chain, under locks. The derivation
+/// needs one read of the definitions, and changes nothing else: the
+/// definition keeps applying, as `catching_up` always does.
 pub(crate) async fn reported_statuses(
     client: &impl GenericClient,
     floors: &Floors,
@@ -2131,10 +1973,11 @@ fn derive_reported(
 /// build's start, a pause) then waits for the define to commit, so the
 /// reader is registered first, or sees the new status and is refused. The
 /// authoritative check in [`create_definition_inner`] locks, after the
-/// column-pause lock (stage 05's lock order), which already orders a build's
-/// start; the row lock covers a pause that takes no column-pause lock
-/// (`lifecycle::pause_many`). [`install_definition`]'s fail-fast doesn't
-/// lock.
+/// column-pause lock
+/// (`docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap`),
+/// which already orders a build's start; the row lock covers a pause that
+/// takes no column-pause lock (`lifecycle::pause_many`).
+/// [`install_definition`]'s fail-fast doesn't lock.
 async fn reject_upstream_mid_build(
     client: &impl GenericClient,
     tables: &[&str],
@@ -2178,112 +2021,80 @@ fn first_aggregate_call(expr: &Expr) -> Option<String> {
     found
 }
 
-/// Edits an already-registered 1-1 transform's calculated fields in place —
-/// `ALTER TRANSFORM`'s catalog-side implementation (ADR-0015), reached
-/// through [`crate::Trellis::apply`] like every other definition-changing
-/// statement.
+/// Edits an already-registered 1-1 transform's calculated fields in place:
+/// `ALTER TRANSFORM`'s catalog side (ADR-0015), reached through
+/// [`crate::Trellis::apply`] like every other definition-changing statement.
 ///
-/// **Scope, this release.** Only a [`KeySpace::OneToOne`] target is
-/// supported: any edit against an aggregate or `JOIN` target is refused with
-/// [`CatalogError::UnsupportedAlter`]. `DROP` alone never needs this
-/// restriction in principle (it recomputes nothing), but is held to the same
-/// gate for simplicity: building an aggregate-target column-add/drop path
-/// (which would need to reason about the hidden `__{f}_sum`/`__{f}_count`
-/// partials `ddl::create_aggregate_target_table` maintains) is real
-/// follow-up work, not a fundamental blocker.
+/// **Scope.** Only a [`KeySpace::OneToOne`] target: any edit of an aggregate
+/// or `JOIN` target, a `DROP` included, is refused with
+/// [`CatalogError::UnsupportedAlter`].
 ///
-/// **Idempotency, per clause** (ADR-0015's "Edits are idempotent"): re-`ADD`ing
-/// a field that already exists with the exact same formula, re-`ALTER`ing a
-/// field to the formula it already has, and `DROP`ping a field already
-/// absent are each a no-op. The clauses are netted against each other
-/// first ([`plan_alter`]): a field added and dropped in the same
-/// edit, or altered and altered back, changes nothing, and the refusals
-/// below that look at what the edit adds, alters or drops judge that net
-/// change, not each clause. If the net change is empty, the whole call is a
-/// no-op success — no version bump, no DDL, nothing written — matching
-/// pause/resume/drop's own "a replayed migration must be safe in both
-/// directions" discipline.
+/// **Idempotency** (ADR-0015, "Edits are idempotent"). The clauses are
+/// netted against each other first ([`plan_alter`]): a field added and
+/// dropped in the same edit, or altered and altered back, changes nothing,
+/// and the refusals below judge that net change, not each clause. An empty
+/// net change is a no-op success: no version bump, no DDL, nothing written.
 ///
-/// **The field build.** The call only registers the edit:
-/// the DDL, the catalog row and the version fence below, and, when it adds
-/// or alters a field, a field build of every such field, in the same
-/// transaction (`staging::build::start_field_build`). It moves the
-/// definition `live -> backfilling` (one already under a Re-derive build
-/// keeps building) and enqueues one plan job for all the fields, so the
-/// source is read once however many fields change, by the drain workers in
-/// the background. `apply` returns once that commits, and the definition
-/// reads `backfilling` until the build's last chunk is done, then `live`.
-/// The changed fields apply from the commit, as a new definition does under
-/// the Re-derive build: every page after it writes them, and each
-/// chunk rewrites them under the keys' entry lock, so no catch-up is needed.
-/// Only a definition that applies takes the edit
-/// (`staging::build::takes_field_build`). An edit that only drops fields
-/// builds nothing.
+/// **The field build.** The call only registers the edit: the DDL, the
+/// catalog row, the version fence and, when it adds or alters a field, a
+/// field build of every such field, in the same transaction
+/// (`staging::build::start_field_build`). It moves the definition `live ->
+/// backfilling` (one already under a Re-derive build keeps building) and
+/// enqueues one plan job for all the fields, so the source is read once.
+/// `apply` returns once that commits; the definition reads `backfilling`
+/// until the build's last chunk is done. The changed fields apply from the
+/// commit: every page after it writes them, and each chunk rewrites them
+/// under the keys' entry lock, so no catch-up is needed. Only a definition
+/// that applies takes the edit (`staging::build::takes_field_build`). An
+/// edit that only drops fields builds nothing.
 ///
-/// **The version fence.** This call bumps both `transform_definitions
-/// .definition_version` (an audit-visible, monotonic counter on the edited
-/// row itself, per the ADR) and `source_table_versions.version` for the
-/// definition's source table — the *second* of which is what actually fences
-/// anything: it is the exact value `staging::apply::ApplyPlan`'s Phase 2
-/// captures and Phase 3 (`apply_and_mark_drained_many`) re-checks under `FOR
-/// SHARE`, so a drain worker whose in-flight batch loaded the *old* field
-/// list before this call's transaction commits is forced to hit
-/// `ApplyError::VersionFenceMiss` and reload the catalog — landing on the
-/// *new* field list, with any `awaiting_capture` pause already visible —
-/// rather than applying a change with a field list this edit replaced. This
-/// is the same fence every *first* `create_definition_inner` already bumps,
-/// for exactly this reason; nothing new is invented here, only reused for an
-/// edit instead of only a define.
+/// **The version fence.** The call bumps `transform_definitions
+/// .definition_version` (an audit counter on the edited row) and
+/// `source_table_versions.version` for the definition's source table. The
+/// second is the fence: `staging::apply::ApplyPlan` captures it and
+/// `apply_and_mark_drained_many` re-checks it under `FOR SHARE`, so a drain
+/// worker whose batch loaded the old field list before this transaction
+/// commits hits `ApplyError::VersionFenceMiss` and reloads the catalog,
+/// landing on the new field list with any `awaiting_capture` pause already
+/// visible. A define bumps the same fence for the same reason.
 ///
-/// **Cycle detection.** The merged field list (existing fields, with `ADD`/
-/// `DROP`/`ALTER` applied) is run through [`validate`] — the same validator,
-/// same `super::validate::detect_cycle` call, [`create_definition_inner`]
-/// runs for a first `define` — before anything is written. The table-level
-/// whole-graph check ([`reject_if_table_cycle`]) is deliberately *not*
-/// re-run: an edit changes neither `def.source` nor `def.target`, so the
-/// table-level graph this call would check against is unchanged from the
-/// one already checked when the target was first defined — re-running it
-/// would only re-confirm the same edge is still not a cycle.
+/// **Cycle detection.** The merged field list runs through [`validate`], as
+/// a define's does, before anything is written. The table-level check
+/// ([`reject_if_table_cycle`]) is not re-run: an edit changes neither
+/// `def.source` nor `def.target`, so the table graph is unchanged.
 ///
-/// **The live schema.** The merged definition is validated
-/// against the source's columns as they are when the edit commits
-/// ([`validate_edit`]), read in the edit's transaction under the version
-/// fence and the definition's row lock, not against the columns recorded when
-/// the definition was defined: a column the host added since is readable, and
-/// a field named after it is refused, as at a define; a column it dropped, or
-/// retyped to a type a field reading it no longer validates over, refuses an
-/// edit that leaves that field until the edit drops or changes it. A field
-/// the edit builds can't read a column whose type the host changed since the
-/// definition recorded it, even one it validates over: its build would
-/// compute it over the live type and its applies over the recorded one, and
-/// the edit can't move the recorded type under the unedited fields that read
-/// the column too. A resume re-types the definition first. The edit records
-/// the live type of each column it reads that the host added since
-/// ([`record_added_source_columns`]), since a field's builds and applies infer
-/// and cast through the recorded types.
+/// **The live schema.** The merged definition is validated against the
+/// source's columns as they are when the edit commits ([`validate_edit`]),
+/// read in the edit's transaction under the version fence and the
+/// definition's row lock, not against the columns recorded at define
+/// (ADR-0015, "Column edits validate against the dependency graph like any
+/// definition change"). A field the edit builds can't read a column whose
+/// type the host changed since the definition recorded it, even one it
+/// validates over: its build would compute it over the live type and its
+/// applies over the recorded one, and the edit can't move the recorded type
+/// under the unedited fields that read the column too. A resume re-types
+/// the definition first. The edit records the live type of each column it
+/// reads that the host added since ([`record_added_source_columns`]), since
+/// a field's builds and applies infer and cast through the recorded types.
 ///
-/// **The `DROP <field>` refusal.** Requires column-granularity dependency
-/// edges finer than a whole-transform drop's table-level check, which
-/// [`column_dependents_any_keyspace`] provides and which is
-/// used here as the *entire* correctness check (not just a naming nicety the
-/// way [`super::lifecycle::drop_transform`]'s own use of it is): a dropped
-/// field refuses, naming the specific reader, iff some other definition's
-/// field or `GROUP BY` key resolves to exactly this `(target, field)` pair.
+/// **The `DROP <field>` refusal.** [`column_dependents_any_keyspace`] is the
+/// whole correctness check here, not only the naming detail it is for
+/// [`super::lifecycle::drop_transform`]: a dropped field refuses, naming
+/// the reader, iff some other definition's field or `GROUP BY` key resolves
+/// to exactly this `(target, field)` pair.
 ///
-/// **The capture widen.** An edited field can read a source
-/// column the old formula didn't, which the source's capture triggers may
-/// not image yet. The staging worker widens them in the background, not on
-/// this call's path, once it can take the table's lock, and a row the old
-/// capture function staged lacks the column: evaluating the field over it
-/// fails with `MissingColumn` and quarantines the key. So such an edit holds
-/// its fields out of Apply with `column_status` rows marked
-/// `awaiting_capture`, and the field build's plan job releases them before
-/// it plans a chunk, once the installed capture images every column the
-/// definition reads and the source's capture gate is clear, so every row the
-/// old function staged has drained without the fields
-/// (`staging::build`'s "Field builds"). An edit that reads only columns the
-/// definition already read applies at once: those columns have been imaged
-/// since the definition was dispatched.
+/// **The capture widen.** An edited field can read a source column the old
+/// formula didn't, which the source's capture triggers may not image yet.
+/// The staging worker widens them in the background, once it can take the
+/// table's lock, and a row the old capture function staged lacks the
+/// column: evaluating the field over it fails with `MissingColumn` and
+/// quarantines the key. So such an edit holds its fields out of Apply with
+/// `column_status` rows marked `awaiting_capture`, and the field build's
+/// plan job releases them before it plans a chunk, once the installed
+/// capture images every column the definition reads and the source's
+/// capture gate is clear, so every row the old function staged has drained
+/// without the fields. An edit that reads only columns the definition
+/// already read applies at once.
 pub async fn alter_transform(
     pool: &Pool,
     alter: &AlterTransform,
@@ -2344,10 +2155,9 @@ pub async fn alter_transform(
     let dropped = real_drops.clone();
 
     if real_adds.is_empty() && real_alters.is_empty() && real_drops.is_empty() {
-        // Every clause was an idempotent no-op — ADR-0015's "edits are
-        // idempotent in both directions" — or the clauses cancelled (an
-        // `ADD` and a `DROP` of one name): no version bump, no
-        // DDL, nothing written.
+        // Every clause was an idempotent no-op, or the clauses cancelled
+        // (an `ADD` and a `DROP` of one name): no version bump, no DDL,
+        // nothing written.
         return Ok(AlterOutcome {
             definition: current,
             added,
@@ -2402,20 +2212,17 @@ pub async fn alter_transform(
         (edited.field_types, edited.source_columns)
     };
 
-    // Pre-transaction dependency check for every real `DROP`: the
-    // column-granularity refusal.
-    // Best-effort here (re-checked for real under the row lock below — a
-    // definition can register a brand-new dependent
-    // between this check and the transaction's commit).
+    // Pre-transaction column-granularity dependency check for every real
+    // `DROP`. Best-effort: a definition can register a new dependent before
+    // the transaction commits, so it is re-checked under the row lock below.
     for field in &real_drops {
         check_no_column_dependents(pool, &alter.target, field).await?;
     }
 
-    // Pre-transaction type check for every real `ALTER` (see
-    // [`check_alter_column_types`]): a type change that would rewrite the
-    // target is refused, as ADR-0015 promises no edit does. Best-effort
-    // here, same as the `DROP` dependents check just above (re-checked for
-    // real under the row lock below).
+    // Pre-transaction type check for every real `ALTER`
+    // ([`check_alter_column_types`]): a type change that would rewrite the
+    // target is refused (ADR-0015). Best-effort, like the `DROP` check
+    // above, and re-checked under the row lock below.
     {
         let pre_client = pool.get().await?;
         check_alter_column_types(
@@ -2438,19 +2245,18 @@ pub async fn alter_transform(
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
 
-    // The same version-fence bump `create_definition_inner` makes for a
-    // brand-new definition — see this function's own doc comment. It is
-    // this transaction's first lock after the call's fence. The bump waits for every drain in
+    // The version-fence bump a define makes too, and this transaction's
+    // first lock after the call's fence. The bump waits for every drain in
     // flight that holds the row `for share` (a drain's Phase 3 takes it
     // first and holds it to its commit), so it must hold nothing such a
     // drain could be waiting on, directly or through a third transaction.
     // Taking the target's `ACCESS EXCLUSIVE` lock first deadlocks against
     // the drain itself, which row-locks the target; taking the definition
     // row first deadlocks against a drain queued on a transaction that
-    // wants that row, such as a build's completion. A drain
-    // that already holds the row finishes first, and one that arrives later
-    // waits for this commit and then misses the fence. A refusal below
-    // rolls the bump back with everything else.
+    // wants that row, such as a build's completion. A drain that already
+    // holds the row finishes first, and one that arrives later waits for
+    // this commit and then misses the fence. A refusal below rolls the bump
+    // back with everything else.
     txn.query_one(
         "insert into source_table_versions (source_table, version) \
          values ($1, 1) \
@@ -2532,21 +2338,15 @@ pub async fn alter_transform(
     .await?;
     record_added_source_columns(&*txn, current.id, &merged, &recorded, &source_columns).await?;
 
-    // Re-check every real `DROP`'s dependents inside the transaction,
-    // against this transaction's own view of `transform_definitions` — the
-    // same ordering discipline `lifecycle::drop_transform`'s
-    // `dependency_blockers` call already follows.
+    // Re-check every real `DROP`'s dependents inside the transaction, as
+    // `lifecycle::drop_transform` does with `dependency_blockers`.
     for field in &real_drops {
         check_no_column_dependents_in_txn(&txn, pool.floors(), &alter.target, field).await?;
     }
 
-    // Re-check every real `ALTER`'s type-change refusal inside the
-    // transaction, under the row lock just taken — same ordering discipline
-    // as the `DROP` dependents recheck just above, and the reason no `ALTER
-    // TABLE ... TYPE` DDL for any of these fields has been (or ever will be)
-    // issued below: this runs strictly before every DDL loop in this
-    // function, drops and adds included, so a refusal here still means
-    // *nothing* about this edit has touched the target table yet.
+    // Re-check every real `ALTER`'s type-change refusal under the row lock.
+    // It runs before every DDL loop below, drops and adds included, so a
+    // refusal here means nothing of this edit has touched the target table.
     check_alter_column_types(
         &*txn,
         &AlterTypeContext {
@@ -2633,18 +2433,16 @@ pub async fn alter_transform(
 
     for field in &real_drops {
         // ADR-0014's "quarantine state follows its owner", at column
-        // granularity — the same bookkeeping `lifecycle::drop_transform`
-        // clears for a whole target. A pause left behind here would outlive
-        // its column and silently apply to a later `ADD` of the same name,
-        // since that `ADD`'s own pause below only ever undoes a pause it
-        // created itself. Edges *into* it are cleared so
-        // resuming the upstream column never tries to recompute a column
-        // that is gone. Edges *out of* it are cleared too, though the
-        // dependents check above passed, so no live reader reads it: an
+        // granularity, as `lifecycle::drop_transform` clears it for a whole
+        // target. A pause left behind would outlive its column and apply to
+        // a later `ADD` of the same name, since that `ADD`'s own pause only
+        // undoes a pause it created itself. Edges *into* the column are
+        // cleared so resuming the upstream column never tries to recompute
+        // a column that is gone. Edges *out of* it are cleared too. The
+        // dependents check above passed, so no live reader reads it (an
         // `ALTER` that stops a reader reading a column deletes the reader's
-        // edge from it, and releases the reader if that was its
-        // last reason to be paused, so a drop strands no one. This only
-        // makes sure no edge from a column that no longer exists remains.
+        // edge and releases it); this only makes sure no edge from a
+        // dropped column remains.
         for table in ["column_status", "column_deaths", "column_failures"] {
             txn.execute(
                 &format!("delete from {table} where transform_table = $1 and column_name = $2"),
@@ -2679,14 +2477,13 @@ pub async fn alter_transform(
         .await?
     };
 
-    // The capture widen: a field reading a source column the
-    // old formula didn't read can't apply until the source's capture images
-    // it, so it is held out of Apply, marked `awaiting_capture`, and the
-    // field build's plan job releases it once capture is ready (see "The
-    // capture widen" in this function's doc comment). `on conflict do
-    // nothing`: a field already paused for some other reason (an operator
-    // pause, a tripped column fuse, a cascade from a paused upstream column)
-    // stays paused through this edit, and its own resume rebuilds it.
+    // The capture widen (see this function's doc comment): a field reading
+    // a source column the old formula didn't is held out of Apply, marked
+    // `awaiting_capture`, until the field build's plan job releases it.
+    // `on conflict do nothing`: a field already paused for another reason
+    // (an operator pause, a tripped column fuse, a cascade from a paused
+    // upstream column) stays paused through this edit, and its own resume
+    // rebuilds it.
     let holds_for_capture = builds_fields
         && reads_new_source_columns(&current.def, &merged)
         && !super::source_key::is_trellis_target(&*txn, &current.source_table).await?;
@@ -2753,9 +2550,8 @@ pub async fn alter_transform(
     // ADR-0024: the edited tree's floor, which can be lower than before.
     super::floor::stamp(&*txn, pool.floors(), current.id, &merged).await?;
 
-    // The recompute is a field build: registered here, run
-    // by the drain workers. See "The field build" in this function's doc
-    // comment.
+    // The recompute is a field build: registered here, run by the drain
+    // workers.
     if builds_fields {
         crate::staging::build::start_field_build(&*txn, current.id, status, &build_fields).await?;
     }
@@ -2835,10 +2631,8 @@ async fn validate_edit(
     // at install. Ahead of `validate` for the same reason as there.
     reject_fields_named_after_primary_key(client, source_table, None, real_adds, &source_columns)
         .await?;
-    // Reuse the exact validator (and, inside it, the exact column-cycle
-    // detector) a first `define` runs — see `alter_transform`'s own doc
-    // comment on why the table-level whole-graph check is deliberately not
-    // re-run.
+    // The validator a define runs. The table-level cycle check is not
+    // re-run (see `alter_transform`).
     validate_with_source(merged, &source_columns, source_table)?;
     // Nor read a virtual generated column, as define refuses.
     reject_virtual_generated_reads(merged, None, source_table, &live.virtual_columns)?;
@@ -3426,10 +3220,9 @@ fn reads_new_source_columns(original: &TransformDef, edited: &TransformDef) -> b
 }
 
 /// [`alter_transform`]'s output: the edited definition's new state, plus
-/// which fields were actually added/dropped/altered (excluding any
-/// idempotent no-op clause) — the same "report what really happened, not
-/// just what was asked" contract [`super::lifecycle::PauseOutcome`]/
-/// [`super::lifecycle::DropOutcome`] already keep.
+/// the fields really added, dropped and altered (no idempotent no-op
+/// clause), as [`super::lifecycle::PauseOutcome`] and
+/// [`super::lifecycle::DropOutcome`] report what really happened.
 #[derive(Debug, Clone)]
 pub struct AlterOutcome {
     pub definition: Definition,
@@ -3439,9 +3232,7 @@ pub struct AlterOutcome {
 }
 
 /// [`alter_transform`]'s pre-transaction, best-effort half of the `DROP
-/// <field>` refusal check — see [`column_dependents_any_keyspace`]'s own doc
-/// comment for why this is the *entire* correctness gate for a column drop,
-/// not just a naming nicety.
+/// <field>` refusal ([`column_dependents_any_keyspace`]).
 async fn check_no_column_dependents(
     pool: &Pool,
     target: &str,
@@ -3451,10 +3242,8 @@ async fn check_no_column_dependents(
     check_no_column_dependents_via(&**client, pool.floors(), target, field).await
 }
 
-/// The transaction-scoped counterpart to [`check_no_column_dependents`],
-/// re-run under the target's own row lock so a
-/// dependent registered between the pre-check and this commit cannot slip
-/// through.
+/// [`check_no_column_dependents`] re-run under the target's row lock, so a
+/// dependent registered since the pre-check can't slip through.
 async fn check_no_column_dependents_in_txn(
     txn: &tokio_postgres::Transaction<'_>,
     floors: &Floors,
@@ -3639,38 +3428,20 @@ async fn create_definition_inner(
     let mut client = pool.get().await?;
     let txn = client.transaction().await?;
 
-    // ADR-0011: resolve `def.source` — always a bare table
-    // name (see [`super::ast::TransformDef`]'s own doc comment for why the
-    // dotted spelling never lands in this field) — to its fully-qualified
-    // `schema.table` identity exactly once, here, at definition-acceptance
-    // time. Two ways to get there, branching on
-    // [`super::ast::TransformDef::explicit_source_schema`]:
+    // ADR-0011: resolve `def.source`, always a bare table name, to its
+    // `schema.table` identity exactly once, here:
     //
-    // * `Some(schema)`: the definition wrote `FROM
-    //   <schema>.<source>` explicitly, so `schema` is trusted outright —
-    //   [`confirm_qualified_source`] checks that *exact*
-    //   relation is real, never walking `search_path` the way the bare case
-    //   does (ADR-0011: a qualified spelling resolves to
-    //   that one relation, full stop).
-    // * `None` (bare, the far more common case): [`resolve_graph_identity_in_txn`]
-    //   — a plain `search_path` walk with a
-    //   chained-target fallback (see that function's own doc comment for
-    //   why, and for why this safely runs *before* the node/cycle
-    //   checks below).
+    // * `Some(schema)`: `FROM <schema>.<source>` is trusted outright.
+    //   [`confirm_qualified_source`] checks that exact relation exists and
+    //   never walks `search_path`.
+    // * `None`: [`resolve_graph_identity_in_txn`], a `search_path` walk with
+    //   a chained-target fallback.
     //
-    // Either way, from this point on `qualified_source` — never `def.source`
-    // — is what gets persisted
-    // (`source_table_versions`/`transform_definitions.source_table` below)
-    // and threaded into every side effect that must agree with the
-    // persisted row *and* `schema_nodes`/`schema_edges`
-    // themselves.
-    //
-    // This matters for the explicit-schema branch specifically: the test
-    // fixtures [`create_definition`] and [`create_definition_without_backfill`]
-    // never go through [`install_definition`]'s own fail-fast check (that
-    // function's own doc comment on its identically-shaped block), so this is
-    // the *only* place a bogus explicit source schema is ever caught for
-    // them.
+    // From here on `qualified_source`, never `def.source`, is what is
+    // persisted and threaded into every side effect, `schema_nodes` and
+    // `schema_edges` included. For the test fixtures, which skip
+    // [`install_definition`]'s fail-fast, this is the only place a bogus
+    // explicit source schema is caught.
     let qualified_source = match &def.explicit_source_schema {
         Some(schema) => {
             confirm_qualified_source(&*txn, schema, &def.source).await?;
@@ -3797,44 +3568,25 @@ async fn create_definition_inner(
     // The authoritative upstream check (`install_definition` runs it
     // earlier, unlocked, as a fail-fast), under the upstreams' definition
     // rows `FOR SHARE`: after the column-pause lock, which a build's start
-    // takes before the row it locks `FOR UPDATE` (stage 05's lock order).
+    // takes before the row it locks `FOR UPDATE` (the lock order
+    // [`reject_upstream_mid_build`] cites).
     let mut read_by_define: Vec<&str> = vec![qualified_source.as_str()];
     read_by_define.extend(join_sides.iter().flat_map(JoinSides::joined_tables));
     reject_upstream_mid_build(&*txn, &read_by_define, true).await?;
 
-    // ADR-0011: resolve `def.target` — likewise always bare
-    // — to its fully-qualified identity exactly once, here, mirroring
-    // `qualified_source` immediately above. Unlike the source side,
-    // `def.target`'s schema is never search-path-resolved:
-    // a source table's schema is *discovered* (it already exists
-    // somewhere on the path), but a target table's schema is a
-    // config-time *decision*, `target_schema` — which is
-    // itself already `def`-aware: this function's caller passes
-    // [`effective_target_schema`]'s result (either `install_definition`'s own
-    // call, or `pool.target_schema()` unmodified for the ring-path entry
-    // points, which recompute the same override redundantly below since they
-    // never call `effective_target_schema` themselves). So `target_schema`
-    // here already *is* `def.explicit_target_schema` when that's `Some` —
-    // the `match` below re-derives that from `def` directly rather than
-    // trusting the parameter alone, so the existence check runs regardless of
-    // which entry point got here.
+    // ADR-0011: resolve `def.target`, also bare, to its qualified identity
+    // once, here. A target's schema is never search-path-resolved: it is a
+    // config-time decision, `target_schema`, or the definition's explicit
+    // one. `effective_target_schema` is re-derived from `def` here rather
+    // than trusting the parameter, since the test-fixture entry points pass
+    // `pool.target_schema()` unmodified.
     //
-    // Built via the same `intake::qualify` helper as
-    // `qualified_source`, not `ddl::qualified_target_table` directly: the two
-    // produce different shapes for different jobs — `qualify` returns the
-    // plain, unquoted `"schema.table"` this whole module's qualified-identity
-    // convention already uses (what a downstream chained definition's own
-    // `resolve_graph_identity_in_txn` will independently reproduce once it
-    // names this target), while `qualified_target_table` returns a
-    // separately-quoted `"schema"."table"` string built for direct
-    // interpolation into DDL text — never meant to be compared as a
-    // persisted identity string, and never equal to `qualify`'s output
-    // byte-for-byte.
-    //
-    // Cheap and existence-free for the common (`None`) branch — `qualify` is
-    // pure string formatting, no DB round trip — so, unlike the source side,
-    // there was never an ordering hazard here to begin with; this always ran
-    // (and still runs) ahead of the node/cycle checks below.
+    // Built with `intake::qualify`, as `qualified_source` is, not
+    // `ddl::qualified_target_table`: `qualify` returns the unquoted
+    // `schema.table` this module persists and compares (what a chained
+    // definition's `resolve_graph_identity_in_txn` reproduces when it names
+    // this target), while `qualified_target_table` returns a quoted
+    // `"schema"."table"` for DDL text, never equal to it byte for byte.
     let resolved_target_schema = effective_target_schema(&def, target_schema);
     let qualified_target = crate::intake::qualify(resolved_target_schema, &def.target)?;
     // Not in a catalog schema, this instance's or another's. Before
@@ -3872,44 +3624,23 @@ async fn create_definition_inner(
     }
     reject_row_security(&*txn, pool.schema(), &read_tables).await?;
 
-    // Every definition's source and target resolve to a
-    // first-class `SchemaNode`, created on first reference (a source node
-    // the moment something first transforms it; a target node the moment
-    // its owning definition is created) — a side effect alongside the
-    // catalog writes below rather than a change to `TransformDef`'s shape,
-    // per the issue's "prefer the smaller change" guidance.
-    //
-    // Keyed on `qualified_source`/`qualified_target` (ADR-0011), not the
-    // bare `def.source`/`def.target`: `schema_nodes`/`schema_edges` key on
-    // the exact same qualified identity `transform_definitions` does, so
-    // `public.posts` and `archive.posts` are never one node.
+    // Every definition's source and target resolve to a `SchemaNode`,
+    // created on first reference and keyed on the qualified name
+    // (ADR-0011): `public.posts` and `archive.posts` are never one node.
     let source_node = resolve_node_in_txn(&txn, &qualified_source, NodeKind::Source).await?;
     let target_node = resolve_node_in_txn(&txn, &qualified_target, NodeKind::Target).await?;
 
-    // Reject this definition if the `Source` edge
-    // it's about to add — def.source -> def.target — would close a cycle in
-    // the table-level dependency graph, transitively through any edges
-    // already persisted. Checked against the transaction's own view of
-    // `schema_edges` so it sees the graph exactly as it will look right up
-    // to (but not including) the edge this definition is about to add.
-    // Known v1 limitation: under Postgres's default read-committed
-    // isolation, two concurrent `create_definition` calls (e.g. one adding
-    // a->b, another adding b->a) can each pass this check before either
-    // commits — nothing here serializes them (no advisory lock/
-    // SERIALIZABLE) — so a cycle could theoretically still persist. Same
-    // class of race as any check-then-insert pattern; accepted for now,
-    // out of scope for this issue.
-    //
-    // Qualified `qualified_source`/`qualified_target`, matching the node
-    // resolution above — `schema_edges` is keyed by
-    // `schema_nodes.id`, so this walks the exact same qualified graph those
-    // nodes were just resolved into.
+    // Reject the definition if its `Source` edge would close a cycle in the
+    // table-level dependency graph, transitively through the edges already
+    // persisted, as this transaction sees `schema_edges`. Nothing
+    // serializes two concurrent defines (one adding a->b, another b->a):
+    // under read committed each can pass this check before either commits,
+    // so a cycle could still persist.
     reject_if_table_cycle(&txn, &qualified_source, &qualified_target).await?;
 
-    // A transform's `FROM` is a `Source` dependency edge from its
-    // source node to its target node — persisted alongside the node
-    // resolutions above so `dependents_of` can walk the graph instead of
-    // matching on `transform_definitions.source_table` string equality.
+    // A transform's `FROM` is a `Source` edge from its source node to its
+    // target node, so `dependents_of` walks the graph rather than matching
+    // `transform_definitions.source_table` strings.
     persist_edge_in_txn(&txn, source_node.id, target_node.id, EdgeKind::Source).await?;
 
     // Each of a JOIN's joined tables is a `Join` edge into the target,
@@ -3921,48 +3652,17 @@ async fn create_definition_inner(
         persist_edge_in_txn(&txn, joined_node.id, target_node.id, EdgeKind::Join).await?;
     }
 
-    // ADR-0011: reject this definition if
-    // `qualified_target` shares a bare table-name suffix with a *different*
-    // qualified spelling some other still-persisted definition already
-    // uses. `target_table` stores the qualified spelling, so its own
-    // `unique` constraint only guarantees the qualified string is unique, and
-    // nothing else stopped `public.foo` and `custom.foo` from coexisting
-    // (most plausibly: `Config::target_schema` changed between deploys and
-    // an operator redeclared a same-named `TRANSFORM ... TARGET foo`).
-    // Every `split_part(target_table, '.', 2)`-keyed read site downstream
-    // ([`definition_by_target`], `app.rs`'s `status`/`quarantine_status`,
-    // `generative`'s `unsettled_definitions`) was written assuming that
-    // suffix is globally unique — some (`definition_by_target`) would
-    // silently splice two colliding definitions' rows into one corrupted
-    // [`super::ast::TransformDef`] rather than error — so this closes the
-    // gap once, here, at definition-acceptance time, rather than teaching
-    // every one of those call sites to defend against an ambiguity that
-    // shouldn't be able to exist. Checked within this same transaction,
-    // against the same `transaction`'s view of `transform_definitions`
-    // every other check in this function already reads.
-    //
-    // Still provisional: the grammar
-    // accepts an explicit `TRANSFORM <schema>.<target>` spelling, so an
-    // operator *can* write `TRANSFORM custom.foo FROM ...` to disambiguate
-    // from an existing `public.foo` — but this check doesn't distinguish an
-    // explicit qualification from a resolved-bare one, and still rejects the
-    // collision either way. That's deliberate, not an oversight: every
-    // `split_part(target_table, '.', 2)`-keyed read site named above is
-    // still bare-suffix-keyed — ADR-0011 qualifies the
-    // `schema_nodes`/`schema_edges` graph (and, with it, [`dependents_of`],
-    // which needs no `split_part` — see its own doc comment),
-    // but leaves `column_status`'s addressing scheme and the
-    // handful of `Trellis`-API-facing bare-name read sites named above
-    // bare, for the same reasons: ADR-0003's
-    // `transform.column` addressing still parses on the first `.`. So
-    // `public.foo` and `custom.foo` coexisting would still silently corrupt
-    // those reads regardless of whether the second one arrived via explicit
-    // qualification or bare resolution. This check runs purely against the
-    // *final* `qualified_target` string and `def.target`'s bare suffix — it
-    // has no branch on `def.explicit_target_schema` at all — so it protects
-    // an explicitly-qualified target exactly the same way it already
-    // protected a resolved-bare one; only a different addressing scheme for
-    // those remaining bare-keyed sites can relax this.
+    // Reject a target whose bare table name another definition's target
+    // already has under a different schema. `target_table`'s own `unique`
+    // constraint only covers the qualified spelling, and every
+    // `split_part(target_table, '.', 2)`-keyed read
+    // ([`definition_by_target`], `status` and quarantine addressing) assumes
+    // the bare name is unique: `definition_by_target` would splice two
+    // colliding definitions' rows into one `TransformDef` rather than
+    // error. The check has no branch on `def.explicit_target_schema`: an
+    // explicitly qualified target collides the same way, since ADR-0003's
+    // `transform.column` addressing parses on the first `.` and can't name
+    // a schema.
     if let Some(row) = txn
         .query_opt(
             "select target_table from transform_definitions \
@@ -3980,45 +3680,28 @@ async fn create_definition_inner(
         });
     }
 
-    // Fail fast on a
-    // source with no primary key at all, or an unsafe-to-key-on primary key
-    // type, before the definition is persisted — a composite (multi-column) source
-    // primary key is no longer rejected here: it mirrors onto the target as
-    // a real composite primary key (`ddl::target_table_ddl`), and every
-    // 1-1 consumer downstream (backfill, live CDC apply, quarantine,
-    // self-check) now renders/compares it through the shared, arity-generic
-    // key-contract text instead of assuming a single scalar column.
+    // Fail fast on a source with no usable key, before the definition is
+    // persisted.
     //
-    // Checked here — after node/edge resolution and the cycle/collision
-    // checks above, not immediately after `qualified_source` resolves, even
-    // though (unlike those checks) it doesn't depend on `qualified_target` —
-    // deliberately: a chained
-    // definition's source can legitimately name another *not-yet-physically-
-    // built* definition's target (`resolve_graph_identity_in_txn`'s own
-    // fallback), and every check above this point tolerates that
-    // (they only ever read this transaction's own catalog rows/graph, never
-    // the live source relation itself). `ddl::source_primary_key` is the
-    // first thing in this function that actually queries the live relation
-    // named by `qualified_source` — running it any earlier would turn a
-    // would-be-rejected [`ValidationError::TableCycle`]/
+    // Placed after node/edge resolution and the cycle and collision checks,
+    // though it doesn't depend on `qualified_target`: a chained definition's
+    // source can name another definition's target that isn't built yet
+    // (`resolve_graph_identity_in_txn`'s fallback), and every check above
+    // reads only this transaction's catalog rows. This is the first read of
+    // the live relation; any earlier, it would turn a
+    // [`ValidationError::TableCycle`] or
     // [`CatalogError::TargetTableSuffixCollision`] into a confusing
-    // `DdlError::NoPrimaryKey` instead, for a definition chained off a
-    // target its own upstream `install_definition` call hasn't built the
-    // physical table for yet.
-    // Run against `txn`, not a second pooled connection (`ddl::source_primary_key`'s
-    // own `pool`-taking form): this function is mid-transaction here, so taking
-    // another connection would risk a pool-exhaustion deadlock and would read the
-    // source relation's shape on a different snapshot than every other check
-    // around it — see [`ddl::source_primary_key_in_txn`]'s own doc comment.
+    // `DdlError::NoPrimaryKey`.
     //
-    // Every key-space, not just `OneToOne`. Live apply calls
-    // `ddl::source_primary_key` on an aggregate's source too
-    // (`staging::apply`'s by-source and TRUNCATE loops), and
-    // `quarantine::classify` halts the table's readers on the key-type error it
-    // returns — so an aggregate over a `numeric`-keyed table, or chained off
-    // a `numeric`-grouped aggregate (whose identity is its `GROUP BY` key),
-    // used to be accepted here and then halt on its first live change.
-    // The same checks every resume runs again ([`validate_live_schema`]).
+    // Run against `txn`, not a second pooled connection: mid-transaction,
+    // taking another connection risks a pool-exhaustion deadlock and would
+    // read the source's shape on a different snapshot than the checks
+    // around it.
+    //
+    // Every key-space, not just `OneToOne`: live apply reads an aggregate's
+    // source key too, and `quarantine::classify` halts the table's readers
+    // on a key type it refuses. The same checks every resume runs again
+    // ([`validate_live_schema`]).
     let tables = match &join_sides {
         Some(sides) => sides.read_tables(),
         None => vec![(qualified_source.as_str(), None)],
@@ -4063,25 +3746,15 @@ async fn create_definition_inner(
 
     let status_text = status.as_str();
 
-    // `transform_definitions_target_suffix_idx`
-    // is the DB-level
-    // backstop for the exact same invariant the pre-check above enforces
-    // optimistically — it's what actually closes the race between two
-    // concurrent `create_definition` calls each resolving a different-schema
-    // target for the same bare suffix, since the pre-check's `select` only
-    // ever sees its own transaction's snapshot and can't see the other
-    // transaction's still-uncommitted insert. This insert is normally
-    // expected to succeed (the pre-check already ruled out every collision
-    // its own snapshot could see); a unique-violation against that specific
-    // index here means the check passed but a concurrent transaction won the
-    // race and committed first — translated into the same
-    // [`CatalogError::TargetTableSuffixCollision`] the pre-check raises,
-    // rather than left as an opaque [`CatalogError::Db`], so a caller sees
-    // one typed error for this invariant regardless of which of the two
-    // paths caught it. `existing` is `None` here (contrast the pre-check's
-    // `Some`): the insert failure has already aborted this transaction, so
-    // there's no further query available in it to look up what was won
-    // against.
+    // `transform_definitions_target_suffix_idx` backs the pre-check above
+    // against two concurrent defines of one bare target name in different
+    // schemas: the pre-check's `select` can't see the other transaction's
+    // uncommitted insert. A unique violation of that index on the insert
+    // below means the other transaction committed first, and is translated
+    // into the same [`CatalogError::TargetTableSuffixCollision`], with
+    // `existing: None`: the failed insert aborted this transaction, so it
+    // can't look up what it lost to.
+    //
     // A JOIN's joined table at position 1 and its column types beside the
     // source's; each later position is a row of `definition_join_tables`.
     let joined_types = join_sides
@@ -4098,7 +3771,7 @@ async fn create_definition_inner(
         .collect();
     let join_table = joined_tables.first().copied();
     // The key of each table it keys by, which every later read of their
-    // identities keeps to (#1719): first, so the floor's key types, the
+    // identities keeps to: first, so the floor's key types, the
     // recorded key types and everything after read a declared `KEY`
     // (ADR-0026), not the table's primary key.
     super::recorded_keys::record(
@@ -4280,7 +3953,7 @@ async fn create_target_in_txn(
     if let Some(taken) = taken {
         return Err(already_exists(&taken));
     }
-    // Not a name another definition reads (#1723): that reader would read
+    // Not a name another definition reads: that reader would read
     // the new target and keep what it derived from the table that had it.
     // After the check above, so a table still at the name is reported as
     // taken; an adopted one is refused here.
@@ -4336,20 +4009,13 @@ fn is_relation_name_taken(err: &tokio_postgres::Error) -> bool {
             ))
 }
 
-/// Whether `err` is a unique-violation against
-/// `transform_definitions_target_suffix_idx`
-/// specifically — the
-/// signal [`create_definition_inner`]'s final insert uses to tell "a
-/// concurrent transaction won the bare-target-suffix race the pre-check
-/// above couldn't see" apart from any other constraint violation the same
-/// insert could raise (most notably `transform_definitions_target_table_key`,
-/// an exact-qualified-name duplicate, which stays a raw [`CatalogError::Db`]
-/// — see `a_duplicate_target_table_surfaces_the_underlying_postgres_detail`).
-/// Matched by constraint/index name, not just [`tokio_postgres::error::SqlState::UNIQUE_VIOLATION`]
-/// alone, since that SQLSTATE alone can't distinguish the two — mirrors
-/// `staging::quarantine::is_undefined_table`'s style of a small, named
-/// `&tokio_postgres::Error -> bool` predicate rather than inlining the check
-/// at its one call site.
+/// Whether `err` is a unique violation of
+/// `transform_definitions_target_suffix_idx` specifically: how
+/// [`create_definition_inner`]'s insert tells a concurrent define winning
+/// the bare-target-name race from any other violation the insert can raise
+/// (`transform_definitions_target_table_key`, an exact duplicate, stays a
+/// raw [`CatalogError::Db`]). Matched by constraint name, since the
+/// SQLSTATE alone can't distinguish the two.
 fn is_target_suffix_index_violation(err: &tokio_postgres::Error) -> bool {
     let Some(db_err) = err.as_db_error() else {
         return false;
@@ -4463,22 +4129,16 @@ const BARE_NAME_LOOKUP_SQL: &str = "select table_schema::text from information_s
      order by pg_catalog.array_position($2::text[], table_schema::text) \
      limit 1";
 
-/// Resolves `source_table`'s actual schema the way Postgres would resolve the
-/// bare, unqualified name on a path of `schemas` ([`bare_name_schemas`]): the
-/// first of them that actually has a table by that name. Mirrors `defctl`'s own
-/// `source_columns`/`qualified_source_tables` introspection — see
-/// [`create_definition`]'s call site for why this replaced an
-/// `is_target`-based guess.
+/// Resolves `source_table`'s schema the way Postgres would resolve the bare
+/// name on a path of `schemas` ([`bare_name_schemas`]): the first of them
+/// that has a table by that name.
 ///
-/// **Only ever call this on a *bare* name freshly parsed from a
-/// definition's own source text** (ADR-0011) — `def.source`, never a value
-/// read back from `transform_definitions.source_table`/
-/// `source_table_versions.source_table`. Those columns hold the *qualified*
-/// result this function already produced once, at the definition's own
-/// acceptance time; feeding a qualified `"schema.table"` string
-/// back in here wouldn't just be redundant, it would always fail — this
-/// query filters `information_schema.tables` by bare `table_name`, which a
-/// qualified string never matches, so every call would return
+/// **Only call this on a bare name freshly parsed from a definition's
+/// text** (ADR-0011): `def.source`, never a value read back from
+/// `transform_definitions.source_table` or
+/// `source_table_versions.source_table`. Those hold the qualified result,
+/// and a qualified `schema.table` never matches the lookup's bare
+/// `table_name` filter, so the call would always return
 /// [`CatalogError::SourceTableNotFound`].
 async fn resolve_source_schema_in_txn(
     txn: &tokio_postgres::Transaction<'_>,
@@ -4492,54 +4152,29 @@ async fn resolve_source_schema_in_txn(
         .ok_or_else(|| CatalogError::SourceTableNotFound(source_table.to_string()))
 }
 
-/// Resolves a *bare* table name to its fully-qualified `schema.table`
-/// identity for the `schema_nodes`/`schema_edges` graph
-/// (ADR-0011) — the single resolution [`create_definition_inner`] calls,
-/// early, before touching the graph at all: its two `resolve_node_in_txn`
-/// calls, [`reject_if_table_cycle`],
-/// and (for [`create_definition_inner`] specifically) the row persisted to
-/// `source_table_versions`/`transform_definitions.source_table` all share
-/// this one qualified value rather than each re-deriving their own.
+/// Resolves a *bare* table name to its `schema.table` identity for the
+/// `schema_nodes`/`schema_edges` graph (ADR-0011).
+/// [`create_definition_inner`] calls it once, before touching the graph:
+/// the node resolutions, [`reject_if_table_cycle`] and the persisted
+/// `source_table` all share its result.
 ///
-/// Two-step, mirroring the two ways a bare name can already be real:
+/// 1. `table` physically exists: [`resolve_source_schema_in_txn`]'s walk of
+///    [`bare_name_schemas`] finds it.
+/// 2. Otherwise `table` may be another definition's persisted target that
+///    has no physical table (the test-fixture entry points
+///    [`create_definition`]/[`create_definition_without_backfill`] expect
+///    their caller to create it, and some tests don't). It is found by
+///    `split_part(target_table, '.', 2) = table`, never ambiguous since
+///    [`CatalogError::TargetTableSuffixCollision`] keeps bare target names
+///    unique.
 ///
-/// 1. The common case: `table` physically exists, so
-///    [`resolve_source_schema_in_txn`]'s walk of [`bare_name_schemas`] finds it
-///    directly — the same resolution used for `qualified_source`.
-/// 2. `table` instead names another definition's own persisted target
-///    (`transform_definitions.target_table`) — a legitimate
-///    chained `FROM`, but not guaranteed to be backed
-///    by a physical table at the instant this call names it: the
-///    catalog-only test-fixture entry points
-///    ([`create_definition`]/[`create_definition_without_backfill`]) are
-///    documented as expecting their *caller* to have already created the
-///    physical target (see [`install_definition`]'s doc comment on its own
-///    identically-shaped DDL step), a precondition this module doesn't
-///    itself enforce and that several of its own lighter-weight tests
-///    deliberately skip (seeding `schema_nodes` state directly, or chaining
-///    a second `create_definition` off a target never backfilled with a
-///    real table). Recovered here via `transform_definitions`' bare
-///    target-suffix index (`split_part(target_table, '.', 2) = table`) —
-///    the same invariant [`CatalogError::TargetTableSuffixCollision`]
-///    already keeps globally unique, so this lookup is never ambiguous
-///    between two live definitions.
+/// Step 2 is what lets resolution run before [`reject_if_table_cycle`],
+/// which needs qualified names: a definition that closes a cycle and names
+/// an unbuilt chained source still resolves, reaches the cycle check, and
+/// reports [`ValidationError::TableCycle`] rather than not-found.
 ///
-/// This ordering — physical resolution first, the catalog's own record of a
-/// chained target second — is what lets the graph resolution above run
-/// *before* [`reject_if_table_cycle`] without losing one case: a
-/// definition that both (a) closes a cycle and (b) names a not-yet-
-/// materialized chained source as its `FROM` must still report
-/// [`ValidationError::TableCycle`], not a confusing not-found error. The
-/// graph requires qualified identity, so qualification has to run
-/// first — and it's this function's step 2, not error-ordering, that keeps
-/// that guarantee: resolution itself succeeds for a not-yet-materialized
-/// chained target, so the cycle check that runs after it is reached at all,
-/// and reports the cycle.
-///
-/// Only ever call this on a bare name freshly parsed from a definition's
-/// own source text (same restriction as
-/// [`resolve_source_schema_in_txn`]) — never on a value already read back
-/// from a qualified column.
+/// Only call this on a bare name freshly parsed from a definition's text,
+/// as for [`resolve_source_schema_in_txn`].
 async fn resolve_graph_identity_in_txn(
     txn: &tokio_postgres::Transaction<'_>,
     schemas: &[String],
@@ -4601,13 +4236,10 @@ pub(crate) async fn resolve_graph_identity(
     }
 }
 
-/// The target schema `def` actually resolves against (ADR-0011
-/// grammar clause 4): an explicit `TRANSFORM <schema>.<target>` spelling
-/// ([`TransformDef::explicit_target_schema`]) overrides `target_schema`
-/// (`Config::target_schema`, or the caller's own override) outright — a
-/// qualified spelling names its own schema, it doesn't inherit the
-/// configured default. `None` (the bare, common case) keeps using
-/// `target_schema`.
+/// The target schema `def` resolves against (ADR-0011): an explicit
+/// `TRANSFORM <schema>.<target>` ([`TransformDef::explicit_target_schema`])
+/// overrides `target_schema` (`Config::target_schema`, or the caller's
+/// override); a bare target uses `target_schema`.
 pub(crate) fn effective_target_schema<'a>(
     def: &'a TransformDef,
     target_schema: &'a str,
@@ -4617,12 +4249,10 @@ pub(crate) fn effective_target_schema<'a>(
         .unwrap_or(target_schema)
 }
 
-/// Pooled (non-transaction) counterpart to [`resolve_source_schema_in_txn`],
-/// the physical-lookup step of [`resolve_graph_identity`], for callers on plain
-/// pooled connections outside a catalog transaction — mirrors
-/// [`column_type`]/[`column_type_in_txn`]'s same pool-vs-txn split. Same
-/// walk of [`bare_name_schemas`] (from `pool`'s configuration), same
-/// [`CatalogError::SourceTableNotFound`] on no match.
+/// Pooled counterpart to [`resolve_source_schema_in_txn`], the
+/// physical-lookup step of [`resolve_graph_identity`]: the same walk of
+/// [`bare_name_schemas`], the same [`CatalogError::SourceTableNotFound`] on
+/// no match.
 async fn resolve_source_schema(pool: &Pool, source_table: &str) -> Result<String, CatalogError> {
     let client = pool.get().await?;
     let row = client
@@ -5087,37 +4717,20 @@ async fn check_aggregate_admitted(
     Ok(super::validate::validate_aggregate_admitted(def, &columns)?)
 }
 
-/// The fully-qualified source [`install_definition`]'s own DDL steps read
-/// from (ADR-0011) — computed once, early in
-/// that function, exactly like `target_schema`/[`effective_target_schema`]
-/// immediately above it, and threaded through every one of those steps
-/// (`ddl::source_primary_key`, `ddl::target_table_ddl`) so none of them can
-/// independently re-derive a different answer, and so every physical SQL
-/// builder among them emits the qualified identity rather than a bare
-/// `def.source`, which the executing connection's `search_path` (Trellis's
-/// schema alone) would not find (ADR-0011, clause 3: "Every generated statement emits qualified names").
+/// The qualified source [`install_definition`]'s DDL steps read from
+/// (ADR-0011): computed once and threaded through each of them, so every
+/// SQL builder emits the qualified name, which the executing connection's
+/// `search_path` (Trellis's schema alone) needs.
 ///
-/// `create_definition_inner` (further below) computes its *own* copy inside
-/// its own transaction rather than receiving this one as a parameter — see
-/// that function's doc comment on `qualified_source` for why: it's the sole,
-/// authoritative resolution the test-fixture entry points ([`create_definition`]/
-/// [`create_definition_without_backfill`], which never call this function)
-/// ever get, so it must stand on its own regardless of what this function
-/// computed a few statements earlier. The two are expected to agree (same
-/// source text, same connection pool, no concurrent DDL moving `def.source`
-/// between the two calls) — matching this same function's caller's own
-/// fail-fast explicit-schema check just above it, also redundant-but-harmless
-/// against `create_definition_inner`'s copy.
+/// `create_definition_inner` resolves its own copy inside its transaction:
+/// it is the authoritative resolution, and the only one the test-fixture
+/// entry points get. The two agree unless DDL moves `def.source` between
+/// them.
 ///
-/// The bare (`None`) branch uses [`resolve_graph_identity`], the same
-/// two-step resolution (with the bare-target-suffix fallback) as
-/// `create_definition_inner`'s own resolution of the exact same bare
-/// `def.source` (its `qualified_source`, above).
-/// This function's DDL steps run and can fail *before*
-/// `create_definition_inner` is ever reached, so a bare `FROM <name>`
-/// chained off another definition's target explicitly qualified into a
-/// non-default schema must resolve here too, rather than failing as a plain
-/// "not found on the search path".
+/// A bare source uses [`resolve_graph_identity`], with its fallback to
+/// another definition's target: the DDL steps run before
+/// `create_definition_inner`, so a bare `FROM <name>` chained off a target
+/// in a non-default schema must resolve here too.
 pub(crate) async fn resolve_source_for_install(
     pool: &Pool,
     def: &TransformDef,
@@ -5128,14 +4741,10 @@ pub(crate) async fn resolve_source_for_install(
     }
 }
 
-/// Whether `schema.table` is a real relation (ADR-0011 grammar
-/// clause 4): the existence check an explicitly-qualified `FROM`/`TRANSFORM`
-/// reference gets *instead of* [`resolve_source_schema_in_txn`]'s
-/// `search_path` walk. A qualified spelling names its schema directly, so
-/// this checks that one relation is real rather than asking which schema on
-/// the path would have won. Same `information_schema.tables` table that
-/// function itself queries, just filtered to the one named schema instead of
-/// `current_schemas(false)`. A qualified source goes through
+/// Whether `schema.table` exists (ADR-0011): the check an explicitly
+/// qualified `FROM`/`TRANSFORM` reference gets instead of
+/// [`resolve_source_schema_in_txn`]'s walk, over the same
+/// `information_schema.tables`. A qualified source goes through
 /// [`confirm_qualified_source`], which checks the role can use it first.
 async fn qualified_table_exists(
     client: &impl GenericClient,
@@ -5245,7 +4854,7 @@ async fn side_read_table(
 
 /// Refuses `target` (`schema.table`) with
 /// [`CatalogError::TargetNameHasReaders`] when another definition, of any
-/// status, reads a table of that name as its `FROM` or joined table (#1723).
+/// status, reads a table of that name as its `FROM` or joined table.
 /// While that table is still there define refuses the target anyway
 /// ([`CatalogError::TargetTableExists`], checked first), unless it is
 /// adopted; once it is
@@ -5365,7 +4974,7 @@ pub(crate) async fn revalidate_keyed(
     let source = definition.source_table.as_str();
     reject_target_in_catalog_schema(txn, schema, &definition.target_table).await?;
     // Every table the definition keys by has a key it can key by: an index
-    // over the recorded key, or a key a resume takes (#1719). It is never
+    // over the recorded key, or a key a resume takes. It is never
     // keyed by a guess.
     if check_keys {
         super::recorded_keys::check(txn, definition).await?;
@@ -6342,12 +5951,10 @@ async fn resolve_node_in_txn(
 }
 
 /// Pool-level wrapper over [`persist_edge_in_txn`], as [`resolve_node`]
-/// wraps [`resolve_node_in_txn`]. Exists so the
-/// `on conflict do nothing` dedup path on `schema_edges`'s
-/// `(from_node_id, to_node_id, kind)` uniqueness constraint has direct test
-/// coverage — [`create_definition`] can never hit it itself, since
-/// `transform_definitions.target_table` is unique and so no two definitions
-/// can ever resolve to the same `(from_node_id, to_node_id)` pair.
+/// wraps [`resolve_node_in_txn`], so the `on conflict do nothing` path on
+/// `schema_edges`'s `(from_node_id, to_node_id, kind)` constraint can be
+/// tested: [`create_definition`] never hits it, since `target_table` is
+/// unique.
 #[cfg(any(test, feature = "internals"))]
 pub async fn persist_edge(
     pool: &Pool,
@@ -6362,13 +5969,9 @@ pub async fn persist_edge(
     Ok(())
 }
 
-/// Records that `to_node_id` depends on `from_node_id` via `kind` — the
-/// transactional core [`create_definition`] calls for a transform's `FROM`
-/// edge. `on conflict do nothing` on `schema_edges`'s
-/// `(from_node_id, to_node_id, kind)` uniqueness constraint makes
-/// re-declaring the same transform's edge idempotent (definitions are
-/// immutable, but nothing stops the same source/target pair from being
-/// resolved through this path more than once as the graph grows).
+/// Records that `to_node_id` depends on `from_node_id` via `kind`. `on
+/// conflict do nothing` on `schema_edges`'s `(from_node_id, to_node_id,
+/// kind)` constraint makes recording the same edge again idempotent.
 async fn persist_edge_in_txn(
     txn: &tokio_postgres::Transaction<'_>,
     from_node_id: i64,
@@ -6385,21 +5988,16 @@ async fn persist_edge_in_txn(
     Ok(())
 }
 
-/// Rejects a definition whose `Source` edge — `source_table -> target_table`
-/// — would close a cycle in the table-level dependency graph: this holds
-/// iff `target_table` can already reach `source_table` through some path of
-/// existing [`super::model::SchemaEdge`]s (of any kind — see
-/// [`create_definition`]'s call site for why this stays kind-generic).
-/// Walks the transaction's current `schema_edges`/`schema_nodes` state as a
-/// small in-memory adjacency map, hand-rolled DFS, matching
-/// [`super::validate::detect_cycle`]'s column-level convention rather than
-/// pulling in a graph crate for a problem this small.
+/// Rejects a definition whose `Source` edge, `source_table -> target_table`,
+/// would close a cycle in the table-level dependency graph: `target_table`
+/// can already reach `source_table` through existing
+/// [`super::model::SchemaEdge`]s of any kind. Walks the transaction's
+/// `schema_edges`/`schema_nodes` as an in-memory adjacency map.
 ///
 /// **`source_table`/`target_table` must already be fully-qualified**
-/// (ADR-0011) — `schema_nodes.table_name` is, so comparing a bare name
-/// against it would simply never match anything, silently defeating cycle
-/// detection rather than erroring. See [`resolve_graph_identity_in_txn`] for
-/// how every caller here gets a qualified value before calling this.
+/// (ADR-0011): `schema_nodes.table_name` is, so a bare name would match
+/// nothing and silently defeat cycle detection
+/// ([`resolve_graph_identity_in_txn`]).
 async fn reject_if_table_cycle(
     txn: &tokio_postgres::Transaction<'_>,
     source_table: &str,
@@ -6534,38 +6132,31 @@ pub async fn edges_from(
 }
 
 /// The stable token a [`ValueType`] persists as in
-/// `transform_definitions.source_columns` — the write side of
-/// [`decode_value_type`], which every read site below (`dependents_of`,
-/// `definition_by_id`, `definition_by_target`) shares rather than
-/// re-implementing its own copy of this match, the way three independent
-/// copies used to.
+/// `transform_definitions.source_columns`: the write side of
+/// [`decode_value_type`].
 fn encode_value_type(value_type: &ValueType) -> &'static str {
     match value_type {
         ValueType::Numeric => "numeric",
-        // An exact integer persists under its own Postgres
-        // spelling (`smallint`/`integer`/`bigint`), which is distinct from
-        // every other token here *and* from every `PgType::name`, so all
-        // three namespaces still share one column unambiguously. The
-        // `every_value_type_round_trips_through_the_persisted_token` test
-        // pins that.
+        // An exact integer persists under its Postgres spelling
+        // (`smallint`/`integer`/`bigint`), distinct from every other token
+        // here and from every `PgType::name`, so all three namespaces share
+        // one column unambiguously
+        // (`every_value_type_round_trips_through_the_persisted_token`).
         ValueType::Integer(width) => width.pg_name(),
-        // Same shape — `real`/`double precision`, each distinct
-        // from every other token in all three namespaces.
+        // `real`/`double precision`, distinct in the same way.
         ValueType::Float(width) => width.pg_name(),
         ValueType::Text => "text",
         ValueType::Boolean => "boolean",
         ValueType::Uuid => "uuid",
-        // `PgType::name` doubles as this persisted token: every
-        // name is already a distinct, stable string disjoint from the four
-        // above (see that method's doc comment).
+        // `PgType::name` doubles as the persisted token: each name is
+        // stable and disjoint from the ones above.
         ValueType::Other(pg_type) => pg_type.name(),
     }
 }
 
 /// The inverse of [`encode_value_type`]. `None` for a token this build
-/// doesn't recognize — every call site turns that into
-/// [`CatalogError::UnknownValueType`], the same forward-compat guard the
-/// three duplicated inline matches enforced before this was pulled out.
+/// doesn't recognize, which every call site turns into
+/// [`CatalogError::UnknownValueType`].
 fn decode_value_type(text: &str) -> Option<ValueType> {
     Some(match text {
         "numeric" => ValueType::Numeric,
@@ -6612,43 +6203,28 @@ struct PendingDefinition {
 }
 
 /// The transform definitions that depend on `node_table` via a `kind` edge
-/// in the persisted dependency graph — e.g. `EdgeKind::Source`
-/// answers "what reads from `node_table` as its `FROM`". Walking
-/// `schema_edges` (rather than matching on
-/// `transform_definitions.source_table` string equality) is what makes this
-/// a real graph lookup: multi-hop chains resolve by calling this again with
-/// a dependent's target table, not by any special-casing here.
+/// in the persisted dependency graph: `EdgeKind::Source` answers "what reads
+/// `node_table` as its `FROM`". A multi-hop chain resolves by calling this
+/// again with a dependent's target table.
 ///
-/// One query, not one-per-definition-row: a `left join lateral
-/// jsonb_each_text(...)` unnests every dependent definition's persisted
-/// `source_columns` map inline, so this is still "decode JSON via SQL, no
-/// serde_json dependency" — matching the convention of the other
-/// catalog reads — just decoded for every row in one round trip instead of one
-/// per definition. The `left join` (rather than an inner join/`cross join
-/// lateral`) matters: a definition whose `source_columns` is `{}` must still
-/// come back with zero entries, not disappear from the result entirely.
+/// One query: a `left join lateral jsonb_each_text(...)` unnests each
+/// definition's persisted `source_columns` inline. The `left join` matters:
+/// a definition whose `source_columns` is `{}` must still come back, with
+/// zero entries.
 ///
-/// **Applying definitions only** ([`super::model::APPLYING_SQL`]:
-/// `live`, which may report `catching_up`, or `backfilling` under a
-/// Re-derive build, which applies from its start; ADR-0002): a `waiting_to_backfill`
-/// or `quarantined` definition's target may not reflect every pre-existing
-/// source row, so a live CDC delta folded into it now — via
-/// [`transforms_for_source`], the apply path's read of this function — could
-/// permanently corrupt a value an incremental accumulator (e.g. `AVG`)
-/// computes against a baseline. Excluding those rows here means the apply
-/// path simply never attempts them. What a skipped delta changed is
-/// recovered from state when the definition is built or resumed: its build
-/// re-derives every key the source has and sweeps the ones it no longer
-/// backs.
+/// **Applying definitions only** ([`super::model::APPLYING_SQL`]: `live`,
+/// which may report `catching_up`, or `backfilling` under a Re-derive
+/// build, which applies from its start; ADR-0002). A `waiting_to_backfill`,
+/// paused or quarantined definition's target may not reflect every source
+/// row, so a delta folded into it now, via [`transforms_for_source`], the
+/// apply path's read, could corrupt a value an incremental accumulator
+/// (`AVG`) computes against a baseline. What a skipped delta changed is
+/// recovered when the definition is built or resumed: its build re-derives
+/// every key the source has and sweeps the ones it no longer backs.
 ///
-/// `node_table` ($1) must already be fully-qualified (ADR-0011)
-/// — matched exactly against `schema_nodes.table_name`, which is always
-/// qualified too, so `public.posts` and `archive.posts` resolve to
-/// disjoint dependent sets rather than colliding. The join from `to_node`
-/// onto `transform_definitions` is a plain equality on `target_table`
-/// as well, since both sides hold the exact same qualified string
-/// (both ultimately derived from the same `qualified_target`, in the same
-/// transaction, by `create_definition_inner`).
+/// `node_table` must already be fully-qualified (ADR-0011): it is matched
+/// exactly against `schema_nodes.table_name`, and `to_node` joins
+/// `transform_definitions` by equality on the qualified `target_table`.
 #[cfg(any(test, feature = "internals"))]
 pub async fn dependents_of(
     pool: &Pool,
@@ -6761,8 +6337,7 @@ async fn dependents_via(
 /// table by, its `FROM` ([`EdgeKind::Source`]) and a `JOIN`'s joined table
 /// ([`EdgeKind::Join`]). A self-join is refused at define, so a
 /// definition is reached through at most one of them. `source_table` must
-/// already be fully-qualified (ADR-0011) — see [`dependents_of`]'s
-/// doc comment.
+/// already be fully-qualified (ADR-0011), as for [`dependents_of`].
 pub async fn transforms_for_source(
     pool: &Pool,
     source_table: &str,
@@ -6833,8 +6408,8 @@ pub(crate) async fn forget_unread_capture_records(
 /// A CTE, `reachable`, of every table a definition `anchor_filter` (a
 /// predicate over `transform_definitions`) keeps reads: its `source_table`
 /// and each of a `JOIN`'s joined tables. Shared by [`all_source_tables`] and
-/// [`table_has_reader`] so the two can't disagree about which tables a
-/// definition reads.
+/// [`forget_unread_capture_records`] so the two can't disagree about which
+/// tables a definition reads.
 fn reachable_tables_cte(anchor_filter: &str) -> String {
     format!(
         "with reachable(table_name) as (
@@ -6894,13 +6469,10 @@ async fn own_targets(
 /// The current version of `source_table`, or `None` if no definition has
 /// ever been created against it.
 ///
-/// `source_table` is the qualified identity `source_table_versions` persists
-/// and is matched exactly. Its one caller
-/// (`staging::apply::compute`) passes the canonical identity it also keys
-/// `ApplyPlan::versions` on, and Phase 3's version fence re-reads the same row
-/// by the same key. The match is on the exact qualified name, not the bare
-/// table-name suffix, so two schemas that each have a source table of the
-/// same name stay distinct.
+/// `source_table` is the qualified identity `source_table_versions` persists,
+/// matched exactly, so two schemas that each have a source table of the same
+/// name stay distinct. The apply's version fence re-reads the same row by
+/// the same key.
 pub async fn source_table_version(
     pool: &Pool,
     source_table: &str,
@@ -6943,14 +6515,9 @@ pub(crate) async fn source_columns_in(
     Ok(source_columns)
 }
 
-/// Reads back one definition by its catalog id, re-parsing `definition_text`
-/// exactly like every other read path in this module — used by
-/// `chunk_queue`'s claim loop to reconstruct the [`super::ast::TransformDef`]
-/// a claimed `backfill_chunks` row's `definition_id` names, so it can render
-/// that chunk's write SQL. Returns `None` for an id nothing has ever
-/// inserted (or already deleted, e.g. a definition dropped mid-backfill —
-/// not exposed by any API yet, but `backfill_chunks`' `on delete cascade`
-/// means this can legitimately come back empty for a stale claim).
+/// Reads back one definition by its catalog id, re-parsing
+/// `definition_text`. `None` for an id with no row: a stale claim of a
+/// `backfill_chunks` row can name a definition dropped since.
 ///
 /// `None` too for a definition this release can't run (ADR-0024 rule 3),
 /// whose text is never parsed: attaching paused it, so nothing acts on it
@@ -6969,9 +6536,8 @@ pub(crate) async fn definition_by_id_in(
     floors: &Floors,
     id: i64,
 ) -> Result<Option<Definition>, CatalogError> {
-    // `left join lateral jsonb_each_text(...)` — same "decode JSON via SQL, no
-    // serde_json dependency" convention `dependents_of` uses, just for one
-    // row instead of a batch.
+    // `left join lateral jsonb_each_text(...)`, as in `dependents_of`, for
+    // one row.
     let rows = client
         .query(
             "select t.source_version, t.definition_text, t.status, t.source_table, \
@@ -7114,13 +6680,10 @@ pub(crate) async fn bare_target_name(
     Ok(row.map(|row| row.get(0)))
 }
 
-/// Reads back one definition by its target table name — [`definition_by_id`]
-/// keyed the other way, for callers that only have the address a `Trellis`
-/// caller would use (`docs/decisions/0003-quarantine-storage-and-api.md`:
-/// a quarantine target is `transform` or `transform.column`,
-/// where `transform` is this crate's `target_table`). Used by
-/// `staging::quarantine`'s column-resume path to reconstruct the
-/// [`super::ast::TransformDef`] whose column it's re-deriving.
+/// Reads back one definition by its target table name: [`definition_by_id`]
+/// keyed by the address a `Trellis` caller uses (ADR-0003: a quarantine
+/// target is `transform` or `transform.column`, where `transform` is the
+/// `target_table`).
 ///
 /// `target_table` is the name a caller has of the transform: the qualified
 /// `schema.table` that `define`/`apply` return, or the bare table name its
@@ -7191,42 +6754,29 @@ pub async fn definition_by_target(
 }
 
 /// Every `(downstream_target_table, downstream_field_name)` pair whose
-/// calculated-field expression reads `(upstream_table, upstream_column)` —
-/// a chained transform whose `FROM` (or `JOIN` table) *is* `upstream_table`,
-/// referencing the column by its name. This is column-level
-/// lineage, deliberately *not* [`dependents_of`]'s table-level
-/// `schema_edges` walk: that graph answers "does transform X read table Y at
-/// all," which is too coarse for ADR-0003 — cascading a paused
-/// *column* must not pause a downstream transform's *other* fields that don't
-/// actually reference it. Scanning every definition's own field expressions
-/// (rather than a persisted edge) is what makes this precise.
+/// calculated-field expression reads `(upstream_table, upstream_column)`: a
+/// chained transform whose `FROM` (or `JOIN` table) is `upstream_table`,
+/// referencing the column by name. Column-level lineage, not
+/// [`dependents_of`]'s table-level walk: cascading a paused column must not
+/// pause a downstream transform's other fields (ADR-0003), so this scans
+/// each definition's field expressions.
 ///
-/// This function never reads `schema_nodes`/`schema_edges` at all — it
-/// scans `transform_definitions` directly. The bare `upstream_table` is
-/// resolved to its target's qualified identity, and matched against each
-/// definition's qualified `source_table`, so a table
-/// in another schema that merely shares the target's bare name is never a
-/// match. `upstream_table` itself stays bare for the same
-/// `column_status`-addressing reasons the `target` column below does (see
-/// this function's own inline comment on that `select`).
+/// The bare `upstream_table` is resolved to its target's qualified
+/// identity and matched against each definition's qualified `source_table`,
+/// so a same-named table in another schema is never a match. The names
+/// returned stay bare, as `column_status` keys them.
 ///
 /// Direct (one-hop) dependents only; `staging::quarantine`'s cascade walks
-/// this transitively itself, relying on the same cycle-freedom
-/// `docs/transforms.md#chaining-and-cycle-detection` guarantees for the
-/// table-level graph (a column-level reference can only exist where a
-/// table-level dependency edge already does, so the same DAG property
-/// applies).
+/// this transitively, relying on the cycle-freedom
+/// `docs/transforms.md#chaining-and-cycle-detection` gives the table-level
+/// graph (a column-level reference exists only where a table-level edge
+/// does).
 ///
-/// Filtered to [`KeySpace::OneToOne`] downstream definitions only — column-
-/// level pause/cascade/resume is explicitly scoped to the 1-1 tier (see this
-/// module's callers in `staging::quarantine` and that module's "Column-level
-/// fuse" section doc comment: the group basis has no notion of
-/// `column_status` at all). Without this filter, a
-/// downstream [`KeySpace::Aggregate`] transform whose field happens to read a
-/// just-paused upstream column would get a `column_status` row cascaded onto
-/// it that nothing in the aggregate write path ever consults or clears, and
-/// that `resume_column`'s cascade walk would later try (and fail) to
-/// recompute through its 1-1 field build.
+/// [`KeySpace::OneToOne`] downstream definitions only: column pause,
+/// cascade and resume are scoped to the 1-1 tier, and the group basis has
+/// no `column_status`. A `column_status` row cascaded onto an aggregate's
+/// field would be consulted and cleared by nothing, and `resume_column`'s
+/// cascade walk would fail to recompute it through a 1-1 field build.
 ///
 /// **Sibling readers first**. A 1-1 definition's own fields
 /// that read `upstream_column` by alias ([`super::alias_readers::AliasReaders`])
@@ -7316,34 +6866,19 @@ pub(crate) async fn reads_column(
     .any(|(transform, field)| transform == reader_transform && field == reader_field))
 }
 
-/// [`column_dependents`], generalized to *every* downstream key-space (not
-/// just [`KeySpace::OneToOne`]) and to any `impl GenericClient` (a plain
-/// pooled connection, or a transaction) rather than just a fresh pooled one —
-/// the column-granularity dependency-edge infrastructure a *drop* refusal
-/// needs, as opposed to [`column_dependents`]'s own
-/// pause/cascade/resume use.
+/// [`column_dependents`] over every downstream key-space, on any
+/// `impl GenericClient`: the column-granularity dependency edges a *drop*
+/// refusal needs.
 ///
-/// **Why the wider key-space net matters here.** `column_dependents`'s
-/// 1-1-only filter is correct for its own callers (`staging::quarantine`'s
-/// column-pause cascade — nothing outside the 1-1 tier has a `column_status`
-/// row to cascade onto), but is exactly *wrong* for a drop refusal: an
-/// aggregate transform's `GROUP BY` can key on a chained source column just
-/// as readily as a 1-1 field can,
-/// and dropping the column such a grouping key reads is exactly as
-/// destructive as dropping one a 1-1 field reads — the refusal must see it
-/// too. So this walks every downstream definition's [`KeySpace::Aggregate`]
-/// `group_by` keys in addition to every definition's `fields`, named by the
-/// key's column when a grouping key itself is the match — the same
-/// target-column-name convention [`super::validate`]'s own
-/// grouping-key/field-passthrough checks use.
+/// The 1-1-only filter is right for the pause cascade and wrong for a
+/// drop: an aggregate's `GROUP BY` can key on a chained source column, and
+/// dropping it is as destructive as dropping one a 1-1 field reads. So this
+/// also walks every [`KeySpace::Aggregate`]'s `group_by` keys, named by the
+/// key's column.
 ///
-/// Used by [`super::lifecycle::drop_transform`] (naming precision only —
-/// every blocker this finds is already caught by that function's
-/// table-level checks, per this module's own `column_dependents` doc
-/// comment's DAG-property note) and by [`alter_transform`]'s `DROP <field>`
-/// clause (where it is the *entire* refusal check, not just a naming
-/// enhancement — column-granularity dependency edges are the only edges a
-/// single-field drop has to check against).
+/// For [`super::lifecycle::drop_transform`] it only adds naming precision
+/// (its table-level checks already catch every blocker); for
+/// [`alter_transform`]'s `DROP <field>` it is the whole refusal check.
 pub(crate) async fn column_dependents_any_keyspace(
     client: &impl GenericClient,
     floors: &Floors,
@@ -7467,17 +7002,13 @@ async fn column_dependents_via(
     let only_one_to_one = lineage == Lineage::OneToOne;
     let def_rows = client
         .query(
-            // `split_part(target_table, '.', 2)`, not the qualified column
-            // directly: the `String` this returns for each row
-            // is pushed straight into `deps` below as a *downstream
-            // transform* identifier, which flows into
-            // `staging::quarantine`'s `column_status`/`column_pause_cascades`
-            // bookkeeping — an entirely bare-keyed subsystem seeded from the
-            // bare `transform` a `Trellis` caller passes to `pause_column`/
-            // `resume_column`. Returning the newly-qualified spelling here
-            // instead would split that bookkeeping across two spellings of
-            // the same transform depending on whether a row was reached
-            // directly or via cascade.
+            // `split_part(target_table, '.', 2)`, not the qualified column:
+            // the name returned identifies a downstream transform in
+            // `staging::quarantine`'s `column_status` and cascade
+            // bookkeeping, which is keyed by the bare name a caller passes
+            // to `pause_column`/`resume_column`. A qualified spelling here
+            // would split that bookkeeping across two spellings of one
+            // transform.
             &format!(
                 "select split_part(d.target_table, '.', 2), d.definition_text, d.source_table, \
                         d.target_table, d.grammar_version, {}, d.floor_version \
@@ -7534,11 +7065,9 @@ async fn column_dependents_via(
         if !reads_upstream {
             continue;
         }
-        // A definition already persisted here is expected to always re-parse
-        // (the same assumption every other read path in this module makes);
-        // skip rather than fail this best-effort lineage scan on the
-        // unexpected chance it doesn't, rather than let one bad row prevent
-        // cascading a pause to every other, healthy dependent. A definition
+        // A persisted definition is expected to re-parse; one that doesn't
+        // is skipped rather than failing this scan, so one bad row doesn't
+        // stop a pause cascading to every healthy dependent. A definition
         // older than the window is paused for good and redefined from
         // scratch, so it doesn't hold a drop up.
         let Ok(Some(def)) = grammar::load_stored(floors, &text, row.get(4), &floor) else {
@@ -7597,11 +7126,9 @@ async fn column_dependents_via(
         {
             deps.push((target.clone(), "WHERE".to_string()));
         }
-        // A `GROUP BY` key is not itself a `FieldDef` in `def.fields` — see
-        // `ast::KeySpace::Aggregate`'s own doc comment — so the loop above
-        // never sees it. Only reachable when `only_one_to_one` is false
-        // (see this function's own doc comment on why the drop-refusal
-        // caller needs this and the pause-cascade caller must not).
+        // A `GROUP BY` key is not a `FieldDef` in `def.fields`, so the loop
+        // above never sees it. Not for the pause cascade (see
+        // [`column_dependents_any_keyspace`]).
         if !only_one_to_one && let KeySpace::Aggregate { group_by } = &def.key_space {
             for key in group_by {
                 if expr_references_column(
@@ -8422,10 +7949,8 @@ mod error_code_tests {
         assert_eq!(
             CatalogError::UnknownValueType {
                 column: "price".to_string(),
-                // `money` used to be this test's example of an
-                // unrecognized persisted token — it isn't anymore (the OID
-                // registry now classifies it as `ValueType::Other(PgType::Money)`),
-                // so a genuinely made-up token stands in instead.
+                // A made-up token: `money` is a recognized one
+                // (`ValueType::Other(PgType::Money)`).
                 text: "frobnicate".to_string(),
             }
             .code(),

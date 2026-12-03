@@ -7,10 +7,9 @@
 //! transaction ends by then. That covers the explicit lock statements
 //! (`for update`, `for share`, advisory locks, DDL) and the implicit ones: an
 //! `insert ... on conflict` waiting on another transaction's uncommitted key,
-//! an `update` waiting on a locked row. A drain once waited 1 h 50 min on the
-//! second kind. A session setting, rather than a `set local` per transaction,
-//! is what makes this hold for a transaction nobody audited, including one
-//! written after this module. On `55P03` the transaction rolls back and the
+//! an `update` waiting on a locked row. A session setting, rather than a
+//! `set local` per transaction, is what makes this hold for a transaction
+//! nobody audited. On `55P03` the transaction rolls back and the
 //! caller retries from outside it: the drain in
 //! `staging::apply::drain_batch`, the background loops on their next tick.
 //!

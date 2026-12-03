@@ -5,97 +5,41 @@
 //! trigger sees. The reconcile pass records each such change as a durable
 //! correction request ([`crate::capture::partitions`]). This module
 //! consumes the requests of an **aggregate** that reads the source, or of a
-//! `JOIN` that reads it as either side.
+//! `JOIN` that reads it as either side (`super::join`, over that side's `P`
+//! or `M` cells, through the `J`-locked writer).
 //!
-//! # What a correction does
+//! A correction recomputes the groups that route to the node, and never
+//! zeroes one (the `group` module), in one transaction, with the recompute's
+//! snapshot as each group's basis: a page that later carries a change the
+//! operation removed finds it visible in the basis and skips it.
 //!
-//! A correction **recomputes the groups that route to the node** (the
-//! `group` module): the target's, those of the ring's undrained
-//! images, and the node's current rows', in one transaction, with the
-//! recompute's snapshot as each group's basis. It never zeroes a group. A
-//! capture install that only adds new nodes to the tree rebuilds no
-//! aggregate (`crate::intake::catch_up::park_table_catch_ups`): the nodes'
-//! corrections cover them.
+//! Entry points:
 //!
-//! A `JOIN` reading the source as either side (`super::join`) is
-//! corrected the same way, over that side's partial cells (`P` or `M`)
-//! instead of groups: each cell's key holds every partition-key column
-//! (ADR-0019), and its recompute runs through the `J`-locked writer, so the
-//! cell's change reaches the target in the same transaction.
+//! - [`schedule`]: the staging worker's pass enqueues a `backfill_chunks` row
+//!   of kind `correction` per correction and definition, moves a `live`
+//!   definition to `backfilling` in the same transaction, and takes a
+//!   correction off the queue once every reader has corrected it.
+//! - `run_chunk`: a drain worker runs a claimed row like a build chunk
+//!   ([`super::build::work_once`]), up to [`CLAIM_PAGES`] pages a claim,
+//!   every write under its `ClaimFence`; [`super::build::try_complete`] then
+//!   moves the definition back to `live`. A failure goes through the chunk
+//!   queue's `fail_chunk`, and the [`chunk_queue::MAX_CHARGED_ATTEMPTS`]th
+//!   charged one pauses the definition.
+//! - [`route_predicate`]: whether a group routes to a node, by the node's
+//!   recorded constraint text; `rebuild_leaves`, `leaf_scope` and
+//!   `remainder_scope` route a per-leaf rebuild's structures the same way.
+//! - `correcting` and `progress`: what `Trellis::status` reports.
 //!
-//! # Routing
+//! Owning docs:
 //!
-//! A group routes to a node when the node's recorded
-//! `pg_get_partition_constraintdef` text holds over the group's key columns
-//! ([`route_predicate`]). The text names the source's key columns, so the
-//! group's values are presented under those names, each cast to the key
-//! column's recorded type, under that type's own collation: a `HASH` text
-//! raises on a differently typed column, and a text names a level's
-//! collation on a bound (`COLLATE`) only when it isn't the type's, so each
-//! comparison is under its own level's collation, whichever levels differ.
-//! The read runs under pinned settings (`search_path = pg_catalog, pg_temp`,
-//! `DateStyle ISO, YMD`, `TimeZone UTC`: [`crate::capture::partitions`]'s
-//! `pinned_settings`), because the text of a bound, and what it means, depends
-//! on them: under the session's search path an enum in a `RANGE` bound, an ICU
-//! collation shadowing a built-in name and a custom operator in `public`
-//! silently misroute rows. A `DEFAULT` with no siblings has no text (every
-//! group routes to it), and any other node without a usable text routes
-//! nothing.
-//!
-//! A `complement` correction, which the every-pass sweep queues when it finds
-//! groups that route to no current leaf ([`crate::capture::complement`]),
-//! routes by the complement text it was queued with, as a gone node
-//! does by its recorded one, and has no node phase.
-//!
-//! A `HASH` text embeds its parent's oid, so a dropped middle's leaves are
-//! routed only through the middle's own text. That is why a correction names
-//! the topmost gone node, and why the pass records the text while the node is
-//! in the tree. A leaf that left the tree before its middle was dropped has a
-//! text that embeds the middle's oid, which no longer exists: the middle's own
-//! correction routes every group of its bound, so the leaf's is complete
-//! without work (`parent_oid`).
-//!
-//! # Ordering against the ring
-//!
-//! A change staged before the operation and applied after the correction
-//! must not resurrect a member the correction removed. The recompute's
-//! snapshot is each group's basis, so a page that later carries such a
-//! change finds it visible in the basis and skips it (the `group` module's
-//! doc). A `gone_node` whose `pg_inherits` row is still there (a detach
-//! pending) waits for `DETACH ... FINALIZE`, which waits out the writers
-//! with older snapshots, before it starts: only then is the ring complete
-//! for the node.
-//!
-//! # Scheduling
-//!
-//! A correction runs for each definition that reads the source (an aggregate
-//! over it, or a `JOIN` reading it as either side) as a `backfill_chunks` row
-//! of kind `correction`, one per correction and definition, which the
-//! staging worker's pass enqueues ([`schedule`]) right after the capture pass
-//! that queued the correction. The row gives it what a
-//! build chunk has: one runner at a time (the claim), a heartbeat, the
-//! stale-claim sweep for a runner that died, and a fence on every write
-//! (`ClaimFence`), so a runner whose claim was reclaimed, or that held it
-//! across a pause and a resume, writes nothing.
-//!
-//! The pass that enqueues the row moves a `live` definition to `backfilling`
-//! under a Re-derive build (`build = 'rederive'`), in the same transaction,
-//! so from the pass that detects the operation the definition reports
-//! `backfilling`. The drain workers claim the row like a build chunk
-//! ([`super::build::work_once`]), run up to [`CLAIM_PAGES`] pages, and give
-//! it back for the next claim, and [`super::build::try_complete`] moves it
-//! back to `live` once the row is done, as it does at the end of a build.
-//!
-//! A correction that fails is given up through the chunk queue's
-//! `fail_chunk`: its row records the error, which `Trellis::status` reports,
-//! and is retried after a backoff (a transient failure is not charged), and
-//! its [`chunk_queue::MAX_CHARGED_ATTEMPTS`]th charged failure pauses the
-//! definition, whose resume rebuilds it from the source; the row stays, with
-//! the correction, as the record `Trellis::status` reports until that resume.
-//! Each row is its own claim, so a failing correction holds up no other
-//! correction, definition or source. A correction leaves the queue once every
-//! definition that reads its source and applies has corrected it
-//! ([`schedule`], and the runner that finishes the last).
+//! - Routing, and its pinned settings:
+//!   `docs/decisions/0017-partitioned-sources.md#target-rows-route-to-nodes-by-each-leafs-recorded-bound-under-pinned-settings`.
+//! - What a correction reads and writes, its queue and its failures:
+//!   `docs/decisions/0017-partitioned-sources.md#each-changed-node-is-corrected-in-the-pass-that-sees-it-with-no-full-rescan`.
+//! - A `complement` correction ([`crate::capture::complement`]):
+//!   `docs/decisions/0017-partitioned-sources.md#every-pass-sweeps-rows-that-route-to-no-current-leaf-by-the-bounds-complement`.
+//! - A `JOIN`'s side:
+//!   `docs/decisions/0019-join-transforms.md#either-side-may-be-partitioned-when-its-partial-key-holds-every-partition-key-column`.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -120,7 +64,7 @@ pub(crate) use group::lock_recorded_node;
 pub const CLAIM_PAGES: usize = 10;
 
 /// How long a correction waits before it looks again at a detach that is
-/// still pending or a fence that has not settled.
+/// still pending or a moved node the pass has not recorded yet.
 const WAIT_RETRY: Duration = Duration::from_secs(1);
 
 /// Why a correction stopped.
@@ -239,7 +183,7 @@ pub struct Outcome {
     /// Corrections taken off the queue.
     pub completed: usize,
     /// Corrections left for a later call: stopped at `max_pages`, or waiting
-    /// for a detach to finalize or for the fence to settle.
+    /// for a detach to finalize or for a moved node to be recorded.
     pub remaining: usize,
 }
 
@@ -266,9 +210,13 @@ pub struct RouteColumn {
 }
 
 /// SQL for a boolean: whether the group `columns` describes routes to
-/// `route`. The text is evaluated over a one-row subquery that presents each
-/// value under its column's name, cast to the key column's recorded type and
-/// collation. It must run under the pinned settings.
+/// `route`. The text names the source's key columns, so it is evaluated over
+/// a one-row subquery that presents each value under its column's name, cast
+/// to the key column's recorded type (a `HASH` text raises on a differently
+/// typed column) under that type's own collation (a text names a level's
+/// collation on a bound only when it isn't the type's). It must run under
+/// the pinned settings ([`crate::capture::partitions`]'s `pinned_settings`):
+/// what a bound's text means depends on them.
 pub fn route_predicate(route: &Route, columns: &[RouteColumn]) -> String {
     let text = match route {
         Route::Every => return "true".to_string(),
@@ -618,8 +566,8 @@ pub struct Scheduled {
     pub pending: usize,
 }
 
-/// The staging worker pass's step for the queued corrections (see the module
-/// doc's "Scheduling"): for each correction and each definition that reads
+/// The staging worker pass's step for the queued corrections, right after
+/// the capture pass that queued them: for each correction and each definition that reads
 /// its source (an aggregate over it, or a `JOIN` reading it as either side)
 /// and applies (`live`, or `backfilling` under a Re-derive build:
 /// `defs::model::APPLYING_SQL`) and has not re-derived it, enqueues the
@@ -824,7 +772,7 @@ async fn kept_by_frozen(pool: &Pool, correction_id: i64) -> Result<bool, Correct
 /// set is re-derived (then the correction leaves the queue if it was the
 /// last, and [`build::try_complete`] may move the definition `live`), for a
 /// later claim when it stopped at the budget, or after [`WAIT_RETRY`] while
-/// it waits for a detach or its fence. A row held across a resume, or whose
+/// it waits for a detach or a moved node's record. A row held across a resume, or whose
 /// claim was reclaimed, writes nothing. An error leaves the claim to the
 /// caller's `fail_chunk`.
 #[allow(clippy::too_many_arguments)]
@@ -959,7 +907,7 @@ async fn finish_row(pool: &Pool, fence: &ClaimFence<'_>, id: i64) -> Result<bool
 /// `remaining` count the queue across every source.
 ///
 /// A row that fails is given its claim back at once and the error returned;
-/// a row that waits (a detach pending, a fence not settled) is left for a
+/// a row that waits (a detach pending, a moved node unrecorded) is left for a
 /// later call, which tries it again at once.
 #[cfg(any(test, feature = "internals"))]
 pub async fn run_pending(pool: &Pool, options: &Options) -> Result<Outcome, ChunkQueueError> {
@@ -1050,7 +998,7 @@ async fn all_readers(pool: &Pool, source_table: &str) -> Result<Vec<i64>, Correc
 enum Step {
     /// The definition re-derived the correction's key set.
     Done,
-    /// It waits for a detach to finalize or for the fence to settle.
+    /// It waits for a detach to finalize or for a moved node to be recorded.
     Waiting,
     /// The page budget ran out.
     Stopped,
@@ -1093,10 +1041,11 @@ async fn complement_unevaluable(
 }
 
 /// Whether `correction` is a gone node whose parent has been dropped since
-/// it left the tree. A `HASH` text embeds the parent's oid and cannot be
-/// evaluated once the parent is dropped. The parent's own correction, queued
-/// by the pass that saw it go, routes every group of its bound, the node's
-/// among them, so the node's is complete without work.
+/// it left the tree (`parent_oid`). A `HASH` text embeds the parent's oid
+/// and cannot be evaluated once the parent is dropped, which is why a
+/// correction names the topmost gone node. The parent's own correction,
+/// queued by the pass that saw it go, routes every group of its bound, the
+/// node's among them, so the node's is complete without work.
 async fn covered_by_parent(
     pool: &Pool,
     correction: &PendingCorrection,

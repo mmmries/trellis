@@ -1,12 +1,7 @@
 //! `trellis` — the operator CLI for the Trellis engine.
 //!
-//! A thin argv-parsing/dispatch layer over [`trellis::Trellis`]: this binary
-//! exists so operators can register definitions, run the live pipeline, and
-//! inspect status without writing Rust against the trellis crate directly.
-//! No `clap` (or any arg-parsing crate) and no `thiserror`/`anyhow`, matching
-//! the workspace's dependency-minimalism convention (see
-//! `trellis/src/error.rs`'s doc comment) — argv parsing is hand-rolled and
-//! small enough not to need a framework.
+//! A thin argv-parsing/dispatch layer over [`trellis::Trellis`]. Argv
+//! parsing is hand-rolled: no `clap`, `thiserror` or `anyhow`.
 //!
 //! Each subcommand lives in its own `commands::<name>` module; this file is
 //! just the top-level usage/help and the match that dispatches to one.

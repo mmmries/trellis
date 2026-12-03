@@ -1,5 +1,5 @@
-//! The plans of a `JOIN` build's statements over every cell or group
-//! (#1876), read by `EXPLAIN` in the build's own transaction after
+//! The plans of a `JOIN` build's statements over every cell or group,
+//! read by `EXPLAIN` in the build's own transaction after
 //! [`build`] ran, so its working tables hold the build's rows and
 //! statistics: `P`'s insert sorted by cell, the compare by hash joins, and
 //! `J.__matches` updated in key order.

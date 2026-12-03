@@ -5,7 +5,7 @@
 How an aggregate target (and a `JOIN`'s `P` and `M` cells) is kept from signed
 deltas with no per-row record. The rules R1 to R9 and Rx1 to Rx8, and why, are
 in [ADR-0002](../decisions/0002-async-data-flow.md#aggregates-a-basis-per-group-kept-by-deltas);
-column and statement detail is in `staging::group_basis`'s module doc.
+column and statement detail is on the items of `staging::group_basis`.
 
 ## Where a group's state lives
 

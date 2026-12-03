@@ -8,60 +8,39 @@
 //!                                   (a fresh backfill, not a catch-up)
 //! ```
 //!
-//! Three things this module deliberately does *not* do, each straight out of
-//! the ADR:
+//! Entry points: `pause_transform` and `drop_transform` (the `PAUSE` and
+//! `DROP TRANSFORM` statements), `pause`/`pause_many` (a pause for a
+//! recorded reason, in the caller's transaction) and `pause_for_unrunnable`.
+//! Resume is `staging::quarantine::resume_transform`.
 //!
-//! 1. **It does not invent a freezing mechanism.** Pausing writes
-//!    [`StoredStatus::Paused`] into the same `transform_definitions.status`
-//!    column the poison fuse already writes
-//!    [`StoredStatus::Quarantined`] into, and the claim-time fold stops
-//!    dispatching to the target for exactly the reason it already stops for a
-//!    quarantined one: [`super::catalog::dependents_of`]'s applying-status
-//!    predicate ([`StoredStatus::is_applying`]), the single gate every
-//!    target resolution goes through. The one place that gate did not
-//!    previously reach is the durable
-//!    backfill-chunk queue, which is why
-//!    [`super::chunk_queue::claim_chunks`] now consults the same column —
-//!    same gate, extended to the one dispatch path that was outside it, not a
-//!    second gate.
+//! How this module keeps ADR-0014's decisions:
 //!
-//! 2. **It does not delete shared state.** A drop removes the target's data —
-//!    always, there is no keep-the-rows option — and otherwise only what the
-//!    *target* owns: its `transform_definitions` row (whose `on delete
-//!    cascade` takes `backfill_chunks` with it), the edges leading *into* its schema node,
-//!    and its per-column quarantine bookkeeping (`column_status`,
-//!    `column_deaths`, `column_failures`, `column_pause_cascades`). Its
-//!    whole-key quarantine (`poison`, `poison_held`, `key_deaths` and its
-//!    `transform_fuse_gate` row) is per transform and goes with
-//!    the definition row by `on delete cascade` too. Everything keyed to the
-//!    *source* table and co-owned with sibling definitions — ring segments,
-//!    claims, and the siblings' own quarantine — is untouched, because a
-//!    sibling reading the same source is still using it and a drain worker
-//!    may be mid-batch over it right now. A chunk a worker holds at drop time
-//!    is released on its own heartbeat/TTL, never force-cleared.
-//!
-//! 3. **It does not cascade.** A definition chaining off the target being
-//!    dropped refuses the drop and is named in the error
-//!    ([`CatalogError::DependentsBlockDrop`]); the operator retires
-//!    dependents first, in reverse dependency order. *Any* registered
-//!    dependent blocks, whatever its status — see `drop_transform`'s doc
-//!    comment for why a frozen or mid-backfill one is no safer to strand than
-//!    a live one.
-//!
-//! Both verbs are **idempotent and non-transactional with any host
-//! migration** (ADR-0014, "Pause and drop are idempotent"): they run on
-//! Trellis's own pooled connections, so a framework migration that is
-//! replayed or rolled back has to be safe in both directions. Pausing an
-//! already-frozen definition succeeds as a no-op and dropping an absent one
-//! succeeds as a no-op, so the two questions a replayed migration cannot
-//! answer for itself — "did the pause land?", "is it already gone?" — both
-//! resolve to success.
-//!
-//! **A drop never touches a source table.** It only removes catalog rows.
-//! The staging worker's reconcile pass uninstalls capture from the catalog,
-//! its only source of truth for what to capture (ADR-0002), so
-//! a process that drops a transform needs no privileges on the source
-//! tables.
+//! - **One freeze.** Pausing writes [`StoredStatus::Paused`] into the
+//!   `transform_definitions.status` column the poison fuse writes
+//!   [`StoredStatus::Quarantined`] into. Dispatch to the target stops at the
+//!   one gate every target resolution goes through,
+//!   [`super::catalog::dependents_of`]'s applying-status predicate
+//!   ([`StoredStatus::is_applying`]); [`super::chunk_queue::claim_chunks`]
+//!   consults the same column.
+//! - **A drop removes the target's data and only what the target owns**:
+//!   its `transform_definitions` row (whose `on delete cascade` takes
+//!   `backfill_chunks` and the whole-key quarantine with it), the edges
+//!   into its schema node, and its per-column quarantine bookkeeping. State
+//!   keyed to the *source* table and shared with sibling definitions (ring
+//!   segments, claims, the siblings' quarantine) is untouched: a drain
+//!   worker may be mid-batch over it. A chunk a worker holds at drop time is
+//!   released on its own heartbeat/TTL, never force-cleared.
+//! - **No cascade.** Any registered dependent, whatever its status, refuses
+//!   the drop and is named in the error
+//!   ([`CatalogError::DependentsBlockDrop`]); see `drop_transform`.
+//! - **Idempotent, and not transactional with a host migration.** Both
+//!   verbs run on Trellis's own pooled connections, so a replayed or
+//!   rolled-back migration has to be safe in both directions: pausing a
+//!   frozen definition and dropping an absent one succeed as no-ops.
+//! - **A drop never touches a source table.** It only removes catalog rows.
+//!   The staging worker's reconcile pass uninstalls capture from the
+//!   catalog, so a process that drops a transform needs no privileges on
+//!   the source tables.
 
 use tokio_postgres::{GenericClient, Transaction};
 
@@ -584,44 +563,32 @@ async fn insert_record(
     Ok(())
 }
 
-/// Removes `target`'s definition — ADR-0014's terminal reap.
+/// Removes `target`'s definition: ADR-0014's terminal reap.
 ///
 /// **Only ever acts on a frozen definition.** There is no direct live-to-gone
 /// edge in the lifecycle: quiescing first is a precondition, so the removal
 /// never has to reason about a fold still dispatching to the target. A
 /// definition that is not [`StoredStatus::Paused`] or
 /// [`StoredStatus::Quarantined`] is refused with
-/// [`CatalogError::TransformNotPaused`]; pause it first.
+/// [`CatalogError::TransformNotPaused`].
 ///
-/// **Always removes the associated data.** The target table is dropped, full
-/// stop — there is no option to retire the definition while keeping its rows.
-/// Keeping derived rows after removing the definition that explains them has
-/// no use worth naming, and the paused state already serves the caller who
-/// wants the data to stick around unmaintained: leave it paused rather than
-/// dropping it. Because the target table is Trellis-owned, dropping it is
-/// Trellis's to do; the source table is the user's and is untouched.
+/// **Always removes the associated data** (ADR-0014, "Drop always removes
+/// the associated data"): the target table is dropped. The source table is
+/// the user's and is untouched.
 ///
 /// **Refuses rather than cascades** when a definition still chains off this
 /// target ([`CatalogError::DependentsBlockDrop`], naming them). *Any*
-/// registered dependent blocks, not only a live one: the
-/// refusal's question is "is this definition still registered and could it
-/// still need the target?", and every status other than gone answers yes.
-/// A `backfilling`/`waiting_to_backfill` dependent is building *from* the
-/// target right now, so dropping it out from under the build fails it
-/// mid-flight or leaves it holding garbage; a `paused` or `quarantined` one
-/// is worse, because ADR-0014's resume rebuilds by a fresh backfill from
-/// source — take that source away and the dependent can never be resumed at
-/// all. The operator retires a chain from the leaves inward, which is exactly
-/// reverse dependency order.
+/// registered dependent blocks, not only a live one. A
+/// `backfilling`/`waiting_to_backfill` dependent is building *from* the
+/// target, so dropping it fails the build or leaves it holding garbage; a
+/// `paused` or `quarantined` one resumes by a fresh backfill from its
+/// source, so without the target it could never be resumed.
 ///
-/// **Everything — the status precondition, the dependency refusal, and every
-/// write — happens in one transaction, under the target's own `for update`
-/// row lock**. The checks used to run on separate pooled
-/// connections before the transaction opened, leaving a window in which a
-/// concurrent `resume` could unfreeze the row, or a concurrent `define`
-/// register a fresh dependent, after the check and before the commit. A
-/// refusal is still write-free: it returns before any statement mutates
-/// anything, and the transaction is rolled back on the way out.
+/// **The status precondition, the dependency refusal and every write happen
+/// in one transaction, under the target's `for update` row lock**, so a
+/// concurrent `resume` can't unfreeze the row, or a concurrent `define`
+/// register a dependent, between a check and the commit. A refusal is
+/// write-free: it returns before any statement mutates anything.
 ///
 /// Idempotent: an unregistered `target` is [`DropOutcome::Absent`], a
 /// success.
@@ -671,11 +638,10 @@ pub(crate) async fn drop_transform(pool: &Pool, target: &str) -> Result<DropOutc
     )
     .await?;
 
-    // Read under `for update` and check *here*, not on a pooled connection
-    // before this transaction opened: pause/drop are explicitly not
-    // transactional with a host migration, so a concurrent resume could
-    // otherwise unfreeze the row between a pre-check and this commit. Losing
-    // that race must not silently drop a live definition.
+    // Read under `for update` and checked here, not on a pooled connection
+    // before the transaction: a concurrent resume could otherwise unfreeze
+    // the row between a pre-check and this commit, and the drop would remove
+    // a live definition.
     let Some(locked) = locked_definition(&txn, target).await? else {
         crate::instance_log::info!(transform = %target, "drop is a no-op; no such definition");
         return Ok(DropOutcome::Absent);
@@ -722,12 +688,10 @@ pub(crate) async fn drop_transform(pool: &Pool, target: &str) -> Result<DropOutc
         });
     }
 
-    // ADR-0014, "Quarantine state follows its owner": the target-keyed
-    // per-column quarantine bookkeeping goes with the data it describes —
-    // its forensic value is about rows that are about to stop existing (or
-    // stop being maintained). These four tables are bare-transform-keyed
-    // (they are not FK'd, so this has to be an explicit delete rather than a
-    // cascade).
+    // ADR-0014, "Quarantine state follows its owner": the per-column
+    // quarantine bookkeeping goes with the data it describes. These tables
+    // are keyed by the bare transform name with no foreign key, so the
+    // delete is explicit.
     //
     // The whole-key quarantine (`poison`, `poison_held`, `key_deaths`,
     // `transform_fuse_gate`) is keyed by the definition's id, and
@@ -760,20 +724,15 @@ pub(crate) async fn drop_transform(pool: &Pool, target: &str) -> Result<DropOutc
         .await?
         .get(0);
 
-    // `backfill_chunks` rides this out on its `on delete cascade`
-    // — per-definition work, keyed to the
-    // definition, removed with it. A chunk another worker holds right now is
-    // deleted here too, but that is safe by construction: `finish_chunk`
-    // locks its `transform_definitions` row and raises
-    // `ChunkQueueError::DefinitionNotFound` when it is gone, and the worker's
-    // write targets a table this same transaction is about to drop.
+    // `backfill_chunks` goes with the row by `on delete cascade`. A chunk
+    // another worker holds right now is deleted too, which is safe:
+    // `finish_chunk` locks its `transform_definitions` row and raises
+    // `ChunkQueueError::DefinitionNotFound` when it is gone, and the
+    // worker's write targets a table this transaction is about to drop.
     //
-    // Deleted *before* the node cleanup below: the node reap's
-    // own `not exists (... transform_definitions ...)` guard has to run once
-    // this row is actually gone, or it always finds itself still there and
-    // never reaps the node — every drop would leave an orphaned
-    // `schema_nodes` row behind. Purely an ordering fix; both deletes commit
-    // together in this same transaction either way.
+    // Deleted *before* the node cleanup below: the node reap's `not exists
+    // (... transform_definitions ...)` guard must run once this row is
+    // gone, or it never reaps the node.
     txn.execute("delete from transform_definitions where id = $1", &[&id])
         .await?;
     // A table's recorded key goes with its last definition: a define over it
@@ -797,11 +756,9 @@ pub(crate) async fn drop_transform(pool: &Pool, target: &str) -> Result<DropOutc
             &[&node_id],
         )
         .await?;
-        // The node itself only goes once nothing at all still names it — it
-        // may well still be some other definition's source. This has to run
-        // after the `transform_definitions` delete above, or the `not
-        // exists` below always sees the row being dropped and never reaps
-        // the node.
+        // The node goes only once nothing still names it: it may be another
+        // definition's source. After the `transform_definitions` delete
+        // above, for the `not exists` below.
         txn.execute(
             "delete from schema_nodes n \
              where n.id = $1 \
@@ -837,9 +794,7 @@ pub(crate) async fn drop_transform(pool: &Pool, target: &str) -> Result<DropOutc
     .await?;
 
     // The data goes with the definition, unconditionally (ADR-0014, "Drop
-    // always removes the associated data"). The target table is Trellis-owned,
-    // so this is Trellis's to drop; a caller who wants the derived rows to
-    // survive unmaintained leaves the definition paused instead of dropping it.
+    // always removes the associated data").
     txn.batch_execute(&format!(
         "drop table if exists {}; drop table if exists {}",
         quote_qualified(&qualified),
@@ -890,16 +845,15 @@ pub(crate) async fn drop_transform(pool: &Pool, target: &str) -> Result<DropOutc
     Ok(DropOutcome::Dropped)
 }
 
-/// Every still-registered definition that chains off the bare-named `target`
-/// — ADR-0014's refusal set, gathered on `txn` so [`drop_transform`] can
-/// run it inside the very transaction that does the removal.
+/// Every still-registered definition that chains off the bare-named
+/// `target`: ADR-0014's refusal set, gathered on `txn` so [`drop_transform`]
+/// runs it inside the transaction that does the removal.
 ///
 /// `qualified_target` is the target's `"schema.table"` identity (the key
-/// `schema_nodes` is on);`definition_id` is the target's own
-/// `transform_definitions.id`, excluded from the result so a definition whose
-/// source node and target node happen to be the same row cannot block its own
-/// drop — previously impossible to hit only because the check was live-only
-/// and a drop's subject is always frozen.
+/// `schema_nodes` is on); `definition_id` is the target's own
+/// `transform_definitions.id`, excluded from the result so a definition
+/// whose source node and target node are the same row cannot block its own
+/// drop.
 ///
 /// Returns blocker names, bare transform names, sorted and deduplicated.
 async fn dependency_blockers(
@@ -913,14 +867,11 @@ async fn dependency_blockers(
     blockers.sort();
     blockers.dedup();
 
-    // For naming precision only (every blocker found here is
-    // already in `blockers` above, by the DAG-property argument
-    // `catalog::column_dependents`'s own doc comment makes) — for each of
-    // this target's own declared columns, ask the same column-granularity
-    // dependency-edge infrastructure `ALTER TRANSFORM ... DROP <field>`
-    // uses for its own, load-bearing check, so a `DROP
-    // TRANSFORM` refusal can name the exact column a dependent reads instead
-    // of only "something reads this table."
+    // For naming precision only (every blocker found here is already in
+    // `blockers` above: a column-level reference exists only where a
+    // table-level edge does): for each of the target's declared columns,
+    // the column-granularity check `ALTER TRANSFORM ... DROP <field>` uses,
+    // so the refusal can name the column a dependent reads.
     let column_detail = match txn
         .query_opt(
             "select definition_text, grammar_version, floor_version \
@@ -948,10 +899,9 @@ async fn dependency_blockers(
                     }
                     detail
                 }
-                // Same "best-effort, never fail the drop over this precision
-                // feature" tolerance `column_dependents` itself already
-                // applies to every *other* definition's text, and a
-                // definition this release can't run names no column.
+                // Best-effort: a text that doesn't load never fails the
+                // drop over this detail, and a definition this release
+                // can't run names no column.
                 Ok(None) | Err(_) => Vec::new(),
             }
         }
@@ -965,14 +915,11 @@ async fn dependency_blockers(
 /// `join` edge out of `qualified_target`'s schema node — i.e. everything
 /// defined `FROM <target>` or `JOIN <target>`.
 ///
-/// The same graph walk [`super::catalog::dependents_of`] does, deliberately
-/// *without* its applying-status filter: that filter is
-/// right for the claim-time fold, which must not write a CDC delta into a
-/// target whose baseline isn't settled, and wrong for a drop, which is asking
-/// the different question of whether anything still *needs* the target. It is
-/// a separate query rather than a parameter on `dependents_of` because the
-/// two want different answers and only this one wants names alone — no
-/// parse, no `source_columns` fan-out.
+/// The graph walk [`super::catalog::dependents_of`] does, without its
+/// applying-status filter: that filter is right for the claim-time fold,
+/// which must not write a delta into a target whose baseline isn't settled,
+/// and wrong for a drop, which asks whether anything still *needs* the
+/// target. Names alone: no parse, no `source_columns` fan-out.
 async fn source_edge_dependents(
     txn: &Transaction<'_>,
     qualified_target: &str,
@@ -1051,20 +998,16 @@ async fn node_id_for(txn: &Transaction<'_>, qualified: &str) -> Result<Option<i6
     Ok(row.map(|row| row.get(0)))
 }
 
-/// A persisted `"schema.table"` rendered DDL-ready, component-independently
-/// quoted — the same shape [`super::ddl::qualified_target_table`] produces,
-/// but from the already-qualified string this module reads back rather than
-/// from a `TransformDef` plus a configured schema. Reading it back is the
-/// point: a definition persists the schema it *was* created under,
-/// and dropping its table must address that one, not whatever
-/// `Config::target_schema` happens to say today.
+/// A persisted `"schema.table"` quoted for DDL, each component on its own:
+/// the shape [`super::ddl::qualified_target_table`] produces, from the
+/// string this module reads back. A definition persists the schema it was
+/// created under, and dropping its table must address that one, not what
+/// `Config::target_schema` says today.
 ///
-/// `transform_definitions.target_table` is fully qualified
-/// and neither component can itself contain a `.` (the grammar rejects a
-/// dotted identifier component), so the first `.` is the separator. A value
-/// somehow missing one is quoted as a bare name and left to the connection's
-/// `search_path`, rather than panicking over a row this crate's own writers
-/// cannot produce.
+/// Neither component can contain a `.` (the grammar rejects a dotted
+/// identifier component), so the first `.` is the separator. A value
+/// missing one is quoted as a bare name rather than panicking over a row
+/// this crate's writers cannot produce.
 fn quote_qualified(qualified: &str) -> String {
     match qualified.split_once('.') {
         Some((schema, table)) => format!("{}.{}", quote_ident(schema), quote_ident(table)),

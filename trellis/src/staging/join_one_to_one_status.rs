@@ -1,29 +1,22 @@
-//! What `Trellis::status` reports about a 1-1 `JOIN` transform (ADR-0021,
-//! #1402): how big its hidden tables are, the step its build runs, and a
-//! warning when one join key has so many `a` rows that a change of its `b` row
-//! takes seconds to reach them all. It is [`super::join_status`]'s
-//! [`JoinStatus`], filled for a definition with no `P` and `T`: `hidden_tables`
-//! lists `R`, `M` and `J`, `building` names a [`OneToOneBuildStep`] and
+//! What `Trellis::status` reports about a 1-1 `JOIN` transform (ADR-0021):
+//! how big its hidden tables are, the step its build runs, and a warning when
+//! one join key has so many `a` rows that a change of its `b` row takes
+//! seconds to reach them all. It is [`super::join_status`]'s [`JoinStatus`],
+//! filled for a definition with no `P` and `T`: `hidden_tables` lists `R`,
+//! `M` and `J`, `building` names a [`OneToOneBuildStep`] and
 //! `fan_out_warnings` is filled. Detection only: nothing here changes the
-//! definition's status or repairs anything.
+//! definition's status or repairs anything. What each field reports is
+//! docs/status-reference.md#join.
 //!
 //! Sizes and row counts are the planner's estimates, as the aggregate `JOIN`'s
 //! are (`pg_class.reltuples`, `pg_total_relation_size`): as fresh as the last
 //! `ANALYZE` or autovacuum, at the same cost on a billion rows as on ten.
-//! `J` has a row for every join key either table has held and never shrinks,
-//! so its size only grows; `R` and `M` keep tombstones until the collection
-//! reaches them.
 //!
 //! # The fan-out warning
 //!
-//! A change of a joined table's row rewrites every target row on its key at
-//! its position, in chunks (`super::join_one_to_one::fan_out`), before a
-//! watermark token past it converges (ADR-0021). Each position gets a
-//! warning when its largest group of live `R` entries on one join key holds
-//! more than [`fan_out_warning_rows`] of them, naming the position and that
-//! key. Each position is sampled over its own index on `R`. It is the only
-//! runtime signal of a lookup table joined at any position (few keys and
-//! many rows on each), which define admits.
+//! Each position gets a warning when its largest group of live `R` entries on
+//! one join key holds more than [`fan_out_warning_rows`] of them
+//! ([`fan_out_warnings`]), sampled over that position's index on `R`.
 //!
 //! It is *sampled*, not read from `pg_stats`: the statistics are as stale as
 //! the last analyze, which after a build is the empty table. The sample is
@@ -39,8 +32,7 @@
 //! grows.
 //!
 //! The threshold is the default of a knob ([`FAN_OUT_WARNING_ENV`]),
-//! [`DEFAULT_FAN_OUT_WARNING_ROWS`], set from the cost per row of a fan-out
-//! that the benchmark (`one-to-one-join-fan-out`) measures.
+//! [`DEFAULT_FAN_OUT_WARNING_ROWS`].
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -108,10 +100,10 @@ async fn fan_out_warning_rows_on(
     Ok(fan_out_warning_rows())
 }
 
-/// The pages of `R` a fan-out sample reads (the module doc).
+/// The pages of `R` a fan-out sample reads.
 const SAMPLE_PAGES: i64 = 2000;
 
-/// The keys of the sample counted exactly (the module doc).
+/// The keys of the sample counted exactly.
 const PROBE_KEYS: i64 = 8;
 
 /// How many times the threshold an exact count runs to before it stops.
@@ -137,8 +129,8 @@ pub struct FanOutWarning {
 }
 
 /// The step of a 1-1 `JOIN` build; see [`JoinStatus::building`]. The build is
-/// the plan job's `M` pass at each position in order and walk of `a`, then the chunks of `a`'s primary
-/// key, then the rebuild sweep of a rebuild in place (ADR-0021).
+/// the plan job's `M` pass at each position in order and walk of `a`, then
+/// the chunks of `a`'s primary key, then the sweep (ADR-0021).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OneToOneBuildStep {
@@ -206,7 +198,7 @@ fn sample_percent(pages: i64) -> f64 {
 }
 
 /// A warning for each position whose largest group of live `R` entries on
-/// one join key passes the threshold, in position order (the module doc).
+/// one join key passes the threshold, in position order.
 /// Each position's key is sampled over its own index on `R`.
 async fn fan_out_warnings(
     client: &impl GenericClient,
@@ -259,7 +251,7 @@ async fn fan_out_warnings(
 
 /// The largest group of live entries of `r` (qualified) on one value of its
 /// `key` columns, as the key's text and its count, from a sample of `r`'s
-/// `pages` (the module doc).
+/// `pages`.
 async fn largest_group(
     client: &impl GenericClient,
     r: &str,
@@ -297,7 +289,7 @@ async fn largest_group(
 
 /// The step the definition's build runs now or next ([`JoinStatus::building`]):
 /// the plan job's stage while it is not done, else the chunks still to run,
-/// else the rebuild sweep's stage.
+/// else the sweep's stage.
 ///
 /// The jobs are the definition's current ones (those of its `fuse_rearmed_at`)
 /// that aren't done, while the definition isn't frozen: a paused or

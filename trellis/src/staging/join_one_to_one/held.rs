@@ -1,51 +1,33 @@
-//! The rows of `a` a 1-1 `JOIN`'s page holds in quarantine (ADR-0021).
+//! The rows of `a` a 1-1 `JOIN`'s page holds in quarantine (ADR-0021). The
+//! rule, what a held row holds back and why its release re-derives it are
+//! docs/decisions/0021-one-to-one-join-transforms.md#a-row-a-page-fails-to-write-is-held-in-the-page.
 //!
-//! A page writes the target rows of its `a` changes
-//! ([`super::write_a_changes`]), then a `b` change recomputes every other
-//! target row on its key ([`super::fan_out`]). A field that fails on a row of
-//! either write with a data exception is that `a` row's failure: the write's
-//! bisection names the row and the per-field probe its fields, and the page
-//! holds that row the way a drain holds a key whose own change fails
-//! ([`hold`]), then commits every other change and row, so `R` and `M`
-//! advance. An `a` row whose change fails only against the page's `b` change
-//! is held so too; probed alone against the committed state, as the drain's
-//! isolation probes a record, it would not fail.
+//! A field that fails with a data exception on a row a page writes
+//! ([`super::write_a_changes`], [`super::fan_out`]) is that `a` row's
+//! failure: the write's bisection names the row and the per-field probe its
+//! fields.
 //!
-//! - **Held in the page.** The `poison` row, a death, and a parked
+//! - **Held in the page** ([`hold`]). The `poison` row, a death, and a parked
 //!   image-less Re-derive in `poison_held` are written in the page's
-//!   transaction, so the row is held exactly when the page commits. The row
-//!   was reproduced in that transaction, on the `R` and `M` it commits with,
-//!   so it is held on its first failure, as a build chunk holds a key
-//!   (`super::super::quarantine::evict_build_key`), not after the drain's
-//!   isolation has charged it to its death threshold. `poison`'s foreign key
-//!   takes the definition's row `FOR KEY SHARE`, which the page took before
-//!   its lock row ([`super::definition_locks`]). The parked Re-derive carries
-//!   the earliest origin of the page's changes it holds back, so it holds
-//!   back every watermark token those changes do (`converge`'s condition 4):
-//!   the `b` changes for a fan-out's row; for an `a` change's row, the row's
-//!   own changes and the page's `b` changes, since its target row reflects
-//!   neither.
+//!   transaction, so the row is held exactly when the page commits.
+//!   `poison`'s foreign key takes the definition's row `FOR KEY SHARE`, which
+//!   the page took before its lock row ([`super::definition_locks`]). The
+//!   parked Re-derive carries the earliest origin of the page's changes it
+//!   holds back ([`HeldOrigin`]).
 //! - **Left out after.** A held row's own changes are parked by the drain
 //!   (`super::super::apply::compute`), a later fan-out leaves it out
-//!   ([`not_held_sql`]), and so do the build's chunks and sweep. Its target
-//!   row stays as it was. A row held in its own change's page keeps that
-//!   change in its `R` entry, which nothing writes a target row from until
-//!   the release.
-//! - **Released by a Re-derive.** `release_key` (and the automatic retry)
-//!   re-derives the `a` row in its own transaction ([`release`]), as a page
-//!   of one `a` Re-derive: `R`'s entry from the live row, then the target
-//!   row from it and the newest `M` entry on its key, under its `J` lock.
-//!   It also stages a `Recompute` of the row, as for any held key. Leaving
-//!   the Re-derive to that `Recompute` alone held the row again whenever a
-//!   `b` change on its key drained first: its fan-out read the `R` entry the
-//!   hold had left as it was, with the row's own changes parked, and failed
-//!   on it again.
+//!   ([`not_held_sql`]), and so do the build's chunks and sweep.
+//! - **Released by a Re-derive** ([`release`]), in the release's transaction,
+//!   as a page of one `a` Re-derive under its `J` lock. The `Recompute` the
+//!   release also stages isn't enough alone: a `b` change on the key that
+//!   drains before it reads the `R` entry the hold left, and holds the row
+//!   again.
 //! - **The fuses, after the commit** ([`charge_after_commit`]). Each failing
-//!   field counts the row toward its column's fuse, as a drain's isolation
-//!   charges a 1-1 column, and the definition's whole-transform fuse is
-//!   checked over its held keys. Both run on their own transactions once the
-//!   page has committed: a fuse's trip takes the definition's fences and
-//!   rows, which the page's own locks would queue behind.
+//!   field counts the row toward its column's fuse, and the definition's
+//!   whole-transform fuse is checked over its held keys. Both run on their
+//!   own transactions once the page has committed: a fuse's trip takes the
+//!   definition's fences and rows, which the page's own locks would queue
+//!   behind.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -217,8 +199,8 @@ pub(super) async fn holds_any(
 /// For each of `keys` (`R` keys) a fan-out of the joined table at `side`'s
 /// position holds: what caused the hold, naming that table, its position
 /// and the row's join key there, read from its `R` entry in the page's
-/// transaction (#1457 review finding 10: a star's hold names the dimension
-/// that caused it). `None` for each of the page's own `a` changes.
+/// transaction, so a star's hold names the dimension that caused it. `None`
+/// for each of the page's own `a` changes.
 async fn fan_out_causes(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -264,13 +246,13 @@ async fn fan_out_causes(
 }
 
 /// Holds `rows` of `a` in quarantine for `shape`'s definition, in the page's
-/// transaction (the module doc): a `poison` row each, a death, and a parked
-/// Re-derive in `poison_held` with the page's `seg_seq` and the row's
-/// origin. `side` is the table whose changes' write failed on them: `b` for
-/// a fan-out, `a` for the page's `a` changes. Each statement takes its rows
-/// in key order, as a park does (`quarantine::park_batch_contribution`). A
-/// key held already is held again with this failure, keeping the retry
-/// count its last release left.
+/// transaction: a `poison` row each, a death, and a parked Re-derive in
+/// `poison_held` with the page's `seg_seq` and the row's origin. `side` is
+/// the table whose changes' write failed on them: `b` for a fan-out, `a` for
+/// the page's `a` changes. Each statement takes its rows in key order, as a
+/// park does (`quarantine::park_batch_contribution`). A key held already is
+/// held again with this failure, keeping the retry count its last release
+/// left.
 pub(super) async fn hold(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -376,9 +358,9 @@ pub(super) async fn hold(
     Ok(())
 }
 
-/// After a page commits: charges the fuses for the rows each of `plans` held
-/// (the module doc). A failing field is charged unless a field it reads by
-/// alias fails on the row too, as a drain's isolation charges a 1-1 column.
+/// After a page commits: charges the fuses for the rows each of `plans`
+/// held. A failing field is charged unless a field it reads by alias fails
+/// on the row too, as a drain's isolation charges a 1-1 column.
 /// A failure here leaves the rows held, and is logged: the page has
 /// committed, and the next row a fuse is charged for checks it again.
 pub(crate) async fn charge_after_commit<'a>(
@@ -441,11 +423,11 @@ pub(super) async fn charge(
 /// A release's (or the automatic retry's) Re-derive of `key` of `src_table`
 /// (canonical) for `definition`, in the release's transaction, when
 /// `definition` is a 1-1 `JOIN` that isn't frozen (a frozen one's `RESUME`
-/// re-derives every row) and `src_table` its `FROM` table: a page of
-/// that one `a` Re-derive, with the target write (the module doc). The
-/// caller holds `a`'s version fence and the definition's row, and has
-/// deleted nothing yet, so a page that holds the key's `J` row and holds the
-/// row again meanwhile commits first, and the release then deletes that too.
+/// re-derives every row) and `src_table` its `FROM` table: a page of that
+/// one `a` Re-derive, with the target write. The caller holds `a`'s version
+/// fence and the definition's row, and has deleted nothing yet, so a page
+/// that holds the key's `J` row and holds the row again meanwhile commits
+/// first, and the release then deletes that too.
 ///
 /// A Re-derive that fails on a data exception (the row still fails) or on a
 /// key that moved under it is rolled back to a savepoint and left to the

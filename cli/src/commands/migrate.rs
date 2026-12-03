@@ -3,7 +3,7 @@
 //! then exits. `apply` migrates first too, and `run`'s background process
 //! migrates when it claims; this is the step on its own, for an upgrade whose
 //! staging worker runs as a role that doesn't own the sources
-//! (docs/upgrading.md).
+//! (`docs/upgrading.md#where-migrate-runs`).
 
 use trellis::{Config, Trellis, TrellisOptions};
 

@@ -1,57 +1,34 @@
-//! Re-validating a definition's key columns after define.
+//! Re-validating a definition's key columns after define: an
+//! `ALTER COLUMN ... TYPE` or `... COLLATE` can give a key column a type
+//! define refuses, or render the keys Trellis already stored differently,
+//! and a table rewrite fires no capture trigger. The rule is
+//! `docs/staging-and-claiming/capture-drift.md#a-re-typed-key-column-or-an-outgrown-copy`.
 //!
-//! Define refuses a key column whose type or collation Trellis can't match
-//! by: a type off the key allowlist ([`super::join_key_types::is_text_stable_join_key_type`],
-//! [`super::ddl::source_primary_key`]), a `GROUP BY` type
-//! [`super::validate::reject_unsupported_group_by_key_type`] refuses, or a
-//! nondeterministic collation. An `ALTER COLUMN ... TYPE` or
-//! `... COLLATE` after define can give a key column such a type, or render
-//! the keys Trellis already stored differently, and a table rewrite fires no
-//! capture trigger.
+//! A key column is one Trellis matches rows by ([`KeyUse`], [`key_uses`]):
+//! the source's row-identity key, a `GROUP BY` key, and a `JOIN`'s `ON`
+//! columns and each of its tables' row-identity key.
 //!
-//! A key column is one Trellis matches rows by ([`KeyUse`]): the source's
-//! row-identity key, a `GROUP BY` key, and a `JOIN`'s `ON` columns and each
-//! of its tables' row-identity key.
+//! The staging worker's capture pass
+//! (`staging::schema_change::pause_readers_of_retyped`) pauses a definition
+//! when
 //!
-//! The staging worker's capture pass checks each one
-//! (`staging::schema_change::pause_readers_of_retyped`) and pauses the
-//! definition when
+//! 1. define would refuse the column now ([`refusal`]);
+//! 2. its new type renders the values already stored differently
+//!    ([`renders_differently`]), against the type recorded in
+//!    `definition_key_types` ([`record`], [`rerecord`]); or
+//! 3. a typed copy ([`super::copies`]) can't hold the live type
+//!    ([`widens`]). Only an integer or float width change is one: a copy
+//!    has no type modifier (ADR-0020).
 //!
-//! 1. **define would refuse it now** ([`refusal`]); or
-//! 2. **its new type renders the values already stored differently**
-//!    ([`renders_differently`]), against the type recorded when the
-//!    definition was accepted or last resumed, or when a pass last accepted
-//!    a change to the column without a pause (`definition_key_types`,
-//!    [`record`], [`rerecord`]). The target and ledger rows built from the old
-//!    rendering would never match the new one: a `timestamp` key becomes
-//!    `timestamptz` (`'… 10:00:00'` reads back as `'… 15:00:00+00'` after an
-//!    `ALTER` in a New York session), `date` becomes `timestamp`, `text`
-//!    becomes `uuid` or `integer` (`'007'` reads back as `7`), `varchar`
-//!    becomes `character(n)` (padded), a `numeric` scale or a temporal
-//!    precision narrows (the rewrite rounds), or a `varchar(n)` narrows (the
-//!    rewrite strips trailing spaces past the new length).
+//! [`pure_widening`] is the set of changes the pass never acts on.
 //!
-//! The same pass also pauses on a widening of a column Trellis keeps a typed
-//! copy of ([`super::copies`], [`widens`]). Only an integer or
-//! float width change is one: a copy has no type modifier (ADR-0020), so a
-//! catalog-only widening of a modifier needs no re-type.
-//!
-//! Routine changes that need neither: widening an integer key that no copy
-//! holds (an aggregate's source key), a wider
-//! modifier of any kind (a `numeric` precision or scale, a temporal or
-//! `interval` precision, a `bit varying` length, a string bound, `varchar`
-//! to `text`: every copy has no modifier, ADR-0020), and a change between
-//! deterministic collations. None of them changes an existing value's
-//! identity, and every copy still holds every value.
-//!
-//! A resume re-records these types ([`record_definition`]), after it has
+//! A resume re-records the types ([`record_definition`]), after it has
 //! re-validated the definition and brought its copies to their live types.
-//! So does the capture pass, for each key column whose type changed in one
-//! of these routine ways, unless it pauses the definition ([`rerecord`]). The definition stores keys of the
-//! new type from then on, so the next change is measured from it: a
-//! `GROUP BY` key widened from `numeric(10,2)` to `numeric(10,3)` and then
-//! narrowed back to `numeric(10,2)` rounds the keys stored in between, and
-//! pauses.
+//! The capture pass re-records a key column whose type changed without a
+//! pause ([`rerecord`]), so the next change is measured from the type keys
+//! are stored under now: a `GROUP BY` key widened from `numeric(10,2)` to
+//! `numeric(10,3)` and then narrowed back rounds the keys stored in
+//! between, and pauses.
 
 use std::collections::HashMap;
 use std::fmt;

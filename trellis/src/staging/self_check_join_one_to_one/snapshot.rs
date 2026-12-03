@@ -1,6 +1,6 @@
 //! A 1-1 `JOIN` definition's hidden state, its target and its sources as its
 //! copies have applied them, all read under one snapshot: what the generative
-//! suite's in-run invariant (`generative::invariant::join1`, #1709) checks
+//! suite's in-run invariant (`generative::invariant::join1`) checks
 //! while a case's writes and drains run. Test-only, never API.
 //!
 //! [`star_snapshot`] reads it position by position ([`StarSnapshot`]): `R`,
@@ -23,9 +23,9 @@
 //! truncated by the workload, and `RESUME` drops and recreates `R`, `M` and
 //! `J`. So the transaction first takes `ACCESS SHARE` on every ring slot,
 //! every source (the root and each joined table), `R`, each position's `M`,
-//! `J` and the target, with `LOCK TABLE`, which
-//! takes no snapshot: any such statement either committed before the
-//! snapshot, which then sees its effects, or waits until the read ends.
+//! `J` and the target, with `LOCK TABLE`, which takes no snapshot: any such
+//! statement either committed before the snapshot, which then sees its
+//! effects, or waits until the read ends.
 //! Retirement takes its lock `NOWAIT` and skips a slot it can't lock. A lock
 //! that isn't granted within [`LOCK_TIMEOUT`] (a `RESUME` holding one table
 //! while it waits for another this read holds) skips the read:

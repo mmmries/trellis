@@ -1,17 +1,19 @@
 //! The claim-time fold (stage 04): collapsing a sealed batch's
 //! fenced window into one record per `(src_table, key)`, entirely in SQL —
 //! ordered aggregates run in Postgres, not Rust-side aggregation. See
-//! docs/staging-and-claiming/04-claiming-and-the-fold.md, "The claim-time
-//! fold" and "The two kinds of missing image".
+//! docs/staging-and-claiming/04-claiming-and-the-fold.md#the-claim-time-fold
+//! and
+//! docs/staging-and-claiming/04-claiming-and-the-fold.md#the-two-kinds-of-missing-image.
+//!
+//! `fold_sql` is the statement. The drain runs it through `fold_limited`, or
+//! pages a share over the cap with `materialize_share` and `read_page`
+//! (docs/staging-and-claiming/04-claiming-and-the-fold.md#paging-a-share-larger-than-the-cap);
+//! `merge_folded_changes` combines several segments' records.
 //!
 //! Scope: this module produces folded records. It does not claim buckets
-//! (that's `seg_claims`/`ON CONFLICT`, `super::claim`), does not compute
-//! deltas or apply them, and does not evaluate `f()` (a later,
-//! Rust-side concern). `BucketFilter` exists so the fold is
-//! bucket-parameterizable; `super::claim::HeldShare::filter` is what
-//! turns a real claim's buckets into one, but nothing in *this* module
-//! populates buckets itself — [`BucketFilter::all`] is the whole unsplit
-//! batch.
+//! (`super::claim`), compute or apply deltas, or evaluate `f()`.
+//! `super::claim::HeldShare::filter` turns a real claim's buckets into a
+//! `BucketFilter`; [`BucketFilter::all`] is the whole unsplit batch.
 
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -24,21 +26,19 @@ use super::seal::fenced_window;
 
 /// Sorts the fold's ordered aggregates in memory rather than spilling to
 /// disk on a large batch
-/// (`docs/staging-and-claiming/04-claiming-and-the-fold.md`, "Practical notes
-/// on the fold"). `LOCAL` scopes it to the caller's transaction — [`fold`]
-/// takes a `Transaction` rather than any `GenericClient` precisely so this
-/// can't evaporate before the query below it runs.
+/// (docs/staging-and-claiming/04-claiming-and-the-fold.md#practical-notes-on-the-fold).
+/// `LOCAL` scopes it to the caller's transaction — [`fold`] takes a
+/// `Transaction` rather than any `GenericClient` so this can't evaporate
+/// before the query below it runs.
 const FOLD_WORK_MEM: &str = "SET LOCAL work_mem = '64MB'";
 
 /// `route % bucket_count = ANY(buckets)` — the **one** bucket definition,
 /// applied inside the fenced window so a key never folds across a boundary
 /// its worker doesn't own
-/// (`docs/staging-and-claiming/04-claiming-and-the-fold.md`, "Partitioning a
-/// batch across workers"). This struct carries no claim state; it is pure
-/// SQL parameterization. [`BucketFilter::all`] selects the whole batch
-/// (`bucket_count = 1`, `buckets = [0]`), which is the only constructor this
-/// stage needs — the claim machinery that would populate real buckets is
-/// not here.
+/// (docs/staging-and-claiming/04-claiming-and-the-fold.md#partitioning-a-batch-across-workers).
+/// This struct carries no claim state; it is pure SQL parameterization.
+/// [`BucketFilter::all`] selects the whole batch (`bucket_count = 1`,
+/// `buckets = [0]`).
 #[derive(Debug, Clone)]
 pub struct BucketFilter {
     bucket_count: i64,
@@ -58,10 +58,7 @@ impl BucketFilter {
 
     /// A named subset of buckets out of `bucket_count` — what
     /// `super::claim::HeldShare::filter` hands the fold, built from a
-    /// real claim's `seg_claims` rows. Nothing in this module populates
-    /// buckets; this constructor only lets a caller (or a test) express
-    /// "restrict to these buckets" against the one SQL bucket definition
-    /// below, rather than reimplementing `route % bucket_count` in Rust.
+    /// real claim's `seg_claims` rows.
     pub fn buckets(bucket_count: i64, buckets: Vec<i64>) -> Self {
         Self {
             bucket_count,
@@ -79,10 +76,10 @@ impl BucketFilter {
 }
 
 /// One key's folded record: the fenced window's `(src_table, key)` group
-/// collapsed to the seven fold outputs the doc's four-rule table (plus
-/// `lsn`/`hop_gen`/`first_seen`) specifies. Images cross the wire as text —
-/// see `append.rs`'s doc comment on why this crate binds jsonb via
-/// `::text` rather than a `serde_json::Value` `FromSql`.
+/// collapsed by the fold's rules
+/// (docs/staging-and-claiming/04-claiming-and-the-fold.md#the-claim-time-fold).
+/// Images cross the wire as text — see `append.rs`'s doc comment on why this
+/// crate binds jsonb via `::text` rather than a `serde_json::Value` `FromSql`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoldedChange {
     pub src_table: String,
@@ -99,10 +96,7 @@ pub struct FoldedChange {
     /// Whether the record is a source change, carried as the latest
     /// non-null `src_changed` timestamp among the group's rows — `Some`
     /// iff *any* row is a source change (an `OR`, expressed via `max`,
-    /// which is `NULL` exactly when every input is `NULL`), `None` iff
-    /// none are. Pinned representation: the struct has one
-    /// `Option<SystemTime>` field, not a separate bool + timestamp, per
-    /// the issue's field list.
+    /// which is `NULL` exactly when every input is `NULL`).
     pub src_changed: Option<SystemTime>,
     /// LEAST `origin_lsn` over the group, or `None` (unknown) if any row's
     /// is unknown: see [`earliest_origin`].
@@ -110,26 +104,21 @@ pub struct FoldedChange {
     /// GREATEST `lsn` over *every* row in the group, image-less rows
     /// included, so the watermark still covers them.
     pub lsn: Option<PgLsn>,
-    /// Reset to 0 if any row in the group is a source change. Otherwise —
-    /// underspecified by the doc for the all-non-source case — pinned to
-    /// `MAX(hop_gen)`: doc 05 describes `hop_gen` as a schema-derived bound
-    /// on propagation depth ("one past its deepest trigger"), checked
-    /// against the graph's cross-table depth to catch runaway propagation.
-    /// Folding to the *shallowest* row instead (MIN, or an arbitrary carry)
-    /// would under-report depth and could mask a wave that should have
-    /// tripped the bound — MAX is the conservative choice that cannot
-    /// itself cause a missed-detection of infinite propagation. The hop
-    /// bound (`super::apply::MAX_HOP_GEN`) is checked on this value's next
+    /// Reset to 0 if any row in the group is a source change, otherwise
+    /// `MAX(hop_gen)`. Folding to the *shallowest* row instead (MIN, or an
+    /// arbitrary carry) would under-report propagation depth and could mask
+    /// a wave that should have tripped the hop bound
+    /// (`super::apply::MAX_HOP_GEN`), which is checked on this value's next
     /// hop, before propagation stages anything.
     pub hop_gen: i32,
     /// `min(appended_at)` per key — the end-to-end latency origin, per-row
-    /// rather than the batch's creation timestamp (see doc: an idle active
-    /// batch's age is unbounded).
+    /// rather than the batch's creation timestamp (an idle active batch's
+    /// age is unbounded).
     pub first_seen: SystemTime,
     /// Whether any row in this group is a truncate sentinel (`bool_or(op =
-    /// 'truncate')`). In practice only the sentinel-key group
+    /// 'truncate')`). Only the sentinel-key group
     /// (see `append::TRUNCATE_SENTINEL_KEY`) is ever `true`: no real key's
-    /// rows ever carry `op = 'truncate'`. `compute` (`staging::apply`) uses
+    /// rows carry `op = 'truncate'`. `compute` (`staging::apply`) uses
     /// this to find, per drain, which `src_table`s were truncated, without
     /// filtering `op` anywhere upstream of this one flag.
     pub is_truncate: bool,
@@ -149,31 +138,27 @@ pub struct FoldedChange {
     /// truncate voided was never applied, so it isn't counted). This is the
     /// unit `trellis_changes_applied_total` counts in: one change per staged
     /// row, whether a capture trigger staged it or an upstream hop's target
-    /// write staged it as a `recompute`. A truncate sentinel is
-    /// one row like any other, not the number of rows it erased. Always at
-    /// least 1 for a record [`fold`] returns; [`merge_folded_changes`] sums
-    /// it across segments.
+    /// write staged it as a `recompute`. A truncate sentinel is one row, not
+    /// the number of rows it erased. At least 1 for a record [`fold`]
+    /// returns; [`merge_folded_changes`] sums it across segments.
     pub row_count: u64,
     /// Whether any row in this group is a `recompute`
     /// (`bool_or(op = 'recompute')`). A `recompute` never wins an image
     /// arg-extreme, so when it folds with the key's CDC change the record
     /// carries that change's images and looks like a plain delta. This flag
-    /// keeps the recompute's intent: an aggregate re-derives every group the
-    /// record names rather than applying the delta, which would land on
-    /// whatever stale value the recompute was staged to repair.
+    /// keeps the recompute's intent: the key or its groups are re-derived
+    /// rather than the delta applied onto the stale value the recompute was
+    /// staged to repair.
     pub has_recompute: bool,
     /// ADR-0002's fold rule under I8: whether the key's latest
     /// row that speaks to its state, by `(lsn, change_id)`, is a `delete`.
-    /// An image-less `delete` is such a row: it is the key's final state
-    /// whatever precedes it, so it wins the `new_image` arg-extreme with a
-    /// `NULL` post-image rather than being skipped for an earlier write's.
-    /// Whenever this is `true`, `new_image` is `None`.
+    /// An image-less `delete` is such a row, so it wins the `new_image`
+    /// arg-extreme with a `NULL` post-image. Whenever this is `true`,
+    /// `new_image` is `None`.
     ///
     /// The flag exists for [`merge_folded_changes`]: a later segment whose
     /// only row for a key is an image-less delete folds to a record with no
-    /// image at all, which on images alone looks the same as a bare
-    /// recompute. This is what tells the two apart, so the delete still
-    /// ends the key across segments.
+    /// image at all, which on images alone looks like a bare recompute.
     pub ends_in_delete: bool,
     /// The identity of the change that won the `new_image`
     /// arg-extreme above (the latest image-bearing row or delete, by `(lsn,
@@ -208,11 +193,9 @@ pub struct LastChange {
 
 /// The fenced window's full column projection the fold needs, with jsonb
 /// images cast to text at the source (the driver binds no
-/// `serde_json::Value` — see `append.rs`). `route` rides along so the bucket filter
-/// can be applied to the union of both slots' rows, not to one slot alone.
-/// `op` rides along too — the truncate-void filter and `is_truncate`
-/// both need it, even though the fold otherwise deliberately never filters
-/// on `op` (see the discriminator comment below).
+/// `serde_json::Value` — see `append.rs`). `route` rides along so the bucket
+/// filter applies to the union of both slots' rows, not to one slot alone;
+/// `op` for the truncate-void filter and `is_truncate`.
 const FOLD_COLUMNS: &str = "src_table, key, old_image::text as old_image, \
      new_image::text as new_image, lsn, origin_lsn, src_changed, hop_gen, \
      appended_at, change_id, route, op, row_txid, \
@@ -220,9 +203,7 @@ const FOLD_COLUMNS: &str = "src_table, key, old_image::text as old_image, \
 
 /// Runs the claim-time fold over `seg_seq`'s fenced window, restricted to
 /// `bucket`. One [`FoldedChange`] per `(src_table, key)` present in that
-/// window. See the module doc and
-/// `docs/staging-and-claiming/04-claiming-and-the-fold.md` for the rules this
-/// SQL encodes.
+/// window.
 ///
 /// Takes a `&Transaction` rather than any `GenericClient` so `SET LOCAL
 /// work_mem` can't silently evaporate on a bare autocommit `Client`. The
@@ -496,23 +477,22 @@ fn fold_sql(
     let buckets_idx = fence_param_count + 2;
 
     // The discriminator
-    // (`docs/staging-and-claiming/04-claiming-and-the-fold.md`, "The two
-    // kinds of missing image"): "does this row carry any image at all", not
-    // "is this image column null". Scoping both arg-extremes to
-    // `image_bearing` rows is what lets a born-in-batch insert's honest
-    // `old_image IS NULL` survive, while a bare recompute trigger (both
-    // images NULL) never wins either extreme. `op` is deliberately not
-    // filtered anywhere here as a row-level WHERE — the `truncate` sentinel
-    // is image-less but load-bearing, and filtering `op` would fold it away.
-    // A `recompute` row is never image-bearing, even when its
-    // `old_image` column holds a prior-image hint (`StagedChange::Recompute::prior_image`);
-    // that hint is aggregated separately into `prior_image`.
+    // (docs/staging-and-claiming/04-claiming-and-the-fold.md#the-two-kinds-of-missing-image):
+    // "does this row carry any image at all", not "is this image column
+    // null". Scoping both arg-extremes to image-bearing rows lets a
+    // born-in-batch insert's honest `old_image IS NULL` survive, while a bare
+    // recompute trigger (both images NULL) never wins either extreme. `op` is
+    // not filtered as a row-level WHERE — the `truncate` sentinel is
+    // image-less but load-bearing, and filtering `op` would fold it away.
+    // A `recompute` row is never image-bearing, even when its `old_image`
+    // column holds a prior-image hint
+    // (`StagedChange::Recompute::prior_image`); that hint is aggregated
+    // separately into `prior_image`.
     //
     // Both `new_image` (LAST, highest `(lsn, change_id)`) and `old_image`
-    // (FIRST, lowest) use the `array_agg(... ORDER BY ...) FILTER (...))[1]`
-    // idiom for a grouped arg-extreme: ORDER BY sorts the (value, sort-key)
-    // pairs together, so `[1]` after filtering is the image from the actual
-    // highest/lowest-ordered row, not an independently-sorted value.
+    // (FIRST, lowest) use `array_agg(... ORDER BY ...) FILTER (...))[1]`:
+    // ORDER BY sorts the (value, sort-key) pairs together, so `[1]` is the
+    // image from the actual highest/lowest-ordered row.
     //
     // The one exception to "never filter on `op`" is the truncate-void
     // filter below: a truncate is whole-keyspace, but the fold
@@ -527,40 +507,32 @@ fn fold_sql(
     // position on before the next statement's trigger reads it. The truncate
     // floor depends on that, since it refuses every change at or below the
     // truncate's `lsn` (`a_truncate_then_an_insert_in_one_transaction_*` in
-    // `tests/one_to_one/one_to_one_ledger_interleavings.rs` pins it). `change_id` (the ring's
-    // append order) only breaks a tie capture doesn't produce.
+    // `tests/one_to_one/one_to_one_ledger_interleavings.rs` pins it).
+    // `change_id` (the ring's append order) only breaks a tie capture
+    // doesn't produce.
     //
-    // Load-bearing subtlety: a recompute row's `lsn` is NULL, and Postgres's
-    // row-comparison against a NULL component evaluates to NULL, not TRUE —
-    // so `f`'s own EXISTS test above is not satisfied by *any* truncate for a
-    // recompute row, regardless of the truncate's position, and the
-    // recompute survives unconditionally. That is correct: a recompute
-    // re-reads *live* current source state (already reflecting the
-    // truncate) when it's later evaluated, so its position relative to the
-    // truncate is irrelevant — only image-bearing rows carry a stale
-    // snapshot that must be voided. Drawing `truncates` from the
-    // un-bucket-filtered `fenced` CTE (not `filtered`) matters too: a
-    // truncate sentinel's own key (the sentinel) could in principle route to
-    // a different bucket than the keys it voids, though in practice every
-    // truncate-bearing batch seals with `bucket_count = 1` (see
-    // `seal::seal_phase2`), making that moot today.
+    // Load-bearing: a recompute row's `lsn` is NULL, and a row comparison
+    // against a NULL component is NULL, not TRUE — so no truncate satisfies
+    // the EXISTS for a recompute row, and the recompute survives
+    // unconditionally. That is correct: a recompute re-reads *live* source
+    // state (already reflecting the truncate) when it is evaluated; only
+    // image-bearing rows carry a stale snapshot to void. `truncates` is
+    // drawn from the un-bucket-filtered `fenced` CTE (not `filtered`): a
+    // truncate sentinel's key could route to a different bucket than the
+    // keys it voids, though every truncate-bearing batch seals with
+    // `bucket_count = 1` (see `seal::seal_phase2`).
     //
-    // The anti-join reads `truncates`, a `materialized` CTE of
-    // just the batch's truncate rows (almost always none, at most a few),
-    // rather than `fenced` itself. Against `fenced` directly, the planner
-    // picked a nested-loop anti-join that rescanned all of `fenced` for
-    // every row whenever it expected almost no truncate rows, making the
-    // fold quadratic in batch size (4.6s at 10k rows, 19s at 20k). It
-    // expects that once any whole-table `analyze` has sampled `op` (a
-    // truncate is too rare to make the sample), and a retire's `truncate`
-    // keeps those statistics for good; an underestimated slot size does the
-    // same for smaller batches. `materialized` is load-bearing: `truncates`
-    // is referenced once, so without it Postgres inlines it back into that
-    // same rescan of `fenced`. Whatever join it picks now, its inner side is
-    // the handful of truncate rows.
-    //
-    // `has_recompute` is a plain `bool_or`, adding no sort or
-    // pass.
+    // The anti-join reads `truncates`, a `materialized` CTE of just the
+    // batch's truncate rows (almost always none, at most a few), rather than
+    // `fenced` itself. Against `fenced` directly, the planner picks a
+    // nested-loop anti-join that rescans all of `fenced` for every row
+    // whenever it expects almost no truncate rows, making the fold quadratic
+    // in batch size (4.6s at 10k rows, 19s at 20k). It expects that once any
+    // whole-table `analyze` has sampled `op` (a truncate is too rare to make
+    // the sample), and a retire's `truncate` keeps those statistics for
+    // good; an underestimated slot size does the same for smaller batches.
+    // `materialized` is load-bearing: `truncates` is referenced once, so
+    // without it Postgres inlines it back into that same rescan of `fenced`.
     //
     // A `schema_changed` marker is no change to any key. The drain
     // acts on it before the fold (`staging::schema_change`), so `filtered`
@@ -572,13 +544,12 @@ fn fold_sql(
     // the key's final state within the window, whatever precedes it. So the
     // post-image arg-extreme (`last`) ranks image-bearing rows *and* every
     // `delete`, and an image-less delete that is latest wins it with a NULL
-    // post-image instead of being skipped for an earlier write's (the old
-    // "latest row with any image" rule dropped such deletes under NEW-only
-    // capture). The old-image arg-extreme is unchanged: a delete carries no
-    // pre-state it could contribute there. `last` aggregates `(new_image,
-    // op)` pairs as one 2-D array so `new_image` and `ends_in_delete`
-    // share one ordered aggregate (identical aggregate
-    // calls are computed once) rather than sorting each group twice.
+    // post-image instead of being skipped for an earlier write's. The
+    // old-image arg-extreme doesn't rank it: a delete carries no pre-state
+    // it could contribute there. `last` aggregates `[new_image, op, lsn,
+    // row_txid]` as one 2-D array so `new_image`, `ends_in_delete` and
+    // `last_change` share one ordered aggregate (identical aggregate calls
+    // are computed once) rather than sorting each group once per column.
     let last = "(array_agg(array[new_image, op, lsn::text, row_txid::text] \
                                 order by lsn desc, change_id desc) \
                      filter (where (old_image is not null or new_image is not null \
@@ -634,26 +605,21 @@ fn fold_sql(
     )
 }
 
-/// Merges several segments' already-folded change lists — the
-/// segment-coalescing seam. Each element of `per_segment` is
-/// one segment's own [`fold`] output, already unique per `(src_table,
-/// key)`; `per_segment` itself must be ordered **ascending by seg_seq**
-/// (oldest segment first), since [`merge_pair`] assumes its `earlier`
-/// argument really did seal before its `later` one.
+/// Merges several segments' already-folded change lists. Each element of
+/// `per_segment` is one segment's [`fold`] output, unique per `(src_table,
+/// key)`; `per_segment` must be ordered **ascending by seg_seq** (oldest
+/// segment first), since [`merge_pair`] assumes its `earlier` argument
+/// sealed before its `later` one.
 ///
 /// A key touched in only one segment passes through unchanged. A key
 /// touched in more than one segment is combined via [`merge_pair`], applied
-/// left-to-right in seal order — exactly the same reduction [`fold`]'s own
-/// `array_agg(... order by lsn, change_id)` arg-extremes compute for one
-/// segment's raw rows, just run here over already-reduced per-segment
-/// records instead of raw ones. Deduplicating by key here, before the
-/// combined list ever reaches [`super::apply::compute`], matters beyond
-/// bookkeeping: [`super::apply::apply_target`]'s upsert binds every write in
+/// left-to-right in seal order: the reduction [`fold`]'s arg-extremes
+/// compute for one segment's raw rows, run over per-segment records.
+/// Deduplicating by key before the list reaches [`super::apply::compute`]
+/// is required: [`super::apply::apply_target`]'s upsert binds every write in
 /// one `INSERT ... ON CONFLICT` statement, and Postgres rejects a statement
 /// that would update the same conflict target row twice
-/// (`ON CONFLICT DO UPDATE command cannot affect row a second time`) — so
-/// coalescing segments without this merge would make any key touched by
-/// more than one of them fail outright instead of silently misapplying.
+/// (`ON CONFLICT DO UPDATE command cannot affect row a second time`).
 pub fn merge_folded_changes(per_segment: Vec<Vec<FoldedChange>>) -> Vec<FoldedChange> {
     let mut merged: Vec<FoldedChange> = Vec::new();
     let mut index: HashMap<(String, String), usize> = HashMap::new();
@@ -677,34 +643,27 @@ pub fn merge_folded_changes(per_segment: Vec<Vec<FoldedChange>>) -> Vec<FoldedCh
 
 /// Combines two [`FoldedChange`] records for the same `(src_table, key)`,
 /// one from an earlier-sealed segment and one from a later one, into the
-/// record [`fold`] would have produced had both segments' underlying rows
-/// been folded together in one pass. Field-by-field, mirroring [`fold`]'s
-/// own SQL rules (see [`FoldedChange`]'s doc comments):
+/// record [`fold`] would have produced over both segments' rows. Field by
+/// field, mirroring [`fold`]'s SQL rules:
 ///
-/// - `new_image`/`old_image`: whichever side actually carries image
-///   evidence (either image field set) wins its half — `later` for the
-///   post-image (its window is strictly the more recent), `earlier` for the
-///   pre-image. A side with neither image set contributed no image
-///   information at all (a bare recompute trigger folded alone), so it
-///   defers entirely to the other side rather than overwriting real
-///   evidence with `None`.
+/// - `new_image`/`old_image`: whichever side carries image evidence (either
+///   image field set) wins its half — `later` for the post-image, `earlier`
+///   for the pre-image. A side with neither image set (a bare recompute
+///   trigger folded alone) defers to the other side rather than overwriting
+///   real evidence with `None`.
 /// - `src_changed`/`lsn`: `Option::max` — `None` sorts below every `Some`,
-///   and among two `Some`s the greater watermark/timestamp wins, matching
-///   "OR across the group" and "GREATEST over every row" respectively.
+///   matching "OR across the group" and "GREATEST over every row".
 /// - `origin_lsn`: the lesser of the two, where a missing side is unknown
 ///   and wins ([`earliest_origin`]).
 /// - `hop_gen`: 0 if the merged `src_changed` is `Some` (a source change
 ///   resets propagation depth), else the greater of the two hop generations.
 /// - `first_seen`: the earlier of the two — first append into either
 ///   segment.
-/// - `is_truncate`: OR. In practice always `false` here: the batching layer
-///   that builds `per_segment` never coalesces a truncate-bearing segment
-///   with any other (a truncate is its own drain barrier — see
-///   `apply::next_claimable_segments`), so no truncate row can reach this
-///   function paired with anything. Kept as a real OR anyway rather than
-///   assumed away, so a future caller that breaks that invariant fails
-///   toward "still marked as a truncate" rather than toward silently
-///   dropping one.
+/// - `is_truncate`: OR. Always `false` here in practice: a truncate-bearing
+///   segment is never coalesced with another (a truncate is its own drain
+///   barrier — see `apply::next_claimable_segments`). Kept as a real OR so a
+///   caller that breaks that invariant fails toward "still marked as a
+///   truncate" rather than silently dropping one.
 /// - `row_count`: the sum — [`fold`]'s `count(*)` over both segments' rows.
 /// - `has_recompute`: OR, as [`fold`]'s `bool_or`.
 fn merge_pair(earlier: FoldedChange, later: FoldedChange) -> FoldedChange {
@@ -715,13 +674,9 @@ fn merge_pair(earlier: FoldedChange, later: FoldedChange) -> FoldedChange {
         earlier.hop_gen.max(later.hop_gen)
     };
     let origin_lsn = earliest_origin(earlier.origin_lsn, later.origin_lsn);
-    // Whichever side actually carries image evidence (either image field
-    // set) wins its half; a side with neither set contributed no image
-    // information at all (a bare recompute trigger folded alone), so it
-    // defers entirely to the other side rather than overwriting real
-    // evidence with `None`. An image-less delete speaks to the
-    // post-image without carrying one, so it wins that half too: `later`
-    // then folds to `new_image = None`, the key's final state.
+    // An image-less delete speaks to the post-image without carrying one,
+    // so it wins that half too: `later` then folds to `new_image = None`,
+    // the key's final state.
     let earlier_has_image = earlier.old_image.is_some() || earlier.new_image.is_some();
     let later_has_image = later.old_image.is_some() || later.new_image.is_some();
     let old_image = if earlier_has_image {
@@ -1073,10 +1028,9 @@ mod plan_tests {
     use crate::staging::seal;
 
     /// The fold reads the fenced window a fixed number of times,
-    /// however large the batch. The truncate-void filter used to be a `not
-    /// exists` over the whole `fenced` CTE, which Postgres planned as a
-    /// nested-loop anti-join rescanning `fenced` once per row, so the fold
-    /// was quadratic in batch size (4.6s at 10k rows, 19s at 20k).
+    /// however large the batch. A truncate-void `not exists` over the whole
+    /// `fenced` CTE plans as a nested-loop anti-join rescanning `fenced`
+    /// once per row, quadratic in batch size.
     ///
     /// Counts `fenced`'s scans through `EXPLAIN ANALYZE` rather than timing
     /// the fold: every `CTE Scan on fenced` node must run exactly once. Holds
@@ -1105,9 +1059,9 @@ mod plan_tests {
             // database-wide `analyze` covers every column). They say every
             // row is an update, as nearly every real batch's do, so the
             // planner expects no truncate rows at all. A retire's `truncate`
-            // doesn't clear them. That's what made the old anti-join a
-            // nested loop; without it the old shape passes by luck of a
-            // hash anti-join.
+            // doesn't clear them. That's what makes an anti-join against
+            // `fenced` a nested loop; without it that shape passes by luck
+            // of a hash anti-join.
             client
                 .batch_execute(
                     "insert into seg_0 (src_table, key, op, lsn, src_changed, hop_gen) \
@@ -1537,8 +1491,7 @@ mod plan_tests {
         );
         // A `SubPlan` runs once per group over that group's own aggregates,
         // so its joins are over one key's values, never over the batch's
-        // keys: it
-        // may plan a nested loop, but must never read the window.
+        // keys: it may plan a nested loop, but must never read the window.
         // A subplan's block is the lines indented deeper than its own
         // `SubPlan` line, so a node printed after it is checked again.
         let mut subplan_indent: Option<usize> = None;

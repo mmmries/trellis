@@ -1,17 +1,15 @@
-//! Bucket partitioning and multi-worker claims (stage 04's
-//! second half). See docs/staging-and-claiming/04-claiming-and-the-fold.md,
-//! "Partitioning a batch across workers" and "The claim is a cursor".
+//! Bucket partitioning and multi-worker claims
+//! (docs/staging-and-claiming/04-claiming-and-the-fold.md#partitioning-a-batch-across-workers).
 //!
-//! Scope: this module decides how many buckets a batch gets
+//! This module decides how many buckets a batch gets
 //! ([`SEG_BUCKETS`]/[`MIN_ROWS_TO_SPLIT`], applied by
 //! `super::seal::seal_phase2`), tracks live workers as the share
 //! denominator ([`register_drainers`]/[`count_live_drainers`]), and lets a
 //! worker claim a share of a batch's free buckets ([`claim`]) with the
 //! `sealed -> draining` flip committing in the same statement. It does
-//! *not* compute deltas, apply them, or complete a batch (`draining ->
-//! drained`) — a claimed batch sits in `draining` with rows in `seg_claims`
-//! until the apply path completes it. Keeping a claim alive once it's
-//! made — the heartbeat cadence and reclaim TTL — is [`super::liveness`].
+//! *not* compute deltas, apply them, or complete a batch: a claimed batch
+//! sits in `draining` with rows in `seg_claims` until the apply path
+//! completes it. Keeping a claim alive is [`super::liveness`].
 
 use std::time::Duration;
 
@@ -22,18 +20,14 @@ use super::error::StagingError;
 use super::fold::BucketFilter;
 
 /// How many buckets a batch that clears [`MIN_ROWS_TO_SPLIT`] is split
-/// into. Chosen once, at seal, from configuration and batch size alone —
-/// never from the live-worker registry (doc 04, "Partitioning a batch
-/// across workers": workers register lazily, so a bulk batch can seal
-/// before the pool's threads arrive, and a live count sampled at seal time
-/// would make the partition itself swing run to run; the partition is
-/// immutable and safety-critical, so it must not be sampled from a registry
-/// that moves under it).
+/// into. Chosen once, at seal, from configuration and batch size alone,
+/// never from the live-worker registry: the partition is immutable and
+/// safety-critical, so it must not be sampled from a registry that moves
+/// under it.
 ///
-/// Bounded to fit an `int8` bit-mask: completion tracking
-/// folds a batch's drained buckets into a single signed
-/// `bigint` mask, so every bucket index (`0..SEG_BUCKETS`) must fit one of
-/// its 63 usable bits (bit 63 is the sign bit).
+/// Bounded to fit an `int8` bit-mask: completion tracking folds a batch's
+/// drained buckets into a single signed `bigint` mask, so every bucket index
+/// (`0..SEG_BUCKETS`) must fit one of its 63 usable bits.
 pub const SEG_BUCKETS: i64 = 8;
 
 const _: () = assert!(
@@ -84,9 +78,8 @@ pub const DEFAULT_DRAINER_WINDOW: Duration = Duration::from_secs(30);
 /// reads. A drainer is one drain thread (its `claimed_by`), and the share
 /// denominator counts rows, so each thread keeps a row of its own. A
 /// `Client` registers all of its live threads in one statement, on a cadence
-/// of its own (`trellis::client`'s `drainer_registration_interval`: a third
-/// of the drainer window), rather than each thread on every wake. Empty `ids`
-/// issue nothing.
+/// of its own (`trellis::client`'s `drainer_registration_interval`), rather
+/// than each thread on every wake. Empty `ids` issue nothing.
 pub async fn register_drainers<S: AsRef<str>>(
     client: &impl GenericClient,
     ids: &[S],
@@ -160,10 +153,9 @@ const LOCK_SEGMENT_SQL: &str = "select 1 from segments where seg_seq = $1 for no
 /// The claim statement: compute `seg_seq`'s free buckets, take this call's share
 /// of them, insert them (exclusivity via `ON CONFLICT (seg_seq, bucket) DO
 /// NOTHING`), and flip the batch `sealed -> draining` — all in one `WITH`,
-/// so the claim rows and the flip commit together (doc 04, "The claim is
-/// one statement": splitting them would open a crash window where claim
-/// rows sit on a still-`sealed` batch and the `state = 'draining'`
-/// completion guard never matches).
+/// so the claim rows and the flip commit together: splitting them would open
+/// a crash window where claim rows sit on a still-`sealed` batch and the
+/// `state = 'draining'` completion guard never matches.
 ///
 /// **Drained buckets stay claimed-out.** The Phase-3 completion deletes a
 /// worker's `seg_claims` rows *and* ORs its buckets into `segments.drained_mask`
@@ -171,23 +163,16 @@ const LOCK_SEGMENT_SQL: &str = "select 1 from segments where seg_seq = $1 for no
 /// outstanding. Without the `drained_mask` term in `free`, those just-drained
 /// buckets — no longer in `seg_claims` — would look free again and be re-claimed,
 /// re-folded and re-applied every loop until the last peer flips the batch to
-/// `drained`. Idempotent for the 1-1 scalar path (no-op-suppressed upsert), but a
-/// double-count the day invertible aggregate deltas land, so the free set is
-/// `all buckets − taken − drained`.
+/// `drained`. So the free set is `all buckets − taken − drained`.
 ///
-/// **The `count(*)` guard.** `flip_guard` is a `FROM`-item: a scalar
-/// subquery counting `flipped`'s own output, so it is always evaluated to
-/// produce its one row, independent of how many rows `mine` contributes.
-/// That is what forces `flipped` — a data-modifying CTE — to actually run
-/// even when this call's `mine` claims nothing (every free bucket already
-/// taken by a concurrent caller): an *unreferenced* data-modifying CTE is
-/// the documented Postgres gotcha (silently planned away, doc 04's
-/// "Postgres gotcha" callout). Putting the guard in a lazily-evaluated
-/// `SELECT`-list expression instead would reintroduce exactly that bug
-/// whenever `mine` is empty, since a zero-row `FROM mine` never reaches the
-/// projection; a `FROM`-item's subquery has no such out — it must produce
-/// its row (or none, but `count(*)` always returns exactly one) before the
-/// join above it can run at all.
+/// **The `count(*)` guard.** `flip_guard` is a `FROM`-item: a subquery
+/// counting `flipped`'s own output, so it always produces its one row,
+/// however many rows `mine` contributes. That forces `flipped`, a
+/// data-modifying CTE, to run even when this call's `mine` claims nothing
+/// (every free bucket already taken by a concurrent caller): Postgres can
+/// plan away an *unreferenced* data-modifying CTE. A guard in the
+/// `SELECT`-list instead would not do, since a zero-row `FROM mine` never
+/// reaches the projection.
 const CLAIM_SQL: &str = "\
     with taken as ( \
         select bucket from seg_claims where seg_seq = $1 \
@@ -220,24 +205,22 @@ const CLAIM_SQL: &str = "\
     where mine.bucket is not null";
 
 /// Claims this worker's share of `seg_seq`'s free buckets and returns the
-/// buckets *this* call won. See [`CLAIM_SQL`]'s doc comment for the
-/// statement itself and why the flip can't be split out of it.
+/// buckets *this* call won. [`CLAIM_SQL`] documents the statement.
 ///
-/// The flip is idempotent from the caller's point of view: a claim against
-/// an already-`draining` batch (a second or later claim of the same batch)
-/// still returns its share normally — the flip's `WHERE state = 'sealed'`
-/// just matches zero rows that time, which is not an error.
+/// A claim against an already-`draining` batch still returns its share: the
+/// flip's `WHERE state = 'sealed'` matches zero rows, which is not an error.
 ///
 /// **Lock the segment row first, then read.** Under `READ
 /// COMMITTED` a statement reads from the snapshot it took when it started. So
-/// [`CLAIM_SQL`] alone, racing a peer's claim of the same segment, computed
-/// its free buckets from before the peer's claim committed:
+/// [`CLAIM_SQL`] alone, racing a peer's claim of the same segment, would
+/// compute its free buckets from before the peer's claim committed:
 ///
 /// - It could claim buckets the peer had meanwhile drained and released, and
 ///   drain them a second time.
-/// - Its flip, finding the row already changed, kept a row lock on it anyway,
-///   while its insert waited on the peer's uncommitted completion `delete`.
-///   The peer's completion then waited on that row lock: a deadlock.
+/// - Its flip, finding the row already changed, would keep a row lock on it
+///   anyway, while its insert waited on the peer's uncommitted completion
+///   `delete`. The peer's completion would then wait on that row lock: a
+///   deadlock.
 ///
 /// So the claim first takes the segment row's lock in a statement of its own
 /// ([`LOCK_SEGMENT_SQL`]). [`CLAIM_SQL`] then starts after every earlier claim
@@ -263,10 +246,9 @@ pub async fn claim(
     claimed_by: &str,
     live_workers: i64,
 ) -> Result<Vec<i16>, StagingError> {
-    // Bound as `f64`, not `i64`: `$3` appears in the query only inside a
-    // `::float8` cast, so Postgres's parse analyzer infers its parameter
-    // type as `float8` — an `i64` binding would then fail server-side type
-    // checking (`WrongType`) rather than silently widening.
+    // Bound as `f64`, not `i64`: `$3` appears only inside a `::float8` cast,
+    // so Postgres infers the parameter as `float8` and an `i64` binding
+    // would fail (`WrongType`) rather than widen.
     let live_workers = (live_workers.max(1)) as f64;
     txn.execute(LOCK_SEGMENT_SQL, &[&seg_seq]).await?;
     let rows = txn
@@ -291,10 +273,8 @@ pub struct HeldShare {
     pub(crate) has_cursor: bool,
 }
 
-/// Reads the buckets `claimed_by` holds on `seg_seq` from `seg_claims` —
-/// never recomputed (doc 04: "Which buckets a worker holds is read from the
-/// claims table, never recomputed") — with the batch's own fixed
-/// `bucket_count`.
+/// Reads the buckets `claimed_by` holds on `seg_seq` from `seg_claims`,
+/// never recomputed, with the batch's own fixed `bucket_count`.
 pub async fn held_share(
     client: &impl GenericClient,
     seg_seq: i64,

@@ -1,4 +1,4 @@
-//! Identifiers as Postgres reads them (#1508, ADR-0022): an unquoted name
+//! Identifiers as Postgres reads them (ADR-0022): an unquoted name
 //! folds to lower case in every name position, a quoted name `"…"` is exact
 //! (`""` is a `"`) and never a keyword, a name over 63 bytes is refused, and
 //! rendering quotes exactly the names that need it, so the rendered text

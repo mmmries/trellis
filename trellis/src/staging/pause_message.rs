@@ -206,7 +206,7 @@ pub(crate) enum PauseReason {
     /// Any other capture failure about `columns` of `table`: a column or
     /// table capture can't serve, a key or type define would refuse now, a
     /// stored definition this release refuses to load. `caused_by` is the
-    /// definition whose resume caused it, which resumes it once live (#828).
+    /// definition whose resume caused it, which resumes it once live.
     Capture {
         table: String,
         columns: Vec<String>,
@@ -616,8 +616,8 @@ async fn load(client: &impl GenericClient, id: i64) -> Result<Option<Stored>, Ca
 
 /// Writes definition `id`'s `reasons` (oldest first) and `outcome`, and
 /// the message composed from them. The record's table and columns are the
-/// oldest reason's, as the first detection's always were. `stamp` is what
-/// the pass evaluated them at; `None` has the next pass evaluate them.
+/// oldest reason's. `stamp` is what the pass evaluated them at; `None` has
+/// the next pass evaluate them.
 async fn write(
     client: &impl GenericClient,
     id: i64,

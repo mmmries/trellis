@@ -113,14 +113,16 @@ impl Comparison {
     }
 
     /// The comparison a field of `value_type` uses in a target of
-    /// `key_space`: [`Comparison::for_type`], but an aggregate's `interval`
-    /// by value.
+    /// `key_space` (ADR-0020): an aggregate's field holds an equal value
+    /// ([`Comparison::for_type`], and an `interval` by value), any other
+    /// target's field its source's exact text.
     fn for_field(value_type: ValueType, key_space: &KeySpace) -> Comparison {
         match (value_type, key_space) {
             (ValueType::Other(PgType::Interval), KeySpace::Aggregate { .. }) => {
                 Comparison::IntervalByValue
             }
-            _ => Comparison::for_type(value_type),
+            (_, KeySpace::Aggregate { .. }) => Comparison::for_type(value_type),
+            _ => Comparison::Exact,
         }
     }
 
@@ -1056,11 +1058,12 @@ fn diff(
 /// Compares `def`'s persisted `target` (field-only, see [`target_fields`])
 /// with the SQL oracle `sql`, producing an [`OracleReport`].
 ///
-/// Field types drive the per-cell comparison: numeric fields (`total =
-/// c1 + c2`) compare by decimal value, `Text`/`Boolean`/`Uuid` passthrough
-/// fields compare byte-exact. This resolves each field's type
-/// from `def` and `source_columns` rather than assuming it, so it stays
-/// correct as the grammar widens.
+/// A 1-1 target's cells compare byte-exact (ADR-0020: a copy holds its
+/// source's exact text). An aggregate's field types drive the per-cell
+/// comparison: numeric fields compare by decimal value, floats and
+/// intervals by Postgres's equality, the rest byte-exact. This resolves
+/// each field's type from `def` and `source_columns` rather than assuming
+/// it, so it stays correct as the grammar widens.
 pub fn compare(
     program: &Program,
     def: &TransformDef,
@@ -2432,6 +2435,71 @@ mod tests {
         };
         let source_columns = HashMap::from([("c1".to_string(), ValueType::Numeric)]);
         let _ = field_value_type(&expr, &source_columns);
+    }
+
+    /// ADR-0020: a 1-1 cell holds its source's exact text, so a `numeric`
+    /// (or float) cell that differs from the oracle only in its rendering
+    /// diverges, while an aggregate's field of the same type compares by
+    /// value.
+    #[test]
+    fn compare_holds_a_one_to_one_cell_to_exact_text() {
+        let field = |name: &str, expr: Expr| trellis::dev::defs::ast::FieldDef {
+            name: name.into(),
+            expr,
+        };
+        let def = |key_space| TransformDef {
+            target: "d0".into(),
+            source: "t0".into(),
+            key_space,
+            fields: vec![
+                field("n", Expr::Column("n".into())),
+                field("f", Expr::Column("f".into())),
+            ],
+            predicate: Predicate::True,
+            without_source_index: false,
+            adopt_target: false,
+            source_key: None,
+            explicit_source_schema: None,
+            explicit_target_schema: None,
+        };
+        let program = Program {
+            tables: Vec::new(),
+            defs: Vec::new(),
+            def_install_after_op: Vec::new(),
+            ops: Vec::new(),
+            restart_after_ops: Vec::new(),
+            scale_out_after_ops: Vec::new(),
+        };
+        let columns = HashMap::from([
+            ("n".to_string(), ValueType::Numeric),
+            ("f".to_string(), ValueType::Float(FloatWidth::Float8)),
+            ("g".to_string(), ValueType::Integer(IntWidth::Int4)),
+        ]);
+        let rows = |n: &str, f: &str| -> Rows {
+            BTreeMap::from([(
+                "1".to_string(),
+                BTreeMap::from([
+                    ("n".to_string(), Some(n.to_string())),
+                    ("f".to_string(), Some(f.to_string())),
+                ]),
+            )])
+        };
+        let diverged = |def: &TransformDef, target: Rows, sql: Rows| {
+            compare(&program, def, &columns, &target, &sql).diverged()
+        };
+        let one_to_one = def(KeySpace::OneToOne);
+        assert!(!diverged(&one_to_one, rows("10.0", "0"), rows("10.0", "0")));
+        assert!(diverged(&one_to_one, rows("10.00", "0"), rows("10.0", "0")));
+        assert!(diverged(&one_to_one, rows("10.0", "-0"), rows("10.0", "0")));
+        let aggregate = def(KeySpace::Aggregate {
+            group_by: vec!["g".into()],
+        });
+        assert!(!diverged(
+            &aggregate,
+            rows("10.00", "-0"),
+            rows("10.0", "0")
+        ));
+        assert!(diverged(&aggregate, rows("10.01", "0"), rows("10.0", "0")));
     }
 
     /// `field_value_type` (which drives per-cell comparison choice) must

@@ -1,156 +1,54 @@
-//! The scheduled build (ADR-0002 "A build is Re-derive over
-//! chunks, and applies from its first chunk"): a 1-1 target's build chunk
-//! ([`one_to_one::run_chunk`]) and its scheduling. It builds the shapes
-//! it serves (see "Shapes"), a fresh definition's and a resumed one's alike:
-//! a 1-1 target by chunks, and an aggregate or a `JOIN` by its plan job's one
-//! absolute write.
+//! The scheduled build (ADR-0002 "A build is Re-derive over chunks, and
+//! applies from its first chunk"): starting, planning, sweeping and completing
+//! a definition's build, and a plain 1-1 target's chunk ([`one_to_one`]). The
+//! mechanism is in `docs/staging-and-claiming/builds.md`.
 //!
-//! # The scheduled build
+//! # Entry points
 //!
-//! - **Start** ([`start_ready_builds`]). The staging worker's reconcile pass
-//!   starts each ready definition: once its source's capture gate is clear, one
-//!   transaction moves it `waiting_to_backfill -> backfilling` with
-//!   `transform_definitions.build = 'rederive'` and enqueues its plan job.
-//!   From that commit it applies (`defs::model::APPLYING_SQL`): Apply
-//!   folds its source's changes into its target, so nothing needs
-//!   a catch-up afterwards. The start also records `build_seg`, the segment active at
-//!   its commit, and a page re-derives rather than applies the keys of any
-//!   batch at or below it (see `start`). A resume leaves the rebuild to
-//!   this start (`super::quarantine::resume_transform`).
-//! - **Rebuild**. A resumed 1-1 definition keeps its ledger, so its
-//!   build is a Re-derive over its existing entries, with no truncate. Its
-//!   start also enqueues a **sweep** job ([`run_sweep`]): once the plan job
-//!   and every chunk are done, it walks the ledger and re-derives each live
-//!   entry the chunks didn't (its `basis` is null or older than the start),
-//!   which is a key deleted while the definition was frozen. A fresh build's
-//!   ledger is empty at its start, so it gets no sweep, but a 1-1 `JOIN`'s
-//!   build always does (`join_one_to_one`).
-//! - **Rebuild of an applying definition**. `Trellis::request_backfill`
-//!   and a capture re-install repair a table's `live` readers by rebuilding
-//!   them ([`start_rebuilds`]): the call's own
-//!   transaction moves each `live -> backfilling` and enqueues one plan job
-//!   and one sweep job, two rows per definition, so the call stays fast
-//!   whatever the table's size. The definition applies throughout, the plan
-//!   re-derives every row the table has, and the sweep re-derives every
-//!   entry the plan didn't, so a delete that never reached the target is
-//!   repaired too. The status is `backfilling` when the call returns, which
-//!   is what a caller polling for `live` waits on. A request while a build
-//!   runs enqueues another plan and sweep; the definition is `live` when
-//!   every one is done.
-//!
-//!   An aggregate (`super::group_basis`) has no entries to re-derive, so its
-//!   rebuild is its sweep job alone, which recomputes
-//!   every group in place in one transaction
-//!   (`super::group_basis::rebuild`): its readers see the old values
-//!   until that commits, then the new ones, never an empty or partial
-//!   target. Over a partitioned source it is one such transaction per leaf
-//!   of the recorded tree, then one for the groups that route to no leaf
-//!   ([`run_group_rebuild`]), so a reader sees a leaf's groups change as its
-//!   transaction commits. A fresh aggregate build never has a sweep, so a
-//!   sweep row is always this rebuild; the fresh build is the plan job's
-//!   (below). A `JOIN` (`super::join`) is rebuilt the same way, by the sweep
-//!   job alone, whichever of its two tables the request names
-//!   ([`rebuild_candidates`]): both structures and `T` in one transaction
-//!   ([`super::join::build`]).
-//! - **Plan** ([`run_plan`]). For an aggregate or a `JOIN` the plan job is
-//!   the whole build ([`run_group_rebuild_held`]). Otherwise a drain worker walks the source's primary key
-//!   and enqueues `rederive` chunks of `ClientOptions::build_chunk_rows`
-//!   rows, [`PLAN_BATCH`] per transaction. The walk and every chunk
-//!   compare the key under the collations the walk started under, which the
-//!   rows record (`backfill_chunks.key_collations`), so re-collating
-//!   the key mid-build doesn't reorder it under the ranges.
-//! - **Work order** ([`work_once`]). A drain worker takes segments first,
-//!   then a plan job, then one chunk, and a chunk only under the ring's backlog bound ([`chunk_allowed`]). A chunk's
-//!   entry lock gives up after [`CHUNK_LOCK_TIMEOUT`], and the chunk is
-//!   retried after a short backoff without a charge.
-//! - **Live** ([`try_complete`]). The flip is strict: the plan job is
-//!   done and every chunk is done, checked under the definition's row lock. The same transaction
-//!   deletes the definition's done `backfill_chunks` rows, so the table holds
-//!   one build's rows at a time, not every build's.
-//!
-//! A pause freezes the build where it is: claims skip a frozen definition. A
-//! drop takes the chunk rows (`on delete cascade`) with the target.
-//!
-//! # Shapes
-//!
-//! The build serves a plain 1-1 target (chunks, [`one_to_one`]: the chunk
-//! locks its keys' entries on the 1-1 ledger as a page does, rewrites the
-//! target rows from one snapshot and stamps the entries), and an aggregate or
-//! a `JOIN` (the plan job's one absolute write, [`run_group_rebuild_held`]).
-//! A chunk that fails on its data splits until the key fails alone, and the
-//! key is quarantined.
+//! - **Start** ([`start_ready_builds`]): the reconcile pass moves a ready
+//!   definition `waiting_to_backfill -> backfilling` and enqueues its plan
+//!   job; it applies from that commit
+//!   (`docs/staging-and-claiming/builds.md#the-start`). A resume leaves the
+//!   rebuild to this start (`super::quarantine::resume_transform`).
+//! - **Rebuild of an applying definition** ([`start_rebuilds`],
+//!   [`rebuild_candidates`]): `live -> backfilling` in the caller's
+//!   transaction, with one plan job and one sweep job per definition.
+//! - **Plan** ([`run_plan`]): walks the source's primary key and enqueues
+//!   `rederive` chunks of `ClientOptions::build_chunk_rows` rows,
+//!   [`PLAN_BATCH`] per transaction. For an aggregate or a `JOIN` the plan job
+//!   is the whole build ([`run_group_rebuild_held`];
+//!   `docs/staging-and-claiming/builds.md#an-aggregates-or-a-joins-build`).
+//! - **Chunk** ([`one_to_one::run_chunk`]; a field build's,
+//!   [`one_to_one::run_field_chunk`]):
+//!   `docs/staging-and-claiming/builds.md#a-1-1-build-re-derive-over-chunks`.
+//! - **Sweep** ([`run_sweep`]): a rebuild's pass over what no chunk
+//!   re-derived. For an aggregate or a `JOIN` it is the rebuild in place
+//!   ([`run_group_rebuild`]).
+//! - **Work order** ([`work_once`]): a drain worker takes segments first, then
+//!   a plan job, then one chunk, and a chunk only under the ring's backlog
+//!   bound ([`chunk_allowed`]). A chunk's entry lock gives up after
+//!   [`CHUNK_LOCK_TIMEOUT`].
+//! - **Live** ([`try_complete`]): the strict flip, under the definition's row
+//!   lock.
 //!
 //! # Seam-fed sources
 //!
-//! A source that is another definition's target (or a `JOIN`'s joined table
-//! that is one) is never captured: its writes reach Apply through the
-//! target-mutation seam
-//! (`super::target_mutations`), whose writer reads the list of applying
-//! definitions inside its own apply transaction. A writer that read it before
-//! this build's start committed doesn't stage its rows for the definition, and
-//! it can commit after a chunk's snapshot, so neither the chunk nor the ring
-//! would carry its write. (A captured source has no such writer: a page's
-//! definition list is read after its segment's seal fence, which is before
-//! the start commit, so every change a page holds without the definition was
-//! committed before the start and is in every chunk's snapshot.)
+//! The build of a source that is another definition's target takes a fence,
+//! once, in its plan job, and enqueues no chunk until it settles
+//! ([`fence_settled`], [`FENCE_RETRY`];
+//! `docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence`).
+//! A 1-1 build's writes to an upstream go through the seam as any writer's
+//! do, so a rebuild of a 1-1 upstream needs no rebuild of its readers.
 //!
-//! So the build of a seam-fed source is fenced, once per build ([`run_plan`];
-//! a group-basis aggregate's or a `JOIN`'s one-transaction build runs after
-//! the fence, in the plan job). The plan
-//! job's first act is to take a fence: the id of a transaction that began
-//! after the start commit,
-//! recorded on the plan row (`backfill_chunks.fence_xid`). It enqueues no
-//! chunk until the oldest running transaction began after the fence
-//! ([`fence_settled`]), so every writer that could have missed the build has
-//! ended, and every chunk's snapshot sees its rows. While it waits it gives
-//! its claim back and tries again ([`FENCE_RETRY`]), and
-//! `Trellis::status` names the fence (`DefinitionStatus::build_wait`). Only a
-//! seam-fed build waits, and only on transactions older than its fence: a
-//! long transaction elsewhere delays seam-fed builds. A 1-1 build's writes to
-//! an upstream go through the seam as any writer's do, so a rebuild of a 1-1
-//! upstream needs no rebuild of its readers.
+//! # Field builds
 //!
-//! **Plain 1-1 targets ([`one_to_one`]).** A 1-1 target takes the same
-//! scheduled build:
-//! the start, the plan job, the sweep on a rebuild and the strict flip. Its
-//! chunk writes the target rows themselves, ordered against pages by the
-//! keys' entries on the 1-1 slim ledger.
-//!
-//! **Field builds.** `ALTER TRANSFORM ... ADD`/`ALTER` and a column
-//! resume rebuild only the fields they change, in the background
-//! ([`start_field_build`]). The fields they change take in every field that
-//! reads one of them by alias, directly or through others
-//! (`defs::alias_readers::AliasReaders`), since its value moves with theirs; a column
-//! pause holds such a reader out of Apply with the field it reads, so the
-//! resume rebuilds both. Each chunk takes the readers in again from the
-//! definition as it stands when the chunk is planned, so a reader an edit
-//! added after the build was registered (of a field awaiting its capture,
-//! which this build releases) is written too. The call's own transaction (`apply` only
-//! registers) moves the definition `live -> backfilling` with `build =
-//! 'rederive'`, or leaves it `backfilling` when a build is already running,
-//! and enqueues a plan job whose `backfill_chunks.fields` names the fields.
-//! The field applies from that commit, as a whole build's definition does
-//! (`defs::model::APPLYING_SQL`): no `column_status` row holds it out of Apply, so every page after
-//! the commit writes it from its change's image, and nothing needs a
-//! catch-up. The plan job enqueues chunks with the same scope, and the same
-//! strict flip moves the definition `live` once they are all done, so the
-//! definition reads `backfilling` until every field it was building is.
-//!
-//! - **The chunk** of a plain 1-1 target ([`one_to_one::run_field_chunk`])
-//!   takes the keys' entry lock and then rewrites just the fields of their
-//!   existing target rows from one snapshot, leaving the entries alone. An
-//!   aggregate's fields are never held out of Apply, so neither call builds
-//!   one.
-//! - **The capture gate.** A field that reads a source column the source's
-//!   capture may not image yet can't apply before capture images it:
-//!   a page would meet rows staged without the column and quarantine their
-//!   keys. `ALTER` holds such a field out of Apply with a `column_status`
-//!   row marked `awaiting_capture`, and the plan job starts by waiting
-//!   ([`field_build_ready`]): until the installed capture images every
-//!   column the definition reads and the source's capture gate is clear, it
-//!   gives its claim back for a later try. Then one transaction releases the
-//!   field, and the walk begins after it, so every chunk's snapshot is
-//!   taken after the field applies.
+//! `ALTER TRANSFORM ... ADD`/`ALTER` and a column resume rebuild only the
+//! fields they change ([`start_field_build`]), with every field that reads one
+//! of them by alias, directly or through others
+//! (`defs::alias_readers::AliasReaders`), since its value moves with theirs.
+//! A field that reads a source column capture may not image yet is held out
+//! of Apply by a `column_status` row marked `awaiting_capture`, which the
+//! plan job releases before its walk ([`field_build_ready`]).
 
 use std::time::Duration;
 
@@ -171,8 +69,8 @@ pub(crate) use join_one_to_one::{plan_step, sweep_step};
 pub mod one_to_one;
 mod orphans;
 
-/// How long a plan job waits before it looks at its fence again (see the
-/// module doc's "Seam-fed sources").
+/// How long a plan job waits before it looks at its fence again
+/// ([`fence_settled`]).
 const FENCE_RETRY: Duration = Duration::from_millis(500);
 
 /// What one 1-1 sweep batch did ([`one_to_one::sweep_batch`]).
@@ -307,28 +205,22 @@ pub(crate) fn corrected_on_partitioned_source(definition: &Definition) -> bool {
     super::group_basis::route(&definition.def, &definition.source_columns).is_some()
 }
 
-/// Whether `definition` is on the group basis (`super::group_basis`),
-/// a `JOIN` (`super::join`) included. A plain aggregate's rebuild is its sweep job alone
-/// ([`start_rebuilds`], [`run_group_rebuild`]), and its fresh build or resume
-/// is its plan job's one absolute write of the same kind ([`run_plan`]),
-/// with no chunk, as is a `JOIN`'s ([`super::join::build`]).
+/// Whether `definition` is on the group basis (`super::group_basis`), a
+/// `JOIN` (`super::join`) included: its rebuild is its sweep job alone
+/// ([`run_group_rebuild`]), and its fresh build or resume is its plan job's
+/// one absolute write ([`run_plan`]), with no chunk.
 fn takes_group_basis(definition: &Definition) -> bool {
     super::group_basis::route(&definition.def, &definition.source_columns).is_some()
         || super::join::applies(&definition.def)
 }
 
 /// Starts a Re-derive build for every `waiting_to_backfill` definition in
-/// `ready`. `ready` is what the staging worker's capture pass found
-/// dispatchable (`capture::reconcile`). One whose source (or a `JOIN`'s
-/// joined table) has a capture gate a pending change still holds
-/// ([`crate::capture::gate`]) would meet rows imaged without a column it
-/// reads, so it is left `waiting_to_backfill` for a later pass, as is one
-/// whose start timed out waiting for the column-pause lock or failed
-/// transiently. A start that failed for good, a failure that would
-/// reproduce on every pass such as a dropped ledger table, pauses that
-/// definition and what is downstream of its target with the error as its
-/// `capture_failure` ([`super::halt::halt_failed_start`]), so it neither
-/// fails this call nor stops the other definitions' starts. Only a lost
+/// `ready`, what the staging worker's capture pass found dispatchable
+/// (`capture::reconcile`). One whose source (or a `JOIN`'s joined table) has
+/// a capture gate a pending change still holds ([`crate::capture::gate`])
+/// would meet rows imaged without a column it reads, so it is left
+/// `waiting_to_backfill` for a later pass. A start that failed for good
+/// pauses its definition ([`super::halt::halt_failed_start`]); only a lost
 /// connection returns an error from a start.
 ///
 /// A start is one transaction ([`start`]).
@@ -403,9 +295,9 @@ pub async fn start_ready_builds(
                 );
             }
             // Anything else reproduces on every pass (a dropped ledger
-            // table), and returning it would stop the pass before it
-            // started the other definitions' builds. Pause this definition, and what is
-            // downstream of its target, with the error as its
+            // table), and returning it would stop the pass before it started
+            // the other definitions' builds. Pause this definition, and what
+            // is downstream of its target, with the error as its
             // `capture_failure`, as a build that keeps failing does
             // (`fail_chunk`); a resume rebuilds it, or refuses with the
             // repair.
@@ -593,21 +485,17 @@ pub(crate) async fn resume_released_dependents(
 /// `JOIN`'s plan job moves its sweep's bound past the `M` pass
 /// ([`run_plan`]).
 ///
-/// **The start's segment.** Pages drain batches out of order, so a
-/// page that ran before the start can drain a key's later change while an
-/// older one waits in an earlier batch, which a page drains after the
-/// start. The later change never reaches the definition, and the older
-/// one's image is stale: applied, it would count a key that a chunk then
-/// can't find (it was deleted) back in for good. So the start also stores
-/// `build_seg`, the segment active at its commit, read under a share lock
-/// on `segment_pointer` that keeps seal phase 1 (`super::seal`) from moving
-/// it until the start commits. That segment's fence is taken after the
-/// start commits, so every change committed before the start is in a batch
-/// at or below `build_seg`, and a page that drains one re-derives its keys
-/// for the definition rather than applying their changes
-/// ([`ledger::page_may_predate_build`]). Every batch above it holds only
-/// changes committed after the start, drained by pages that read the
-/// definition list after it, so none is dropped.
+/// **The start's segment** (`docs/staging-and-claiming/builds.md#the-start`).
+/// Pages drain batches out of order, so a page that ran before the start can
+/// drain a key's later change while an older one waits in an earlier batch,
+/// which a page drains after the start. The later change never reaches the
+/// definition, and the older one's image is stale: applied, it would count a
+/// key that a chunk then can't find (it was deleted) back in for good. So
+/// the start also stores `build_seg`, the segment active at its commit, read
+/// under a share lock on `segment_pointer` that keeps seal phase 1
+/// (`super::seal`) from moving it until the start commits, and a page that
+/// drains a batch at or below it re-derives its keys for the definition
+/// rather than applying their changes ([`ledger::page_may_predate_build`]).
 ///
 /// Returns `None`, writing nothing, when the definition left
 /// `waiting_to_backfill` meanwhile, and otherwise the readers in other
@@ -646,8 +534,8 @@ async fn start(
     }
     // A table the definition keys by that has lost the index over its
     // recorded key fails the start, naming it, and the caller pauses the
-    // definition with that reason (#1719); so does a `NULL` in a key column
-    // the record renders raw (T0253, #2217).
+    // definition with that reason; so does a `NULL` in a key column the
+    // record renders raw (T0253).
     crate::defs::recorded_keys::check(&*txn, definition).await?;
     let ledger = ddl::qualified_target_table_ident(&crate::defs::ledger::ledger_table_name(
         &definition.target_table,
@@ -655,10 +543,9 @@ async fn start(
     // A group-basis definition has no ledger, and nothing to sweep. A 1-1
     // JOIN is always swept: a resume recreates `R` and `M` empty and keeps
     // the target, whose rows of `a` rows deleted while it was paused only
-    // the sweep's orphan pass removes; and in any build a page can re-derive
-    // an `R` entry against the `M` the `M` pass then replaces, whose `a` row
-    // is gone when its chunk reads the range, which only the sweep's stale
-    // pass reaches (#2027).
+    // the sweep's orphan pass removes; and in any build only its stale pass
+    // reaches an `R` entry a page re-derived against an `M` the `M` pass
+    // then replaced (#2027, at `run_plan`'s sweep bound).
     let join1 = crate::defs::join::is_one_to_one(&definition.def);
     // A plain 1-1 target with rows and an empty ledger is swept too: a
     // resume that re-keyed it (`recorded_keys::repair_target_key`) emptied
@@ -717,8 +604,8 @@ async fn start(
 
 /// The definitions reading one of `tables` as their source, or a `JOIN`
 /// reading one as its joined table, that a rebuild could take:
-/// applying ones (`live`, and `backfilling` under a
-/// Re-derive build), in id order. A candidate only: [`rebuildable`] decides, under the row locks.
+/// applying ones (`live`, and `backfilling` under a Re-derive build), in id
+/// order. A candidate only: [`rebuildable`] decides, under the row locks.
 pub(crate) async fn rebuild_candidates(
     client: &impl GenericClient,
     tables: &[String],
@@ -769,23 +656,17 @@ pub(crate) async fn rebuildable(
 /// transaction: moves a `live` one to `backfilling` with `build =
 /// 'rederive'` (one already building stays as it is), and enqueues a plan
 /// job and a sweep job for each, both whole-definition (`fields` null), as
-/// [`start`] does for a resumed definition: a rebuild re-derives the rows
-/// the table has and sweeps the entries it no longer backs. That is one row
-/// of each per definition, so the call stays fast whatever the table's size.
-/// A group-basis definition (one with a hidden group table,
-/// `super::group_basis`, or a `JOIN`'s hidden tables) gets the sweep job
-/// alone, which recomputes its groups in place ([`run_group_rebuild`]). A
-/// 1-1 `JOIN` gets both, as a plain 1-1 target does: its plan job's `M`
-/// pass re-derives every key of `b` ∪ `M`, and its sweep re-derives the
-/// stale entries of `R` and the target rows no `R` entry backs
-/// (`join_one_to_one`).
+/// [`start`] does for a resumed definition: one row of each per definition,
+/// so the call stays fast whatever the table's size. A group-basis
+/// definition (one with a hidden group table, `super::group_basis`, or a
+/// `JOIN`'s hidden tables) gets the sweep job alone, which recomputes its
+/// groups in place ([`run_group_rebuild`]). A 1-1 `JOIN` gets both, as a
+/// plain 1-1 target does (`join_one_to_one`).
 ///
-/// The definition applies throughout, as it did before the call. The
-/// caller holds each definition's row `for update`, and stamps the returned
-/// [`BuildStarts`] last.
-///
-/// From the commit the definition reads `backfilling`, so a caller that
-/// waits for `live` waits for the rebuild.
+/// The definition applies throughout. The caller holds each definition's row
+/// `for update`, and stamps the returned [`BuildStarts`] last. From the
+/// commit the definition reads `backfilling`, so a caller that waits for
+/// `live` waits for the rebuild.
 pub(crate) async fn start_rebuilds(
     txn: &impl GenericClient,
     ids: Vec<i64>,
@@ -856,7 +737,7 @@ impl BuildStarts {
     /// only for the commit.
     ///
     /// A 1-1 `JOIN` among them has its pair's lock row taken `FOR UPDATE` first
-    /// (ADR-0021's build start, as the #1375 model starts a build): a page holds
+    /// (ADR-0021's build start): a page holds
     /// it `FOR SHARE` from before it reads its key set until it commits, so the
     /// start waits out every page in flight on the definition, and a page that
     /// comes after reads the build's segment. Several are taken in the order a
@@ -915,13 +796,13 @@ pub(crate) fn takes_field_build(status: StoredStatus, build: Option<&str>) -> bo
 /// Starts a field build of `fields` on definition `id` in `txn`, the
 /// caller's transaction (see the module doc's "Field builds"): moves a
 /// `live` definition to `backfilling` with `build = 'rederive'` (one already
-/// building, stays as it is) and enqueues a plan job
-/// scoped to `fields`. The caller holds the definition's row `for update`
-/// and has checked
-/// [`takes_field_build`] against what it read under that lock (`status`),
-/// and commits. From that commit the definition applies as before, the
-/// fields included unless a `column_status` row holds one out, and it reads
-/// `backfilling` until the build's last chunk is done ([`try_complete`]).
+/// building stays as it is) and enqueues a plan job scoped to `fields`
+/// (`backfill_chunks.fields`). The caller holds the definition's row `for
+/// update`, has checked [`takes_field_build`] against what it read under
+/// that lock (`status`), and commits. From that commit the definition
+/// applies as before, the fields included unless a `column_status` row holds
+/// one out, and it reads `backfilling` until the build's last chunk is done
+/// ([`try_complete`]).
 pub(crate) async fn start_field_build(
     txn: &impl GenericClient,
     id: i64,
@@ -973,22 +854,20 @@ const FIELD_CAPTURE_RETRY: Duration = Duration::from_millis(500);
 /// definition's source is ready for them, in one transaction fenced by the
 /// plan job's claim. Ready means what a build start requires of a
 /// registration (`start_ready_builds`): the installed capture images every
-/// source column the definition reads ([`capture_images`]),
-/// and no change at or below the source's capture gate is still pending
-/// ([`crate::capture::gate::holds`]), so no row staged without a column is left for a
-/// page to meet.
+/// source column the definition reads ([`capture_images`]), and no change at
+/// or below the source's capture gate is still pending
+/// ([`crate::capture::gate::holds`]), so no row staged without a column is
+/// left for a page to meet.
 ///
 /// A pause the edit no longer owns (an operator pause or a fuse trip
 /// upgraded it to `local_fuse`, or an upstream pause cascaded onto it)
 /// only stops waiting: the field stays out of Apply and out of
 /// the build's chunks until its own resume.
 ///
-/// The release bumps the version fence ([`bump_version_fence`]) as its
-/// transaction's first lock, so its wait for the pages in flight holds
-/// nothing a page could be waiting on. A look under the claim
-/// alone comes first, so a call that has nothing to release, or whose
-/// capture isn't ready, doesn't bump the fence; the release then looks again
-/// under its locks.
+/// The release bumps the version fence as its transaction's first lock
+/// ([`bump_version_fence`]). A look under the claim alone comes first, so a
+/// call that has nothing to release, or whose capture isn't ready, doesn't
+/// bump the fence; the release then looks again under its locks.
 async fn field_build_ready(
     pool: &Pool,
     definition: &Definition,
@@ -1377,15 +1256,13 @@ pub struct WorkProbe {
 /// prepared statement (one transaction): a chunk of any kind that is undone,
 /// unclaimed and not backing off, of a definition in a dispatchable status
 /// ([`chunk_queue::claim_chunks_of`]'s candidates, minus its kind and sweep
-/// filters), or a definition a
-/// Re-derive build is running for ([`building`] is not empty), or a 1-1
-/// `JOIN`'s pending fan-out of a definition in a dispatchable status
-/// (`super::join_one_to_one::fan_out::step`'s candidates). It is a
-/// superset of both probes the step makes on every idle wake (`claim_chunks_of`,
-/// then `building`), so a `false` means each of them would have found
-/// nothing, and a `true` only means they are worth running (#273).
-/// It also reports when the soonest backing-off chunk comes due, which no row
-/// change announces.
+/// filters), or a definition a Re-derive build is running for ([`building`]
+/// is not empty), or a 1-1 `JOIN`'s pending fan-out of a definition in a
+/// dispatchable status (`super::join_one_to_one::fan_out::step`'s
+/// candidates). It is a superset of both probes the step makes on every idle
+/// wake, so a `false` means each of them would have found nothing, and a
+/// `true` only means they are worth running. It also reports when the
+/// soonest backing-off chunk comes due, which no row change announces.
 pub async fn work_probe(pool: &Pool) -> Result<WorkProbe, ChunkQueueError> {
     let client = pool.get().await?;
     // Both answers stop early: `exists` at the first row, and the soonest
@@ -1777,11 +1654,10 @@ const NULL_KEYS_PAGE: i64 = 10_000;
 /// plan's boundaries are keys without one.
 ///
 /// A page re-derives a staged key as it does a chunk's: under the key's
-/// entry lock, from the source's live row, so it needs no more than the
-/// chunk does. The keys are staged in the transaction that ends the plan,
-/// after the fence, so every writer that could have missed the build has
-/// ended. It does what a chunk can't for these keys: staged rows drain after
-/// the build has flipped `live` (their `origin_lsn` is unknown, so they hold
+/// entry lock, from the source's live row. The keys are staged in the
+/// transaction that ends the plan, after the fence, so every writer that
+/// could have missed the build has ended. Staged rows can drain after the
+/// build has flipped `live` (their `origin_lsn` is unknown, so they hold
 /// every convergence token until they drain).
 ///
 /// Streamed through a cursor, a page at a time, so a source with many such
@@ -1851,15 +1727,16 @@ enum FenceState {
 }
 
 /// Takes the fence of the claimed plan job `chunk` if it has none, and
-/// reports whether the oldest running transaction began after it (see the
-/// module doc's "Seam-fed sources").
+/// reports whether the oldest running transaction began after it
+/// (`docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence`).
 ///
 /// The fence is a statement's own transaction id, assigned here in a
 /// transaction of its own, begun after the start commit: every seam writer
 /// that checked for readers before the start committed already has an id
-/// (the check takes one first, `super::target_mutations`), ids are
-/// assigned in order, and so each is below the fence. The snapshot's `xmin` is the oldest transaction id
-/// still running, so it passes the fence exactly when they have all ended.
+/// (the check takes one first, `super::target_mutations`), ids are assigned
+/// in order, and so each is below the fence. The snapshot's `xmin` is the
+/// oldest transaction id still running, so it passes the fence exactly when
+/// they have all ended.
 /// A fence already on the row is kept: an earlier attempt took it after the
 /// start commit too, and a later one would only wait longer.
 async fn fence_settled(
@@ -2048,11 +1925,9 @@ async fn run_plan(
     // A plain group-basis aggregate's fresh build or resume is its whole
     // build: one absolute write of every group, as a rebuild of a live
     // definition is (ADR-0002), run after the seam fence above so its
-    // `GROUP BY` reads a racing writer's row. Over a partitioned source it is
-    // one transaction per leaf of the recorded tree, then one for the groups
-    // that route to no leaf, the job's `lo` holding the last leaf done. It
-    // never walks the primary key: a `rederive` chunk has no meaning without
-    // a ledger. Its commit parks its target's readers.
+    // `GROUP BY` reads a racing writer's row. It never walks the primary
+    // key: a `rederive` chunk has no meaning without a ledger. Its commit
+    // parks its target's readers.
     let mut client = pool.get().await?;
     let aggregate = chunk.fields.is_none() && takes_group_basis(&definition);
     let recorded = aggregate
@@ -2234,26 +2109,22 @@ async fn run_plan(
 }
 
 /// Runs a group-basis definition's claimed sweep job, which is its whole
-/// rebuild (see the module doc's "Rebuild of an applying
-/// definition"): [`super::group_basis::rebuild_definition`] (a `JOIN`'s,
-/// [`super::join::build`]) and the job's
-/// done mark in one `read committed` transaction, fenced by the claim
-/// ([`ClaimFence`]), so a job that dies before its commit runs again whole
-/// and one that committed never does. The rebuild is idempotent: run again,
-/// it writes each group from a newer snapshot. Then [`try_complete`].
+/// rebuild ([`start_rebuilds`]): [`super::group_basis::rebuild_definition`]
+/// (a `JOIN`'s, [`super::join::build`]) and the job's done mark in one `read
+/// committed` transaction, fenced by the claim ([`ClaimFence`]), so a job
+/// that dies before its commit runs again whole and one that committed never
+/// does. The rebuild is idempotent: run again, it writes each group from a
+/// newer snapshot. Then [`try_complete`].
 ///
-/// On an unpartitioned source that one transaction is the whole rebuild. On
-/// a partitioned source the job is one such transaction per **leaf** of the
-/// source's recorded tree, in oid order, then one for the **remainder**, the
-/// groups that route to no recorded leaf ([`run_group_structure`]). Each
-/// group's key holds every partition-key column (ADR-0017), so each routes to
-/// exactly one structure and the transactions write disjoint sets of groups,
-/// each a whole absolute write: no statement or lock covers more than one
-/// leaf's groups. The job's cursor (`backfill_chunks.lo`) holds the oid of
-/// the last leaf committed, so a job that dies resumes after it; the
-/// remainder's transaction marks the job done. A page between two
-/// transactions sees the first leaf's new bases and the second's old ones,
-/// which is exact per group.
+/// On a partitioned source the job is one such transaction per **leaf** of
+/// the source's recorded tree, in oid order, then one for the **remainder**,
+/// the groups that route to no recorded leaf ([`run_group_structure`];
+/// `docs/staging-and-claiming/builds.md#an-aggregates-or-a-joins-build`).
+/// Each group's key holds every partition-key column (ADR-0017), so each
+/// routes to exactly one structure and the transactions write disjoint sets
+/// of groups: no statement or lock covers more than one leaf's groups. The
+/// job's cursor (`backfill_chunks.lo`) holds the oid of the last leaf
+/// committed; the remainder's transaction marks the job done.
 async fn run_group_rebuild(
     pool: &Pool,
     chunk: &ClaimedChunk,
@@ -2551,7 +2422,8 @@ impl JoinStepId {
 /// (`partitioned`, each with its leaves' oids in oid order):
 ///
 /// 1. every unpartitioned side whole, `FROM` first;
-/// 2. each partitioned side, `FROM` first: its leaves, then its remainder.
+/// 2. each partitioned side, `FROM` first: its leaves, then its remainder,
+///    the cells that route to no recorded leaf.
 pub(crate) fn join_steps(partitioned: &[(crate::defs::join::Side, Vec<u32>)]) -> Vec<JoinStepId> {
     use crate::defs::join::{JOINED, Side};
     let mut steps = Vec::new();
@@ -2598,15 +2470,9 @@ struct SideTree {
 /// A `JOIN` build with a partitioned side that has rows (ADR-0019): a
 /// sequence of bounded transactions, the job's cursor (`backfill_chunks.lo`,
 /// `side:oid`) written in each, so a job that dies resumes after its last
-/// committed step.
-///
-/// 1. Every unpartitioned side, whole, in one transaction each (`FROM`
-///    first).
-/// 2. Each partitioned side, `FROM` first: its leaves in oid order, then its
-///    remainder, the cells that route to no recorded leaf.
-/// 3. The final `T` step, which marks the job done and parks the readers'
-///    rebuilds the readers ([`ReadersOnCommit::Park`]), once, in its
-///    transaction.
+/// committed step: the steps of [`join_steps`], one transaction each, then
+/// the final `T` step, which marks the job done and rebuilds the readers
+/// ([`ReadersOnCommit::Park`]), once, in its transaction.
 ///
 /// An unrecorded tree, or a leaf without usable constraint text, fails the
 /// job: there is no statement over the whole root to fall back to.
@@ -2997,7 +2863,7 @@ async fn run_group_structure(
     Ok(Some((written, deleted)))
 }
 
-/// Runs a claimed sweep job (see the module doc): [`sweep_batch`]es
+/// Runs a claimed sweep job: [`sweep_batch`]es
 /// of [`WorkerOptions::chunk_rows`] entries from the job's cursor, its stale
 /// filter bounded by the sweep row's `start_xid` ([`start`]), each in
 /// its own `read committed` transaction with the cursor's advance, fenced by
@@ -3131,9 +2997,8 @@ enum SweepPlan {
 /// last) calls this after it commits, so the last of them sees
 /// all the others committed. It checks without a lock first, and only then
 /// takes the definition row `for update` and checks again, so only a
-/// possibly-last caller takes the lock. The definition applied from its
-/// start. The flip deletes the definition's done
-/// rows.
+/// possibly-last caller takes the lock. The flip deletes the definition's
+/// done rows.
 pub async fn try_complete(pool: &Pool, id: i64) -> Result<bool, ChunkQueueError> {
     let mut client = pool.get().await?;
     if !build_done(&**client, id).await? {

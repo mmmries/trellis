@@ -1,4 +1,4 @@
-//! String literals Postgres types from their neighbour (#2000).
+//! String literals Postgres types from their neighbour.
 //!
 //! Postgres types a string literal that is an operand of `=`, `<>` or
 //! `IS [NOT] DISTINCT FROM`, an argument of `COALESCE` or `NULLIF`, or a
@@ -9,7 +9,7 @@
 //! ignores trailing blanks and whose values lose them as `text`, and
 //! `name`, which truncates a literal over 63 bytes. An aggregate's field
 //! reads a `char(n)` or `name` `GROUP BY` key, kept as `text`, as its source
-//! type too (#2053, `crate::staging::group_basis::GroupShape::key_reads`),
+//! type too (`crate::staging::group_basis::GroupShape::key_reads`),
 //! which changes the same fields. [`affected`] finds a definition that
 //! differs, over its tables' live column types.
 //!

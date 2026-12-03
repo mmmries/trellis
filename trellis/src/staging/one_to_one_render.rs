@@ -275,12 +275,11 @@ fn collect_columns(expr: &Expr, out: &mut BTreeSet<String>) {
 /// the statement refers to the target row (`t` under an `insert ... as t`,
 /// or the qualified table ident).
 ///
-/// With no `field_cols` (every calculated column paused, ADR-0003) there is
-/// nothing for a conflicting key to update: `do update set` with an empty
-/// set list is invalid SQL, and so is an empty-tuple `is distinct from`.
-/// `do nothing` is also the right behavior, as an existing row with every
-/// column frozen has no physical change to make, and a brand-new key still
-/// gets its bare row inserted via the same statement's `insert` half.
+/// With no `field_cols` (every calculated column paused, ADR-0003) the
+/// clause is `do nothing`: `do update set` with an empty set list is invalid
+/// SQL, and so is an empty-tuple `is distinct from`. An existing row with
+/// every column frozen has no change to make, and a new key still gets its
+/// bare row from the statement's `insert` half.
 pub(crate) fn on_conflict_by_text(
     target: &str,
     pk_cols: &[String],
@@ -322,12 +321,12 @@ pub(crate) fn is_data_exception(err: &(dyn std::error::Error + 'static)) -> bool
 /// `image` (a text-valued jsonb row), cast to its target column's type in
 /// `target_columns` as the upsert's assignment casts it (a no-op while
 /// define types a field as Postgres does), and returns the ones that fail
-/// with a data exception, each with its error, in definition order. Each probe is its own
-/// statement on `client` outside any transaction, and takes no lock. Any other
-/// failure propagates. The row comes from a set-returning function, as the
-/// upsert's does, so the planner can't fold the fields over a constant row:
-/// a fallback arm that a non-`NULL` column hides must fail here as it does
-/// there.
+/// with a data exception, each with its error, in definition order. Each
+/// probe is its own statement on `client` outside any transaction, and takes
+/// no lock. Any other failure propagates. The row comes from a
+/// set-returning function, as the upsert's does, so the planner can't fold
+/// the fields over a constant row: a fallback arm that a non-`NULL` column
+/// hides must fail here as it does there.
 pub(crate) async fn failing_fields(
     client: &impl GenericClient,
     render: &OneToOneRender,

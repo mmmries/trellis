@@ -1,38 +1,29 @@
-//! The Re-derive build of a 1-1 target (ADR-0002 "A build is
-//! Re-derive over chunks, and applies from its first chunk").
+//! The Re-derive build of a plain 1-1 target (ADR-0002 "A build is Re-derive
+//! over chunks, and applies from its first chunk"): the chunk
+//! ([`run_chunk`]), a field build's chunk ([`run_field_chunk`]) and a
+//! rebuild's sweep batch ([`sweep_batch`]). The parent module schedules them
+//! (`docs/staging-and-claiming/builds.md#a-1-1-build-re-derive-over-chunks`).
 //!
-//! A plain 1-1 target, on a captured source or another definition's
-//! target, is built by the scheduled build (see the parent module): the
-//! staging worker's start moves it `waiting_to_backfill ->
-//! backfilling` with `build = 'rederive'`, it applies from that commit, a
-//! plan job enqueues `(lo, hi]` chunks of its source's primary key, a
-//! rebuild also gets a sweep, and the transaction that finishes the last
-//! chunk moves it `live`. Nothing is left to catch up after it.
-//!
-//! The chunk: a 1-1 target's rows are absolute, a target row is the
-//! evaluation of one source row, so a chunk writes the target rows
-//! themselves. What orders a chunk
-//! against a page is the key's entry on the 1-1 slim ledger
-//! (`super::super::one_to_one_ledger`), as it orders a page against a page:
+//! A 1-1 target row is the evaluation of one source row, so a chunk writes
+//! the target rows themselves. What orders a chunk against a page is the
+//! key's entry on the 1-1 slim ledger (`super::super::one_to_one_ledger`), as
+//! it orders a page against a page:
 //!
 //! 1. read the keys in the range, leaving out the ones quarantined for the
-//!    definition (`poison`) and any with a `NULL` part, which the
-//!    plan job stages into the ring instead (`super::stage_null_keys`);
+//!    definition (`poison`) and any with a `NULL` part, which the plan job
+//!    stages into the ring instead (`super::stage_null_keys`);
 //! 2. lock their entries in key order (`one_to_one_ledger::lock_entries`:
 //!    an entry for each key with none, then the others `for update`), under
 //!    the build's short [`super::CHUNK_LOCK_TIMEOUT`];
 //! 3. one statement ([`rederive_statement`]) reads `pg_current_snapshot()`,
 //!    the active segment and the locked keys' source rows, rewrites their
-//!    entries (`basis` := the snapshot, a tombstone's `applied_seg` raised to the segment,
-//!    `applied_lsn` left alone, a key with no row a tombstone), upserts the
-//!    target row of every key that has a source row (only when its values
-//!    change) and deletes the target row of every key that hasn't. Every
-//!    field is the SQL `defs::oracle` renders, as the old range build
-//!    computed it. A changed key is reported to the target-mutation seam
-//!    with its prior image when the target has a reader. It runs with
-//!    sequential scans off (`CHUNK_PLAN_SETTINGS`), so it reaches the
-//!    ledger, the target and the source through their keys' indexes and
-//!    costs the same however large the ledger is.
+//!    entries (`basis` := the snapshot, a tombstone's `applied_seg` raised to
+//!    the segment, `applied_lsn` left alone, a key with no row a tombstone),
+//!    upserts the target row of every key that has a source row (only when
+//!    its values change) and deletes the target row of every key that
+//!    hasn't. A changed key is reported to the target-mutation seam with its
+//!    prior image when the target has a reader. It runs with sequential
+//!    scans off (`CHUNK_PLAN_SETTINGS`).
 //!
 //! Why a chunk and a page agree: every writer of a 1-1 target row holds the
 //! key's entry while it reads and writes. The chunk's snapshot is taken
@@ -40,17 +31,13 @@
 //! after the chunk applies a change only if ADR-0002's I2 holds: one the
 //! snapshot saw is refused, and one it didn't is newer than the row the
 //! chunk wrote. A key a page inserted after step 1 isn't locked, and its own
-//! change applies it. A page whose batch is at or
-//! below the start's segment re-derives its keys instead of applying them
-//! (`super::start`): an older change drained after the start, whose
-//! key's later delete drained before it, would otherwise write a target row
-//! no chunk reaches.
+//! change applies it. A page whose batch is at or below the start's segment
+//! re-derives its keys instead of applying them (`super::start`).
 //!
 //! A paused column (`column_status`) is left out of the chunk's insert and
-//! update, as the page and the old range build leave it. The chunk's caller
-//! holds the source's version fence from the start of its transaction, and
-//! a pause bumps it, so a pause that returns has no write of the column
-//! still to land.
+//! update, as a page leaves it. The chunk's caller holds the source's
+//! version fence from the start of its transaction, and a pause bumps it, so
+//! a pause that returns has no write of the column still to land.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -91,14 +78,14 @@ pub struct OneToOnePlan {
     alias_readers: crate::defs::alias_readers::AliasReaders,
     /// The definition's `WHERE` as `((<p>) is true)` over the source row
     /// `s`; `None` for `TRUE`. A chunk reads, locks and writes member rows
-    /// only, so the ledger stays the size of the target (#1991 rule 16).
+    /// only, so the ledger stays the size of the target.
     predicate: Option<String>,
 }
 
-/// Whether `definition` is a 1-1 target the Re-derive build serves: a 1-1 key
-/// space, and fields whose aliases substitute to self-contained SQL, which define
-/// checks (`ValidationError::FieldExpansionTooLarge`). Its source may be captured
-/// or seam-fed.
+/// Whether `definition` is a 1-1 target the Re-derive build serves: a 1-1
+/// key space, and fields whose aliases substitute to self-contained SQL,
+/// which define checks (`ValidationError::FieldExpansionTooLarge`). Its
+/// source may be captured or seam-fed.
 pub(crate) fn buildable(definition: &Definition) -> bool {
     matches!(
         definition.def.key_space,
@@ -108,8 +95,8 @@ pub(crate) fn buildable(definition: &Definition) -> bool {
 
 impl OneToOnePlan {
     /// Pins the source key's collations to the ones a build chunk's range
-    /// was planned under (`ddl::pin_key_collations`). The
-    /// chunk reads the target by the same range, under the same collations.
+    /// was planned under (`ddl::pin_key_collations`). The chunk reads the
+    /// target by the same range, under the same collations.
     pub(super) fn pin_key_collations(&mut self, recorded: Option<&[Option<String>]>) {
         ddl::pin_key_collations(&mut self.pk, recorded);
     }
@@ -190,9 +177,8 @@ pub struct OneToOneOutcome {
 /// `backfill_chunks` stores a range's bounds; `lo` is `None` for the first
 /// chunk. The caller commits.
 ///
-/// `txn` must be `read committed`, as for an aggregate's chunk
-/// ([`super::run_chunk`]): step 3's snapshot must be its own statement's,
-/// taken after the entry lock (ADR-0002 I1). A lock wait past
+/// `txn` must be `read committed`: step 3's snapshot must be its own
+/// statement's, taken after the entry lock (ADR-0002 I1). A lock wait past
 /// [`CHUNK_LOCK_TIMEOUT`](super::CHUNK_LOCK_TIMEOUT) fails it with `55P03`,
 /// and an entry the tombstone GC collects under its lock with
 /// [`ApplyError::LedgerEntryCollected`]; both are transient.
@@ -267,10 +253,9 @@ async fn run_range(
     let range_where = crate::defs::backfill::pk_range_where(&pk_idents, &plan.pk, &lo);
     let mut params = crate::defs::backfill::range_params(&lo, &hi);
 
-    // 1. The keys in the range, but for the quarantined ones
-    // and any with a `NULL` part, as `fail_chunk`'s narrowing counts them:
-    // the plan stages those
-    // (`super::stage_null_keys`). A row whose `WHERE` is not `TRUE` is
+    // 1. The keys in the range, but for the quarantined ones and any with a
+    // `NULL` part, as `fail_chunk`'s narrowing counts them: the plan stages
+    // those (`super::stage_null_keys`). A row whose `WHERE` is not `TRUE` is
     // skipped: it gets no entry, as a row gone from the source gets none. If
     // it becomes a member, its change writes it.
     let started = crate::clock::now();
@@ -441,9 +426,8 @@ async fn explain_range(
         .join("\n"))
 }
 
-/// One batch of a 1-1 rebuild's sweep (for a 1-1 target;
-/// see [`super::sweep_batch`]), in `txn`, which must be `read committed`.
-/// The caller commits.
+/// One batch of a plain 1-1 target's rebuild sweep (`super::run_sweep`), in
+/// `txn`, which must be `read committed`. The caller commits.
 ///
 /// It reads up to `scan` ledger entries in key order after `cursor`, and
 /// picks the live ones (not a tombstone) the build hasn't re-derived: those
@@ -501,12 +485,12 @@ pub async fn sweep_batch(
     let mut finished = scanned < scan;
     let mut orphan_next: Option<String> = None;
     if finished {
-        // The ledger is read to its end. Target rows with no live entry
-        // are in no ledger page: walk
-        // them here, a batch at a time, until none is left. They're read
-        // before any entry is locked and locked with the page's keys in one
-        // ordered batch, so the batch holds no lock across the target scan
-        // and takes its locks in the one key order a page takes them in.
+        // The ledger is read to its end. Target rows with no live entry are
+        // in no ledger page: walk them here, a batch at a time, until none
+        // is left. They're read before any entry is locked and locked with
+        // the page's keys in one ordered batch, so the batch holds no lock
+        // across the target scan and takes its locks in the one key order a
+        // page takes them in.
         let ledger = one_to_one_ledger::ledger_ident(&plan.target);
         let batch = orphans::orphan_batch(
             txn,
@@ -545,24 +529,21 @@ pub async fn sweep_batch(
 /// order, or among the target rows with a `NULL` key part, from the start or
 /// after a key text.
 ///
-/// A ledger cursor is stored as the bare key, as a sweep from before the
-/// orphan cursor stored it, unless the key starts with U+0001 (a key a
-/// source text column can hold): then it takes the `ledger` tag. An orphan
-/// cursor always takes the `orphans` or `orphan-nulls` tag. A tagged cursor
-/// is U+0001, the tag (a lowercase ASCII letter, then lowercase letters and
-/// `-`), U+0001, then the rest. So a stored cursor of that shape is a tagged
-/// one, and any other is a bare ledger key: an untagged cursor, as every
-/// release writes a ledger key that doesn't start with U+0001.
+/// A ledger cursor is stored as the bare key, the form every release reads,
+/// unless the key starts with U+0001 (a key a source text column can hold):
+/// then it takes the `ledger` tag. An orphan cursor always takes the
+/// `orphans` or `orphan-nulls` tag. A tagged cursor is U+0001, the tag (a
+/// lowercase ASCII letter, then lowercase letters and `-`), U+0001, then the
+/// rest. A stored cursor of that shape is a tagged one, and any other is a
+/// bare ledger key, U+0001 first or not. Migration V15 cleared every stored
+/// 1-1 sweep cursor that started with U+0001, which an older release wrote
+/// bare, so every stored cursor that starts with U+0001 and is tag-shaped is
+/// tagged (a 1-1 `JOIN`'s cursors, `super::join_one_to_one`, always are).
 ///
-/// Every stored 1-1 sweep cursor that starts with U+0001 is tagged (a 1-1
-/// `JOIN`'s cursors, `super::join_one_to_one`, always are). A release before
-/// the tags stored every ledger key bare, U+0001 first or not; migration V15
-/// cleared every 1-1 sweep's cursor that started with U+0001, the only stored
-/// values that broke this, so the unfinished ones start again. A U+0001 value
-/// that isn't tag-shaped still reads as a bare ledger key. A new cursor shape
-/// takes a new tag, which raises the definition floor (ADR-0024 rule 6), and
-/// never needs a migration: a tag not in [`SWEEP_TAGS`] was written by a
-/// newer release, and reads as [`UnknownCursorTag`], never as a ledger key;
+/// A new cursor shape takes a new tag, which raises the definition floor
+/// (ADR-0024 rule 6), and never needs a migration: a tag not in
+/// [`SWEEP_TAGS`] was written by a newer release, and reads as
+/// [`UnknownCursorTag`], never as a ledger key;
 /// `defs::floor::unknown_value_sql` finds it from SQL with the same shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepCursor<'a> {
@@ -864,9 +845,9 @@ async fn prepare_statement(
 }
 
 /// Runs [`rederive_statement`] (or, for a field build, [`field_statement`])
-/// for `plan`'s locked keys, reports every
-/// target row it changed to the target-mutation seam, and returns what it
-/// did. `keys` is how many keys were locked.
+/// for `plan`'s locked keys, reports every target row it changed to the
+/// target-mutation seam, and returns what it did. `keys` is how many keys
+/// were locked.
 async fn rederive(
     txn: &Transaction<'_>,
     plan: &OneToOnePlan,
