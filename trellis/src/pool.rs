@@ -813,7 +813,7 @@ impl Pool {
 /// well-formed document, `content` also accepts a fragment (`a<b/>`, plain
 /// text). An application can store a fragment under its own `content`
 /// session, and the group basis casts that value's text back into an `xml`
-/// value through `jsonb_populate_record` ([`crate::staging::group_basis`]),
+/// value through `jsonb_to_record` ([`crate::staging::ImageColumns`]),
 /// so an operator's `ALTER DATABASE ... SET xmloption = document` used to
 /// fail every page carrying one. `content` accepts everything `document`
 /// does, so it is pinned. A capture function

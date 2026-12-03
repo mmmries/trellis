@@ -279,8 +279,9 @@ So:
   `Trellis.TestSupport.resume_capture_disruptions/2`; see the client READMEs).
   `Trellis::detect_capture_disruptions` runs the reconcile pass's check on
   the caller's connection, so a script that has just loaded data pauses the
-  readers at once instead of a pass later. `self_check` reports a broken capture as
-  a `capture` divergence before it compares any rows
+  readers at once instead of a pass later (`trellis detect-disruptions`).
+  `self_check` reports a broken capture as a `capture` divergence before it
+  compares any rows
   ([known correctness gaps — Capture disrupted and restored between two passes](known-correctness-gaps.md#capture-disrupted-and-restored-between-two-passes)).
 * **A long transaction can delay the triggers' install.** Installing or
   widening a table's triggers needs a brief table lock, which the worker

@@ -2,7 +2,7 @@
 //! over an `xml` fragment.
 //!
 //! The group basis casts an image's text into the source's columns through
-//! `jsonb_populate_record` (`staging::group_basis`), so an `xml` argument
+//! `jsonb_to_record` (`staging::ImageColumns`), so an `xml` argument
 //! (`COUNT(x)` over an `xml` column) goes through `xml_in`, which parses
 //! under the session's `xmloption`. Under `document`, content a writer
 //! stored under `content` (a fragment such as `a<b/>`) doesn't parse, and

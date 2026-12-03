@@ -49,8 +49,8 @@
 //! every position it reads and recomputes the rows it affects (ADR-0021). `R`
 //! and each `M` are the 1-1 ledger's copies of `a` and of the position's
 //! table. So each part reads a source as its copy has applied it
-//! ([`super::self_check_ring`]): a key with an unapplied change is its earliest
-//! such change's old image, any other key its live row. The target part joins
+//! ([`super::self_check_ring`]): a key with an unapplied change is the row
+//! before its unapplied changes, any other key its live row. The target part joins
 //! `a` as `R` has applied it to each position's table as its `M` has, one
 //! lateral join per position: each `a` row to the row the newest live entry of
 //! its key at that position names (the apply's rule: the latest applied
@@ -94,6 +94,7 @@ use crate::defs::ledger as schema;
 use crate::defs::model::Definition;
 use crate::pool::{Pool, quote_ident};
 
+use super::ImageColumns;
 use super::one_to_one_ledger::LedgerRef;
 use super::self_check::{ComparePass, Divergence, Page, SelfCheckError, SelfCheckScope, diff_page};
 use super::self_check_groups::Uncertain;
@@ -233,6 +234,11 @@ struct Side {
     columns: Vec<String>,
     /// The side's join key columns, in `ON` order.
     key: Vec<String>,
+    /// What its ring images are read as: `columns` and `pk`
+    /// ([`Ring::columns`]).
+    image: ImageColumns,
+    /// What a key object is read as: `pk`'s columns.
+    key_image: ImageColumns,
 }
 
 impl Side {
@@ -243,25 +249,27 @@ impl Side {
             source_pk: &self.pk,
             transform_id: id,
             tag: &self.tag,
-            reads: self.columns.clone(),
+            columns: self.image.clone(),
         }
     }
 
     /// The source's rows as its ledger has applied them: the live row of a key
-    /// with no unapplied change, the old image of its earliest unapplied change
-    /// otherwise (no row for an insert), as a derived table's body.
+    /// with no unapplied change, the row before its unapplied changes
+    /// otherwise (no row if there was none), as a derived table's body.
     fn applied(&self, ring: &Ring<'_>) -> String {
         let pend = ring.pend_cte();
         format!(
-            "(select s.* from {ident} s \
+            "(select {s} from {ident} s \
               where not exists (select 1 from {pend} p where p.__k = {skey}) \
               union all \
-              select r.* from {pend} p \
-              cross join lateral {image} r \
+              select {r} from {pend} p \
+              cross join lateral {image} \
               where jsonb_typeof(p.__i) = 'object')",
+            s = ring.columns.select("s"),
+            r = ring.columns.select("r"),
             ident = self.ident,
             skey = ddl::pk_key_sql_expr(&self.pk, Some("s")),
-            image = ring.populate("p.__i"),
+            image = ring.record("p.__i", "r"),
         )
     }
 
@@ -583,7 +591,7 @@ impl Audit<'_> {
              keys as materialized ( \
                  select u.__k, k.* \
                  from unnest($1::text[], $2::text[]) as u(__k, __j) \
-                 cross join lateral jsonb_populate_record(null::{ident}, u.__j::jsonb) k), \
+                 cross join lateral {key_image}), \
              orphans as ( \
                  select kk.__k from keys kk \
                  where exists (select 1 from {ledger} r \
@@ -593,7 +601,7 @@ impl Audit<'_> {
              union all select 3, u.__k from ({unc}) u where u.__k in (select __k from keys) \
              union all select 4, '' where {global}",
             ctes = ring.one_to_one_ctes(&side.ledger),
-            ident = side.ident,
+            key_image = side.key_image.sql("u.__j::jsonb", "k"),
             ledger = side.ledger.ident,
             key_col = quote_ident(schema::KEY_COLUMN),
             tomb = quote_ident(schema::TOMBSTONE_COLUMN),
@@ -724,8 +732,10 @@ async fn build<'a>(
         ledger: LedgerRef::hidden(schema_name, def.id, hidden, &def.target_table),
         columns: spec::side_columns(&def.def, name).into_iter().collect(),
         key: spec::join_key(&def.def, name),
+        image: ImageColumns::default(),
+        key_image: ImageColumns::default(),
     };
-    let a = side(
+    let mut a = side(
         JoinSide::From,
         &def.source_table,
         pk.to_vec(),
@@ -747,6 +757,23 @@ async fn build<'a>(
                 joined_alias("b", position),
             ),
         });
+    }
+    {
+        let client = pool.get().await?;
+        for side in std::iter::once(&mut a).chain(joined.iter_mut().map(|j| &mut j.side)) {
+            side.image = ImageColumns::read(
+                &**client,
+                &side.ident,
+                Ring::image_names(&side.columns, &side.pk),
+            )
+            .await?;
+            side.key_image = ImageColumns::read(
+                &**client,
+                &side.ident,
+                side.pk.iter().map(|c| c.name.as_str()),
+            )
+            .await?;
+        }
     }
     let types = column_types(pool, &def.target_table).await?;
     let mut fields = Vec::new();

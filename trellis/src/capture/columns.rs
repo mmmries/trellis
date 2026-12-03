@@ -43,6 +43,17 @@ pub struct CaptureCatalog {
     pub definitions: Vec<CaptureReader>,
 }
 
+impl CaptureCatalog {
+    /// Whether some reader of `table` can use what its capture stages: one
+    /// that reads it, as its source or as a `JOIN` table, and isn't
+    /// [`CaptureReader::frozen`]. A field pause leaves its definition reading.
+    pub(crate) fn serves(&self, table: &str) -> bool {
+        self.definitions
+            .iter()
+            .any(|reader| !reader.frozen && reader.reads(table).is_some())
+    }
+}
+
 /// One registered definition, as capture sees it.
 #[derive(Debug, Clone)]
 pub struct CaptureReader {
@@ -57,6 +68,11 @@ pub struct CaptureReader {
     /// The stamp its paused message was written at
     /// (`staging::pause_message::stamp`), when it is paused with a record.
     pub refresh_stamp: Option<String>,
+    /// It is paused or quarantined as a whole definition
+    /// ([`crate::defs::model::StoredStatus::is_frozen`]). Its resume rebuilds
+    /// it from the source, so it has no use for what capture stages until
+    /// then.
+    pub frozen: bool,
     /// The qualified `target_table` it writes.
     pub target: String,
     /// A `JOIN`'s qualified joined tables, by position (index 0 is
@@ -180,6 +196,7 @@ pub async fn load_catalog_for(
             def: row.def,
             capture_failed: row.capture_failed,
             refresh_stamp: row.refresh_stamp,
+            frozen: row.frozen,
             target: row.target,
             joined: row.joined,
         })
@@ -379,11 +396,37 @@ mod tests {
                     def: def(text),
                     capture_failed: false,
                     refresh_stamp: None,
+                    frozen: false,
                     target: format!("public.target_{}", i + 1),
                     joined: Vec::new(),
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_table_is_served_while_one_of_its_readers_is_not_frozen() {
+        let mut catalog = catalog(&[
+            (
+                "public.orders",
+                "TRANSFORM a FROM public.orders SELECT amount AS amount",
+            ),
+            (
+                "public.orders",
+                "TRANSFORM b FROM public.orders SELECT region AS region",
+            ),
+            (
+                "public.other",
+                "TRANSFORM c FROM public.other SELECT x AS x",
+            ),
+        ]);
+        assert!(catalog.serves("public.orders"));
+        catalog.definitions[0].frozen = true;
+        assert!(catalog.serves("public.orders"), "b still reads it");
+        catalog.definitions[1].frozen = true;
+        assert!(!catalog.serves("public.orders"), "every reader is frozen");
+        assert!(catalog.serves("public.other"));
+        assert!(!catalog.serves("public.nothing"));
     }
 
     #[test]

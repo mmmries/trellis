@@ -94,10 +94,16 @@ Two more messages describe a paused definition's state rather than a reason:
 
 `PAUSE`, `RESUME` and `DROP` are statements: run them through
 `Trellis::apply` or `trellis apply '<statement>'`. The other repairs here and in
-[known correctness gaps](known-correctness-gaps.md) (`request_backfill`,
-`self_check`, `detect_capture_disruptions`) are
-library calls with no `trellis` command: run them from the Rust, Ruby or Elixir
-binding.
+[known correctness gaps](known-correctness-gaps.md) are calls with a `trellis`
+command each:
+
+| Call | Command |
+|---|---|
+| `request_backfill(source_table)` | `trellis backfill <SOURCE_TABLE>...` |
+| `self_check(target)` | `trellis self-check [TARGET...]` |
+| `detect_capture_disruptions()` | `trellis detect-disruptions` |
+
+`trellis <command> --help` has the options.
 
 ### `request_backfill`
 
@@ -109,15 +115,18 @@ Each reader reports `backfilling` and is rebuilt in place, and returns to
 It takes the table's `schema.table` name, or a bare name when exactly one
 captured table carries it; a bare name two captured tables share is refused,
 naming both. It repairs what a rebuild repairs, with the same exceptions
-(below).
+(below). The command queues the rebuilds and returns; poll `trellis status`
+until the readers are `live`.
 
 ### `PAUSE` and `RESUME`
 
 `PAUSE TRANSFORM <target>` freezes a definition, holding its last values
 ([ADR-0014](decisions/0014-pause-and-drop-a-transform.md)).
 `RESUME TRANSFORM <target>` rebuilds it from its sources, returning it to
-`waiting_to_backfill`. A `PAUSE` of a definition whose resume is still
-waiting (below) withdraws the resume, and its `capture_failure` says so.
+`waiting_to_backfill`. A source whose readers are all paused loses its
+capture triggers at the next reconcile pass, until a reader resumes. A
+`PAUSE` of a definition whose resume is still waiting (below) withdraws the
+resume, and its `capture_failure` says so.
 
 **What a resume checks.** A resume first runs define's validation against the
 live schema, and refuses while define would (a column it reads is gone or
@@ -324,6 +333,13 @@ nothing. It's a background job
 It compares every shape of target, hidden tables included; which wrong rows
 it can find is the "Detected by" column of
 [known correctness gaps](known-correctness-gaps.md#summary).
+
+`trellis self-check` starts the job for each target (every `live` definition
+by default), polls it and prints the report. A `trellis run` process with
+drain threads (the default) must be up, or the job stays queued. It
+exits 0 when every target converged, 2 on a divergence, 3 when some target
+was not concluded (not caught up, not live), and 1 on an error or a failed
+job.
 
 ## Rewrites that rebuild by themselves
 
@@ -545,7 +561,12 @@ so it doesn't fail an application transaction.
     staging worker's first pass has responded. One already running when the
     database is restored under it can apply rows staged before the detection,
     until a staging pass runs; the `RESUME` rebuild overwrites them;
-  * the sources restored alone pause their readers: `RESUME` them;
+  * the sources restored alone pause their readers: `RESUME` them. A source
+    whose readers were all paused or dropped has no capture functions any
+    more, so `pg_restore` reports an error for each of its
+    `trellis_capture_*` triggers and restores the rest (with
+    `--exit-on-error` or `--single-transaction`, leave those triggers out
+    with `-L`). The `RESUME` installs capture afresh;
   * Trellis's schema or the targets restored without the rest need the
     affected transforms paused, dropped and defined again, or the whole
     database restored from one backup.

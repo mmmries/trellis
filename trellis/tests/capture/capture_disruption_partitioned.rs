@@ -522,15 +522,16 @@ async fn nodes_added_by_maintenance_are_recorded_and_then_checked() {
             .is_some_and(|f| f.contains("(on public.p_m_def)"))),
         "{failures:?}"
     );
-    // Nothing reinstalls while the readers are paused.
-    let disabled = rows(
+    // The second pass found every reader paused, and removed the tree's
+    // capture, the disabled triggers included.
+    let left = rows(
         &raw,
         "select count(*)::text from pg_trigger \
-         where tgrelid = 'public.p_m_def'::regclass and tgname like 'trellis_capture_%' \
-           and tgenabled = 'D'",
+         where tgrelid in (select relid from pg_partition_tree('public.p_m')) \
+           and tgname like 'trellis_capture_%'",
     )
     .await;
-    assert_eq!(disabled, vec![vec![Some("5".to_string())]]);
+    assert_eq!(left, vec![vec![Some("0".to_string())]]);
 }
 
 /// A `RESUME` after a node's triggers were dropped reinstalls them and
