@@ -40,7 +40,9 @@ use super::CaptureError;
 const STALE_RECORDS: &str = "select exists (select 1 from capture_triggers \
          where catalog_oid is distinct from 'capture_triggers'::pg_catalog.regclass::pg_catalog.oid) \
      or exists (select 1 from partition_sources \
-         where catalog_oid is distinct from 'partition_sources'::pg_catalog.regclass::pg_catalog.oid)";
+         where catalog_oid is distinct from 'partition_sources'::pg_catalog.regclass::pg_catalog.oid) \
+     or exists (select 1 from definition_keys k \
+         where k.catalog_oid <> 0 and k.catalog_oid <> k.tableoid)";
 
 /// Whether the signal is set: a read-only look that responds to nothing. A
 /// drain worker's gate before its first claim (`client::wait_out_restore`).
@@ -136,7 +138,7 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     .await?;
     // The recorded keys came with the tables at their names: tied to them
     // again, so a later drop and create unties them.
-    crate::defs::recorded_keys::retie_restored(&*txn).await?;
+    crate::defs::recorded_keys::retie_restored(&*txn, false).await?;
     txn.commit().await?;
     Ok(true)
 }

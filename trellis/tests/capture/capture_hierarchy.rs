@@ -6,8 +6,8 @@
 //! on a partition misses every write routed through its parent, and so on.
 //! Nothing stops the `ATTACH PARTITION`, `INHERIT` or drop-and-recreate that
 //! puts an accepted source in one later, so the staging worker's capture
-//! pass checks every table it captures, pauses the definitions that read
-//! one, and leaves its capture alone.
+//! pass checks every table it captures and pauses the definitions that
+//! read one.
 //!
 //! Nothing polls for convergence: every pass is stepped by hand.
 

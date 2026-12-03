@@ -336,11 +336,13 @@ pub(crate) async fn recorded_for(
 /// exist is left as it is.
 pub(crate) async fn retie_restored(
     client: &impl GenericClient,
+    loaded_only: bool,
 ) -> Result<(), tokio_postgres::Error> {
     let restored: Vec<String> = client
         .query(
-            "select k.table_name from definition_keys k where k.catalog_oid <> k.tableoid",
-            &[],
+            "select k.table_name from definition_keys k \
+             where k.catalog_oid <> k.tableoid and (not $1 or k.catalog_oid = 0)",
+            &[&loaded_only],
         )
         .await?
         .into_iter()
@@ -1114,7 +1116,7 @@ pub(crate) async fn backfill_in(
     oldest: i32,
     current: i32,
 ) -> Result<usize, CatalogError> {
-    retie_restored(txn).await?;
+    retie_restored(txn, true).await?;
     let rows = txn
         .query(
             &format!(
@@ -2015,7 +2017,7 @@ mod tests {
             .await
             .expect("restored");
         assert_eq!(key(&client, "public.t").await, ["a"], "held by name");
-        retie_restored(&client).await.expect("retie");
+        retie_restored(&client, false).await.expect("retie");
         assert_eq!(key(&client, "public.t").await, ["a"], "tied again");
         client
             .batch_execute(

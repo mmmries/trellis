@@ -2490,6 +2490,7 @@ mod tests {
                         def: crate::defs::parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}")),
                         capture_failed: *capture_failed,
                         refresh_stamp: None,
+                        frozen: false,
                         target: format!("public.t{}", i + 1),
                         joined: join.map(str::to_string).into_iter().collect(),
                     }

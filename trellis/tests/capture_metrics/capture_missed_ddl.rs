@@ -534,13 +534,13 @@ fn real_change_cases() -> Vec<Case> {
         // A pure widening the identity-or-type check leaves alone; the
         // copy-type check pauses both readers, whose copies of `b` it outgrew.
         // A reader with no such copy misses the values
-        // (docs/known-correctness-gaps.md). Versioned attributes also make
-        // the read columns after `b` a same-type rewrite, a rebuild counted
-        // before the pauses.
+        // (docs/known-correctness-gaps.md). No reader is left to use the
+        // table's capture, so the next pass removes it without checking the
+        // table again: the resumes rebuild from the source.
         (
             "C2",
             "alter table public.{t} alter column b type bigint using b * 10",
-            Expect::Statuses(TransformStatus::Paused, TransformStatus::Paused),
+            Expect::PausedBoth,
         ),
         // A same-type rewrite.
         (

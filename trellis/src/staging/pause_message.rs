@@ -1332,6 +1332,7 @@ mod tests {
             def: crate::defs::parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}")),
             capture_failed: true,
             refresh_stamp: None,
+            frozen: false,
             target: "public.t".to_string(),
             joined: Vec::new(),
         }

@@ -620,6 +620,7 @@ mod tests {
                     def: parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}")),
                     capture_failed: false,
                     refresh_stamp: None,
+                    frozen: false,
                     target: target.to_string(),
                     joined: Vec::new(),
                 })

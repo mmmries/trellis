@@ -42,6 +42,17 @@ async fn captured(raw: &Client, table: &str) -> (Vec<String>, Vec<String>) {
     }
 }
 
+/// Asserts that `table` carries no capture: every reader is paused.
+async fn uncaptured(raw: &Client, table: &str) {
+    assert_eq!(
+        installed(raw, SCHEMA, table)
+            .await
+            .expect("read the capture"),
+        Installed::Absent,
+        "with every reader paused, the pass removes {table}'s capture"
+    );
+}
+
 /// Every ring row, in any slot, as `select <columns> from ring where <filter>`.
 fn ring(columns: &str, filter: &str) -> String {
     let arms: Vec<String> = (0..4)
@@ -395,8 +406,9 @@ async fn renaming_an_unread_column_marks_and_pauses_nothing() {
 
 /// Renaming a primary-key column: the writes succeed, the function writes
 /// the marker only (every image would be keyed by a column it can't name),
-/// and every definition on the table pauses. The next pass regenerates
-/// capture keyed by the new name, and writes stage images again.
+/// and every definition on the table pauses. The next pass removes the
+/// table's capture; a resume installs it keyed by the new name, and writes
+/// stage images again.
 #[tokio::test]
 async fn renaming_a_key_column_pauses_every_reader_and_never_fails_a_write() {
     let cluster = TestCluster::start();
@@ -445,21 +457,35 @@ async fn renaming_a_key_column_pauses_every_reader_and_never_fails_a_write() {
         assert!(failure.columns.contains(&"id".to_string()), "{failure:?}");
     }
 
-    // Every reader is paused, so the next pass regenerates capture over the
-    // new key alone, and a write stages keyed rows again.
+    // Every reader is paused, so the next pass removes the table's capture,
+    // and a write stages nothing.
+    capture_pass(&mut raw, &db.pool).await;
+    uncaptured(&raw, "public.u").await;
+    let since = high_water(&raw).await;
+    app.batch_execute("delete from public.u where uid = 2")
+        .await
+        .expect("a write with no capture");
+    assert!(markers(&raw, since).await.is_empty());
+    assert_eq!(imaged_keys(&raw, since).await, Vec::<String>::new());
+
+    trellis
+        .apply("RESUME TRANSFORM ta")
+        .await
+        .expect("resume ta");
     capture_pass(&mut raw, &db.pool).await;
     assert_eq!(
         captured(&raw, "public.u").await,
-        (vec!["uid".to_string()], vec!["uid".to_string()])
+        (
+            vec!["uid".to_string()],
+            vec!["a".to_string(), "uid".to_string()]
+        )
     );
     let since = high_water(&raw).await;
-    // A delete: capture now images `uid` alone, and an update of an unimaged
-    // column stages nothing.
-    app.batch_execute("delete from public.u where uid = 2")
+    app.batch_execute("delete from public.u where uid = 3")
         .await
-        .expect("a write after the regeneration");
+        .expect("a write after the resume");
     assert!(markers(&raw, since).await.is_empty());
-    assert_eq!(imaged_keys(&raw, since).await, vec!["2".to_string()]);
+    assert_eq!(imaged_keys(&raw, since).await, vec!["3".to_string()]);
 }
 
 /// A ring row's key, op and images, as text.
@@ -614,10 +640,7 @@ async fn a_key_rename_the_capture_pass_sees_first_pauses_every_reader() {
     .expect("no write fails");
     settle(&db.pool, &mut raw).await;
     capture_pass(&mut raw, &db.pool).await;
-    assert_eq!(
-        captured(&raw, "public.u").await,
-        (vec!["uid".to_string()], vec!["uid".to_string()])
-    );
+    uncaptured(&raw, "public.u").await;
 }
 
 /// A primary key redefined without a rename, its old column still there.
@@ -667,11 +690,7 @@ async fn a_primary_key_redefined_without_a_rename_pauses_every_reader() {
         .expect("no write fails");
     settle(&db.pool, &mut raw).await;
     capture_pass(&mut raw, &db.pool).await;
-    assert_eq!(
-        captured(&raw, "public.u").await.0,
-        vec!["id".to_string(), "g".to_string()],
-        "with every reader paused, the next pass keys capture by the new key"
-    );
+    uncaptured(&raw, "public.u").await;
 }
 
 /// A drain page that runs between a primary key's redefinition and
