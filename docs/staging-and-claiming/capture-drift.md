@@ -425,10 +425,20 @@ A table's records live only while some definition reads it. The transaction
 that drops the last reader (`DROP TRANSFORM`) deletes the table's trigger, column and partition-tree
 records, so a definition made afterwards, on a table dropped and created again
 before the next pass, is judged against nothing: it never read the old table.
-A paused or quarantined definition still reads its tables, so while one is
-left the records stay and a real disruption pauses a new definition beside it
-too. Uninstalling the triggers stays the pass's job, and the pass forgets any
-record of a table nothing reads as well.
+Uninstalling the triggers stays the pass's job, and the pass forgets any
+record of a table nothing reads as well. A table whose readers are all paused
+or quarantined loses its capture and its trigger and column records the same
+way: each resume rebuilds from the source, so its next reader gets a fresh
+install. A partitioned root keeps its tree record, which the pass still checks
+and records: a tree recorded in another cluster is a restore.
+
+A table gone from its name loses its capture in the pass that pauses its
+readers: the pass drops the triggers from whatever carries them now (the table
+under its new name or schema, or a partitioned root swapped out, with its
+tree), the functions, and its trigger and column records. A capture that
+re-reads the live row looks the table up by its recorded name, so the triggers
+would otherwise refuse the application's writes. `RESUME` reinstalls capture
+once the table is back.
 
 Routine maintenance moves none of these: `VACUUM FULL`, `CLUSTER`,
 `REINDEX`, pg_repack, a catalog freeze, a rename and back within one

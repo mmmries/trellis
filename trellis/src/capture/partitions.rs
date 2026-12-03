@@ -966,7 +966,18 @@ pub(crate) async fn begin(
         pause_noncompliant(client, table, &to_pause).await?;
     }
     let refused: HashSet<i64> = refusals.iter().map(|(id, _)| *id).collect();
-    let remaining = unpaused.iter().filter(|id| !refused.contains(id)).count();
+    // A reader paused by `PAUSE TRANSFORM` has no capture failure, but its
+    // resume rebuilds from the source too, so it reads nothing until then.
+    let remaining = unpaused
+        .iter()
+        .filter(|id| !refused.contains(id))
+        .filter(|id| {
+            catalog
+                .definitions
+                .iter()
+                .any(|r| r.id == **id && !r.frozen)
+        })
+        .count();
 
     // `pg_upgrade` resets every `xmin`; the plan then compares against the
     // recorded tree with the live ones, and the tree is recorded again below.
@@ -980,7 +991,7 @@ pub(crate) async fn begin(
     let mut plan = plan(prev, &live, renamed);
     let mut live = live;
     carry_constraints(prev, &mut live, &plan.fetch);
-    if remaining == 0 && (!refusals.is_empty() || unpaused.is_empty()) {
+    if remaining == 0 {
         // Nothing reads the source until a resume rebuilds it, which covers
         // whatever changed (a source whose every reader is paused for a
         // capture failure included: a root renamed away and back after the

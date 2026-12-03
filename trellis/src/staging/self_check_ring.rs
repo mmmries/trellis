@@ -12,12 +12,12 @@
 //! a correct target compares equal whatever the ring holds.
 //!
 //! A 1-1 page ([`super::self_check`]) reads no weighted rows: a row's
-//! target holds the row as of the *old image of its key's earliest unapplied
-//! change* ([`Ring::one_to_one_ctes`]), or no row for an insert, and the live
+//! target holds the row *before its key's unapplied changes*
+//! ([`Ring::one_to_one_ctes`]), or no row if there was none, and the live
 //! row when the key has none. A change its page would refuse is not counted:
 //! at or below the truncate floor, at or below its key's ledger entry's
 //! `applied_lsn`, or seen by that entry's `basis`. A key with no ledger entry
-//! whose earliest unapplied change has an old image is uncertain
+//! that had a row before its unapplied changes is uncertain
 //! ([`Ring::uncertain_keys_sql`]): a build read the source past that change.
 //! Under a `WHERE`, only an old image that is a member row makes it so: a
 //! failing row has no entry and no target row.
@@ -49,14 +49,15 @@
 //! partition's truncate, a schema change) touches every group, and the whole
 //! page falls back ([`Ring::global_sql`]).
 //!
-//! Every image is evaluated by `jsonb_populate_record` over the source's
-//! row type and then by the audit's own renderer, never by the apply path's
+//! Every image is read as the audited definition's columns of the source
+//! ([`super::ImageColumns`]) and then evaluated by the audit's own renderer, never by the apply path's
 //! staging SQL (ADR-0013's independence).
 
 use crate::defs::ddl::{self, PrimaryKeyColumn};
 use crate::defs::ledger as ledger_schema;
 use crate::pool::{quote_ident, quote_literal};
 
+use super::ImageColumns;
 use super::converge::per_ring_table;
 use super::page::{ring_row_pending_sql, ring_slot_applied_sql};
 
@@ -67,7 +68,7 @@ pub(super) const WEIGHT: &str = "__trellis_w";
 pub(super) struct Ring<'a> {
     /// The source as the ring names it (`src_table`).
     pub(super) src_table: &'a str,
-    /// The source, quoted and qualified: the row type its images populate.
+    /// The source, quoted and qualified.
     pub(super) source_row: String,
     /// The source's row identity, which a ring row's `key` encodes.
     pub(super) source_pk: &'a [PrimaryKeyColumn],
@@ -75,10 +76,10 @@ pub(super) struct Ring<'a> {
     pub(super) transform_id: i64,
     /// A prefix naming this source's CTEs, unique within the statement.
     pub(super) tag: &'a str,
-    /// The source columns the audited definition reads: an image is
-    /// populated with these and the source key only
-    /// ([`super::populate_image`]).
-    pub(super) reads: Vec<String>,
+    /// The source columns the audited definition reads and the source key,
+    /// at their current types: what an image is read as, and what the
+    /// weighted rows hold ([`super::ImageColumns`]).
+    pub(super) columns: ImageColumns,
 }
 
 /// Where a side of an unapplied change lands, for the page that would apply
@@ -87,7 +88,7 @@ pub(super) struct Ring<'a> {
 pub(super) struct Lands<'a> {
     pub(super) floor_key: &'a str,
     pub(super) basis: Option<Basis<'a>>,
-    /// More conditions a side must meet to apply, over its populated image
+    /// More conditions a side must meet to apply, over its image read as
     /// `r` (` and …`, or empty): a joined row with a `NULL` join-key part
     /// applies to nothing.
     pub(super) filter: String,
@@ -118,17 +119,22 @@ pub(super) struct Basis<'a> {
 }
 
 impl Ring<'_> {
-    /// The source row populated from the jsonb `image` as the audited
-    /// definition reads it: its columns and the source key.
-    pub(super) fn populate(&self, image: &str) -> String {
-        super::populate_image(
-            &self.source_row,
-            image,
-            self.reads
-                .iter()
-                .chain(self.source_pk.iter().map(|c| &c.name))
-                .map(String::as_str),
-        )
+    /// The jsonb `image` read as the row `alias` of [`Self::columns`].
+    pub(super) fn record(&self, image: &str, alias: &str) -> String {
+        self.columns.sql(image, alias)
+    }
+
+    /// The names of the columns `source` (quoted, qualified) reads of an
+    /// image, for [`ImageColumns::read`]: `reads` and the key.
+    pub(super) fn image_names<'a>(
+        reads: impl IntoIterator<Item = &'a String>,
+        source_pk: &'a [PrimaryKeyColumn],
+    ) -> Vec<&'a str> {
+        reads
+            .into_iter()
+            .chain(source_pk.iter().map(|c| &c.name))
+            .map(String::as_str)
+            .collect()
     }
 
     /// The name of this source's CTE `what`.
@@ -196,12 +202,22 @@ impl Ring<'_> {
 
     /// The CTEs a 1-1 page needs of this source (ending `, `): the unapplied
     /// rows, and `{tag}_pend`, `(__k, __i)`: for each key whose unapplied
-    /// changes can all be subtracted, the *old image* of its earliest
-    /// unapplied change (JSON `null` for an insert). A 1-1 target holds the
-    /// row as of that image, since it has applied every change before it and
-    /// none from it on. A key with an unapplied row that can't be
-    /// subtracted ([`Self::uncertain_keys_sql`]) isn't in it, and is compared
-    /// against its live source row.
+    /// changes can all be subtracted, the row before them (JSON `null` for
+    /// none). A 1-1 target holds that row, since it has applied every change
+    /// of the key before them and none of them.
+    /// A key with an unapplied row that can't be subtracted
+    /// ([`Self::uncertain_keys_sql`]) isn't in it, and is compared against
+    /// its live source row.
+    ///
+    /// The row before them is not always the earliest change's old image: a
+    /// nested write (an application `AFTER` trigger rewriting the row its
+    /// statement wrote) is captured before the statement, with the
+    /// statement's never-committed value as its old image. So it is read off
+    /// the changes' transition rows, which telescope (capture's "Every
+    /// transition row counts once") within a transaction and across the
+    /// key's transactions: the one old side no new side cancels is the row
+    /// before them. When every side cancels, the key ended where it began,
+    /// at its last change's live new image.
     ///
     /// A change the page that applies it would refuse (ADR-0002's I2, against
     /// the key's entry on `ledger`) never reaches the target, so it is no unapplied
@@ -209,7 +225,7 @@ impl Ring<'_> {
     /// of the key drained first), one its `basis` saw (a Re-derive read the
     /// live row after it), and one at or below the target's truncate floor.
     /// The changes I2 refuses are always a prefix of a key's in `lsn` order,
-    /// so the earliest one it doesn't is the first the target hasn't applied.
+    /// so the rest are the changes the target hasn't applied.
     ///
     /// `__unledgered` says the key has no entry on `ledger` at all, which
     /// [`Self::uncertain_keys_sql`] reads.
@@ -220,9 +236,9 @@ impl Ring<'_> {
         format!(
             "{rows} as materialized ({rows_sql}), \
              {pend} as materialized ( \
-                 select distinct on (d.__key) d.__key as __k, \
-                        case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'old' \
-                             else d.__o end as __i, \
+                 with s as ( \
+                 select d.__key, d.__lsn, \
+                        {old} as __old, {new} as __new, {live} as __live, \
                         l.{key_col} is null as __unledgered \
                  from {rows} d \
                  left join {ledger} l on l.{key_col} = d.__key \
@@ -235,8 +251,25 @@ impl Ring<'_> {
                    and (l.{applied} is null or d.__lsn > l.{applied}) \
                    and d.__lsn > coalesce( \
                        (select floor from ledger_truncate_floor where target_table = {floor}), \
-                       '0/0'::pg_lsn) \
-                 order by d.__key, d.__lsn), ",
+                       '0/0'::pg_lsn)) \
+                 select distinct on (__k) __k, __i, __unledgered from ( \
+                     select __key as __k, __i, bool_or(__unledgered) as __unledgered, \
+                            0 as __last, min(__lsn) filter (where __sgn < 0) as __at \
+                     from (select __key, __lsn, __unledgered, -1 as __sgn, __old as __i from s \
+                           union all \
+                           select __key, __lsn, __unledgered, 1, __new from s) g \
+                     group by __key, __i having sum(__sgn) < 0 \
+                     union all \
+                     (select distinct on (__key) __key, __live, __unledgered, 1, null::pg_lsn \
+                      from s order by __key, __lsn desc)) f \
+                 order by __k, __last, __at), ",
+            old = image_or_null(
+                "case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'old' else d.__o end"
+            ),
+            new = image_or_null(
+                "case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'new' else d.__n end"
+            ),
+            live = image_or_null("d.__n"),
             rows_sql = self.rows_sql(),
             id = self.transform_id,
             src = quote_literal(self.src_table),
@@ -248,20 +281,20 @@ impl Ring<'_> {
         )
     }
 
-    /// The name of the CTE [`Self::one_to_one_ctes`] defines of each key's
-    /// earliest old image.
+    /// The name of the CTE [`Self::one_to_one_ctes`] defines of the row
+    /// before each key's unapplied changes.
     pub(super) fn pend_cte(&self) -> String {
         self.cte("pend")
     }
 
     /// The keys (`(__k)`) of a 1-1 page the comparison can't vouch for: those
     /// with an unapplied row that isn't subtractable, held keys whose parked
-    /// origin is unknown, and keys with no ledger entry whose earliest
-    /// unapplied change has an old image. Applying a change always leaves an
+    /// origin is unknown, and keys with no ledger entry that had a row before
+    /// their unapplied changes. Applying a change always leaves an
     /// entry (a delete its tombstone), so only a build makes the last kind:
     /// it read the source past a change still in the ring, and wrote no entry
     /// for a row that change had already changed or deleted. Until the change
-    /// drains, its old image is not what the target holds. In a statement
+    /// drains, that row is not what the target holds. In a statement
     /// with [`Self::one_to_one_ctes`]'s CTEs.
     pub(super) fn uncertain_keys_sql(&self) -> String {
         self.uncertain_keys_sql_where(None)
@@ -270,15 +303,15 @@ impl Ring<'_> {
     /// [`Self::uncertain_keys_sql`] for a 1-1 definition with a `WHERE`,
     /// `member` being its membership test over the source's bare column
     /// names. A failing row has no ledger entry either, and holds no target
-    /// row: a key with no entry whose earliest unapplied old image is no
-    /// member is one the target agrees with, so only a member old image
-    /// makes the key uncertain.
+    /// row: a key with no entry whose row before its unapplied changes is no
+    /// member is one the target agrees with, so only a member row makes the
+    /// key uncertain.
     pub(super) fn uncertain_keys_sql_where(&self, member: Option<&str>) -> String {
         let member = member
             .map(|member| {
                 format!(
                     " and exists (select 1 from {} where {member})",
-                    self.populate("__i")
+                    self.record("__i", "__m")
                 )
             })
             .unwrap_or_default();
@@ -329,9 +362,9 @@ impl Ring<'_> {
         }
         format!(
             "select d.__txid, d.__sgn, d.__i from {sides} d \
-             cross join lateral {image} as r \
+             cross join lateral {image} \
              where {floor}{basis}{filter}",
-            image = self.populate("d.__i"),
+            image = self.record("d.__i", "r"),
             basis = unseen_by_basis(lands, "d", "r"),
             filter = lands.filter,
         )
@@ -339,8 +372,8 @@ impl Ring<'_> {
 
     /// The source's rows as the target has applied them: every current row
     /// at weight `+1` ([`WEIGHT`]) and each kept image at the opposite of its
-    /// sign, as a derived table's body, its columns the source's plus the
-    /// weight first. `lands` is what [`Self::ctes`] was given: under
+    /// sign, as a derived table's body, its columns [`Self::columns`] after
+    /// the weight. `lands` is what [`Self::ctes`] was given: under
     /// [`Lands::late_probe`], its filter and basis apply here, after any
     /// condition the page puts on these rows.
     pub(super) fn weighted_sql(&self, lands: &Lands<'_>) -> String {
@@ -350,13 +383,15 @@ impl Ring<'_> {
             String::new()
         };
         format!(
-            "(select 1 as {WEIGHT}, s.* from {src} s \
+            "(select 1 as {WEIGHT}, {s} from {src} s \
               union all \
-              select -k.__sgn, r.* from {kept} k \
-              cross join lateral {image} as r \
+              select -k.__sgn, {r} from {kept} k \
+              cross join lateral {image} \
               where true{late})",
+            s = self.columns.select("s"),
+            r = self.columns.select("r"),
             src = self.source_row,
-            image = self.populate("k.__i"),
+            image = self.record("k.__i", "r"),
             kept = self.cte("kept"),
         )
     }
@@ -426,8 +461,14 @@ impl Ring<'_> {
     }
 }
 
+/// The jsonb `image`, or JSON `null` where it is no object (no row), so that
+/// every "no row" side compares equal.
+fn image_or_null(image: &str) -> String {
+    format!("(case when jsonb_typeof({image}) = 'object' then {image} else 'null'::jsonb end)")
+}
+
 /// ` and …`: the change of the image `image` (a row of a CTE carrying its
-/// `__txid`), populated as `alias`, is unseen by the basis of the row
+/// `__txid`), read as `alias`, is unseen by the basis of the row
 /// it lands in (`lands`), or empty when `lands` has no basis.
 fn unseen_by_basis(lands: &Lands<'_>, image: &str, alias: &str) -> String {
     match &lands.basis {

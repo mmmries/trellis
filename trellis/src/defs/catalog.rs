@@ -2164,6 +2164,20 @@ async fn reject_upstream_mid_build(
     Ok(())
 }
 
+/// The name of the first aggregate call in `expr`, in walk order.
+fn first_aggregate_call(expr: &Expr) -> Option<String> {
+    let mut found = None;
+    expr.walk(&mut |e| {
+        if let Expr::FunctionCall { name, .. } = e
+            && found.is_none()
+            && super::registry::is_aggregate_name(name)
+        {
+            found = Some(name.clone());
+        }
+    });
+    found
+}
+
 /// Edits an already-registered 1-1 transform's calculated fields in place —
 /// `ALTER TRANSFORM`'s catalog-side implementation (ADR-0015), reached
 /// through [`crate::Trellis::apply`] like every other definition-changing
@@ -2304,6 +2318,18 @@ pub async fn alter_transform(
              in this release",
             alter.target
         )));
+    }
+
+    // The statement parses its expressions without knowing the target's
+    // key-space, so a 1-1 target refuses an aggregate call here.
+    if let Some(name) = alter.clauses.iter().find_map(|clause| match clause {
+        AlterClause::Add(f) | AlterClause::Alter(f) => first_aggregate_call(&f.expr),
+        AlterClause::Drop(_) => None,
+    }) {
+        return Err(CatalogError::Parse(ParseError::UnsupportedKeySpace {
+            construct: format!("{name}(...)"),
+            detail: "aggregate functions require an aggregate key-space (GROUP BY)".to_string(),
+        }));
     }
 
     let AlterPlan {
@@ -4345,6 +4371,8 @@ pub(crate) struct CaptureReaderRow {
     /// The stamp its paused message was written at
     /// (`capture_failures.refresh_stamp`, `staging::pause_message`).
     pub refresh_stamp: Option<String>,
+    /// It is paused or quarantined ([`StoredStatus::is_frozen`]).
+    pub frozen: bool,
     /// The qualified `target_table`.
     pub target: String,
     /// A `JOIN`'s qualified joined tables, by position; empty for any
@@ -4375,11 +4403,12 @@ pub(crate) async fn capture_readers(
                 "select d.id, d.source_table, d.definition_text, \
                     exists (select 1 from capture_failures f where f.transform_id = d.id), \
                     d.target_table, d.grammar_version, {}, d.floor_version, \
-                    (select f.refresh_stamp from capture_failures f where f.transform_id = d.id) \
+                    (select f.refresh_stamp from capture_failures f where f.transform_id = d.id), \
+                    d.status <> all($1) \
              from transform_definitions d order by d.id",
                 joined_tables_array_sql("d")
             ),
-            &[],
+            &[(&StoredStatus::dispatchable(), Type::TEXT_ARRAY)],
         )
         .await?
         .into_iter()
@@ -4391,6 +4420,7 @@ pub(crate) async fn capture_readers(
                     def,
                     capture_failed: row.get(3),
                     refresh_stamp: row.get(8),
+                    frozen: row.get(9),
                     target: row.get(4),
                     joined: row.get(6),
                 })),

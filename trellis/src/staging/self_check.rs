@@ -171,6 +171,7 @@ use crate::defs::typed_literal;
 use crate::error_code::{self, ErrorCode, ErrorId, SharedCondition};
 use crate::pool::{Pool, quote_ident};
 
+use super::ImageColumns;
 use super::capture_audit::{self, CaptureFault};
 use super::converge;
 use super::error::StagingError;
@@ -220,9 +221,8 @@ pub enum SelfCheckMode {
     ///
     /// **A 1-1 target** compares each row of a page against what the target
     /// has applied of it, in the same statement that reads the target
-    /// (`super::self_check_ring`): the old image of the key's
-    /// earliest unapplied change its page would apply (no row, for an
-    /// insert), or the live source row when the ring holds no such change
+    /// (`super::self_check_ring`): the row before the key's unapplied
+    /// changes its page would apply (no row, if there was none), or the live source row when the ring holds no such change
     /// for the key. A divergence on
     /// a key so compared is reported from one pass. Only a divergence on a
     /// key the comparison can't vouch for is re-checked: one with an
@@ -1255,7 +1255,8 @@ async fn compare_once(
     let client = pool.get().await?;
     let mut keyset = Keyset::resolve(&client, pk).await?;
     keyset.set_cursor(scope.after.as_deref())?;
-    let sql = page_sql(def, pk, &keyset, &comparable)?;
+    let columns = image_columns(&client, def, pk).await?;
+    let sql = page_sql(def, pk, &keyset, &comparable, columns)?;
     let rows = client.query(sql.as_str(), &[&scope.limit]).await?;
 
     let mut recomputed = Page::new();
@@ -1323,6 +1324,7 @@ fn page_sql(
     pk: &[PrimaryKeyColumn],
     keyset: &Keyset,
     comparable: &[&FieldDef],
+    columns: ImageColumns,
 ) -> Result<String, SelfCheckError> {
     // `pk_key_sql_expr` is the source/target's shared key-contract text at
     // whatever arity the key has: a bare `{col}::text` at arity
@@ -1356,8 +1358,8 @@ fn page_sql(
         persisted.push(format!("{}::text", quote_ident(&field.name)));
     }
     // The recompute side reads the source as the target has applied it
-    // (`super::self_check_ring`): a key with an unapplied change is its
-    // earliest such change's old image (no row for an insert), any other key
+    // (`super::self_check_ring`): a key with an unapplied change is the row
+    // before its unapplied changes (no row if there was none), any other key
     // its live row.
     let ring = Ring {
         src_table: &def.source_table,
@@ -1365,20 +1367,20 @@ fn page_sql(
         source_pk: pk,
         transform_id: def.id,
         tag: "s",
-        reads: crate::capture::columns::columns_read(&def.def, None)
-            .into_iter()
-            .collect(),
+        columns,
     };
     let pend = ring.pend_cte();
     let expected = format!(
-        "(select s.* from {source_ident} s \
+        "(select {s} from {source_ident} s \
           where not exists (select 1 from {pend} p where p.__k = {skey}) \
           union all \
-          select r.* from {pend} p \
-          cross join lateral {image} r \
+          select {r} from {pend} p \
+          cross join lateral {image} \
           where jsonb_typeof(p.__i) = 'object') e",
+        s = ring.columns.select("s"),
+        r = ring.columns.select("r"),
         skey = ddl::pk_key_sql_expr(pk, Some("s")),
-        image = ring.populate("p.__i"),
+        image = ring.record("p.__i", "r"),
     );
     let expected = match &member {
         Some(member) => format!("(select e.* from {expected} where {member}) e"),
@@ -1412,6 +1414,22 @@ fn page_sql(
             ring.global_sql()
         ),
     ))
+}
+
+/// The columns a 1-1 page reads of an image of `def`'s source: the ones the
+/// definition reads and the key `pk`.
+async fn image_columns(
+    client: &tokio_postgres::Client,
+    def: &Definition,
+    pk: &[PrimaryKeyColumn],
+) -> Result<ImageColumns, SelfCheckError> {
+    let reads = crate::capture::columns::columns_read(&def.def, None);
+    Ok(ImageColumns::read(
+        client,
+        &ddl::qualified_source_table(&def.source_table),
+        Ring::image_names(&reads, pk),
+    )
+    .await?)
 }
 
 /// The plan of [`compare_once`]'s statement for `target_table`'s page after
@@ -1476,7 +1494,8 @@ async fn explain_page_with(
     let mut client = pool.get().await?;
     let mut keyset = Keyset::resolve(&client, &pk).await?;
     keyset.set_cursor(after)?;
-    let sql = page_sql(&def, &pk, &keyset, &comparable)?;
+    let columns = image_columns(&client, &def, &pk).await?;
+    let sql = page_sql(&def, &pk, &keyset, &comparable, columns)?;
     let txn = client.transaction().await?;
     txn.batch_execute("set local enable_seqscan to off").await?;
     let rows = txn

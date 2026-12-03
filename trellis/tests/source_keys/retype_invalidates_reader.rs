@@ -682,6 +682,12 @@ async fn a_constant_beside_a_column_retyped_to_a_float_pauses_on_the_targets_re_
         "{}",
         failure.error
     );
+    // Postgres's error spells out the 310-digit value; the reason cuts it.
+    assert!(
+        failure.error.contains(" characters cut) ... "),
+        "{}",
+        failure.error
+    );
     trellis.shutdown().await.expect("shutdown");
 }
 

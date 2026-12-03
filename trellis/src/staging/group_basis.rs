@@ -309,6 +309,7 @@ use crate::integer::IntWidth;
 use crate::pool::{jsonb_build_object_sql, quote_ident, quote_literal};
 
 use self::exact_sums::SumKind;
+use super::ImageColumns;
 use super::apply::ApplyError;
 use super::fold::{FoldedChange, earliest_origin};
 use super::target_mutations::TargetMutations;
@@ -432,7 +433,7 @@ impl Extreme {
 /// One distinct aggregate argument.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Arg {
-    /// The argument over the image populated as the source's row type `s`.
+    /// The argument over the image read as the source row `s`.
     pub(super) sql: String,
     /// The argument, for the audit to render on its own
     /// (`super::self_check_groups`).
@@ -492,8 +493,8 @@ pub(crate) struct GroupShape {
     /// group columns, and a group whose rows all fail just counts zero.
     pub(super) predicate: Option<Membership>,
     /// The source columns the definition reads, which capture images
-    /// (`crate::capture::columns`): an image is populated with these and
-    /// the source key only ([`super::populate_image`]). Empty for a
+    /// (`crate::capture::columns`): an image is read as these and the
+    /// source key only ([`ImageColumns`]). Empty for a
     /// `JOIN`'s `T`, which reads no image.
     pub(super) reads: Vec<String>,
 }
@@ -512,7 +513,7 @@ pub(crate) struct Membership {
 
 impl GroupShape {
     /// ` and <membership>`, or nothing: the condition on an image `s`,
-    /// populated from the jsonb `image`, under which it contributes to its
+    /// read from the jsonb `image`, under which it contributes to its
     /// group. A column the predicate reads that the image lacks fails the
     /// statement with a data exception (`22P02`, naming the column), so the
     /// record is isolated and its key held, as the 1-1 path's image read
@@ -1951,7 +1952,7 @@ pub(crate) struct GroupTargetPlan {
     /// probes ([`probe_locked_groups`]), quoted; empty for a `JOIN`'s
     /// structures, which keep no extremes.
     probed: String,
-    /// The source, quoted and qualified: the row type images populate.
+    /// The source, quoted and qualified.
     source_row: String,
     /// The source as the ring names it (`src_table`), unquoted.
     source: String,
@@ -1976,7 +1977,7 @@ pub(crate) struct GroupTargetPlan {
     /// The `ledger_truncate_floor` row the staged sides' `lsn` must be
     /// above, or `None` for none ([`Writer::JoinTarget`]).
     floor_key: Option<String>,
-    /// More conditions, over the populated image `s`, a side must meet to
+    /// More conditions, over the image read as `s`, a side must meet to
     /// be staged: ` and …` (with its leading space), or empty.
     stage_filter: String,
     /// The collations of the group columns in each population; empty for a
@@ -2415,73 +2416,30 @@ impl GroupTargetPlan {
         &self.source_row
     }
 
-    /// The source row populated from the jsonb `image` as this plan reads
-    /// it: its columns and the source key ([`super::populate_image`]).
-    fn populate(&self, image: &str) -> String {
-        super::populate_image(
-            &self.source_row,
-            image,
-            self.shape
-                .reads
-                .iter()
-                .chain(self.source_pk.iter().map(|c| &c.name))
-                .map(String::as_str),
-        )
-    }
-
-    /// The columns [`Self::populate`] keeps, sorted: the plan's reads and
+    /// The names of the columns this plan reads of an image: its reads and
     /// the source key.
-    fn image_columns(&self) -> Vec<&str> {
-        let columns: std::collections::BTreeSet<&str> = self
-            .shape
+    fn image_names(&self) -> impl Iterator<Item = &str> {
+        self.shape
             .reads
             .iter()
             .chain(self.source_pk.iter().map(|c| &c.name))
             .map(String::as_str)
-            .collect();
-        columns.into_iter().collect()
     }
 
-    /// `jsonb_to_record(image) as s(<column> <type>, ...)`: the hot path's
-    /// read of an image as the source row `s`. Reads only the plan's own
-    /// columns ([`Self::image_columns`], at `types`, the source's current
-    /// ones), so a retyped column no reader reads never parses, with no
-    /// projection object and no whole-row populate. A key the image lacks
-    /// reads as `NULL` (#2313).
-    fn image_record(image: &str, types: &[(String, String)]) -> String {
-        let list: Vec<String> = types
-            .iter()
-            .map(|(name, ty)| format!("{} {ty}", quote_ident(name)))
-            .collect();
-        format!("jsonb_to_record({image}) as s({})", list.join(", "))
-    }
-
-    /// The current type of each of [`Self::image_columns`], sorted by name.
-    async fn image_types(
+    /// The columns this plan reads of an image, at the source's current
+    /// types ([`ImageColumns`]). Read once per statement that reads images.
+    pub(super) async fn image_columns(
         &self,
         txn: &Transaction<'_>,
-    ) -> Result<Vec<(String, String)>, ApplyError> {
-        let names: Vec<&str> = self.image_columns();
-        let rows = txn
-            .query(
-                "select a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod) \
-                 from pg_catalog.pg_attribute a \
-                 where a.attrelid = $1::text::regclass and a.attnum > 0 \
-                   and not a.attisdropped and a.attname = any($2::text[]) \
-                 order by a.attname::text",
-                &[&self.source_row, &names],
-            )
-            .await?;
-        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    ) -> Result<ImageColumns, ApplyError> {
+        Ok(ImageColumns::read(txn, &self.source_row, self.image_names()).await?)
     }
 
-    /// Types for a plan with no database: `integer` for each column.
+    /// [`Self::image_columns`] for a plan with no database: `integer` for
+    /// each column.
     #[cfg(test)]
-    pub(super) fn test_image_types(&self) -> Vec<(String, String)> {
-        self.image_columns()
-            .into_iter()
-            .map(|c| (c.to_string(), "integer".to_string()))
-            .collect()
+    pub(super) fn test_image_columns(&self) -> ImageColumns {
+        ImageColumns::integers(self.image_names())
     }
 
     /// The hidden table, quoted and qualified.
@@ -2666,14 +2624,14 @@ impl GroupTargetPlan {
     }
 
     /// The statement adding groups to [`Self::recomputed`] ([`name_groups`]):
-    /// the group of each image of `$1` (a `text[]` of source-row images,
-    /// populated as the source's row type, so an image holding only the
-    /// group columns names its group), and the group of the current source
+    /// the group of each image of `$1` (a `text[]` of source-row images, read
+    /// as `record`'s columns, so an image holding only the group columns
+    /// names its group), and the group of the current source
     /// row of each key, read by its typed key parts: `$2..`, one `text[]`
     /// per source key column. Each key reads its row by its own index
     /// probe. A nullable key column (another aggregate's grouping column,
     /// when the source is its target) also matches a `NULL` part.
-    fn name_groups_sql(&self) -> String {
+    fn name_groups_sql(&self, record: &ImageColumns) -> String {
         let cols = quoted(&self.shape.group_cols).join(", ");
         let mut on = Vec::with_capacity(self.source_pk.len());
         let mut arrays = Vec::with_capacity(self.source_pk.len());
@@ -2692,16 +2650,17 @@ impl GroupTargetPlan {
         format!(
             "insert into {rc} ({cols}) \
              select {values} from ( \
-                 select s.* from unnest($1::text[]::jsonb[]) as i(x) \
-                 cross join lateral {image} as s \
+                 select {columns} from unnest($1::text[]::jsonb[]) as i(x) \
+                 cross join lateral {image} \
                  union all \
-                 select s.* from unnest({arrays}) as u({parts}) \
+                 select {columns} from unnest({arrays}) as u({parts}) \
                  cross join lateral (select * from {src} s where {on}) as s \
              ) as s where true{filter}{planted}",
             rc = self.recomputed,
             values = self.group_values().join(", "),
             src = self.source_row,
-            image = self.populate("x"),
+            image = record.sql("x", "s"),
+            columns = record.select("s"),
             arrays = arrays.join(", "),
             parts = parts.join(", "),
             on = on.join(" and "),
@@ -2742,7 +2701,7 @@ impl GroupTargetPlan {
     /// Its last column is, per `numeric` sum ([`Self::staged_flags`]),
     /// whether every staged map of exceptions is `NULL`
     /// ([`StagedParts::free`]).
-    fn stage_sql(&self, types: &[(String, String)]) -> String {
+    fn stage_sql(&self, record: &ImageColumns) -> String {
         let cols = quoted(&self.shape.group_cols).join(", ");
         let mut values = self.group_values();
         values.push("sd.__txid".to_string());
@@ -2807,23 +2766,23 @@ impl GroupTargetPlan {
         }
         let returned = returned.join(", ");
         // A `JOIN`'s `T` has no `Recompute` rows ([`Self::push`]) and no
-        // recompute table. Where the populated source row `s` is in scope a
-        // column is read through its relation's alias (`raw.r`): the row's
-        // columns are the source's own, and a source column named `r` would
-        // make a bare `r` ambiguous.
+        // recompute table. Where the image read as the source row `s` is in
+        // scope a column is read through its relation's alias (`raw.r`): the
+        // row's columns are the source's own, and a source column named `r`
+        // would make a bare `r` ambiguous.
         let hinted = if !matches!(self.writer, Writer::JoinTarget) {
             format!(
                 "hinted as ( \
                      insert into {recomputed} ({cols}) \
                      select {group_values} from raw \
-                     cross join lateral {image} as s \
+                     cross join lateral {image} \
                      where raw.r ->> 'op' = 'recompute' and jsonb_typeof(raw.r -> 'o') = 'object' \
                        and (select __bad from bad) = 0{filter} \
                  ),",
                 filter = self.stage_filter,
                 recomputed = self.recomputed,
                 group_values = self.group_values().join(", "),
-                image = self.populate("raw.r -> 'o'"),
+                image = record.sql("raw.r -> 'o'", "s"),
             )
         } else {
             String::new()
@@ -2855,7 +2814,7 @@ impl GroupTargetPlan {
              select __bad, {flags} from bad",
             sides = Self::sides_sql(),
             values = values.join(", "),
-            image = Self::image_record("sd.__i", types),
+            image = record.sql("sd.__i", "s"),
             staged = self.staged,
             sums = sums.join(", "),
             hinted = hinted,
@@ -3964,12 +3923,12 @@ impl GroupTargetPlan {
     /// adds only the groups the scope's predicates route to the structure,
     /// and, for a leaf, the groups of the leaf's own rows instead of the
     /// source's.
-    fn rebuild_groups_sql(&self, scope: Option<&RebuildScope>) -> String {
+    fn rebuild_groups_sql(&self, scope: Option<&RebuildScope>, record: &ImageColumns) -> String {
         format!(
             "insert into {} ({}) {}",
             self.recomputed,
             quoted(&self.shape.group_cols).join(", "),
-            self.rebuild_groups_select(scope, "$1", true)
+            self.rebuild_groups_select(scope, "$1", true, record)
         )
     }
 
@@ -3982,6 +3941,7 @@ impl GroupTargetPlan {
         scope: Option<&RebuildScope>,
         source: &str,
         own: bool,
+        record: &ImageColumns,
     ) -> String {
         let cols = quoted(&self.shape.group_cols).join(", ");
         let (hidden_filter, target_filter, image_filter) = match scope {
@@ -4070,10 +4030,10 @@ impl GroupTargetPlan {
         format!(
             "select {cols} from {hidden} h{hidden_filter}{target_branch}{own} \
              union all select {values} from ({images}) as r \
-                 cross join lateral {image} as s{image_filter}",
+                 cross join lateral {image}{image_filter}",
             hidden = self.hidden_ident,
             values = self.group_values().join(", "),
-            image = self.populate("r.__i"),
+            image = record.sql("r.__i", "s"),
             images = images.join(" union all "),
         )
     }
@@ -4186,6 +4146,7 @@ impl GroupTargetPlan {
         image_columns: Option<&[String]>,
         leaf: Option<&RebuildScope>,
         pause: Option<&str>,
+        record: &ImageColumns,
     ) -> String {
         let from = leaf
             .and_then(|leaf| leaf.node.as_deref())
@@ -4297,7 +4258,7 @@ impl GroupTargetPlan {
             fresh =
                 self.planted_unfiltered_build(self.fresh_select(&self.group_values(), from, false)),
             col_list = cols.join(", "),
-            enumeration = self.rebuild_groups_select(routed, "$1", false),
+            enumeration = self.rebuild_groups_select(routed, "$1", false, record),
             c_cols = c_cols.join(", "),
             hidden = self.hidden_ident,
             insert_cols = insert_cols.join(", "),
@@ -4928,9 +4889,9 @@ pub(super) async fn stage_sides(
     plan: &GroupTargetPlan,
 ) -> Result<(), ApplyError> {
     txn.batch_execute(&plan.working_ddl()).await?;
-    let types = plan.image_types(txn).await?;
+    let record = plan.image_columns(txn).await?;
     let row = txn
-        .query_one(&plan.stage_sql(&types), &[&plan.sides])
+        .query_one(&plan.stage_sql(&record), &[&plan.sides])
         .await?;
     let bad: i64 = row.get(0);
     let flags: Vec<bool> = row.get::<_, Option<Vec<bool>>>(1).unwrap_or_default();
@@ -4972,7 +4933,8 @@ pub(super) async fn name_groups(
     for column in &parts {
         params.push(column);
     }
-    txn.execute(&plan.name_groups_sql(), &params).await?;
+    let record = plan.image_columns(txn).await?;
+    txn.execute(&plan.name_groups_sql(&record), &params).await?;
     Ok(())
 }
 
@@ -5201,6 +5163,7 @@ pub(super) async fn enumerate_cells(
     scope: Option<&RebuildScope>,
     cells: &str,
 ) -> Result<(), ApplyError> {
+    let record = plan.image_columns(txn).await?;
     let saved = match scope {
         Some(_) => Some(pin_settings(txn).await?),
         None => None,
@@ -5208,7 +5171,12 @@ pub(super) async fn enumerate_cells(
     txn.batch_execute(&format!(
         "create temp table {} on commit drop as {}",
         cells.trim_start_matches("pg_temp."),
-        plan.rebuild_groups_select(scope, &crate::pool::quote_literal(&plan.source), true)
+        plan.rebuild_groups_select(
+            scope,
+            &crate::pool::quote_literal(&plan.source),
+            true,
+            &record
+        )
     ))
     .await?;
     if let Some(saved) = saved {
@@ -5692,7 +5660,8 @@ pub(crate) async fn rebuild(
     } else {
         None
     };
-    txn.execute(&plan.rebuild_groups_sql(scope), &[&plan.source])
+    let record = plan.image_columns(txn).await?;
+    txn.execute(&plan.rebuild_groups_sql(scope, &record), &[&plan.source])
         .await?;
     if let Some(saved) = session {
         restore_settings(txn, &saved).await?;
@@ -5801,6 +5770,7 @@ async fn write_once(
     )
     .await?;
     let image_columns = mutations.image_columns(txn, &plan.target).await?;
+    let record = plan.image_columns(txn).await?;
     // Test-only pause point inside the first statement. See
     // `super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
@@ -5833,7 +5803,7 @@ async fn write_once(
     };
     let rows = txn
         .query(
-            &collated.write_once_sql(image_columns.as_deref(), leaf, pause_sql),
+            &collated.write_once_sql(image_columns.as_deref(), leaf, pause_sql, &record),
             &[&plan.source],
         )
         .await?;
@@ -6125,13 +6095,17 @@ pub async fn explain_whole_source_reads(
         plan.recomputed_ddl()
     ))
     .await?;
+    let record = plan.image_columns(&txn).await?;
     let statements = [
         (plan.recompute_sql(None, Some(plan.source_row())), ""),
         (
             plan.rebuild_sql(None, &RebuildRead::Source),
             REBUILD_PLAN_SETTINGS,
         ),
-        (plan.write_once_sql(None, None, None), REBUILD_PLAN_RESET),
+        (
+            plan.write_once_sql(None, None, None, &record),
+            REBUILD_PLAN_RESET,
+        ),
     ];
     let mut plans = [String::new(), String::new(), String::new()];
     for (out, (sql, settings)) in plans.iter_mut().zip(statements) {
