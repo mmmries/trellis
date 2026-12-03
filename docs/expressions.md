@@ -73,15 +73,15 @@ it; a field that is only `NULL` is a `text` column ([type
 support](type-support.md#comparison-and-logic)). A comparison, `IS NULL` or
 logic field is a `boolean` column, and another field may read it.
 
-An enum column compares with a string literal under `=`, in either order
-(`status = 'open'`), and in an `IN` or `NOT IN` list (`status IN ('open',
-'paid')`). Postgres reads the literal as a value of the enum, so
-define refuses one that is not a label of it. The label is fixed in the
-definition's text: after `ALTER TYPE … RENAME VALUE` renames it, the definition
-pauses and its `RESUME` refuses until the label is renamed back or the
-definition is dropped and defined again. Nothing else takes a literal beside an
-enum: `<>`, `IS [NOT] DISTINCT FROM`, the orderings, `COALESCE`, `NULLIF` and a
-`CASE` result are refused.
+An enum column compares with a string literal under `=`, `<>`, `!=` and `IS [NOT]
+DISTINCT FROM`, in either order (`status <> 'closed'`), and in an `IN` or
+`NOT IN` list (`status IN ('open', 'paid')`). Postgres reads the literal as a
+value of the enum, so define refuses one that is not a label of it. The label
+is fixed in the definition's text: after `ALTER TYPE … RENAME VALUE` renames
+it, the definition pauses and its `RESUME` refuses until the label is renamed
+back or the definition is dropped and defined again. Nothing else takes a
+literal beside an enum: the orderings, `COALESCE`, `NULLIF` and a `CASE`
+result are refused.
 
 `x [NOT] IN (a, b, ...)` and `x [NOT] BETWEEN low AND high` are Postgres's:
 `x = a OR x = b`, `x <> a AND x <> b`, and `x >= low AND x <= high`, with the

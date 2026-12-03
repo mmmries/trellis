@@ -399,10 +399,12 @@ pub enum ComparisonRule {
     /// A float beside a bare number literal (`validate`'s
     /// `comparison_type`).
     FloatBesideNumberLiteral,
-    /// An enum column beside a string literal, under `=` only: Postgres
-    /// reads the literal as a value of the enum, and a label the enum lacks
-    /// fails the statement, so define checks it against the live labels.
+    /// An enum column beside a string literal, under `=`: Postgres reads the
+    /// literal as a value of the enum, and a label the enum lacks fails the
+    /// statement, so define checks it against the live labels.
     EnumBesideStringLiteral,
+    /// The same pair under `<>`, `IS DISTINCT FROM` and `IS NOT DISTINCT FROM`.
+    EnumBesideStringLiteralOther,
     /// Two booleans.
     Boolean,
     /// Two uuids.
@@ -547,6 +549,7 @@ impl TypeRule {
                 | ComparisonRule::TextEquality
                 | ComparisonRule::Temporal => BASELINE,
                 ComparisonRule::EnumBesideStringLiteral => Release::new(0, 4, 0),
+                ComparisonRule::EnumBesideStringLiteralOther => Release::new(0, 5, 0),
             },
             TypeRule::Cast(rule) => match rule {
                 CastRule::IntegerWidening
