@@ -605,6 +605,7 @@ sorted_words() { local w; for w in "$@"; do echo "$w"; done | sort | tr '\n' ' '
 # shapes_schema below.
 rollback_new_defs=(
   "feature TypeRule(Comparison(EnumBesideStringLiteral));admit comparison(Equal, Other(Enum(\"enum:public.e\")), string literal) = Ok(())|tickets_open|TRANSFORM tickets_open FROM tickets SELECT state = 'open' AS is_open"
+  "feature TypeRule(Comparison(EnumBesideStringLiteralOther));admit comparison(NotEqual, Other(Enum(\"enum:public.e\")), string literal) = Ok(());admit comparison(IsDistinctFrom, Other(Enum(\"enum:public.e\")), string literal) = Ok(());admit comparison(IsNotDistinctFrom, Other(Enum(\"enum:public.e\")), string literal) = Ok(())|tickets_not_closed|TRANSFORM tickets_not_closed FROM tickets SELECT state <> 'closed' AS open_ish, state IS DISTINCT FROM 'closed' AS d, state IS NOT DISTINCT FROM 'open' AS e"
   "feature NeighbourTypedLiteral|codes_same|TRANSFORM codes_same FROM codes SELECT code = 'ab  ' AS same, COALESCE(code, 'zz  ') AS filled"
   "feature Predicate(Filter)|w_filter|TRANSFORM w_filter FROM orders SELECT amount AS amount WHERE amount > 100"
   "feature Expr(InList)|w_in|TRANSFORM w_in FROM orders SELECT customer_id IN (1, 2, 3) AS hot"

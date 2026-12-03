@@ -505,8 +505,8 @@ never joinable.
   and primary keys; the join/primary-key check reads the type's `typtype` from the catalog
   rather than a static list.
 - There is no typed-literal syntax: a literal's keyword would be a per-schema
-  identifier. A string literal beside an enum column under `=` or in an `IN`
-  list is read as a value of the enum, as in Postgres
+  identifier. A string literal beside an enum column under `=`, `<>` or `IS [NOT] DISTINCT FROM`,
+  or in an `IN` list is read as a value of the enum, as in Postgres
   ([expressions](expressions.md#comparison-and-logic)).
 
 Postgres refuses a `DROP TYPE` of an enum while a column Trellis created

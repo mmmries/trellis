@@ -4829,10 +4829,10 @@ fn comparison_type(
 }
 
 /// The enum column and string literal of `lhs op rhs` when it is that
-/// comparison: `=` with an enum on one side and a string literal on the
-/// other. Postgres types the literal from the column (`unknown` resolves to
-/// the enum), so the pair is an enum comparison. `<>`, the ordering
-/// operators and `NULLIF` don't take it.
+/// comparison: an equality (`=`, `<>`, `IS [NOT] DISTINCT FROM`) with an enum
+/// on one side and a string literal on the other. Postgres types the literal
+/// from the column (`unknown` resolves to the enum), so the pair is an enum
+/// comparison. The ordering operators and `NULLIF` don't take it.
 fn enum_beside_string_literal<'e>(
     op: super::ast::Operator,
     lhs: &'e Expr,
@@ -4840,7 +4840,11 @@ fn enum_beside_string_literal<'e>(
     lhs_t: ValueType,
     rhs_t: ValueType,
 ) -> Option<(ValueType, &'e str)> {
-    if op != super::ast::Operator::Equal {
+    use super::ast::Operator as O;
+    if !matches!(
+        op,
+        O::Equal | O::NotEqual | O::IsDistinctFrom | O::IsNotDistinctFrom
+    ) {
         return None;
     }
     match (lhs_t, lhs, rhs_t, rhs) {
@@ -4861,12 +4865,15 @@ fn enum_literal_comparison(
     rhs_t: ValueType,
 ) -> Option<ValueType> {
     enum_beside_string_literal(op, lhs, rhs, lhs_t, rhs_t)?;
+    let rule = if op == super::ast::Operator::Equal {
+        super::registry::ComparisonRule::EnumBesideStringLiteral
+    } else {
+        super::registry::ComparisonRule::EnumBesideStringLiteralOther
+    };
     Some(
         super::registry::Admitted::new(
             ValueType::Boolean,
-            super::registry::TypeRule::Comparison(
-                super::registry::ComparisonRule::EnumBesideStringLiteral,
-            ),
+            super::registry::TypeRule::Comparison(rule),
         )
         .into_type(),
     )
@@ -9713,18 +9720,63 @@ mod tests {
         );
     }
 
-    /// Only `=` takes the literal: the other comparisons, `NULLIF` and an
-    /// enum against `text` stay refused.
+    /// `<>`, `!=` and `IS [NOT] DISTINCT FROM` take the literal as `=` does,
+    /// in either order and in a field, a `CASE` condition and a `WHERE`.
     #[test]
-    fn only_equals_takes_the_literal() {
+    fn the_other_equalities_take_a_label_literal() {
         for text in [
             "TRANSFORM t FROM s SELECT id AS id, status <> 'open' AS x",
-            "TRANSFORM t FROM s SELECT id AS id, status < 'open' AS x",
+            "TRANSFORM t FROM s SELECT id AS id, status != 'open' AS x",
+            "TRANSFORM t FROM s SELECT id AS id, 'open' <> status AS x",
+            "TRANSFORM t FROM s SELECT id AS id, 'open' != status AS x",
             "TRANSFORM t FROM s SELECT id AS id, status IS DISTINCT FROM 'open' AS x",
+            "TRANSFORM t FROM s SELECT id AS id, 'open' IS DISTINCT FROM status AS x",
+            "TRANSFORM t FROM s SELECT id AS id, status IS NOT DISTINCT FROM 'closed' AS x",
+            "TRANSFORM t FROM s SELECT id AS id, \
+             CASE WHEN status <> 'closed' THEN 1 ELSE 0 END AS n",
+            "TRANSFORM t FROM s GROUP BY other SELECT other AS other, COUNT(*) AS n \
+             WHERE status <> 'closed'",
+        ] {
+            assert_eq!(live(text), Ok(()), "{text}");
+        }
+    }
+
+    /// A literal that is no label is refused under every equality, as
+    /// Postgres fails the statement.
+    #[test]
+    fn the_other_equalities_check_the_label() {
+        for text in [
+            "TRANSFORM t FROM s SELECT id AS id, status <> 'Open' AS x",
+            "TRANSFORM t FROM s SELECT id AS id, 'nope' != status AS x",
+            "TRANSFORM t FROM s SELECT id AS id, status IS DISTINCT FROM 'nope' AS x",
+            "TRANSFORM t FROM s SELECT id AS id, 'nope' IS NOT DISTINCT FROM status AS x",
+            "TRANSFORM t FROM s GROUP BY other SELECT other AS other, COUNT(*) AS n \
+             WHERE status <> 'nope'",
+        ] {
+            assert!(
+                matches!(
+                    live(text),
+                    Err(ValidationError::EnumLiteralNotALabel { .. })
+                ),
+                "{text}: {:?}",
+                live(text)
+            );
+        }
+    }
+
+    /// The orderings, `NULLIF` and an enum against anything but a string
+    /// literal stay refused, as does `<>` beside a `NULL` (as `=` does).
+    #[test]
+    fn nothing_else_takes_the_literal() {
+        for text in [
+            "TRANSFORM t FROM s SELECT id AS id, status < 'open' AS x",
             "TRANSFORM t FROM s SELECT id AS id, NULLIF(status, 'open') AS x",
             "TRANSFORM t FROM s SELECT id AS id, status = other AS x",
-            "TRANSFORM t FROM s SELECT id AS id, status = status AS x",
+            "TRANSFORM t FROM s SELECT id AS id, status <> other AS x",
+            "TRANSFORM t FROM s SELECT id AS id, status IS DISTINCT FROM other AS x",
+            "TRANSFORM t FROM s SELECT id AS id, status <> status AS x",
             "TRANSFORM t FROM s SELECT id AS id, status = 1 AS x",
+            "TRANSFORM t FROM s SELECT id AS id, status <> 1 AS x",
         ] {
             let refusal = live(text).expect_err(text);
             assert!(
@@ -9732,6 +9784,21 @@ mod tests {
                 "{text}: {refusal:?}"
             );
         }
+    }
+
+    /// `=` keeps its 0.4.0 floor; the other equalities need 0.5.0.
+    #[test]
+    fn the_other_equalities_raise_the_floor() {
+        use super::super::floor::Release;
+        use super::super::registry::{ComparisonRule, TypeRule};
+        assert_eq!(
+            TypeRule::Comparison(ComparisonRule::EnumBesideStringLiteral).since(),
+            Release::new(0, 4, 0)
+        );
+        assert_eq!(
+            TypeRule::Comparison(ComparisonRule::EnumBesideStringLiteralOther).since(),
+            Release::new(0, 5, 0)
+        );
     }
 
     /// A type-only read (no live labels) admits the pair: the labels are
