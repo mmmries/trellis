@@ -66,10 +66,10 @@ as current as the capture feeding it, and a broken capture
 is invisible to the convergence wait: convergence is a predicate over ring
 rows, and a capture that has stopped writes none. So before it awaits or
 compares anything, `self_check` reads from the catalog (`pg_trigger`,
-`pg_proc`, `pg_class`, `pg_inherits` and the `has_*_privilege` functions) that every table
+`pg_proc`, `pg_class`, `pg_inherits`, `pg_subscription_rel` and the `has_*_privilege` functions) that every table
 the target is computed from (its source, or both sides of a JOIN, less any
-this instance's seam feeds) is still captured as
-the staging worker installed it:
+this instance's seam feeds, except for the last two checks below) is still
+captured as the staging worker installed it:
 
 - all five capture triggers exist, are `ENABLE ALWAYS` (`tgenabled = 'A'`),
   and call their event's function;
@@ -79,7 +79,7 @@ the staging worker installed it:
   pre-create the schema as another role;
 - the role each function runs as still has `USAGE` on the schema, `INSERT` on
   every ring segment, and `USAGE` on the change-id sequence and the ring slot
-  mirror;
+  mirror, and `SELECT` on each captured table, which the function re-reads;
 - the table is still a plain table outside any partition or inheritance
   hierarchy. Acceptance refuses such a table, but nothing refuses a later
   `ATTACH PARTITION` or `INHERIT`, or the table dropped and recreated as one,
@@ -90,7 +90,13 @@ the staging worker installed it:
   readers it doesn't comply for
   ([ADR-0017](0017-partitioned-sources.md)). Its five triggers are checked
   on each recorded node still in the tree, every one calling the root's
-  functions, and a fault is reported against the node.
+  functions, and a fault is reported against the node;
+- no row-level security applies to the ring's owner or to the role `self_check`
+  runs as, on any table the definition reads, and none applies to that role on
+  the target;
+- no logical-replication subscription replicates into a table the definition
+  reads: its apply worker fires only row-level triggers, so every trigger check
+  passes while nothing is captured.
 
 Any fault is reported as a `capture` divergence, and the report stops there:
 no recompute comparison runs, because it would only show the symptom. The
