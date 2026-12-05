@@ -3988,10 +3988,9 @@ fn group_by_key_rule(value_type: ValueType) -> Option<super::registry::GroupByKe
         // text: it parses the image into the typed column through `boolin`,
         // which accepts both (`docs/type-support.md#text-rendering`).
         ValueType::Boolean => Some(super::registry::GroupByKeyRule::Boolean),
-        // `real`/`double precision` are refused. Postgres's float `=` is a
-        // fine grouping predicate (`NaN = NaN`, `-0 = 0`), but `-0` and `0`
-        // are one value with two renderings, which a key matched by its
-        // `::text` splits into two target rows. `numeric` is the steer-to.
+        // `real`/`double precision` have no rule. Rendering isn't the
+        // reason: `-0` and `0` render differently, but the group basis
+        // compares the typed column, as it does for `numeric`.
         ValueType::Float(_) => None,
         // `oid` renders as canonical unsigned decimal. It stays an `Other`
         // because Postgres gives it no arithmetic (`pg_type::PgType::Oid`).

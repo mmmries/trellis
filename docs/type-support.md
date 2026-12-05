@@ -261,8 +261,8 @@ As in Postgres, the literal is cast to `double precision` and a `real` operand
 is widened to `double precision`, so the comparison runs in `double precision`:
 with `r = 0.1::real`, `r > 0.1` is true (the widened `r` is 0.10000000149...),
 `r = 0.1` is false and `r > 0.1::real` is false. Floats are refused as every
-key role: `-0` and `0` are equal but render as `'-0'` and `'0'`, which would
-split one group into two target rows. `SUM` and `AVG` over a float are the
+key role. `-0` and `0` are equal but render as `'-0'` and `'0'`, which rules
+out a join or primary key; no rule admits a float `GROUP BY` key. `SUM` and `AVG` over a float are the
 exact sum of the values, rounded once to the result type, with `NaN` and the
 infinities counted. This departs from Postgres's `sum()`, which adds in scan
 order (`{1e20, 1, -1e20}` sums to 0 or 1; the exact sum is 1), adds `real`s
