@@ -1759,10 +1759,8 @@ impl std::fmt::Display for FieldMessage<'_> {
             ),
             ValidationError::UnsupportedGroupByKeyType { column, value_type } => write!(
                 f,
-                "GROUP BY key '{column}' is a {value_type} column, a type Trellis can only pass \
-                 through today: GROUP BY keys are matched by their text rendering, which doesn't \
-                 agree with this type's own equality (see docs/type-support.md); supported GROUP \
-                 BY key types are {}",
+                "GROUP BY key '{column}' is a {value_type} column, which is not a GROUP BY key \
+                 type (see docs/type-support.md); supported GROUP BY key types are {}",
                 supported_group_by_key_types()
             ),
             ValidationError::GroupByKeysShareTargetColumn {

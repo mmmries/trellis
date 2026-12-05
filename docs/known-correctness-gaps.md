@@ -45,9 +45,9 @@ self-check` runs it from the CLI.
 | [A partitioned source renamed or re-parented and back within one pass](#a-partitioned-source-renamed-or-re-parented-and-back-within-one-pass) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
 | [A short-lived leaf beside a `DEFAULT` partition](#a-short-lived-leaf-beside-a-default-partition) | `self_check` | documented |
 | [A leaf detached and attached again around a `pg_upgrade`](#a-leaf-detached-and-attached-again-around-a-pg_upgrade) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
-| [A partition whose name holds a dot](#a-partition-whose-name-holds-a-dot) | `self_check` | documented |
+| [A partition whose name holds a dot](#a-partition-whose-name-holds-a-dot) | `self_check` | [#2384](https://github.com/salesforce-misc/trellis/issues/2384) |
 | **Key values Trellis reserves** | | |
-| [A source key equal to the truncate marker](#a-source-key-equal-to-the-truncate-marker) | `self_check` | documented |
+| [A source key equal to the truncate marker](#a-source-key-equal-to-the-truncate-marker) | `self_check` | [#2383](https://github.com/salesforce-misc/trellis/issues/2383) |
 | **Changes made outside Trellis to what it owns** | | |
 | [Rows written into a target, a hidden table or Trellis's schema](#rows-written-into-a-target-a-hidden-table-or-trelliss-schema) | `self_check`, except Trellis's schema | [#1209](https://github.com/salesforce-misc/trellis/issues/1209) |
 | [Part of the database restored from another point in time](#part-of-the-database-restored-from-another-point-in-time) | `self_check` | [#1209](https://github.com/salesforce-misc/trellis/issues/1209) |
@@ -515,7 +515,7 @@ groups it touched stay as they were.
 **Repair:** rename the partition to a name without a `.`. The next reconcile
 pass captures it and corrects its groups.
 
-**Ends with:** nothing filed.
+**Ends with:** [#2384](https://github.com/salesforce-misc/trellis/issues/2384).
 
 ## Key values Trellis reserves
 
@@ -540,7 +540,7 @@ row's statement wrote.
 
 **Repair:** `request_backfill` the table.
 
-**Ends with:** nothing filed.
+**Ends with:** [#2383](https://github.com/salesforce-misc/trellis/issues/2383).
 
 ## Changes made outside Trellis to what it owns
 
