@@ -258,6 +258,11 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 ///   same-batch post-truncate writes. A batch over the drain cap pages, but
 ///   the sentinel sorts first and the bucket's cursor orders the pages, so
 ///   the clear still lands first.
+/// - The barrier is per table: `src_tables` is every `src_table` in the
+///   window and `truncated_tables` those with a `truncate` row, so a
+///   `node_truncate` marker is no barrier. An empty window records empty
+///   sets, never `NULL`, which means every table (a batch an older release
+///   sealed).
 /// - `bucket_count` comes from the row count and configuration alone, never
 ///   from the live-worker registry, which would make an immutable,
 ///   safety-critical partition swing with whoever happened to be registered.
@@ -380,6 +385,9 @@ pub async fn seal_phase2(
              select count(*) as row_count, \
                     coalesce(bool_or(op = 'truncate'), false) as has_truncate, \
                     coalesce(bool_or(op = 'schema_changed'), false) as has_schema_change, \
+                    coalesce(array_agg(distinct src_table), '{{}}') as src_tables, \
+                    coalesce(array_agg(distinct src_table) filter (where op = 'truncate'), \
+                        '{{}}') as truncated_tables, \
                     coalesce(jsonb_agg(jsonb_build_object('src', src_table) || new_image) \
                         filter (where op = '{marker}'), '[]') as node_truncates \
              from batch \
@@ -390,6 +398,8 @@ pub async fn seal_phase2(
                     row_count = d.row_count, \
                     has_truncate = d.has_truncate, \
                     has_schema_change = d.has_schema_change, \
+                    src_tables = d.src_tables, \
+                    truncated_tables = d.truncated_tables, \
                     bucket_count = (case \
                         when d.has_truncate then 1 \
                         when d.row_count >= {min_rows} then {SEG_BUCKETS} \
