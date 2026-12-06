@@ -827,6 +827,13 @@ took 0.28 s and 11 MB of WAL with one `GROUP BY` per partition, against
   the caller's commit, and a ring row's `origin_lsn` is the trigger's
   pre-commit insert position
   ([stage 07](../staging-and-claiming/07-convergence-and-await.md#watermark-tokens)).
+- **Must:** a ring row is pending while it is not visible in the drained
+  prefix's fence and its owner, the first fence after the prefix that sees
+  it, is not yet taken or has not applied it. The capture gate,
+  `self_check`, pages and gauges ask this one question per row, and await
+  asks it by batch. *Evidence:* in my model an awaiter without the
+  missing-owner term reported a false `converged` 188 times in the soak; with
+  it, none.
 - **Must:** three stored statuses: `waiting_to_backfill` (registered, chunk
   plan not yet written; normally momentary), `backfilling` (applying, chunks
   outstanding), `live`. Plus `paused` and `quarantined` from
