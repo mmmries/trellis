@@ -280,7 +280,7 @@ values that don't depend on that side's history, or rebuilds `T` linearly from
 `P`, so the two orders end the same. Without the barrier, 79 of 80 soak runs
 ended wrong; with the per-table barrier, none of 80 did. A Trellis property that
 drained batches, up to eight deep, in random orders the per-table barrier
-allows found no wrong target in 13,110 cases (#2193). The barrier assumes
+allows found no wrong target in 13,110 cases. The barrier assumes
 sealed segments are planned in order. A planner that planned segment s+1 before
 s lost rows across a `TRUNCATE` in 7 of 220 runs with the race widened, so
 sealed segments are planned strictly in order, or the barrier is evaluated when
