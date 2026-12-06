@@ -78,6 +78,13 @@ fn full_lifecycle_is_synchronous_start_to_finish() {
         status.is_some(),
         "a just-registered definition must report some status"
     );
+    // The ring, read with no worker running: the same reading both ways, at
+    // the default bound.
+    let ring = trellis.ring_status().expect("ring_status (sync)");
+    assert_eq!(status.and_then(|status| status.ring), Some(ring.clone()));
+    assert_eq!(ring.warn_bytes, 1 << 30);
+    assert_eq!(ring.oldest_undrained_age, None);
+    assert_eq!(ring.warning, None);
 
     // `self_check` reaches the engine through the blocking
     // facade too. An unregistered target is refused when the job is started,

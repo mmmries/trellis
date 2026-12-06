@@ -55,6 +55,7 @@ pub mod quarantine;
 pub mod retire;
 pub(crate) mod ring_gauges;
 pub mod ring_index;
+pub(crate) mod ring_status;
 pub(crate) mod schema_change;
 pub mod seal;
 pub mod self_check;
@@ -188,6 +189,7 @@ pub use join_status::{
 };
 pub use partition_correction::CorrectingNode;
 pub use quarantine::HeldKeys;
+pub use ring_status::{RingStatus, RingWarning};
 pub use self_check::{Divergence, SelfCheckMode, SelfCheckOutcome};
 pub use self_check_job::{SelfCheckJob, SelfCheckJobState, SelfCheckReport};
 pub use session::ProducerSession;

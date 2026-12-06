@@ -53,7 +53,7 @@ use crate::app::{
 };
 use crate::client::build_runtime;
 use crate::config::Config;
-use crate::staging::{SelfCheckJob, SelfCheckMode};
+use crate::staging::{RingStatus, SelfCheckJob, SelfCheckMode};
 
 /// One [`BlockingTrellis`] method call, carried over a channel to the
 /// dedicated background thread that owns the real, async [`Trellis`] (see
@@ -100,6 +100,7 @@ enum Job {
     ),
     HasLiveDrainWorkers(oneshot::Sender<Result<bool, TrellisError>>),
     HasLiveStagingWorker(oneshot::Sender<Result<bool, TrellisError>>),
+    RingStatus(oneshot::Sender<Result<RingStatus, TrellisError>>),
     DetectCaptureDisruptions(oneshot::Sender<Result<Vec<String>, TrellisError>>),
     WatermarkToken(oneshot::Sender<Result<PgLsn, TrellisError>>),
     AwaitConverged(PgLsn, Duration, oneshot::Sender<Result<(), TrellisError>>),
@@ -525,6 +526,17 @@ impl BlockingTrellis {
         self.start(Job::HasLiveStagingWorker)
     }
 
+    /// The staging ring's bytes, oldest undrained change and backlog
+    /// warning. See [`Trellis::ring_status`].
+    pub fn ring_status(&self) -> Result<RingStatus, TrellisError> {
+        self.start_ring_status().wait()
+    }
+
+    /// Submits [`BlockingTrellis::ring_status`] and returns without waiting for it.
+    pub fn start_ring_status(&self) -> PendingCall<RingStatus> {
+        self.start(Job::RingStatus)
+    }
+
     /// Pauses now the readers of every table whose capture was changed
     /// outside Trellis. See [`Trellis::detect_capture_disruptions`].
     pub fn detect_capture_disruptions(&self) -> Result<Vec<String>, TrellisError> {
@@ -878,6 +890,9 @@ async fn run(
                     Box::pin(async move { t.submitted(at, t.has_live_staging_worker()).await })
                 })
             }
+            Job::RingStatus(reply) => calls.spawn(trellis, submitted, reply, move |t, at| {
+                Box::pin(async move { t.submitted(at, t.ring_status()).await })
+            }),
             Job::DetectCaptureDisruptions(reply) => {
                 calls.spawn(trellis, submitted, reply, move |t, at| {
                     Box::pin(async move { t.submitted(at, t.detect_capture_disruptions()).await })

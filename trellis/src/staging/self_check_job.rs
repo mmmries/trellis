@@ -52,6 +52,7 @@ use crate::pool::Pool;
 
 use super::holdup::DrainFailure;
 use super::quarantine::HeldKeys;
+use super::ring_status::RingStatus;
 use super::self_check::{
     self, Divergence, SelfCheckError, SelfCheckMode, SelfCheckOutcome, SelfCheckPage,
     SelfCheckScope,
@@ -219,6 +220,11 @@ pub struct SelfCheckReport {
     /// the tables it holds changes to, and with them the convergence the
     /// audit waits on. Empty when there is none.
     pub drain_failures: Vec<DrainFailure>,
+    /// The staging ring, read when the job is polled, as
+    /// `DefinitionStatus::ring` reads it: an instance-level finding whose
+    /// [`RingStatus::warning`] reports a backlog. `None` when the ring
+    /// can't be read.
+    pub ring: Option<RingStatus>,
 }
 
 /// A job's row, as [`get`] reads it.
@@ -300,6 +306,7 @@ pub async fn start(
     target_table: &str,
     mode: SelfCheckMode,
     timeout: Duration,
+    ring_warn_bytes: u64,
 ) -> Result<SelfCheckJob, SelfCheckError> {
     let def = self_check::comparable_definition(pool, target_table).await?;
     self_check::check_renders(&def)?;
@@ -343,14 +350,21 @@ pub async fn start(
     };
     drop(client);
 
-    get(pool, id)
+    get(pool, id, ring_warn_bytes)
         .await?
         .ok_or_else(|| SelfCheckError::TargetNotFound(target_table.to_string()))
 }
 
 /// The job `id`, or `None` if there is none: it never existed, a newer
 /// `self_check` of its target replaced it, or its transform was dropped.
-pub async fn get(pool: &Pool, id: i64) -> Result<Option<SelfCheckJob>, SelfCheckError> {
+///
+/// The report's ring is checked against `ring_warn_bytes`
+/// (`TrellisOptions::ring_warn_bytes`).
+pub async fn get(
+    pool: &Pool,
+    id: i64,
+    ring_warn_bytes: u64,
+) -> Result<Option<SelfCheckJob>, SelfCheckError> {
     let client = pool.get().await?;
     let row = client
         .query_opt(
@@ -376,7 +390,7 @@ pub async fn get(pool: &Pool, id: i64) -> Result<Option<SelfCheckJob>, SelfCheck
         .ok_or_else(|| unreadable(&target, format_args!("self_check_jobs.mode '{mode}'")))?;
     let rows_compared: i64 = row.get(4);
     let report = if state == SelfCheckJobState::Done {
-        Some(report_of(pool, &target, &row).await?)
+        Some(report_of(pool, &target, &row, ring_warn_bytes).await?)
     } else {
         None
     };
@@ -392,11 +406,12 @@ pub async fn get(pool: &Pool, id: i64) -> Result<Option<SelfCheckJob>, SelfCheck
 }
 
 /// The report of a finished job's row: what it saved, plus what is read live
-/// now (the keys held and the drain failures).
+/// now (the keys held, the drain failures and the ring).
 async fn report_of(
     pool: &Pool,
     target: &str,
     row: &tokio_postgres::Row,
+    ring_warn_bytes: u64,
 ) -> Result<SelfCheckReport, SelfCheckError> {
     let outcome = saved_outcome(row.get(6), row.get(7), row.get(5))
         .map_err(|what| unreadable(target, what))?;
@@ -413,6 +428,12 @@ async fn report_of(
         Some(found) => (found.held_keys, found.drain_failures),
         None => (None, Vec::new()),
     };
+    let ring = match pool.get().await {
+        Ok(client) => super::ring_status::read(&client, ring_warn_bytes)
+            .await
+            .ok(),
+        Err(_) => None,
+    };
     Ok(SelfCheckReport {
         target: target.to_string(),
         checked_through,
@@ -421,6 +442,7 @@ async fn report_of(
         outcome,
         held_keys,
         drain_failures,
+        ring,
     })
 }
 

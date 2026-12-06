@@ -62,6 +62,19 @@ async fn the_repairs_run_from_the_cli() {
         ],
         db.dsn(),
     ));
+    // With no Trellis process running, `status` reads the ring from the
+    // database: a line before the quarantined rows, and a warning under a
+    // bound below its size.
+    let idle = ok(&trellis(&["status", "--ring-warn-bytes", "1"], db.dsn()));
+    let ring = idle.find("\nRing: ").expect(&idle);
+    assert!(
+        ring < idle.find("Quarantined source rows").expect(&idle),
+        "{idle}"
+    );
+    assert!(
+        idle.contains("(ring_warn_bytes 1 bytes): draining normally"),
+        "{idle}"
+    );
     let _run = KillOnDrop(
         Command::new(env!("CARGO_BIN_EXE_trellis"))
             .args(["run", "--drain-threads", "1", "--database-url", db.dsn()])
@@ -76,9 +89,19 @@ async fn the_repairs_run_from_the_cli() {
     })
     .await;
 
-    // A converged target exits 0 and says so.
-    let converged = ok(&trellis(&["self-check", "--strict"], db.dsn()));
+    // With a worker running: the same line, no warning at the default bound.
+    let running = ok(&trellis(&["status"], db.dsn()));
+    assert!(running.contains("\nRing: "), "{running}");
+    assert!(!running.contains("warning: ring"), "{running}");
+
+    // A converged target exits 0 and says so; the ring's warning follows
+    // the report.
+    let converged = ok(&trellis(
+        &["self-check", "--strict", "--ring-warn-bytes", "1"],
+        db.dsn(),
+    ));
     assert!(converged.contains("tot: converged"), "{converged}");
+    assert!(converged.contains("  warning: ring is "), "{converged}");
 
     // A tampered row is a divergence: exit 2, and the row is named.
     client
