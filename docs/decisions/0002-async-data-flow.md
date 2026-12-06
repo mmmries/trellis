@@ -265,10 +265,20 @@ writer is the application, at whatever isolation level it chose.
   in Trellis, because Postgres can place a row written after a fence below
   the fence's block count.
 - **Must:** the writer reads the active slot through the sequence mirror,
-  which the seal sets before its `xmax` bump, and its xid is assigned in the
-  same statement as that read. *Evidence:* `REPEATABLE READ` and
-  `SERIALIZABLE` writers across seals read a pointer two flips old from the
-  table, and their rows landed in a slot no batch would read.
+  and its xid is assigned in the same statement as that read. *Evidence:*
+  `REPEATABLE READ` and `SERIALIZABLE` writers across flips read a pointer
+  two flips old from the table, and their rows landed in a slot no batch
+  would read.
+- **Must:** rotation and reclaim are decoupled from the seal. The pointer
+  rotates on the maintenance tick when the next slot is free and the active
+  slot holds a row and has been active for `ring_rotate_age`. The flip comes
+  first, then the mirror set guarded on the pointer, then the rotation's xid
+  in its own transaction. A slot that is not free defers rotation and
+  refuses nothing. A slot is truncated once the drained prefix's fence has
+  `xmin` above its rotation xid. *Evidence:* a committed row was truncated
+  before any batch took it in three cases: with the xid taken before the
+  mirror set, with the mirror set unguarded, and with the truncate not
+  waiting for that `xmin`.
 - **Must:** the truncate barrier decides `has_truncate` over the whole
   fenced window, every slot, in the sealing statement.
 - **Must:** a quiet ring seals while a committed ring row is visible in no
