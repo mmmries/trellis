@@ -52,9 +52,9 @@
 //! drain almost instantly, the common case in this suite's tiny programs —
 //! fully drains it. The writer's row then lands, after the fact, in a slot
 //! whose owning segment already reports `state = 'drained'`: a genuine
-//! **phase-gap straggler** the design's both-slots read is *supposed* to
-//! recover via the immediate successor's own fenced read (`fenced_window`'s
-//! predecessor-half union clause) — but that read only ever runs once the
+//! **phase-gap straggler** the design is *supposed* to recover via the
+//! immediate successor's own fenced read (`fenced_window`) — but that read
+//! only ever runs once the
 //! successor itself gets sealed, and `seal_if_active_nonempty`'s "only seal
 //! a non-empty active segment" busy-loop guard meant nothing ever forced
 //! that seal if the ring went quiet right after (exactly what a `quiesce()`

@@ -57,11 +57,9 @@ use trellis::integer::IntWidth;
 /// `seal::seal_phase1` rotates which ring slot is active every time it's
 /// called (`RING_SIZE = 4`), so a test that seals/drains more than once (as
 /// several below do, to exercise the delta path across several rounds)
-/// cannot hardcode `seg_0` past its first round: the fold's own "phase gap"
-/// mechanism (`seal::fenced_window`'s predecessor-half `UNION ALL`, `docs/
-/// staging-and-claiming/04-claiming-and-the-fold.md`) only ever looks back
-/// *one* generation, so a stale-slot write survives exactly one round past
-/// sealing and then is silently never read by anything.
+/// cannot hardcode `seg_0` past its first round: a row written into a stale
+/// slot belongs to whichever batch's window (`seal::fenced_window`) next sees
+/// it, or is truncated with the slot, not to the batch the test expects.
 async fn active_seg_table(client: &Client) -> String {
     let ring_slot: i16 = client
         .query_one("select ring_slot from segment_pointer", &[])

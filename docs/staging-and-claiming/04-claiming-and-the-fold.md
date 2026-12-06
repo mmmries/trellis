@@ -265,8 +265,8 @@ would fold it to NULL and lose the truncate.
 
 ### Practical notes on the fold
 
-- It reads **both slots** — the sealed slot and its predecessor — under the two
-  visibility terms from [03](03-sealing-and-the-fence.md). The bucket filter sits
+- It reads the batch's fenced window, every slot, under the two visibility
+  terms from [03](03-sealing-and-the-fence.md#the-fence). The bucket filter sits
   *inside* that fenced window, so a key never folds across a boundary its worker
   does not own.
 - Raise the session sort memory before the fold (Trellis uses 64 MB) so the

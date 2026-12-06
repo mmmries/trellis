@@ -45,10 +45,10 @@ and that can be a batch the flip never saw it in:
 
 - a writer that resolved slot *k* before the flip and commits its truncate after
   the flip but before `S_k` puts it in batch *k*;
-- a writer still open at `S_k` puts it in batch *k+1*, through the predecessor
-  half of the both-slots read.
+- a writer still open at `S_k` puts it in batch *k+1*, whose window reads slot
+  *k* too.
 
-So `has_truncate` and `bucket_count` are computed over both halves of the window,
+So `has_truncate` and `bucket_count` are computed over the whole window,
 in the same statement that publishes `S_k`, and `next_claimable_segment` only
 hands out fenced segments. Deciding them from the slot at the flip would let a
 straddling truncate escape the barrier.

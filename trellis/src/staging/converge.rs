@@ -220,8 +220,8 @@ fn converged_sql(token: &str, held: HeldScope) -> String {
     // can land in `r`'s slot *after* its owning segment's fence
     // (`s.fence_snapshot`) was captured. It can never become visible in that
     // immutable fence, so `s` can reach `'drained'` while the straggler sits
-    // there, folded by nobody. Only the immediate successor's fenced read
-    // (`fenced_window`'s predecessor-half union clause) can claim it, and
+    // there, folded by nobody. Only a later batch's window
+    // (`seal::fenced_window`) can claim it, and
     // that only runs once the successor itself seals
     // (`seal::seal_if_active_nonempty`'s empty-segment seals). So a
     // `'drained'` owner clears `r` only when `r` was visible in that owner's

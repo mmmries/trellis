@@ -16,8 +16,8 @@ A `drained` batch is eligible for `TRUNCATE` when **all four** hold:
    is closed;
 2. **`pg_snapshot_xmin(pg_current_snapshot()) > seal_step2`** — every transaction that could
    still write into it has finished;
-3. **its successor is also `drained`** — nobody needs it as the *predecessor*
-   half of a both-slots read ([03](03-sealing-and-the-fence.md));
+3. **its successor is also `drained`** — the successor's window reads this slot
+   and this fence ([03](03-sealing-and-the-fence.md#the-fence));
 4. **no batch older than that successor is anything but `drained`** — no lagging
    worker behind the boundary.
 

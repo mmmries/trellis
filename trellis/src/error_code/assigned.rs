@@ -264,6 +264,7 @@ const ASSIGNED: &[&str] = &[
     "T0255 SharedCondition::CaptureRefreshRefused",
     "T0256 Error::TakeoverTimeout",
     "T0257 Error::RollbackTarget",
+    "T0258 StagingError::MissingPredecessor",
 ];
 
 /// Every `.rs` file under `src/` but this one, as (path, text): read at test
