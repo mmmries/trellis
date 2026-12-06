@@ -115,6 +115,10 @@ const RING_OLDEST_UNDRAINED_AGE_METRIC: &str = "trellis_ring_oldest_undrained_ag
 /// ([`RingGauges::undrained_bytes`]).
 const RING_UNDRAINED_BYTES_METRIC: &str = "trellis_ring_undrained_bytes";
 
+/// Whether each ring slot lacks a valid `row_txid` index, labeled `slot`: 1
+/// while it lacks one, 0 once it has it ([`set_ring_slots_unindexed`]).
+const RING_SLOT_UNINDEXED_METRIC: &str = "trellis_ring_slot_unindexed";
+
 /// The definitions by the status word `Trellis::status` reports, labeled
 /// `status` ([`StatusGauges::definitions`]).
 const DEFINITIONS_METRIC: &str = "trellis_definitions";
@@ -509,6 +513,11 @@ fn describe_metrics() {
          segment appended in order and within the skew of concurrent transactions otherwise."
     );
     metrics::describe_gauge!(
+        RING_SLOT_UNINDEXED_METRIC,
+        "1 for a staging ring slot without a valid row_txid index, read by sequential scan \
+         until the staging worker builds it; 0 once it has one. Labeled by slot."
+    );
+    metrics::describe_gauge!(
         DEFINITIONS_METRIC,
         "Count of definitions by the status word Trellis::status reports (waiting_to_backfill, \
          backfilling, catching_up, live, quarantined, paused), read by the staging worker."
@@ -651,6 +660,26 @@ pub(crate) fn set_ring_gauges(reading: RingGauges) {
     *kept = Some(reading);
 }
 
+/// Sets [`RING_SLOT_UNINDEXED_METRIC`] for every slot: `slots` holds each
+/// slot and whether it lacks a valid `row_txid` index
+/// (`staging::ring_index::slot_states`).
+pub(crate) fn set_ring_slots_unindexed(slots: Vec<(i16, bool)>) {
+    ensure_installed();
+    let state = gauge_state(&instance_log::current());
+    publish_ring_slots_unindexed(&instance(), &slots);
+    *state
+        .ring_unindexed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(slots);
+}
+
+fn publish_ring_slots_unindexed(label: &str, slots: &[(i16, bool)]) {
+    for (slot, unindexed) in slots {
+        metrics::gauge!(RING_SLOT_UNINDEXED_METRIC, INSTANCE_LABEL => label.to_string(), "slot" => slot.to_string())
+            .set(if *unindexed { 1.0 } else { 0.0 });
+    }
+}
+
 fn publish_ring_gauges(label: &str, ring: &RingGauges) {
     metrics::gauge!(RING_ROWS_METRIC, INSTANCE_LABEL => label.to_string()).set(ring.rows as f64);
     metrics::gauge!(RING_BYTES_METRIC, INSTANCE_LABEL => label.to_string()).set(ring.bytes as f64);
@@ -773,6 +802,9 @@ struct GaugeState {
     segments: Mutex<BTreeMap<String, u64>>,
     /// The last ring reading, unset until the first.
     ring: Mutex<Option<RingGauges>>,
+    /// The last reading of which ring slots lack their `row_txid` index, by
+    /// slot, unset until the first.
+    ring_unindexed: Mutex<Option<Vec<(i16, bool)>>>,
     /// The last status reading, unset until the first.
     status: Mutex<Option<StatusGauges>>,
     /// Whether the staging worker leads: 0 until it reports, then
@@ -833,6 +865,14 @@ pub fn refresh_instance_gauges() {
         .as_ref()
     {
         publish_ring_gauges(&label, ring);
+    }
+    if let Some(slots) = state
+        .ring_unindexed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+    {
+        publish_ring_slots_unindexed(&label, slots);
     }
     if let Some(status) = state
         .status

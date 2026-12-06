@@ -172,6 +172,7 @@ function Trellis::self_check
 function Trellis::self_check_job
 function Trellis::shutdown
 function Trellis::status
+function Trellis::unindexed_ring_slots
 function Trellis::uninstall
 function Trellis::uninstall_plan
 function Trellis::watermark_token

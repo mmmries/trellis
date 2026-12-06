@@ -54,6 +54,19 @@ tuples, no free space to reserve. Consequence, per
 [07](07-convergence-and-await.md): disabling autovacuum also disables
 **autoANALYZE**, so these tables have no planner statistics unless you write them.
 
+**The `row_txid` index.** Each slot has a btree on `row_txid`, through which a
+batch read finds its rows in the slot ([03](03-sealing-and-the-fence.md#the-fence)).
+No migration creates it: the staging worker builds it only where no application
+writer can reach the slot, so no writer ever waits on it. Retire builds it after
+the truncate, under the lock it already holds; the flip builds it on the free
+next slot before the pointer moves; and a slot holding rows gets it under
+`SHARE NOWAIT`, on a connection of its own, once every writer that could reach
+the slot has finished. Until a slot has a valid one (the genesis slot, slots
+that held rows when an older release handed over) it is read by sequential
+scan: slower, never different. `status` and the `ring_slot_unindexed` gauge
+name such slots. Await still reads `origin_lsn` through
+`seg_<n>_origin_lsn_idx`.
+
 **The pointer** is a single pinned row (`id bool PRIMARY KEY DEFAULT true CHECK
 (id)`) naming which ring slot is `active`. Writers don't read the row itself:
 they read **its mirror**, a sequence (`ring_slot_mirror`) the seal sets to the

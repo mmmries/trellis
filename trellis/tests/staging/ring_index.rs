@@ -1,0 +1,549 @@
+//! The ring's `row_txid` index (`trellis::staging::ring_index`): each test
+//! is one transition of where it is built, on a real ring. Retire's
+//! truncate, the flip onto a free slot, a slot behind every writer, a slot a
+//! writer may still reach, a locked slot, an `INVALID` index, a build that
+//! dies before its commit, and the window's plan with and without it
+//! (docs/staging-and-claiming/02-the-staging-ring.md#the-objects).
+//!
+//! Nothing here waits on a clock: a step that must not block runs under a
+//! timeout that only a hang reaches.
+
+use std::time::Duration;
+
+use testkit::TestCluster;
+use testkit::connect_raw;
+use tokio_postgres::Client;
+use trellis::staging::ring_index::{
+    SlotIndex, bootstrap_ring_indexes, build_if_behind_every_writer, slot_states,
+};
+use trellis::staging::{retire, seal};
+
+/// Long enough for a loaded box, and reached only by a step that blocks.
+const NEVER_BLOCKS: Duration = Duration::from_secs(30);
+
+async fn seal_and_fence(sealer: &mut Client) -> i64 {
+    let outcome = seal::seal_phase1_waiting(sealer).await;
+    seal::seal_phase2(sealer, outcome.sealed_seg_seq, "wake")
+        .await
+        .expect("seal phase 2");
+    outcome.sealed_seg_seq
+}
+
+async fn mark_drained(client: &Client, seg_seq: i64) {
+    client
+        .execute(
+            "update segments set state = 'drained' where seg_seq = $1",
+            &[&seg_seq],
+        )
+        .await
+        .expect("mark drained");
+}
+
+async fn insert_rows(client: &Client, slot: i16, n: i64) {
+    client
+        .execute(
+            &format!(
+                "insert into seg_{slot} (src_table, key, op, hop_gen) \
+                 select 'orders', g::text, 'recompute', 0 from generate_series(1, $1::int8) g"
+            ),
+            &[&n],
+        )
+        .await
+        .expect("insert rows");
+}
+
+async fn indexes(client: &Client) -> Vec<SlotIndex> {
+    slot_states(client)
+        .await
+        .expect("slot states")
+        .into_iter()
+        .map(|state| state.index)
+        .collect()
+}
+
+async fn index_oid(client: &Client, slot: i16) -> Option<u32> {
+    client
+        .query_one(
+            &format!("select to_regclass('seg_{slot}_row_txid_idx')::oid"),
+            &[],
+        )
+        .await
+        .expect("index oid")
+        .get(0)
+}
+
+async fn active_slot(client: &Client) -> i16 {
+    client
+        .query_one("select ring_slot from segment_pointer", &[])
+        .await
+        .expect("pointer")
+        .get(0)
+}
+
+/// The behind-every-writer pass, failing the test if it blocks.
+async fn pass(client: &mut Client) -> Vec<i16> {
+    tokio::time::timeout(NEVER_BLOCKS, bootstrap_ring_indexes(client))
+        .await
+        .expect("the pass never waits on a lock")
+        .expect("bootstrap pass")
+}
+
+/// Leaves an `INVALID` `seg_{slot}_row_txid_idx`: a `CONCURRENTLY` build
+/// cancelled while it waits out an open writer on the slot.
+async fn plant_invalid_index(dsn: &str, slot: i16) {
+    let mut holder = connect_raw(dsn).await;
+    let hold = holder.transaction().await.expect("begin holder");
+    hold.execute(
+        &format!(
+            "insert into seg_{slot} (src_table, key, op, hop_gen) \
+             values ('orders', 'h', 'recompute', 0)"
+        ),
+        &[],
+    )
+    .await
+    .expect("holder insert");
+    let builder = connect_raw(dsn).await;
+    builder
+        .batch_execute("set statement_timeout = '300ms'")
+        .await
+        .expect("timeout");
+    let err = builder
+        .batch_execute(&format!(
+            "create index concurrently seg_{slot}_row_txid_idx on seg_{slot} (row_txid)"
+        ))
+        .await
+        .expect_err("the build waits on the holder and is cancelled");
+    assert!(format!("{err:?}").contains("57014"), "{err:?}");
+    hold.rollback().await.expect("rollback holder");
+}
+
+/// Retire builds the index after the truncate, and every later truncate
+/// keeps it (the same index, by OID): one build per slot for life.
+#[tokio::test]
+async fn retire_builds_the_index_and_later_truncates_keep_it() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    insert_rows(&sealer, 0, 1000).await;
+    seal_and_fence(&mut sealer).await; // 1, slot 0
+    seal_and_fence(&mut sealer).await; // 2, slot 1
+    mark_drained(&sealer, 1).await;
+    mark_drained(&sealer, 2).await;
+    assert_eq!(indexes(&sealer).await[0], SlotIndex::Missing);
+
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(retired, vec![1]);
+    assert_eq!(indexes(&sealer).await[0], SlotIndex::Valid);
+    let oid = index_oid(&sealer, 0).await;
+
+    // Reused: the ring wraps back onto slot 0 (batch 5), which retires again.
+    for _ in 0..6 {
+        let slot = active_slot(&sealer).await;
+        insert_rows(&sealer, slot, 10).await;
+        seal_and_fence(&mut sealer).await;
+        sealer
+            .batch_execute("update segments set state = 'drained' where state = 'sealed'")
+            .await
+            .expect("drain");
+        retire::retire_drained_segments(&mut sealer)
+            .await
+            .expect("retire");
+    }
+    let batch_5_live: bool = sealer
+        .query_one(
+            "select exists (select 1 from segments where seg_seq = 5)",
+            &[],
+        )
+        .await
+        .expect("registry")
+        .get(0);
+    assert!(!batch_5_live, "slot 0's second batch retired");
+    assert_eq!(indexes(&sealer).await[0], SlotIndex::Valid);
+    assert_eq!(index_oid(&sealer, 0).await, oid, "the truncate keeps it");
+}
+
+/// An `INVALID` index (a failed `CONCURRENTLY` build) counts as missing for
+/// status, is left alone by the pass and the flip, and is made valid by the
+/// truncate in retire's transaction: no drop, no rebuild.
+#[tokio::test]
+async fn an_invalid_index_is_left_for_retire_whose_truncate_makes_it_valid() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    insert_rows(&sealer, 0, 1000).await;
+    seal_and_fence(&mut sealer).await;
+    seal_and_fence(&mut sealer).await;
+    plant_invalid_index(db.dsn(), 0).await;
+    assert_eq!(indexes(&sealer).await[0], SlotIndex::Invalid);
+    let unindexed = trellis::staging::ring_index::unindexed_ring_slots(&sealer)
+        .await
+        .expect("unindexed");
+    assert!(unindexed.contains(&0), "{unindexed:?}");
+
+    // Slot 0 is behind every writer, but its index isn't missing.
+    let states = slot_states(&sealer).await.expect("states");
+    assert!(!states[0].buildable, "{states:?}");
+    assert!(!pass(&mut sealer).await.contains(&0));
+    assert_eq!(indexes(&sealer).await[0], SlotIndex::Invalid);
+
+    mark_drained(&sealer, 1).await;
+    mark_drained(&sealer, 2).await;
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(retired, vec![1]);
+    assert_eq!(indexes(&sealer).await[0], SlotIndex::Valid);
+}
+
+/// The flip builds the (free, empty) next slot's index before the pointer
+/// moves; the pass leaves free slots, and the genesis slot until it is
+/// behind every writer.
+#[tokio::test]
+async fn the_flip_builds_the_next_slot_and_the_pass_leaves_free_slots() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    assert!(pass(&mut c).await.is_empty());
+    assert_eq!(indexes(&c).await, vec![SlotIndex::Missing; 4]);
+    insert_rows(&c, 0, 10).await;
+    seal_and_fence(&mut c).await; // flip to slot 1
+    use SlotIndex::{Missing, Valid};
+    assert_eq!(indexes(&c).await, vec![Missing, Valid, Missing, Missing]);
+    assert!(
+        pass(&mut c).await.is_empty(),
+        "batch 1's successor is unfenced"
+    );
+    seal_and_fence(&mut c).await; // flip to slot 2; batch 1's successor fenced
+    assert_eq!(pass(&mut c).await, vec![0]);
+    assert_eq!(indexes(&c).await, vec![Valid, Valid, Valid, Missing]);
+}
+
+/// Around the ring twice, every flip activates a slot that has its index,
+/// whatever arm built it.
+#[tokio::test]
+async fn the_flip_never_activates_a_slot_without_its_index() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    for round in 0..8 {
+        let slot = active_slot(&c).await;
+        insert_rows(&c, slot, 10).await;
+        seal_and_fence(&mut c).await;
+        let active = active_slot(&c).await;
+        assert_eq!(
+            indexes(&c).await[active as usize],
+            SlotIndex::Valid,
+            "round {round}: slot {active} active without its index"
+        );
+        c.batch_execute("update segments set state = 'drained' where state = 'sealed'")
+            .await
+            .expect("drain");
+        retire::retire_drained_segments(&mut c)
+            .await
+            .expect("retire");
+    }
+}
+
+/// A free next slot that someone else holds a lock on (a manual `VACUUM`)
+/// doesn't hold the flip: it goes ahead without the index, which the slot
+/// gets at its retire.
+#[tokio::test]
+async fn a_locked_free_slot_never_holds_the_flip() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+    insert_rows(&c, 0, 10).await;
+
+    let mut holder = connect_raw(db.dsn()).await;
+    let hold = holder.transaction().await.expect("begin");
+    hold.batch_execute("lock table seg_1 in share update exclusive mode")
+        .await
+        .expect("hold seg_1");
+    let sealed = tokio::time::timeout(NEVER_BLOCKS, seal::seal_phase1_waiting(&mut c))
+        .await
+        .expect("the flip never waits on the next slot's lock");
+    assert_eq!(sealed.next_ring_slot, 1);
+    assert_eq!(indexes(&c).await[1], SlotIndex::Missing);
+    hold.rollback().await.expect("release");
+}
+
+/// The phase gap: the pointer has flipped but the mirror still names the
+/// old slot, so a writer can still reach it. Not built.
+#[tokio::test]
+async fn the_old_slot_of_a_phase_gap_is_not_built() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 10).await;
+    let outcome = seal::seal_phase1_waiting(&mut c).await; // pointer -> 1, mirror on 0
+    assert_eq!(outcome.sealed_ring_slot, 0);
+    assert!(pass(&mut c).await.is_empty());
+    assert_eq!(indexes(&c).await[0], SlotIndex::Missing);
+}
+
+/// A sealed slot holding rows is built once its successor's fence is
+/// published and nothing older than that fence's `xmax` runs. A writer still
+/// open in the slot holds it back, without being waited on.
+#[tokio::test]
+async fn a_writer_mid_transaction_in_the_slot_holds_it_back_without_a_wait() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 50_000).await;
+    let mut writer = connect_raw(db.dsn()).await;
+    let open = writer.transaction().await.expect("begin");
+    open.execute(
+        "insert into seg_0 (src_table, key, op, hop_gen) values ('orders', 'w', 'recompute', 0)",
+        &[],
+    )
+    .await
+    .expect("open writer insert");
+
+    seal_and_fence(&mut c).await; // 1 (slot 0) sealed, the writer in its fence's xip
+    assert!(!slot_states(&c).await.expect("states")[0].buildable);
+    assert!(pass(&mut c).await.is_empty());
+    assert_eq!(indexes(&c).await[0], SlotIndex::Missing);
+    open.commit().await.expect("commit open writer");
+
+    seal_and_fence(&mut c).await; // 2 (slot 1): batch 1's successor fenced
+    assert_eq!(pass(&mut c).await, vec![0]);
+    assert_eq!(indexes(&c).await[0], SlotIndex::Valid);
+}
+
+/// A transaction whose xid is below the successor's fence `xmax` holds
+/// the slot back even if it never touched it: it may yet read the old
+/// mirror and write there. (It starts after batch 1's fence, so the
+/// two-phase seal gate lets batch 2 seal.)
+#[tokio::test]
+async fn an_old_transaction_anywhere_holds_the_slot_back() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 10).await;
+    seal_and_fence(&mut c).await; // 1
+    let mut old = connect_raw(db.dsn()).await;
+    let old_txn = old.transaction().await.expect("begin");
+    old_txn
+        .query_one("select pg_current_xact_id()", &[])
+        .await
+        .expect("assign xid");
+    seal_and_fence(&mut c).await; // 2: batch 1's successor fenced, `old` in its xip
+    assert!(!pass(&mut c).await.contains(&0));
+    old_txn.commit().await.expect("commit");
+    assert!(pass(&mut c).await.contains(&0));
+}
+
+/// A slot whose lock another transaction holds is skipped at once
+/// (`SHARE NOWAIT`), and built on a later pass.
+#[tokio::test]
+async fn a_locked_slot_is_skipped_not_waited_for() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 10).await;
+    seal_and_fence(&mut c).await;
+    seal_and_fence(&mut c).await; // slot 0 is behind every writer
+    let mut holder = connect_raw(db.dsn()).await;
+    let hold = holder.transaction().await.expect("begin");
+    hold.batch_execute("lock table seg_0 in row exclusive mode")
+        .await
+        .expect("hold seg_0");
+    assert!(pass(&mut c).await.is_empty());
+    hold.rollback().await.expect("release");
+    assert_eq!(pass(&mut c).await, vec![0]);
+}
+
+/// The pass never touches the active slot or the mirror's: a writer open on
+/// the mirror's slot doesn't hold the pass up, and neither slot is built.
+#[tokio::test]
+async fn the_pass_never_builds_or_waits_on_the_active_or_mirror_slot() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 10).await;
+    seal_and_fence(&mut c).await; // 1 slot 0
+    seal_and_fence(&mut c).await; // 2 slot 1; pointer and mirror on slot 2
+    // Drop what the flips built, so every slot is a candidate by index.
+    for slot in 1..4 {
+        c.batch_execute(&format!("drop index if exists seg_{slot}_row_txid_idx"))
+            .await
+            .expect("drop");
+    }
+    insert_rows(&c, 2, 10).await;
+    let mut writer = connect_raw(db.dsn()).await;
+    let open = writer.transaction().await.expect("begin");
+    open.execute(
+        "insert into seg_2 (src_table, key, op, hop_gen) values ('orders', 'm', 'recompute', 0)",
+        &[],
+    )
+    .await
+    .expect("mirror writer");
+
+    let built = pass(&mut c).await;
+    assert_eq!(built, vec![0], "slot 1 is unfenced-successor, 2 active");
+    let states = slot_states(&c).await.expect("states");
+    assert!(states.iter().all(|state| !state.buildable), "{states:?}");
+    assert_eq!(indexes(&c).await[2], SlotIndex::Missing);
+    open.commit().await.expect("commit");
+}
+
+/// The per-slot build asks again under its lock rather than trusting the
+/// pass's earlier read: asked for the active slot, a phase-gap slot or a
+/// free one, it builds nothing.
+#[tokio::test]
+async fn the_build_rechecks_its_slot_under_the_lock() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 10).await;
+    seal::seal_phase1_waiting(&mut c).await; // pointer -> 1, mirror still on 0
+    c.batch_execute("drop index seg_1_row_txid_idx")
+        .await
+        .expect("drop the flip's build");
+    for slot in 0..4 {
+        let built = tokio::time::timeout(NEVER_BLOCKS, build_if_behind_every_writer(&mut c, slot))
+            .await
+            .expect("never blocks")
+            .expect("build");
+        assert!(!built, "slot {slot}");
+    }
+    assert_eq!(indexes(&c).await, vec![SlotIndex::Missing; 4]);
+}
+
+/// A build that dies before its commit leaves nothing (the build is
+/// transactional), and the next pass builds the slot.
+#[tokio::test]
+async fn a_build_killed_before_its_commit_leaves_nothing_and_is_redone() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 10).await;
+    seal_and_fence(&mut c).await;
+    seal_and_fence(&mut c).await;
+    let mut builder = connect_raw(db.dsn()).await;
+    let pid: i32 = builder
+        .query_one("select pg_backend_pid()", &[])
+        .await
+        .expect("pid")
+        .get(0);
+    let txn = builder.transaction().await.expect("begin");
+    txn.batch_execute(
+        "lock table seg_0 in share mode nowait; \
+         create index seg_0_row_txid_idx on seg_0 (row_txid)",
+    )
+    .await
+    .expect("uncommitted build");
+    // With a timeout, Postgres returns once the backend has exited, its
+    // transaction rolled back and its locks released.
+    let gone: bool = c
+        .query_one("select pg_terminate_backend($1, 30000)", &[&pid])
+        .await
+        .expect("terminate")
+        .get(0);
+    assert!(gone);
+    drop(txn);
+    drop(builder);
+    assert_eq!(indexes(&c).await[0], SlotIndex::Missing);
+    assert_eq!(pass(&mut c).await, vec![0]);
+    assert_eq!(indexes(&c).await[0], SlotIndex::Valid);
+}
+
+/// The leader's tick starts the pass in a task of its own and reports the
+/// unindexed slots; the task builds slot 0.
+#[tokio::test]
+async fn the_leader_runs_the_pass_beside_its_tick() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+    insert_rows(&c, 0, 10).await;
+    seal_and_fence(&mut c).await;
+    seal_and_fence(&mut c).await;
+
+    let config = trellis::Config::from_dsn(db.dsn()).expect("config");
+    let pool = trellis::pool::Pool::new(&config).expect("pool");
+    let mut leader = trellis::client::LeaderTick::new(pool, "trellis");
+    assert!(!leader.tick(&mut c).await, "tick failed");
+    let built = tokio::time::timeout(NEVER_BLOCKS, leader.ring_index_pass())
+        .await
+        .expect("the pass ends")
+        .expect("the tick started a pass")
+        .expect("the pass");
+    assert_eq!(built, vec![0]);
+    assert_eq!(indexes(&c).await[0], SlotIndex::Valid);
+}
+
+/// Writes `n` fabricated in-progress xids into batch `seg_seq`'s fence, just
+/// below its `xmax`: only the window's `in` list reads them.
+async fn fabricate_xip(c: &Client, seg_seq: i64, n: u64) {
+    let fence: String = c
+        .query_one(
+            "select fence_snapshot::text from segments where seg_seq = $1",
+            &[&seg_seq],
+        )
+        .await
+        .expect("fence")
+        .get(0);
+    let xmax: u64 = fence.split(':').nth(1).unwrap().parse().unwrap();
+    assert!(xmax > n + 3, "too few xids to fabricate {n} below {xmax}");
+    let xmin = xmax - n;
+    let xip: Vec<String> = (xmin..xmax).map(|x| x.to_string()).collect();
+    c.execute(
+        "update segments set fence_snapshot = $1::text::pg_snapshot where seg_seq = $2",
+        &[&format!("{xmin}:{xmax}:{}", xip.join(",")), &seg_seq],
+    )
+    .await
+    .expect("fabricate fence");
+}
+
+fn reads_by_index(plan: &str, slot: i16) -> bool {
+    let index = format!("seg_{slot}_row_txid_idx");
+    plan.contains(&format!("Bitmap Index Scan on {index}"))
+        || plan.contains(&format!("Index Scan using {index}"))
+}
+
+/// The window reads a large slot that isn't the batch's own through the
+/// index once it exists, by sequential scan before, and keeps the index
+/// with a long in-progress list, whose read is pinned. No statistics on the
+/// slot, as on a real ring. Asserts plan shape only. ~500k rows.
+#[tokio::test]
+async fn the_window_reads_a_large_slot_through_the_index() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 500_000).await;
+    seal_and_fence(&mut c).await; // 1, slot 0 holds 500k rows
+    insert_rows(&c, 1, 100).await;
+    seal_and_fence(&mut c).await; // 2, slot 1: its window locates slot 0 by row_txid
+    seal_and_fence(&mut c).await; // 3, so batch 2's successor is fenced
+
+    let (before, _) = seal::fenced_window_plan(&mut c, 2).await.expect("plan");
+    assert!(before.contains("Seq Scan on seg_0"), "{before}");
+    assert!(!reads_by_index(&before, 0), "{before}");
+
+    assert!(pass(&mut c).await.contains(&0));
+    let (short, pinned) = seal::fenced_window_plan(&mut c, 2).await.expect("plan");
+    assert!(reads_by_index(&short, 0), "{short}");
+    assert!(!pinned, "no in-progress list, no pin");
+
+    // 300 literals: past where every version tips an unpinned plan to a
+    // sequential scan.
+    fabricate_xip(&c, 1, 300).await;
+    let (long, pinned) = seal::fenced_window_plan(&mut c, 2).await.expect("plan");
+    assert!(pinned);
+    assert!(reads_by_index(&long, 0), "{long}");
+    assert!(long.contains("row_txid = ANY"), "the in list: {long}");
+}

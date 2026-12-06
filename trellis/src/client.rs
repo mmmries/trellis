@@ -1608,6 +1608,8 @@ struct Leader {
     next_reconcile: Instant,
     backoff: crate::refused_steps::StepBackoff,
     limiter: crate::refused_steps::LogLimiter,
+    /// The `row_txid` index's behind-every-writer pass, when one runs.
+    ring_index: staging::ring_index::BuildTask,
 }
 
 impl Leader {
@@ -1622,6 +1624,7 @@ impl Leader {
             next_reconcile: crate::clock::now(),
             backoff: Default::default(),
             limiter: Default::default(),
+            ring_index: Default::default(),
         }
     }
 
@@ -1850,6 +1853,31 @@ impl Leader {
                     staging::retire_drained_segments(c).await
                 );
             }
+            if !failed {
+                // The ring's `row_txid` index (`staging::ring_index`): the
+                // gauge names the slots without a valid one, and a slot
+                // behind every writer gets it from a task of its own, never
+                // on this connection. A failed read skips both.
+                let mut ignored = false;
+                if let Some(states) = step!(
+                    "ring_index",
+                    ignored,
+                    staging::ring_index::slot_states(&*c).await
+                ) {
+                    crate::metrics::set_ring_slots_unindexed(
+                        states
+                            .iter()
+                            .map(|state| {
+                                (
+                                    state.slot,
+                                    state.index != staging::ring_index::SlotIndex::Valid,
+                                )
+                            })
+                            .collect(),
+                    );
+                    self.ring_index.poll(&states, &self.config.pool).await;
+                }
+            }
             if !failed
                 && let Some(n) = step!(
                     "collect_tombstones",
@@ -1991,6 +2019,12 @@ impl LeaderTick {
     /// The steps the role is refused now.
     pub fn refused(&self) -> Vec<crate::RefusedStep> {
         self.0.config.refused.snapshot()
+    }
+
+    /// Waits for the `row_txid` index pass the last tick started, if it
+    /// started one, and returns the slots it built.
+    pub async fn ring_index_pass(&mut self) -> Option<Result<Vec<i16>, StagingError>> {
+        self.0.ring_index.join().await
     }
 }
 

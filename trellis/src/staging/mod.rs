@@ -54,6 +54,7 @@ pub(crate) mod pause_message;
 pub mod quarantine;
 pub mod retire;
 pub(crate) mod ring_gauges;
+pub mod ring_index;
 pub(crate) mod schema_change;
 pub mod seal;
 pub mod self_check;

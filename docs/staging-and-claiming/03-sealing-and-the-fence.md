@@ -59,8 +59,12 @@ row, and every committed row is claimed by the first fence taken after its
 commit.
 
 A slot is read by `row_txid`: from `xmax(S_{k-1})` up to `xmax(S_k)`, plus the
-ids in progress at `S_{k-1}`, inlined as `xid8` literals. The two visibility
-tests then decide. With no batch below *k* (genesis, a restore) `S_{k-1}` is
+ids in progress at `S_{k-1}`, inlined as `xid8` literals, through the slot's
+[`row_txid` index](02-the-staging-ring.md#the-objects) where it has one and by
+sequential scan where it doesn't. The ring has no planner statistics, so a long
+in-progress list would plan a sequential scan even with the index: a read
+with any such literal turns `enable_seqscan` off for its one statement. The two
+visibility tests then decide. With no batch below *k* (genesis, a restore) `S_{k-1}` is
 empty. A predecessor row that is gone while an older one is live fails loud
 ([T0258](../errors.md#t0258-missingpredecessor)).
 
@@ -88,8 +92,12 @@ version.
 2. stamp `seal_step1 = pg_current_xact_id()`;
 3. fill the **predecessor's** `seal_step2` with this flip's xid;
 4. allocate the next `seg_seq` into the next slot as `active`;
-5. flip the pointer — last;
-6. `COMMIT`.
+5. build the next slot's [`row_txid` index](02-the-staging-ring.md#the-objects)
+   if it has none: the slot is free, so empty, and no writer reaches it before
+   the mirror set. Under `SHARE NOWAIT`, so a lock someone else holds on it
+   skips the build rather than holding the flip;
+6. flip the pointer — last;
+7. `COMMIT`.
 
 **Phase 2** (separate autocommit statements, after the flip has committed and is
 visible):

@@ -98,8 +98,13 @@ pub(crate) async fn pause_readers(pool: &Pool, seg_seqs: &[i64]) -> Result<(), A
     // The refusals a refused re-read's marker records, by table.
     let mut refused: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for seg_seq in marked {
-        let (window, params) =
-            super::seal::fenced_window(&**client, seg_seq, "src_table, op, new_image").await?;
+        // Read-only, so unfenced: a transaction only so that a pinned plan
+        // (`seal::with_window_plan`) ends with it.
+        let txn = crate::fence::build_pooled(&mut client)
+            .read_only(true)
+            .start()
+            .await?;
+        let window = super::seal::fenced_window(&*txn, seg_seq, "src_table, op, new_image").await?;
         let sql = format!(
             "select w.src_table, \
                     coalesce(array_agg(distinct m.c) filter (where m.c is not null), '{{}}'), \
@@ -107,16 +112,25 @@ pub(crate) async fn pause_readers(pool: &Pool, seg_seqs: &[i64]) -> Result<(), A
                     coalesce(array_agg(distinct 'role ' || (w.new_image ->> 'role') || ': ' \
                         || (w.new_image ->> 'refused')) \
                         filter (where w.new_image ? 'refused'), '{{}}') \
-             from ({window}) w \
+             from ({}) w \
              left join lateral jsonb_array_elements_text(w.new_image -> 'missing') as m(c) \
                on true \
              where w.op = '{op}' \
              group by w.src_table",
+            window.sql,
             op = crate::capture::sql::SCHEMA_CHANGED_OP,
         );
-        let param_refs: Vec<&(dyn ToSql + Sync)> =
-            params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        for row in client.query(&sql, &param_refs).await? {
+        let param_refs: Vec<&(dyn ToSql + Sync)> = window
+            .params
+            .iter()
+            .map(|p| p as &(dyn ToSql + Sync))
+            .collect();
+        let rows = super::seal::with_window_plan(&*txn, &window, async || {
+            Ok(txn.query(&sql, &param_refs).await?)
+        })
+        .await?;
+        txn.commit().await?;
+        for row in rows {
             let table: String = row.get(0);
             let columns: Vec<String> = row.get(1);
             let key_missing: bool = row.get(2);

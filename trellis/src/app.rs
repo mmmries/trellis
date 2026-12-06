@@ -2069,6 +2069,19 @@ impl Trellis {
         .await
     }
 
+    /// The staging ring's slots (0 to 3, table `seg_<slot>`) that have no
+    /// valid `row_txid` index yet. The staging worker builds it on each slot
+    /// where no application writer can reach it; until then a batch read of
+    /// that slot is a sequential scan, which is slower but returns the same
+    /// rows.
+    pub async fn unindexed_ring_slots(&self) -> Result<Vec<i16>, TrellisError> {
+        self.call(async {
+            let client = self.pool.get().await?;
+            Ok(crate::staging::ring_index::unindexed_ring_slots(&**client).await?)
+        })
+        .await
+    }
+
     /// A read-your-writes watermark: `pg_current_wal_insert_lsn()`, read on a
     /// freshly acquired pool connection.
     ///

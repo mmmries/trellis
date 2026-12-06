@@ -165,6 +165,10 @@ async fn report(trellis: &Trellis) -> Result<String, String> {
         .poisoned_since(UNIX_EPOCH)
         .await
         .map_err(|err| err.to_string())?;
+    let unindexed = trellis
+        .unindexed_ring_slots()
+        .await
+        .map_err(|err| err.to_string())?;
 
     let mut out = String::new();
     if let Some(seen) = below_floor {
@@ -176,12 +180,27 @@ async fn report(trellis: &Trellis) -> Result<String, String> {
     if let Some(pending) = pending {
         out.push_str(&format!("Migrations pending: {pending}\n\n"));
     }
+    out.push_str(&format_unindexed_ring_slots(&unindexed));
     out.push_str("Transform definitions:\n");
     out.push_str(&format_definitions(&listed));
     out.push('\n');
     out.push_str(&format_poisoned(&poisoned));
 
     Ok(out)
+}
+
+/// The ring slots without their `row_txid` index, on one line, or nothing
+/// when every slot has it.
+fn format_unindexed_ring_slots(slots: &[i16]) -> String {
+    if slots.is_empty() {
+        return String::new();
+    }
+    let tables: Vec<String> = slots.iter().map(|slot| format!("seg_{slot}")).collect();
+    format!(
+        "Ring slots without their row_txid index: {} (read by sequential scan until the \
+         staging worker builds it)\n\n",
+        tables.join(", ")
+    )
 }
 
 fn format_poisoned(poisoned: &[trellis::PoisonEntry]) -> String {
@@ -604,6 +623,17 @@ mod tests {
         let err = parse(&["bogus".to_string()]).unwrap_err();
         assert!(err.contains("takes no arguments"));
         assert!(err.contains("Usage: trellis status"));
+    }
+
+    #[test]
+    fn the_ring_slots_without_their_index_are_named_on_one_line() {
+        assert_eq!(format_unindexed_ring_slots(&[]), "");
+        let line = format_unindexed_ring_slots(&[0, 3]);
+        assert!(
+            line.starts_with("Ring slots without their row_txid index: seg_0, seg_3 ("),
+            "{line}"
+        );
+        assert!(line.ends_with(")\n\n"), "{line}");
     }
 
     #[test]

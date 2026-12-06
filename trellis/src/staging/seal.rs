@@ -217,6 +217,11 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
     )
     .await?;
 
+    // The next slot's `row_txid` index, if it has none: the slot is free,
+    // so empty, and no writer reaches it before the mirror moves to it,
+    // after this transaction commits.
+    super::ring_index::create_before_flip(&*txn, next_ring_slot).await?;
+
     // Flip the pointer last.
     txn.execute(
         "update segment_pointer set active_seq = $1, ring_slot = $2",
@@ -354,7 +359,11 @@ pub async fn seal_phase2(
     let Some(row) = client.query_opt(WINDOW_REGISTRY_SQL, &[&seg_seq]).await? else {
         return Ok(());
     };
-    let (window, params) = window_sql(
+    let Window {
+        sql: window,
+        params,
+        pin_plan,
+    } = Window::new(
         &window_inputs(seg_seq, &row, fence)?,
         "op, src_table, new_image",
     );
@@ -417,7 +426,10 @@ pub async fn seal_phase2(
         params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
     param_refs.push(&seg_seq);
     param_refs.push(&wake_channel);
-    crate::fence::execute(client, &sql, &param_refs).await?;
+    // The statement is its transaction's only one, so a pinned plan
+    // (`with_window_plan`) needs no reset.
+    let pin = pin_plan.then_some(PIN_PLAN_SQL);
+    crate::fence::execute_after(client, pin, &sql, &param_refs).await?;
     Ok(())
 }
 
@@ -626,7 +638,8 @@ pub async fn recover_stuck_seals(
 /// placeholder order (`$1` = this segment's fence, `$2` = the predecessor's,
 /// if one applies) — the caller embeds the text (as a CTE or subquery) and
 /// binds the returned params first, continuing its own placeholders from
-/// `params.len() + 1`.
+/// `params.len() + 1` — and runs its statement through
+/// [`with_window_plan`].
 ///
 /// Fails loud rather than guess admit-all or admit-none: a `sealed` segment
 /// with no fence is the crash window (`UnfencedSealedSegment`), and so is a
@@ -637,12 +650,82 @@ pub(crate) async fn fenced_window(
     client: &impl GenericClient,
     seg_seq: i64,
     columns: &str,
-) -> Result<(String, Vec<String>), StagingError> {
+) -> Result<Window, StagingError> {
     let row = client.query_one(WINDOW_REGISTRY_SQL, &[&seg_seq]).await?;
     let fence: Option<String> = row.get(1);
     let fence = fence.ok_or(StagingError::UnfencedSealedSegment { seg_seq })?;
     let inputs = window_inputs(seg_seq, &row, fence)?;
-    Ok(window_sql(&inputs, columns))
+    Ok(Window::new(&inputs, columns))
+}
+
+/// A rendered window ([`fenced_window`]): its SQL, its fence parameters in
+/// placeholder order, and whether a statement reading it pins its plan
+/// ([`with_window_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Window {
+    pub(crate) sql: String,
+    pub(crate) params: Vec<String>,
+    pub(crate) pin_plan: bool,
+}
+
+impl Window {
+    fn new(inputs: &WindowInputs, columns: &str) -> Window {
+        let (sql, params) = window_sql(inputs, columns);
+        Window {
+            sql,
+            params,
+            pin_plan: pins_plan(inputs),
+        }
+    }
+}
+
+/// Whether a read of the window pins its plan: when it locates rows by an
+/// `in` list of `xip(S_{k-1})` literals. Without statistics (the ring is
+/// never analyzed on `row_txid`) each literal adds the planner's default
+/// equality selectivity, so a long enough list tips every arm to a
+/// sequential scan even with the `row_txid` index; where it tips varies by
+/// version and slot size (about 30 to 300 literals on a 500k-row slot,
+/// Postgres 15 to 18), so any list pins. A bare range plans the index
+/// unaided. Without the index the pin changes nothing: a sequential scan is
+/// then the arm's only plan.
+fn pins_plan(w: &WindowInputs) -> bool {
+    w.pred
+        .as_ref()
+        .is_some_and(|pred| !pred.bounds.xip.is_empty())
+}
+
+/// Reads `enable_seqscan`, then turns it off for the rest of the
+/// transaction; returns the value it had.
+const PIN_PLAN_SQL: &str = "\
+    with prior as materialized (select current_setting('enable_seqscan') as v) \
+    select v, set_config('enable_seqscan', 'off', true) from prior";
+
+/// Runs `read`, one statement over a window, inside the open transaction
+/// `txn`, with the plan pinned when the window asks for it
+/// ([`Window::pin_plan`]): `enable_seqscan` is off for that statement and
+/// back to its prior value right after, so no other statement of the
+/// transaction plans under it. A failed `read` leaves the transaction
+/// aborted, so nothing else runs in it before its rollback (or a savepoint's,
+/// which reverts the setting too).
+///
+/// `enable_seqscan` only adds a cost to a sequential scan, so a scan with no
+/// other plan (the batch's own slot, a slot without the index, a small
+/// catalog table) still runs as one. Every caller's statement reads only the
+/// window's slots and small tables, and Trellis sessions run with JIT off,
+/// so the added cost moves no other plan.
+pub(crate) async fn with_window_plan<T>(
+    txn: &impl GenericClient,
+    window: &Window,
+    read: impl AsyncFnOnce() -> Result<T, StagingError>,
+) -> Result<T, StagingError> {
+    if !window.pin_plan {
+        return read().await;
+    }
+    let prior: String = txn.query_one(PIN_PLAN_SQL, &[]).await?.get(0);
+    let out = read().await?;
+    txn.execute("select set_config('enable_seqscan', $1, true)", &[&prior])
+        .await?;
+    Ok(out)
 }
 
 /// The registry rows a window reads, in one statement: batch `$1`'s tag and
@@ -835,17 +918,54 @@ pub async fn fenced_rows(
     client: &impl GenericClient,
     seg_seq: i64,
 ) -> Result<Vec<String>, StagingError> {
-    let (sql, params) =
-        fenced_window(client, seg_seq, "tableoid::text || ':' || ctid::text").await?;
-    let param_refs: Vec<&(dyn ToSql + Sync)> =
-        params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+    let window = fenced_window(client, seg_seq, "tableoid::text || ':' || ctid::text").await?;
+    let param_refs: Vec<&(dyn ToSql + Sync)> = window
+        .params
+        .iter()
+        .map(|p| p as &(dyn ToSql + Sync))
+        .collect();
     let rows = client
-        .query(&sql, &param_refs)
+        .query(&window.sql, &param_refs)
         .await?
         .into_iter()
         .map(|r| r.get(0))
         .collect();
     Ok(rows)
+}
+
+/// The plan batch `seg_seq`'s fold-shaped read gets, as `EXPLAIN (COSTS
+/// OFF)` text, planned as production plans it (`with_window_plan`, in a
+/// read-only transaction), and whether the window pinned it.
+#[cfg(any(test, feature = "internals"))]
+pub async fn fenced_window_plan(
+    client: &mut Client,
+    seg_seq: i64,
+) -> Result<(String, bool), StagingError> {
+    let txn = crate::fence::build(client).read_only(true).start().await?;
+    let seqscan = "select current_setting('enable_seqscan')";
+    let before: String = txn.query_one(seqscan, &[]).await?.get(0);
+    let window = fenced_window(&*txn, seg_seq, "key").await?;
+    let param_refs: Vec<&(dyn ToSql + Sync)> = window
+        .params
+        .iter()
+        .map(|p| p as &(dyn ToSql + Sync))
+        .collect();
+    let sql = format!("explain (costs off) {}", window.sql);
+    let rows = with_window_plan(&*txn, &window, async || {
+        Ok(txn.query(&sql, &param_refs).await?)
+    })
+    .await?;
+    // The pin ends with the statement: the transaction's next one plans as
+    // before it.
+    let after: String = txn.query_one(seqscan, &[]).await?.get(0);
+    assert_eq!(after, before, "the pinned plan leaked past its statement");
+    txn.commit().await?;
+    let plan = rows
+        .into_iter()
+        .map(|r| r.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((plan, window.pin_plan))
 }
 
 /// How long [`seal_phase1_waiting`] waits for the seal gate: long enough for
@@ -1103,7 +1223,9 @@ mod stamp_tests {
 
 #[cfg(test)]
 mod window_tests {
-    use super::{Fence, FenceBounds, StagingError, WindowInputs, predecessor_fence, window_sql};
+    use super::{
+        Fence, FenceBounds, StagingError, WindowInputs, pins_plan, predecessor_fence, window_sql,
+    };
 
     fn fence(text: &str) -> Fence {
         Fence::new(text.to_string())
@@ -1382,6 +1504,23 @@ mod window_tests {
             .collect();
         keys.sort();
         keys
+    }
+
+    /// A window pins its plan exactly when it locates rows by an `in` list:
+    /// not at genesis, not with an empty `xip(S_{k-1})`.
+    #[test]
+    fn a_window_pins_its_plan_only_for_an_in_list() {
+        let inputs = |pred: Option<&str>| WindowInputs {
+            own_slot: Some(1),
+            fence: fence("100:120:"),
+            pred: pred.map(fence),
+            next_owner_slot: Some(2),
+        };
+        assert!(!pins_plan(&inputs(None)));
+        assert!(!pins_plan(&inputs(Some("90:100:"))));
+        assert!(pins_plan(&inputs(Some("90:100:95"))));
+        let (sql, _) = window_sql(&inputs(Some("90:100:95")), "key");
+        assert!(sql.contains("row_txid in ('95'::xid8)"), "{sql}");
     }
 
     /// The predecessor is the row right below; no row below is genesis; a
