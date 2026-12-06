@@ -1278,11 +1278,27 @@ async fn a_truncate_bearing_batch_seals_single_bucket_with_has_truncate_set() {
         insert_recompute(&sealer, "seg_0", &format!("row-{i}")).await;
     }
     insert_truncate(&sealer, "seg_0").await;
+    sealer
+        .execute(
+            "insert into seg_0 (src_table, key, op, hop_gen) \
+             values ('customers', 'c-1', 'recompute', 0)",
+            &[],
+        )
+        .await
+        .expect("insert a row of another table");
 
     let outcome = seal::seal_phase1(&mut sealer).await.expect("seal phase 1");
     seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
         .await
         .expect("seal phase 2");
+    assert_eq!(
+        seal_tables(&sealer, outcome.sealed_seg_seq).await,
+        (
+            Some(vec!["customers".to_string(), "orders".to_string()]),
+            Some(vec!["orders".to_string()])
+        ),
+        "the seal records every table the batch holds, and the one it truncates"
+    );
 
     let row = sealer
         .query_one(
@@ -1328,6 +1344,48 @@ async fn a_truncate_bearing_batch_seals_single_bucket_with_has_truncate_set() {
         !has_truncate2,
         "has_truncate must not spill over from an earlier segment"
     );
+    assert_eq!(
+        seal_tables(&sealer, outcome2.sealed_seg_seq).await,
+        (Some(vec!["orders".to_string()]), Some(vec![])),
+        "a batch with no truncate truncates no table"
+    );
+
+    // An empty batch holds no table: `NULL` would mean every table.
+    let outcome3 = seal::seal_phase1(&mut sealer)
+        .await
+        .expect("seal phase 1 (segment 3)");
+    seal::seal_phase2(&sealer, outcome3.sealed_seg_seq, "wake")
+        .await
+        .expect("seal phase 2 (segment 3)");
+    assert_eq!(
+        seal_tables(&sealer, outcome3.sealed_seg_seq).await,
+        (Some(vec![]), Some(vec![])),
+        "an empty batch records empty sets"
+    );
+}
+
+/// `(src_tables, truncated_tables)` for `seg_seq`, each sorted.
+async fn seal_tables(client: &Client, seg_seq: i64) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let row = client
+        .query_one(
+            "select (select array_agg(t order by t) filter (where t is not null) \
+                     from unnest(src_tables) t), \
+                    (select array_agg(t order by t) filter (where t is not null) \
+                     from unnest(truncated_tables) t), \
+                    src_tables is null, truncated_tables is null \
+             from segments where seg_seq = $1",
+            &[&seg_seq],
+        )
+        .await
+        .expect("read segment tables");
+    let sorted = |i: usize, null: usize| -> Option<Vec<String>> {
+        if row.get::<_, bool>(null) {
+            None
+        } else {
+            Some(row.get::<_, Option<Vec<String>>>(i).unwrap_or_default())
+        }
+    };
+    (sorted(0, 2), sorted(1, 3))
 }
 
 /// A truncate row, as capture would stage one.
@@ -1407,6 +1465,11 @@ async fn a_truncate_committed_between_the_flip_and_the_fence_reaches_the_barrier
     let (bucket_count, has_truncate, row_count) = seal_decisions(&sealer, 1).await;
     assert!(has_truncate, "batch 1 holds the truncate, so has_truncate");
     assert_eq!(
+        seal_tables(&sealer, 1).await.1,
+        Some(vec!["orders".to_string()]),
+        "batch 1 records the table it truncates"
+    );
+    assert_eq!(
         bucket_count, 1,
         "a truncate-bearing batch seals single-bucket"
     );
@@ -1455,6 +1518,12 @@ async fn a_truncate_claimed_through_the_predecessor_half_reaches_the_barrier() {
 
     let (bucket_count_1, has_truncate_1, row_count_1) = seal_decisions(&sealer, 1).await;
     assert!(!has_truncate_1, "batch 1 never sees the truncate");
+    assert_eq!(seal_tables(&sealer, 1).await.1, Some(vec![]));
+    assert_eq!(
+        seal_tables(&sealer, 2).await.1,
+        Some(vec!["orders".to_string()]),
+        "batch 2 records the truncate it holds through its predecessor half"
+    );
     assert_eq!((bucket_count_1, row_count_1), (1, 1));
 
     let (bucket_count_2, has_truncate_2, row_count_2) = seal_decisions(&sealer, 2).await;
