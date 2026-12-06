@@ -292,9 +292,9 @@ writer is the application, at whatever isolation level it chose.
   fence, and then stops. *Evidence:* a writer with the newest xid, open while
   a fence was taken, was in neither the fence nor its in-progress list; a
   test by change id alone never sealed it.
-- **Must:** a fence is kept while its batch or the next one is undrained.
-  Fences below the contiguous drained prefix may be deleted; the prefix's own
-  fence is kept. Deleting a fence is never tied to truncating a slot.
+- **Must:** fences below the contiguous drained prefix may be deleted; the
+  prefix's own fence and every fence above it are kept. Deleting a fence is
+  never tied to truncating a slot.
 - **Per-key order is `(lsn, change_id)`**, with the `lsn` read in the
   trigger. Cross-key commit order is not available from triggers and, under
   I3, not needed. *Evidence:* with concurrent writers on one key per-key
@@ -941,7 +941,7 @@ combination of values a reader sees
 
 - **Must (R9, the barrier holds on both sides):** a source `TRUNCATE` stages
   one truncate row, and its page waits for every earlier page of its table
-  and every later page waits for it. It passes the same claim check as any
+  and every later page of its table waits for it. It passes the same claim check as any
   page. Segments are fenced and claimed in `seg_seq` order, and the barrier
   is evaluated per table, at batch grain, when a page is claimed, not when it
   is planned. *Evidence:* in my
