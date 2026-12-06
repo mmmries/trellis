@@ -719,7 +719,7 @@ The steps are in [builds](../staging-and-claiming/builds.md).
   writes/s the oracle matched, with 196–361k changes correctly skipped by
   chunk bases and 0 in-progress ids. With fence-only seals, recording the
   active segment let a start commit two seals after its read, and a dropped
-  delete stayed in the target in 7 of 20 scenarios of my model; the
+  delete stayed in the target in 7 of 20 scenarios of a model; the
   transaction rule was exact in all 20 and in 8 soak runs.
 - **Must:** a chunk is one short transaction. It reads the range's keys and
   locks their entries in key order, inserting a placeholder for each key that
