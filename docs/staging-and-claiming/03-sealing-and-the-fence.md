@@ -53,9 +53,10 @@ calls it `seal_snapshot`). The batch is then:
 > **Batch *k*** = every ring row, in any slot, **visible in `S_k`** and **not**
 > visible in `S_{k-1}`.
 
-A row belongs to the first fence that shows it. Fences are taken in order and
-only grow, so no two batches claim a row, and every committed row is claimed by
-the first fence taken after its commit.
+Apart from the two-phase terms below, a row belongs to the first fence that
+shows it. Fences are taken in order and only grow, so no two batches claim a
+row, and every committed row is claimed by the first fence taken after its
+commit.
 
 A slot is read by `row_txid`: from `xmax(S_{k-1})` up to `xmax(S_k)`, plus the
 ids in progress at `S_{k-1}`, inlined as `xid8` literals. The two visibility
@@ -189,9 +190,10 @@ and `bucket_count` (the partition, [04](04-claiming-and-the-fold.md)). All three
 describe the batch's **contents**, and those are fixed by its fenced window, not
 by what the slot held at the flip.
 The flip does not stop appends: a straddler that resolved slot *k* before the
-flip commits into it afterwards If it commits before `S_k` its rows are
-batch *k*'s; if it is still open at `S_k` they are batch *k+1*'s. Sizing at the flip would miss both, so a truncate could
-escape `has_truncate` and a truncate-bearing batch could seal multi-bucket.
+flip commits into it afterwards. If it commits before `S_k` its rows are batch
+*k*'s; if it is still open at `S_k` they are batch *k+1*'s. Sizing at the flip
+would miss both, so a truncate could escape `has_truncate` and a
+truncate-bearing batch could seal multi-bucket.
 
 So the statement that publishes `S_k` also sizes the batch, over the fenced
 window:
@@ -275,8 +277,8 @@ that one seal, with its xid bump, each time the ring goes idle.
 
 ### The phase-gap straggler
 
-A writer that lands in `slot_k` *before* `S_k` is captured is batch *k*'s. A writer can also land in `slot_k`
-**after** `S_k` is captured — it read the pointer as *k* under the plain unlocked
+A writer that lands in `slot_k` *before* `S_k` is captured is batch *k*'s. A
+writer can also land in `slot_k` **after** `S_k` is captured — it read the pointer as *k* under the plain unlocked
 read, and a concurrent seal flipped the pointer away before its row committed.
 Such a row can never be visible in the now-immutable `S_k`, so the only read that
 folds it in is the successor's window — which runs only once `slot_{k+1}`
