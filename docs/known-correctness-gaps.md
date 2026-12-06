@@ -532,9 +532,8 @@ later in the same batch.
 
 **What goes wrong:** the drain folds the row's change and the truncate into
 one record, read as a truncate at the row's position. The row's change is
-dropped. An aggregate also loses every change between the truncate and it.
-A 1-1 target that held the row before the truncate also loses the rows the
-row's statement wrote.
+dropped, and every target of the table also loses each change from the
+truncate up to and including the row's statement.
 
 **Detected by:** `self_check`.
 

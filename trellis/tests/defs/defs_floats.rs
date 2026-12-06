@@ -678,7 +678,7 @@ async fn a_float_join_key_is_rejected_by_name() {
 /// that names the column.
 ///
 /// `real` is classified as a float, not `ValueType::Numeric`, so it does not
-/// get waved through: no rule admits a float group key.
+/// get waved through: a float group key is not admitted yet.
 #[test]
 fn a_float_group_by_key_is_rejected() {
     for column in ["f4", "f8"] {

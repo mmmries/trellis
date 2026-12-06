@@ -402,10 +402,10 @@ pub enum ValidationError {
     /// An `super::ast::KeySpace::Aggregate` definition's `GROUP BY` names a
     /// column that isn't a real source column.
     UnresolvedGroupByColumn { column: String },
-    /// A `GROUP BY` names a column whose type is no `GROUP BY` key: `real` or
-    /// `double precision`, or a family Trellis only passes through (for
-    /// example `interval`, whose `'1 day' = '24 hours'` render differently;
-    /// `money`, which renders under `lc_monetary`; `json`, which has no `=`).
+    /// A `GROUP BY` names a column whose type is no `GROUP BY` key: `real`,
+    /// `double precision` or `interval`, not admitted yet, or a family
+    /// Trellis only passes through (for example `money`, which renders under
+    /// `lc_monetary`; `json`, which has no `=`).
     UnsupportedGroupByKeyType {
         column: String,
         value_type: ValueType,
@@ -3986,9 +3986,9 @@ fn group_by_key_rule(value_type: ValueType) -> Option<super::registry::GroupByKe
         // text: it parses the image into the typed column through `boolin`,
         // which accepts both (`docs/type-support.md#text-rendering`).
         ValueType::Boolean => Some(super::registry::GroupByKeyRule::Boolean),
-        // `real`/`double precision` have no rule. Rendering isn't the
-        // reason: `-0` and `0` render differently, but the group basis
-        // compares the typed column, as it does for `numeric`.
+        // `real`/`double precision` are not admitted yet. `-0` and `0`
+        // render differently, but that is no obstacle: the group basis
+        // compares the typed column, as for `numeric`.
         ValueType::Float(_) => None,
         // `oid` renders as canonical unsigned decimal. It stays an `Other`
         // because Postgres gives it no arithmetic (`pg_type::PgType::Oid`).
@@ -3998,8 +3998,9 @@ fn group_by_key_rule(value_type: ValueType) -> Option<super::registry::GroupByKe
         ValueType::Other(PgType::Bytea) => Some(super::registry::GroupByKeyRule::Bytea),
         // `crate::temporal` gives the per-family verdict. `timestamptz`
         // renders by `TimeZone`, which every renderer pins
-        // (`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`). `interval` is
-        // refused: `'24 hours'` and `'1 day'` are `=` and render differently.
+        // (`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`). `interval` is not
+        // admitted yet; that `'24 hours'` and `'1 day'` are `=` and render
+        // differently is no obstacle, as for `numeric`.
         ValueType::Other(pg_type) if crate::temporal::is_text_stable(pg_type) => match pg_type {
             PgType::Date => Some(super::registry::GroupByKeyRule::Date),
             PgType::Time => Some(super::registry::GroupByKeyRule::Time),

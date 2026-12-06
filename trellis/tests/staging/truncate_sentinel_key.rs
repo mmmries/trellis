@@ -4,7 +4,9 @@
 //! The fold groups ring rows by `(src_table, key)`, so such a row's changes
 //! share a group with a `TRUNCATE`'s marker. Alone, the row applies like any
 //! other. In one batch with a truncate that precedes its change, the group
-//! reads as the truncate, at the row's later position
+//! reads as the truncate, at the row's later position: the row's change is
+//! dropped, and the clear's floor, raised to the row's `lsn`, refuses every
+//! change from the truncate up to the row's statement
 //! (`docs/known-correctness-gaps.md#truncate-marker-key`).
 //!
 //! Capture is real and the ring is sealed and drained by hand
@@ -55,6 +57,10 @@ async fn start() -> (Pipeline, Trellis) {
     let trellis = pipeline::definer(db.dsn()).await;
     let mut p = Pipeline::attach(cluster, db, raw, &["public.src"]).await;
     settle(&mut p).await;
+    // A page at or below a target's build segment re-derives its keys from
+    // the live rows, which the floor doesn't refuse; this write puts every
+    // later page above it.
+    write(&mut p, "update public.src set v = 5 where k = 'a'").await;
     (p, trellis)
 }
 
@@ -116,8 +122,8 @@ async fn a_row_keyed_as_the_truncate_marker_applies_like_any_other() {
     }
 }
 
-/// The gap: the row's change follows a truncate in one batch. The 1-1 target
-/// loses the row's change, the aggregate every change between the two,
+/// The gap: the row's change follows a truncate in one batch. Both targets
+/// lose the row's change and `c`, written between the truncate and it;
 /// `self_check` reports both, and a backfill of the source repairs them.
 #[tokio::test]
 async fn a_truncate_before_a_change_to_that_row_in_one_batch_loses_changes() {
@@ -136,11 +142,9 @@ async fn a_truncate_before_a_change_to_that_row_in_one_batch_loses_changes() {
         2,
         "the source holds c and the marker-keyed row"
     );
-    assert_eq!(
-        p.rows("select k, v::text from public.t").await,
-        p.rows("select k, v::text from public.src where k = 'c'")
-            .await,
-        "t lost the marker-keyed row"
+    assert!(
+        p.rows("select k, v::text from public.t").await.is_empty(),
+        "t lost c and the marker-keyed row"
     );
     assert!(
         p.rows("select r, s::text from public.g").await.is_empty(),
@@ -164,29 +168,29 @@ async fn a_truncate_before_a_change_to_that_row_in_one_batch_loses_changes() {
     assert!(targets_match(&p).await, "the backfill repairs both targets");
 }
 
-/// The same gap when the 1-1 target held the marker-keyed row before the
-/// truncate, and one statement after it writes that row and another: the
-/// target loses both.
+/// The floor is the row's statement: a row that statement also writes is
+/// lost, one a later statement writes is kept.
 #[tokio::test]
-async fn a_row_written_by_the_same_statement_is_lost_with_it() {
-    let (mut p, trellis) = start().await;
-    write(
-        &mut p,
-        &format!("insert into public.src values ({KEY}, 20, 'x')"),
-    )
-    .await;
+async fn the_loss_ends_at_the_rows_statement() {
+    let (mut p, _trellis) = start().await;
     write(
         &mut p,
         &format!(
             "truncate public.src; \
-             insert into public.src values ({KEY}, 30, 'x'), ('c', 3, 'y')"
+             insert into public.src values ({KEY}, 30, 'x'), ('c', 3, 'y'); \
+             insert into public.src values ('d', 4, 'z')"
         ),
     )
     .await;
-    assert_eq!(p.rows("select k, v::text from public.src").await.len(), 2);
-    assert!(p.rows("select k, v::text from public.t").await.is_empty());
-    assert!(matches!(
-        self_check(&trellis, "t").await,
-        SelfCheckOutcome::Diverged(_)
-    ));
+    assert_eq!(p.rows("select k, v::text from public.src").await.len(), 3);
+    assert_eq!(
+        p.rows("select k, v::text from public.t").await,
+        p.rows("select k, v::text from public.src where k = 'd'")
+            .await
+    );
+    assert_eq!(
+        p.rows("select r, s::text from public.g").await,
+        p.rows("select r, sum(v)::text from public.src where r = 'z' group by r")
+            .await
+    );
 }
