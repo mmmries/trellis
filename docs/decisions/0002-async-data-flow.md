@@ -241,18 +241,34 @@ What it does there is one append. The mechanism is
 
 ### The seal fence under application writers
 
-The ring, the two-phase seal and its fence
+A batch is a fence window, not a slot. The ring keeps its four slots,
+append-only writes and `TRUNCATE` reclaim
 ([stage 02](../staging-and-claiming/02-the-staging-ring.md),
-[stage 03](../staging-and-claiming/03-sealing-and-the-fence.md)) carry over.
-A ring writer is the application, at whatever isolation level it chose.
+[stage 03](../staging-and-claiming/03-sealing-and-the-fence.md)). A ring
+writer is the application, at whatever isolation level it chose.
 
+- **Must:** a seal is one transaction that records a fence. The statement
+  that fences the active registry row takes its snapshot `S_k` and sizes the
+  batch over its window; the transaction then inserts the next active row.
+  Batch *k* is every ring row, in any slot, visible in `S_k` and not in
+  `S_{k-1}`. A seal needs no free slot and waits for no writer. *Evidence:*
+  in my model of the ring, fence-window batches applied every committed
+  change exactly once through long transactions, `ACCESS SHARE` holds and
+  stuck batches, and drain lag stayed at its unstalled p99 under each.
 - **Must:** the writer reads the active slot through the sequence mirror,
   which the seal sets before its `xmax` bump, and its xid is assigned in the
   same statement as that read. *Evidence:* `REPEATABLE READ` and
   `SERIALIZABLE` writers across seals read a pointer two flips old from the
   table, and their rows landed in a slot no batch would read.
-- **Must:** the truncate barrier decides `has_truncate` after the batch's
-  contents are fixed.
+- **Must:** the truncate barrier decides `has_truncate` over the whole
+  fenced window, every slot, in the sealing statement.
+- **Must:** a quiet ring seals while a committed ring row is visible in no
+  fence, and then stops. *Evidence:* a writer with the newest xid, open while
+  a fence was taken, was in neither the fence nor its in-progress list; a
+  test by change id alone never sealed it.
+- **Must:** a fence is kept while its batch or the next one is undrained.
+  Fences below the contiguous drained prefix may be deleted; the prefix's own
+  fence is kept. Deleting a fence is never tied to truncating a slot.
 - **Per-key order is `(lsn, change_id)`**, with the `lsn` read in the
   trigger. Cross-key commit order is not available from triggers and, under
   I3, not needed. *Evidence:* with concurrent writers on one key per-key
@@ -888,8 +904,9 @@ combination of values a reader sees
 - **Must (R9, the barrier holds on both sides):** a source `TRUNCATE` stages
   one truncate row, and its page waits for every earlier page of its table
   and every later page waits for it. It passes the same claim check as any
-  page. Sealed segments are planned strictly in order, or the barrier is
-  evaluated when a page is claimed, not when it is planned. *Evidence:* in my
+  page. Segments are fenced and claimed in `seg_seq` order, and the barrier
+  is evaluated per table, at batch grain, when a page is claimed, not when it
+  is planned. *Evidence:* in my
   group-basis model the floor alone let a page that had locked its groups
   before the wipe, and read the floor before it was raised, re-create counts
   the wipe had removed; a planner that could plan a segment before its
@@ -985,6 +1002,7 @@ Each alternative below is recorded with the number that rejected it.
 | **Fixing the build's cost by chunk size.** | I ran 10x larger chunks and they left 2.0x the time and 3.7x the WAL. |
 | **Resolve every image-less trigger into an image at staging time**, so Phase 2 never reads live state. | Under trigger capture the only image-less change is a delete, and every other image-less producer is an enumeration this ADR replaces with Re-derive or a recompute under lock. What this leaves untouched on a 1-1 target is out-of-order parallel batches for one key, which needs `applied_lsn`, not images. A resolver on the seal path is itself a live read racing the drains. |
 | **Serialize absolute writes per target** through one writer or one advisory lock. | Does not fix identity: a serialized write still reads live state ahead of pending deltas and still needs a horizon. Serializes the build, the largest producer of absolute writes, which is already CPU-bound on eight workers at 14–15k rows/s. |
+| **A two-phase seal kept for an exact stamp** (commit the next segment, then capture the fence). | It keeps a crash window between the phases that wedges the ring until an age-gated recovery, to save one batch of tombstone lifetime; the one-transaction seal's stamp is exact with `+ 1`. |
 | **Thread source transaction ids through the ring.** | Adopted, in the exact form `row_txid` gives for free under trigger capture. |
 
 ## Consequences and costs
