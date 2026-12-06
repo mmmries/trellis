@@ -72,7 +72,7 @@ async fn the_repairs_run_from_the_cli() {
         "{idle}"
     );
     assert!(
-        idle.contains("(ring_warn_bytes 1 bytes): draining normally"),
+        idle.contains("(ring_warn_bytes 1 bytes): no change has waited 5 minutes"),
         "{idle}"
     );
     let _run = KillOnDrop(

@@ -297,8 +297,8 @@ pub fn ring_warning(ring: &RingStatus) -> Option<String> {
              pg_stat_activity"
         ),
         RingWarning::OverBound => {
-            "draining normally: capture is outrunning the drain, or a large write just \
-             landed"
+            "no change has waited 5 minutes: capture is outrunning the drain, a large \
+             write just landed, or a stall began less than 5 minutes ago"
                 .to_string()
         }
         other => format!("{other:?}"),
@@ -838,8 +838,9 @@ mod tests {
         let line = ring_warning(&ring(gb, Some(2), Some(RingWarning::OverBound))).unwrap();
         assert_eq!(
             line,
-            "ring is 2.1 GB (ring_warn_bytes 1.0 GB): draining normally: capture is \
-             outrunning the drain, or a large write just landed"
+            "ring is 2.1 GB (ring_warn_bytes 1.0 GB): no change has waited 5 minutes: \
+             capture is outrunning the drain, a large write just landed, or a stall began \
+             less than 5 minutes ago"
         );
         assert_eq!(ring_warning(&ring(gb, Some(2), None)), None);
     }
