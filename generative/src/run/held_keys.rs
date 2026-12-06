@@ -507,4 +507,22 @@ mod tests {
         );
         assert_eq!(model.held().len(), TRANSFORM_FUSE);
     }
+
+    #[test]
+    fn a_held_key_of_another_table_fails_the_expectation() {
+        let expected = HeldExpectation {
+            status: "live",
+            keys: keys(&["1"]),
+            table: "ja".to_string(),
+        };
+        let report = |tables: &[&str]| HeldKeyReport {
+            status: "live".to_string(),
+            count: 1,
+            keys: keys(&["1"]),
+            tables: tables.iter().map(|t| t.to_string()).collect(),
+        };
+        assert!(expected.matches(&report(&["public.ja"])));
+        assert!(!expected.matches(&report(&["public.jb"])));
+        assert!(!expected.matches(&report(&["public.ja", "public.jb"])));
+    }
 }
