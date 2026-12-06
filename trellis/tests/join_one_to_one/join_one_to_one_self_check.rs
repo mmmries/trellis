@@ -657,6 +657,30 @@ async fn a_key_with_two_live_m_entries_is_reported() {
             );
         }
     }
+    // The newest rows of keys 30 and 40 change, unapplied: the target still
+    // reads their images, the newest entries, over the older live rows.
+    write(
+        &d,
+        "update public.b set img = 3333, k0 = 'p3' where bid = 3; \
+         update public.b set img = 12120, k0 = 'p12' where bid = 12",
+    )
+    .await;
+    for kind in KINDS {
+        let h = hidden(&d, kind).await;
+        let col = format!("{}.live_entries", h.m_name);
+        for limit in [1, 1000] {
+            let (found, _, _) = compare_walk(&d, &kind.target(), limit).await;
+            assert_eq!(
+                found,
+                sorted(vec![
+                    cell("20", &col, Some("2"), Some("1")),
+                    cell("30", &col, Some("2"), Some("1")),
+                    cell("40", &col, Some("3"), Some("1")),
+                ]),
+                "{kind:?} at {limit}, the newest entry's image read"
+            );
+        }
+    }
 }
 
 // ------------------------------------------------------- changes in flight
