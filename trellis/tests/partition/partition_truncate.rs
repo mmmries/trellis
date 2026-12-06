@@ -277,79 +277,123 @@ async fn a_leaf_truncate_is_corrected_beside_an_unread_not_null_domain_column() 
     assert_eq!(fx.target_rows().await, 12);
 }
 
-/// `docs/known-correctness-gaps.md#dotted-partition-name`: a leaf whose name
-/// holds a `.` gets no capture. A write through the parent is captured, one
-/// that names the leaf is not, and renaming the leaf lets the next pass
-/// capture and correct it.
+/// A leaf whose name holds a `.`, created or attached after capture is
+/// installed, can't be captured: the pass pauses the readers naming it
+/// (T0145) instead of failing the table every pass, `RESUME` refuses until
+/// it is renamed, and after the rename the resume rebuilds the target.
 #[tokio::test]
-async fn a_leaf_whose_name_holds_a_dot_is_not_captured_until_it_is_renamed() {
-    let mut fx = Fx::start(FLAT).await;
+async fn a_leaf_whose_name_holds_a_dot_pauses_its_readers_until_it_is_renamed() {
     let leaf_triggers = "select count(*) from pg_catalog.pg_trigger t \
          join pg_catalog.pg_class c on c.oid = t.tgrelid \
          where not t.tgisinternal and c.relname in ('items.p4', 'items_p4')";
-    fx.exec(
-        "create table public.\"items.p4\" partition of public.items \
-         for values from (16) to (20)",
-    )
-    .await;
-    // The pass fails the table, which the worker logs and retries; no
-    // definition pauses for it.
-    let desired = trellis::defs::tables_to_capture(fx.d.pool())
+    let cases = [
+        (
+            "create",
+            "create table public.\"items.p4\" partition of public.items \
+             for values from (16) to (20); \
+             insert into public.items values (1001, 16, 7)",
+        ),
+        (
+            "attach",
+            "create table public.\"items.p4\" (id integer not null, g integer not null, \
+                 v integer not null, primary key (g, id)); \
+             insert into public.\"items.p4\" values (1001, 16, 7); \
+             alter table public.items attach partition public.\"items.p4\" \
+                 for values from (16) to (20)",
+        ),
+    ];
+    for (case, ddl) in cases {
+        let mut fx = Fx::start(FLAT).await;
+        fx.exec(ddl).await;
+        fx.pass().await;
+        assert_eq!(
+            fx.d.rows("select status from transform_definitions").await,
+            ["(paused)"],
+            "{case}"
+        );
+        let failures = fx.d.rows("select error from capture_failures").await;
+        assert!(
+            failures.len() == 1
+                && failures[0].contains("public.items.p4")
+                && failures[0].contains("rename the partition"),
+            "{case}: {failures:?}"
+        );
+        let triggers: i64 =
+            fx.d.ctl
+                .query_one(leaf_triggers, &[])
+                .await
+                .expect("triggers")
+                .get(0);
+        assert_eq!(triggers, 0, "{case}: the pass installs nothing on the leaf");
+        // The pause holds on every later pass.
+        fx.pass().await;
+        let refused = trellis::staging::quarantine::resume_transform(fx.d.pool(), "agg").await;
+        assert!(
+            refused.is_err(),
+            "{case}: resume refuses while the name holds a dot"
+        );
+        let columns = ["id", "g", "v"]
+            .map(|c| {
+                (
+                    c.to_string(),
+                    ValueType::Integer(trellis::integer::IntWidth::Int4),
+                )
+            })
+            .into_iter()
+            .collect();
+        let refused = trellis::defs::install_definition(
+            fx.d.pool(),
+            "TRANSFORM agg2 FROM public.items GROUP BY g WITHOUT SOURCE INDEX \
+             SELECT COUNT(*) AS n",
+            &columns,
+            "public",
+        )
         .await
-        .expect("tables to capture");
-    let outcome = trellis::capture::reconcile::reconcile(
-        &mut fx.d.ctl,
-        DEFAULT_SCHEMA,
-        &desired,
-        Instant::now() + Duration::from_secs(5),
-    )
-    .await
-    .expect("pass");
-    let failed: Vec<String> = outcome
-        .failed
-        .iter()
-        .map(|(table, err)| format!("{table}: {err}"))
-        .collect();
-    assert_eq!(
-        failed,
-        ["public.items: \"public.items.p4\" is not a schema.table identity"]
-    );
-    assert_eq!(
-        drain_driver::pipeline::status(&fx.d.ctl, "agg").await,
-        trellis::TransformStatus::Live
-    );
-    assert!(fx.queue().await.is_empty());
-    let triggers: i64 =
-        fx.d.ctl
-            .query_one(leaf_triggers, &[])
-            .await
-            .expect("triggers")
-            .get(0);
-    assert_eq!(triggers, 0, "the pass installs nothing on the leaf");
+        .expect_err("define refuses the tree");
+        assert!(
+            refused.to_string().starts_with("T0145")
+                && refused.to_string().contains("public.items.p4"),
+            "{case}: {refused}"
+        );
 
-    fx.exec("insert into public.items values (1000, 16, 5)")
-        .await;
-    fx.d.settle().await;
-    assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
-    fx.exec("insert into public.\"items.p4\" values (1001, 16, 7), (1002, 17, 9)")
-        .await;
-    fx.d.settle().await;
-    assert_eq!(fx.wrong_groups().await, [16, 17]);
-    fx.exec("truncate public.\"items.p4\"").await;
-    fx.d.settle().await;
-    assert!(fx.queue().await.is_empty(), "the truncate queues nothing");
-    assert_eq!(fx.wrong_groups().await, [16]);
-
-    fx.exec("alter table public.\"items.p4\" rename to items_p4")
-        .await;
-    fx.pass().await;
-    let triggers: i64 =
-        fx.d.ctl
-            .query_one(leaf_triggers, &[])
+        fx.exec("alter table public.\"items.p4\" rename to items_p4")
+            .await;
+        trellis::staging::quarantine::resume_transform(fx.d.pool(), "agg")
             .await
-            .expect("triggers")
-            .get(0);
-    assert_eq!(triggers, 5);
-    fx.correct().await;
-    assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
+            .expect("resume");
+        fx.pass().await;
+        let triggers: i64 =
+            fx.d.ctl
+                .query_one(leaf_triggers, &[])
+                .await
+                .expect("triggers")
+                .get(0);
+        assert_eq!(triggers, 5, "{case}");
+        let id: i64 =
+            fx.d.ctl
+                .query_one("select id from transform_definitions", &[])
+                .await
+                .expect("id")
+                .get(0);
+        fx.d.settle().await;
+        let pool = fx.d.pool().clone();
+        trellis::staging::build::start_ready_builds(&mut fx.d.ctl, &pool, &[id])
+            .await
+            .expect("start the resumed build");
+        trellis::staging::build::settle_builds(fx.d.pool()).await;
+        fx.d.settle().await;
+        assert_eq!(
+            fx.wrong_groups().await,
+            Vec::<i32>::new(),
+            "{case}: rebuilt"
+        );
+        fx.exec("insert into public.items_p4 values (1002, 17, 9)")
+            .await;
+        fx.d.settle().await;
+        assert_eq!(
+            fx.wrong_groups().await,
+            Vec::<i32>::new(),
+            "{case}: captured"
+        );
+    }
 }

@@ -1281,16 +1281,24 @@ async fn attempt(
         Op::Uninstall { table, scope } => {
             let mut statements = Vec::new();
             let mut nodes = nodes_in_scope(&*txn, scope, table, table_exists).await?;
+            let mut carrying = Vec::new();
             if !matches!(scope, Scope::Node(_)) {
                 // A table that left the tree keeps triggers that call the
                 // root's functions, which can't be dropped while it does.
-                for bearer in bearers(&*txn, schema, table).await? {
-                    if !nodes.contains(&bearer) {
-                        nodes.push(bearer);
+                carrying = bearers(&*txn, schema, table).await?;
+                for bearer in &carrying {
+                    if !nodes.contains(bearer) {
+                        nodes.push(bearer.clone());
                     }
                 }
             }
             for node in &nodes {
+                // A node whose schema or name holds a `.` can't be named
+                // here; one that carries no trigger has none to drop (its
+                // readers are paused for it, `PartitionRefusal::DottedNodeName`).
+                if sql::quoted_table(node).is_err() && !carrying.contains(node) {
+                    continue;
+                }
                 statements.extend(sql::drop_node_trigger_statements(schema, node)?);
             }
             if !matches!(scope, Scope::Node(_)) {
