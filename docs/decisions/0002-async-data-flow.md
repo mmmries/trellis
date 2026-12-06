@@ -255,6 +255,15 @@ writer is the application, at whatever isolation level it chose.
   in my model of the ring, fence-window batches applied every committed
   change exactly once through long transactions, `ACCESS SHARE` holds and
   stuck batches, and drain lag stayed at its unstalled p99 under each.
+- **Must:** every ring slot has one btree index, on `row_txid`, and every
+  reader of a batch finds the batch's rows in a slot through it. It reads
+  `row_txid` from `xmax` of the previous fence up to `xmax` of its own, plus
+  the xids in flight at the previous fence as literals, and checks each
+  row's visibility in the two fences. *Evidence:* in a 15M-row slot a batch
+  read took 1–3 ms through the index and 300–460 ms by sequential scan.
+  Reading by block ranges recorded at each fence lost rows in the model and
+  in Trellis, because Postgres can place a row written after a fence below
+  the fence's block count.
 - **Must:** the writer reads the active slot through the sequence mirror,
   which the seal sets before its `xmax` bump, and its xid is assigned in the
   same statement as that read. *Evidence:* `REPEATABLE READ` and
@@ -1008,6 +1017,7 @@ Each alternative below is recorded with the number that rejected it.
 | **Resolve every image-less trigger into an image at staging time**, so Phase 2 never reads live state. | Under trigger capture the only image-less change is a delete, and every other image-less producer is an enumeration this ADR replaces with Re-derive or a recompute under lock. What this leaves untouched on a 1-1 target is out-of-order parallel batches for one key, which needs `applied_lsn`, not images. A resolver on the seal path is itself a live read racing the drains. |
 | **Serialize absolute writes per target** through one writer or one advisory lock. | Does not fix identity: a serialized write still reads live state ahead of pending deltas and still needs a horizon. Serializes the build, the largest producer of absolute writes, which is already CPU-bound on eight workers at 14–15k rows/s. |
 | **A two-phase seal kept for an exact stamp** (commit the next segment, then capture the fence). | It keeps a crash window between the phases that wedges the ring until an age-gated recovery, to save one batch of tombstone lifetime; the one-transaction seal's stamp is exact with `+ 1`. |
+| **Block ranges as a batch's row location** (each fence records every slot's block count). | Postgres places a row written after a fence below the fence's block count (a backend's cached target block, spare pages from bulk extension); in my model and in Trellis such reads lost rows, and under an open write transaction a range reads the whole tail of the slot. |
 | **Thread source transaction ids through the ring.** | Adopted, in the exact form `row_txid` gives for free under trigger capture. |
 
 ## Consequences and costs
@@ -1017,6 +1027,10 @@ Each alternative below is recorded with the number that rejected it.
   paid by the writer at commit, so it is visible and cannot fall behind:
   there is no capture lag, only drain lag. The write-heavy user gets a
   documented bulk-load pattern.
+- **The ring's index is on the write path.** Each captured row inserts into
+  one btree, on `row_txid`, the ring's only per-row index. On disk, capture
+  runs at 0.997x–1.010x of its throughput with a btree on `origin_lsn` in its
+  place, with identical WAL per row. Await reads a batch's rows through it.
 - **Trellis runs inside every writer's transaction.** Every future change to
   the ring's shape, the seal, or maintenance inherits I6: a lock the
   application can queue behind is a bug, and a condition that fails the
