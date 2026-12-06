@@ -99,9 +99,15 @@ async fn entries(d: &Driver) -> Vec<String> {
         .await
 }
 
-/// The ledger at rest, after the tombstone GC, is the member rows.
+/// The ledger at rest, after the tombstone GC, is the member rows. A
+/// Re-derive's tombstone is stamped one past the newest segment its read saw
+/// (R5), so two more empty batches drain first.
 async fn assert_ledger_at_rest(d: &mut Driver, context: &str) {
-    d.retire().await;
+    for _ in 0..2 {
+        let batch = d.seal().await;
+        d.drain(batch, "rest").await;
+        d.retire().await;
+    }
     d.collect_tombstones().await;
     assert_eq!(
         d.rows("select __from_key from public.one__ledger order by __from_key::int")

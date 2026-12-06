@@ -166,14 +166,28 @@ async fn assert_finished(d: &Driver) {
 }
 
 /// The build over a seeded source writes every group with a basis and a
-/// stamp, leaves no job behind, and agrees with a from-scratch `GROUP BY`,
-/// the `NULL` group included.
+/// stamp, one past the newest segment (R5), leaves no job behind, and
+/// agrees with a from-scratch `GROUP BY`, the `NULL` group included.
 #[tokio::test]
 async fn a_build_over_a_seeded_source_writes_every_group() {
     let mut d = seeded("(1, 1, 10), (2, 1, 5), (3, 2, 7), (4, null, 3), (5, null, 4)").await;
     define(&d).await;
     assert_eq!(d.rows(ACTUAL).await, Vec::<String>::new(), "nothing yet");
+    let newest = d
+        .rows(&format!(
+            "select max(seg_seq) from {DEFAULT_SCHEMA}.segments"
+        ))
+        .await;
     run_build(&d).await;
+    assert_eq!(
+        d.rows(&format!(
+            "select distinct __stamp - 1 from {}",
+            hidden(&d).await
+        ))
+        .await,
+        newest,
+        "every group is stamped one past the newest segment"
+    );
     assert_eq!(
         d.rows(ACTUAL).await,
         ["(1,15,2)", "(2,7,1)", "(,7,2)"],
@@ -802,6 +816,9 @@ async fn the_zero_group_gc_skips_a_definition_under_a_fresh_build() {
         "skipped under the build"
     );
     run_build(&d).await;
+    // The build stamps one past the newest segment (R5): two settles drain
+    // the active segment and that one.
+    d.settle().await;
     d.settle().await;
     d.collect_tombstones().await;
     assert_eq!(

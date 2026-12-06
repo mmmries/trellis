@@ -104,7 +104,8 @@ async fn partials(d: &Driver, g: i32) -> Vec<String> {
 /// A locked group recompute of `groups`, the absolute write the build and
 /// recompute make: lock the groups in one sorted statement, then one statement takes
 /// the snapshot, `GROUP BY`s the source and writes the partials, the basis,
-/// the stamp (the newest segment there is, read with the snapshot: R5) and
+/// the stamp (one past the newest segment there is, read with the snapshot:
+/// R5) and
 /// the visible rows. Runs on its own connection and is left open; the
 /// caller commits it with [`Recompute::commit`].
 struct Recompute {
@@ -143,7 +144,7 @@ async fn recompute(d: &Driver, groups: &[i32]) -> Recompute {
              h as ( \
                  update {hidden} h set __n = a.n, __count_1 = a.c, __sum_1 = a.s, \
                      __basis = pg_current_snapshot(), \
-                     __stamp = (select max(seg_seq) from {DEFAULT_SCHEMA}.segments) \
+                     __stamp = (select max(seg_seq) + 1 from {DEFAULT_SCHEMA}.segments) \
                  from a where h.g = a.g returning h.g) \
              delete from public.agg where g in (select g from h); \
              insert into public.agg (g, total, n) \
@@ -654,7 +655,8 @@ async fn r4_a_group_with_a_nonzero_partial_stays() {
 /// undrained, though a later segment has drained, and C1's page is then
 /// refused by the basis. A GC by the highest drained segment, or by
 /// `n = 0` alone, would let C1 apply to a fresh group: `n = -1`. Once the
-/// contiguous drained prefix passes the stamp, the group goes.
+/// contiguous drained prefix passes the stamp, one past the segment active
+/// at the recompute, the group goes, and not before.
 #[tokio::test]
 async fn r4_a_zero_group_with_a_basis_stays_until_the_prefix_passes_its_stamp() {
     let mut d = start().await;
@@ -671,10 +673,22 @@ async fn r4_a_zero_group_with_a_basis_stays_until_the_prefix_passes_its_stamp() 
     assert_eq!(partials(&d, 5).await, ["(0,0,0,t)"]);
     d.drain(c1, "b").await;
     assert_eq!(partials(&d, 5).await, ["(0,0,0,t)"], "C1 refused");
-    // The recompute stamped the segment that was active when it ran, which
-    // drains only once sealed: the settle seals and drains it.
-    assert_oracle(&mut d).await;
+    assert_eq!(
+        d.collect_tombstones().await,
+        0,
+        "the prefix is the segment active at the recompute, below its stamp"
+    );
+    assert_eq!(partials(&d, 5).await, ["(0,0,0,t)"]);
+    let next = d.seal().await;
+    assert_eq!(next, later + 1);
+    d.drain(next, "a").await;
+    assert_eq!(
+        d.collect_tombstones().await,
+        1,
+        "the prefix reaches the stamp"
+    );
     assert_eq!(partials(&d, 5).await, Vec::<String>::new());
+    assert_oracle(&mut d).await;
 }
 
 /// R4: a basis with no stamp protects its group for good, since nothing
@@ -1018,6 +1032,15 @@ async fn an_image_less_change_recomputes_the_groups_it_names() {
     d.drain(batch, "a").await;
     assert_eq!(partials(&d, 1).await, ["(3,3,16,t)"]);
     assert_eq!(partials(&d, 2).await, ["(1,1,7,t)"]);
+    assert_eq!(
+        d.rows(&format!(
+            "select g, __stamp from {} where g in (1, 2) order by g",
+            hidden(&d).await
+        ))
+        .await,
+        [format!("(1,{})", batch + 2), format!("(2,{})", batch + 2)],
+        "one past the segment active at the recompute (R5)"
+    );
     assert_oracle(&mut d).await;
 }
 

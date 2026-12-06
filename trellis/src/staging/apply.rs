@@ -3547,7 +3547,7 @@ type AppliedTarget = (usize, usize);
 /// had a later change drained before the start, which never reached the
 /// target, and a key deleted that way has no source row for a chunk to
 /// find. A tombstone takes `seg_seq` as its `applied_seg`, or the
-/// Re-derive read's newest segment when that is newer: the read is
+/// Re-derive read's stamp when that is newer: the read is
 /// live, so it can see a later batch's delete, and a tombstone stamped below
 /// that batch could be collected while an older change in it is pending.
 async fn settle_one_to_one_target(

@@ -282,11 +282,11 @@ pub(crate) fn may_leave_backlog(collected: u64) -> bool {
 /// delete is refused (the basis saw it), nothing else would put the
 /// tombstone back, and an older change still pending in a batch between
 /// the two would apply to a fresh entry and bring the key back. So
-/// every Re-derive stamps at least the newest segment its read's snapshot
-/// sees, and every change the snapshot saw is in that segment or an earlier
-/// one. A page's Re-derive reads that segment with its rows
-/// (`super::one_to_one_ledger::read_rows`), a build chunk in its one
-/// statement, and the direct Re-derives stamp the latest segment there is.
+/// every Re-derive stamps one past the newest segment its read's snapshot
+/// sees (`super::seal::STAMP_SQL`), and every change the snapshot saw is in
+/// that segment or an earlier one. A page's Re-derive reads the stamp with
+/// its rows (`super::one_to_one_ledger::read_rows`), and a build chunk in
+/// its one statement.
 ///
 /// **Against a build.** A 1-1 `JOIN`'s hidden ledgers are skipped while
 /// their definition is under a build ([`NOT_BUILDING_SQL`]): its build

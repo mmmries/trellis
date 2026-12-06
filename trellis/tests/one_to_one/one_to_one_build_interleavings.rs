@@ -277,7 +277,8 @@ async fn a_chunk_run_again_writes_nothing() {
 }
 
 /// A key the chunk locked whose row is deleted before its read becomes a
-/// tombstone, and its target row (written by an earlier Apply) goes.
+/// tombstone, stamped one past the newest segment (R5), and its target row
+/// (written by an earlier Apply) goes.
 #[tokio::test]
 async fn a_key_deleted_under_the_chunk_is_deleted_from_the_target() {
     let (mut d, plan) = start_build(&[(1, 1, 1), (2, 1, 2), (3, 2, 3)]).await;
@@ -310,16 +311,20 @@ async fn a_key_deleted_under_the_chunk_is_deleted_from_the_target() {
             deleted: 1
         }
     );
-    let tombstone: bool = d
+    let entry = d
         .ctl
         .query_one(
-            "select __tombstone from public.one__ledger where __from_key = '3'",
+            "select __tombstone, __applied_seg from public.one__ledger where __from_key = '3'",
             &[],
         )
         .await
-        .expect("read key 3's entry")
-        .get(0);
-    assert!(tombstone, "key 3's entry is a tombstone");
+        .expect("read key 3's entry");
+    assert!(entry.get::<_, bool>(0), "key 3's entry is a tombstone");
+    assert_eq!(
+        entry.get::<_, Option<i64>>(1),
+        Some(batch + 2),
+        "one past the segment active at the chunk's read"
+    );
     assert_oracle(&mut d).await;
 }
 
@@ -1730,11 +1735,18 @@ async fn delete_and_collect(d: &mut Driver) {
     );
 }
 
-/// Seals and drains the active segment, and retires the drained ones: a
-/// page that predates the build re-derives, and stamps its tombstone with
-/// the newest segment its read saw, which must drain before the GC may
-/// collect it.
+/// Seals and drains the active segment and the next, and retires the
+/// drained ones: a page that predates the build re-derives, and stamps its
+/// tombstone one past the newest segment its read saw (R5), so both must
+/// drain before the GC may collect it.
 async fn drain_past_tombstones(d: &mut Driver) {
+    for _ in 0..2 {
+        drain_one_empty_batch(d).await;
+    }
+}
+
+/// Seals and drains the active segment, and retires the drained ones.
+async fn drain_one_empty_batch(d: &mut Driver) {
     let batch = d.seal().await;
     d.drain(batch, "past").await;
     d.retire().await;
@@ -1807,9 +1819,13 @@ async fn the_gc_collects_between_a_chunks_placeholders_and_its_lock() {
     d.write("delete from public.src where id = 2").await;
     let batch = d.seal().await;
     d.drain(batch, "delete").await;
+    // The tombstone's stamp is two batches on (R5). The second seal must
+    // come after the placeholders, which hold an xid the seal gate then
+    // waits on, so the first comes before them.
+    drain_one_empty_batch(&mut d).await;
     d.release(&mut running, PausePoint::AfterChunkKeyRead).await;
     running.reached(PausePoint::AfterPlaceholders).await;
-    drain_past_tombstones(&mut d).await;
+    drain_one_empty_batch(&mut d).await;
     assert_eq!(
         d.collect_tombstones().await,
         1,

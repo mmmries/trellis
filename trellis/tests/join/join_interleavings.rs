@@ -2394,6 +2394,10 @@ async fn family13_zero_cells_go_once_the_drained_prefix_passes_their_stamp() {
     }
     lab.d.drain(stale, "stale").await;
     lab.check("the stale pages drained").await;
+    // The recompute stamped one past the segment active then (R5): that one
+    // drains too before the prefix passes the stamp.
+    let next = lab.d.seal().await;
+    lab.d.drain(next, "next").await;
     lab.collect().await;
     for kind in [L, I] {
         for part in ["p", "m"] {
@@ -2571,6 +2575,10 @@ async fn zero_cells_of_partitioned_sides_are_collected() {
         "zero cells with the build's basis"
     );
     assert_eq!(lab.zero_cells(L, "m").await, 4);
+    // The build stamped one past the newest segment (R5): one more batch
+    // drains before the prefix passes it.
+    let next = lab.d.seal().await;
+    lab.d.drain(next, "next").await;
     lab.collect().await;
     assert_eq!(lab.zero_cells(L, "p").await, 0);
     assert_eq!(lab.zero_cells(L, "m").await, 0);
