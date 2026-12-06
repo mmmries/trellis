@@ -7,7 +7,14 @@
 //! `pg_total_relation_size` of each slot, the segment counts are registry
 //! rows, and the age is read as the ring gauges read it
 //! ([`super::ring_gauges`]): from the first [`AGE_PAGES`] pages of each
-//! undrained slot, never from a scan of one.
+//! undrained slot, never from a scan of one. The tables named are those of
+//! the oldest of those rows still pending ([`ring_row_pending_sql`]), so a
+//! bucket that already drained is not named.
+//!
+//! The statement runs under a short `lock_timeout` ([`LOCK_WAIT`]): a slot
+//! held `ACCESS EXCLUSIVE` (retire's truncate, an operator's `VACUUM FULL`,
+//! or one queued behind a dump) makes the read fail fast rather than hold
+//! `status` for the call's whole budget.
 //!
 //! The warning is report-only: nothing reads it but `status` and
 //! `self_check`. [`warning`] decides it from the reading alone.
@@ -15,12 +22,14 @@
 use std::time::Duration;
 
 use tokio_postgres::Client;
+use tokio_postgres::types::Type;
 
 use super::append::RING_SIZE;
 use super::converge::per_ring_table;
 use super::error::StagingError;
-use super::page::ring_slot_applied_sql;
+use super::page::{ring_row_pending_sql, ring_slot_applied_sql};
 use super::ring_gauges::{AGE_PAGES, AGE_ROWS};
+use super::session::{OWNER_LEADS_SQL, producer_singleton_lock_key};
 
 /// The default [`crate::TrellisOptions::ring_warn_bytes`]: 1 GiB.
 pub const DEFAULT_RING_WARN_BYTES: u64 = 1 << 30;
@@ -28,6 +37,9 @@ pub const DEFAULT_RING_WARN_BYTES: u64 = 1 << 30;
 /// The age of the oldest undrained change past which the ring warns,
 /// whatever its size.
 pub(crate) const AGE_HINT: Duration = Duration::from_secs(300);
+
+/// How long the read waits for a lock on a ring slot before it fails.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// The staging ring as `status` reads it: its size, how long its oldest
 /// undrained change has waited, and a warning when either is high.
@@ -61,16 +73,19 @@ pub enum RingWarning {
     /// worker runs, or a page is stuck (see
     /// [`crate::DefinitionStatus::drain_failure`]).
     DrainBehind {
-        /// The qualified source tables of the oldest undrained changes.
+        /// The qualified source tables of the oldest changes still pending
+        /// in the oldest undrained segment's first rows.
         tables: Vec<String>,
     },
-    /// The oldest undrained change is more than 5 minutes old, every sealed
-    /// batch has drained, and the next seal waits on reclaim: a dump holds a
-    /// drained slot so it can't be reclaimed, or a transaction older than the
-    /// last batch is still open (see `pg_stat_activity`).
+    /// The oldest undrained change is more than 5 minutes old, a staging
+    /// worker runs, every sealed batch has drained, and the next seal waits
+    /// on reclaim: a dump holds a drained slot so it can't be reclaimed, or
+    /// a transaction older than the last batch is still open (see
+    /// `pg_stat_activity`).
     ReclaimWaiting,
     /// The ring is over its bound and its oldest change is young: capture is
-    /// outrunning the drain, or a large write just landed.
+    /// outrunning the drain, a large write just landed, or a stall began less
+    /// than 5 minutes ago.
     OverBound,
 }
 
@@ -78,7 +93,8 @@ pub enum RingWarning {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Reading {
     pub(crate) bytes: u64,
-    /// The oldest undrained change's age and its source tables.
+    /// The oldest undrained change's age and the source tables of the
+    /// oldest changes still pending.
     pub(crate) oldest: Option<(Duration, Vec<String>)>,
     /// Segments `sealed` or `draining`: batches still to drain.
     pub(crate) undrained_batches: i64,
@@ -87,20 +103,25 @@ pub(crate) struct Reading {
     /// predecessor's fence is still open (the seal's two guards,
     /// [`super::seal::seal_phase1`]).
     pub(crate) seal_held: bool,
+    /// Whether a staging worker of the owner's version leads
+    /// ([`super::session::owner_leads`]): with none, nothing seals or
+    /// reclaims, whatever holds the slots.
+    pub(crate) staging_leads: bool,
 }
 
 /// The warning a reading gives under bound `warn_bytes` (`0`: no bound).
 ///
 /// An old change behind a sealed batch is the drain's. One with every sealed
-/// batch drained, and the seal held, waits on reclaim: that is how the ring
-/// parks while a dump or an old transaction holds it. Otherwise nothing seals
-/// because no staging worker runs, which is the drain's too. A large ring of
-/// young changes says nothing about either.
+/// batch drained, a staging worker leading, and the seal held, waits on
+/// reclaim: that is how the ring parks while a dump or an old transaction
+/// holds it. Otherwise nothing seals because no staging worker runs, which
+/// is the drain's too. A large ring of young changes says nothing about
+/// either.
 pub(crate) fn warning(reading: &Reading, warn_bytes: u64) -> Option<RingWarning> {
     let old = reading.oldest.as_ref().filter(|(age, _)| *age > AGE_HINT);
     let over = warn_bytes > 0 && reading.bytes > warn_bytes;
     match old {
-        Some(_) if reading.undrained_batches == 0 && reading.seal_held => {
+        Some(_) if reading.undrained_batches == 0 && reading.seal_held && reading.staging_leads => {
             Some(RingWarning::ReclaimWaiting)
         }
         Some((_, tables)) => Some(RingWarning::DrainBehind {
@@ -111,27 +132,39 @@ pub(crate) fn warning(reading: &Reading, warn_bytes: u64) -> Option<RingWarning>
     }
 }
 
-/// The statement: one row per ring slot (its bytes, and its oldest undrained
-/// changes' age and tables), each with [`Reading::undrained_batches`] and
-/// [`Reading::seal_held`].
+/// The statement: one row per ring slot (its bytes, its oldest undrained
+/// change's age, and the tables of its oldest pending changes), each with
+/// [`Reading::undrained_batches`], [`Reading::seal_held`] and
+/// [`Reading::staging_leads`]. `$1` is the instance's
+/// [`producer_singleton_lock_key`].
 fn sql() -> String {
     let slots = per_ring_table("\n union all\n", |slot, table| {
         let first = format!("ctid < '({AGE_PAGES},0)'::tid");
+        // The age is the oldest row's, as the gauge reads it; the tables are
+        // those of the oldest rows still pending, falling back to the
+        // oldest rows' when none of the rows read is.
         format!(
             "select pg_total_relation_size('{table}'::regclass)::bigint as bytes, \
                     extract(epoch from now() - o.at)::float8 as age, o.tables \
              from (select not {applied} as undrained) u \
-             left join lateral ( \
-                 select a.appended_at as at, \
-                        array_agg(distinct a.src_table order by a.src_table) as tables \
-                 from (select appended_at, src_table from {table} where {first} \
-                       union all \
-                       select l.appended_at, l.src_table \
-                       from (select appended_at, src_table from {table} limit {AGE_ROWS}) l \
-                       where not exists (select 1 from {table} where {first})) a \
-                 where u.undrained \
-                 group by a.appended_at order by a.appended_at limit 1) o on true",
+             cross join lateral ( \
+                 select min(w.oldest) as at, \
+                        coalesce( \
+                            array_agg(distinct w.src_table order by w.src_table) \
+                                filter (where w.pending and w.appended_at = w.oldest_pending), \
+                            array_agg(distinct w.src_table order by w.src_table) \
+                                filter (where w.appended_at = w.oldest)) as tables \
+                 from (select v.*, min(v.appended_at) over () as oldest, \
+                              min(v.appended_at) filter (where v.pending) over () \
+                                  as oldest_pending \
+                       from (select r.appended_at, r.src_table, {pending} as pending \
+                             from (select * from {table} where {first} \
+                                   union all \
+                                   select l.* from (select * from {table} limit {AGE_ROWS}) l \
+                                   where not exists (select 1 from {table} where {first})) r \
+                             where u.undrained) v) w) o",
             applied = ring_slot_applied_sql(slot),
+            pending = ring_row_pending_sql(slot, None),
         )
     });
     format!(
@@ -144,14 +177,19 @@ fn sql() -> String {
                            join segments p on p.seg_seq = a.seg_seq - 1 \
                            where a.state = 'active' and p.fence_snapshot is not null \
                              and pg_snapshot_xmin(pg_current_snapshot()) \
-                                 < pg_snapshot_xmax(p.fence_snapshot)) \
+                                 < pg_snapshot_xmax(p.fence_snapshot)), \
+                {OWNER_LEADS_SQL} \
          from ({slots}) r"
     )
 }
 
-/// Reads the ring, checked against `warn_bytes`.
-pub(crate) async fn read(client: &Client, warn_bytes: u64) -> Result<RingStatus, StagingError> {
-    let reading = read_reading(client).await?;
+/// Reads the ring of the instance in `schema`, checked against `warn_bytes`.
+pub(crate) async fn read(
+    client: &mut Client,
+    schema: &str,
+    warn_bytes: u64,
+) -> Result<RingStatus, StagingError> {
+    let reading = read_reading(client, schema).await?;
     Ok(RingStatus {
         bytes: reading.bytes,
         oldest_undrained_age: reading.oldest.as_ref().map(|(age, _)| *age),
@@ -160,14 +198,19 @@ pub(crate) async fn read(client: &Client, warn_bytes: u64) -> Result<RingStatus,
     })
 }
 
-async fn read_reading(client: &Client) -> Result<Reading, StagingError> {
-    let rows = client.query_typed(&sql(), &[]).await?;
+async fn read_reading(client: &mut Client, schema: &str) -> Result<Reading, StagingError> {
+    let txn = crate::fence::build(client).read_only(true).start().await?;
+    crate::locks::set_local_lock_timeout(&*txn, LOCK_WAIT).await?;
+    let key = producer_singleton_lock_key(schema);
+    let rows = txn.query_typed(&sql(), &[(&key, Type::INT8)]).await?;
+    txn.commit().await?;
     let mut reading = Reading::default();
     let mut oldest: Option<(f64, Vec<String>)> = None;
     for row in &rows {
         reading.bytes += row.get::<_, i64>(0).max(0) as u64;
         reading.undrained_batches = row.get(3);
         reading.seal_held = row.get(4);
+        reading.staging_leads = row.get(5);
         if let Some(age) = row.get::<_, Option<f64>>(1)
             && oldest.as_ref().is_none_or(|(seen, _)| age > *seen)
         {
@@ -184,6 +227,7 @@ async fn read_reading(client: &Client) -> Result<Reading, StagingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_SCHEMA as SCHEMA;
 
     const MIN: Duration = Duration::from_secs(60);
 
@@ -198,6 +242,7 @@ mod tests {
             oldest: age.map(|age| (age, vec!["public.orders".to_string()])),
             undrained_batches,
             seal_held,
+            staging_leads: true,
         }
     }
 
@@ -274,6 +319,13 @@ mod tests {
     }
 
     #[test]
+    fn a_held_seal_with_no_staging_worker_is_the_drains() {
+        let mut parked = reading(2000, Some(10 * MIN), 0, true);
+        parked.staging_leads = false;
+        assert_eq!(warning(&parked, 1000), drain_behind());
+    }
+
+    #[test]
     fn the_age_hint_is_past_five_minutes_not_at_them() {
         assert_eq!(warning(&reading(0, Some(AGE_HINT), 1, false), 0), None);
         assert_eq!(
@@ -319,23 +371,73 @@ mod tests {
         age >= expected && age < expected + MIN
     }
 
+    /// A session standing in for the staging worker: it holds the instance's
+    /// lock under a registry row of the owner's version, as a leader does,
+    /// until it unlocks or its session ends.
+    async fn lead(leader: &tokio_postgres::Client) {
+        let version = env!("CARGO_PKG_VERSION");
+        leader
+            .batch_execute(&format!(
+                "update trellis_instance set attached_version = '{version}'; \
+                 insert into worker_registry (worker_id, registered_at, last_seen, version, \
+                                              staging, drain, standby, staging_pid) \
+                 values ('leader', now(), now(), '{version}', true, true, false, \
+                         pg_backend_pid()); \
+                 select pg_advisory_lock({})",
+                producer_singleton_lock_key(SCHEMA)
+            ))
+            .await
+            .expect("lead");
+        assert!(
+            super::super::session::owner_leads(leader, SCHEMA)
+                .await
+                .expect("owner_leads"),
+            "the stand-in leads"
+        );
+    }
+
+    /// The ring parked as a dump or a stopped worker leaves it: segments 2,
+    /// 3 and 4 drained in slots 1 to 3, the active segment 5 back in slot 0
+    /// with changes 10 minutes old.
+    async fn park(conn: &tokio_postgres::Client) {
+        conn.batch_execute(
+            "delete from segments; \
+             insert into segments (seg_seq, ring_slot, state, seal_step2) \
+             values (2, 1, 'drained', pg_current_xact_id()), \
+                    (3, 2, 'drained', pg_current_xact_id()), \
+                    (4, 3, 'drained', pg_current_xact_id()), \
+                    (5, 0, 'active', null)",
+        )
+        .await
+        .expect("segments");
+        for slot in 1..4 {
+            seed(conn, slot, "public.old", 100, "2 hours").await;
+        }
+        seed(conn, 0, "public.orders", 100, "10 minutes").await;
+    }
+
     /// A migrated ring with no worker: its slots' bytes, nothing waiting,
     /// no warning; and a bound under even the empty slots' size warns.
     #[tokio::test]
     async fn an_empty_ring_reads_its_bytes_and_nothing_undrained() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
-        let conn = db.pool.get().await.expect("connection");
+        let mut conn = db.pool.get().await.expect("connection");
 
-        let status = read(&conn, DEFAULT_RING_WARN_BYTES).await.expect("read");
+        let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
+            .await
+            .expect("read");
         assert_eq!(status.bytes, ring_size(&conn).await);
         assert_eq!(status.oldest_undrained_age, None);
         assert_eq!(status.warn_bytes, DEFAULT_RING_WARN_BYTES);
         assert_eq!(status.warning, None);
 
-        let status = read(&conn, 1).await.expect("read");
+        let status = read(&mut conn, SCHEMA, 1).await.expect("read");
         assert_eq!(status.warning, Some(RingWarning::OverBound));
-        assert_eq!(read(&conn, 0).await.expect("read").warning, None);
+        assert_eq!(
+            read(&mut conn, SCHEMA, 0).await.expect("read").warning,
+            None
+        );
     }
 
     /// The age is the oldest undrained change's, a drained slot's older rows
@@ -344,7 +446,7 @@ mod tests {
     async fn a_ring_behind_a_sealed_batch_reads_its_age_and_tables() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
-        let conn = db.pool.get().await.expect("connection");
+        let mut conn = db.pool.get().await.expect("connection");
         // Slot 0 active (the migration's segment), slot 1 sealed, slot 2
         // drained.
         conn.batch_execute(
@@ -359,7 +461,9 @@ mod tests {
         seed(&conn, 1, "public.later", 10, "15 minutes").await;
         seed(&conn, 2, "public.drained", 10, "3 hours").await;
 
-        let status = read(&conn, DEFAULT_RING_WARN_BYTES).await.expect("read");
+        let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
+            .await
+            .expect("read");
         assert!(near(age_of(&status), 20 * MIN), "{status:?}");
         assert_eq!(status.bytes, ring_size(&conn).await);
         // Both tables' rows are 20 minutes old, from one statement each, so
@@ -378,7 +482,9 @@ mod tests {
         )
         .await
         .expect("drain slot 1");
-        let status = read(&conn, DEFAULT_RING_WARN_BYTES).await.expect("read");
+        let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
+            .await
+            .expect("read");
         assert!(near(age_of(&status), MIN), "{status:?}");
         assert_eq!(status.warning, None);
     }
@@ -389,7 +495,7 @@ mod tests {
     async fn the_warning_names_every_table_of_the_oldest_transaction() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
-        let conn = db.pool.get().await.expect("connection");
+        let mut conn = db.pool.get().await.expect("connection");
         conn.batch_execute(
             "insert into segments (seg_seq, ring_slot, state) values (2, 1, 'sealed')",
         )
@@ -403,7 +509,7 @@ mod tests {
         )
         .await
         .expect("seed");
-        let status = read(&conn, 0).await.expect("read");
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert_eq!(
             status.warning,
             Some(RingWarning::DrainBehind {
@@ -422,22 +528,9 @@ mod tests {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
         let mut conn = db.pool.get().await.expect("connection");
-        // Seal order 2, 3, 4 into slots 1..3, all drained and their
-        // successors sealed; the active segment 5 back in slot 0.
-        conn.batch_execute(
-            "delete from segments; \
-             insert into segments (seg_seq, ring_slot, state, seal_step2) \
-             values (2, 1, 'drained', pg_current_xact_id()), \
-                    (3, 2, 'drained', pg_current_xact_id()), \
-                    (4, 3, 'drained', pg_current_xact_id()), \
-                    (5, 0, 'active', null)",
-        )
-        .await
-        .expect("segments");
-        for slot in 1..4 {
-            seed(&conn, slot, "public.old", 100, "2 hours").await;
-        }
-        seed(&conn, 0, "public.orders", 100, "10 minutes").await;
+        let leader = db.pool.get().await.expect("connection");
+        lead(&leader).await;
+        park(&conn).await;
 
         let dump = db.pool.get().await.expect("connection");
         dump.batch_execute(
@@ -451,7 +544,7 @@ mod tests {
             .await
             .expect("retire");
         assert!(retired.is_empty(), "{retired:?}");
-        let status = read(&conn, 0).await.expect("read");
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert!(near(age_of(&status), 10 * MIN), "{status:?}");
         assert_eq!(status.warning, Some(RingWarning::ReclaimWaiting));
 
@@ -461,7 +554,7 @@ mod tests {
             .await
             .expect("retire");
         assert_eq!(retired, vec![2, 3]);
-        let status = read(&conn, 0).await.expect("read");
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert!(near(age_of(&status), 10 * MIN), "{status:?}");
         assert_eq!(
             status.warning,
@@ -478,7 +571,9 @@ mod tests {
     async fn an_open_write_transaction_older_than_the_last_batch_reads_as_reclaim_waiting() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
-        let conn = db.pool.get().await.expect("connection");
+        let mut conn = db.pool.get().await.expect("connection");
+        let leader = db.pool.get().await.expect("connection");
+        lead(&leader).await;
         let writer = db.pool.get().await.expect("connection");
         writer
             .batch_execute("begin; select pg_current_xact_id()")
@@ -499,7 +594,7 @@ mod tests {
         .expect("segments");
         seed(&conn, 0, "public.orders", 100, "10 minutes").await;
 
-        let status = read(&conn, 0).await.expect("read");
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert!(near(age_of(&status), 10 * MIN), "{status:?}");
         assert_eq!(status.warning, Some(RingWarning::ReclaimWaiting));
 
@@ -507,12 +602,156 @@ mod tests {
             .batch_execute("commit")
             .await
             .expect("end the writer");
-        let status = read(&conn, 0).await.expect("read");
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert_eq!(
             status.warning,
             Some(RingWarning::DrainBehind {
                 tables: vec!["public.orders".to_string()],
             })
         );
+    }
+
+    /// The ring parked with no staging worker leading reads as the drain's:
+    /// nothing seals or reclaims, whatever holds the slots, so starting a
+    /// worker is the remedy, not ending a dump.
+    #[tokio::test]
+    async fn a_parked_ring_with_no_staging_worker_is_the_drains() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = db.pool.get().await.expect("connection");
+        park(&conn).await;
+
+        let behind = Some(RingWarning::DrainBehind {
+            tables: vec!["public.orders".to_string()],
+        });
+        assert_eq!(
+            read(&mut conn, SCHEMA, 0).await.expect("read").warning,
+            behind
+        );
+        let leader = db.pool.get().await.expect("connection");
+        lead(&leader).await;
+        assert_eq!(
+            read(&mut conn, SCHEMA, 0).await.expect("read").warning,
+            Some(RingWarning::ReclaimWaiting)
+        );
+        leader
+            .batch_execute("select pg_advisory_unlock_all()")
+            .await
+            .expect("stop leading");
+        assert_eq!(
+            read(&mut conn, SCHEMA, 0).await.expect("read").warning,
+            behind
+        );
+    }
+
+    /// A batch still draining, even with the seal held behind it, is the
+    /// drain's; and a seal is held only by the slot it seals into, not by
+    /// one further on.
+    #[tokio::test]
+    async fn only_the_next_slot_and_no_batch_left_to_drain_read_as_reclaim() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = db.pool.get().await.expect("connection");
+        let leader = db.pool.get().await.expect("connection");
+        lead(&leader).await;
+        park(&conn).await;
+        conn.batch_execute("update segments set state = 'draining' where seg_seq = 4")
+            .await
+            .expect("draining");
+        let Some(RingWarning::DrainBehind { .. }) =
+            read(&mut conn, SCHEMA, 0).await.expect("read").warning
+        else {
+            panic!("a draining batch is the drain's");
+        };
+
+        // Slot 1, the next, free; slot 2 still holds a drained batch.
+        conn.batch_execute(
+            "update segments set state = 'drained' where seg_seq = 4; \
+             delete from segments where seg_seq = 2; truncate seg_1",
+        )
+        .await
+        .expect("free slot 1");
+        assert_eq!(
+            read(&mut conn, SCHEMA, 0).await.expect("read").warning,
+            Some(RingWarning::DrainBehind {
+                tables: vec!["public.orders".to_string()],
+            })
+        );
+    }
+
+    /// The tables named are those of the oldest changes still pending: a
+    /// bucket of the oldest segment that already drained is not named,
+    /// though its rows still set the age.
+    #[tokio::test]
+    async fn the_warning_names_the_tables_still_pending_not_a_drained_bucket() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = db.pool.get().await.expect("connection");
+        conn.batch_execute(
+            "insert into seg_1 (src_table, key, op, new_image, appended_at) \
+             values ('public.drained', '1', 'insert', '{}', now() - interval '20 minutes'), \
+                    ('public.stuck', '2', 'insert', '{}', now() - interval '15 minutes')",
+        )
+        .await
+        .expect("seed");
+        // Segment 2 fenced over both rows, two buckets, the bucket of
+        // `public.drained`'s row drained.
+        conn.batch_execute(
+            "insert into segments (seg_seq, ring_slot, state, fence_snapshot, bucket_count) \
+             values (2, 1, 'draining', pg_current_snapshot(), 2); \
+             update segments set drained_mask = 1::bigint << ( \
+                 (select route from seg_1 where src_table = 'public.drained') % 2)::int \
+             where seg_seq = 2",
+        )
+        .await
+        .expect("segments");
+        let routes: Vec<i64> = conn
+            .query("select route % 2 from seg_1 order by src_table", &[])
+            .await
+            .expect("routes")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_ne!(
+            routes[0], routes[1],
+            "the two rows share a bucket: {routes:?}"
+        );
+
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
+        assert!(near(age_of(&status), 20 * MIN), "{status:?}");
+        assert_eq!(
+            status.warning,
+            Some(RingWarning::DrainBehind {
+                tables: vec!["public.stuck".to_string()],
+            })
+        );
+    }
+
+    /// A slot held `ACCESS EXCLUSIVE` fails the read within its short lock
+    /// wait, instead of holding `status` for the call's budget.
+    #[tokio::test]
+    async fn a_slot_locked_exclusive_fails_the_read_fast() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = db.pool.get().await.expect("connection");
+        let holder = db.pool.get().await.expect("connection");
+        holder
+            .batch_execute("begin; lock table seg_2 in access exclusive mode")
+            .await
+            .expect("lock the slot");
+
+        let started = std::time::Instant::now();
+        let err = read(&mut conn, SCHEMA, 0).await.expect_err("a locked slot");
+        assert!(crate::locks::is_lock_not_available(&err), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+
+        holder.batch_execute("rollback").await.expect("unlock");
+        read(&mut conn, SCHEMA, 0)
+            .await
+            .expect("read once released");
     }
 }

@@ -234,21 +234,26 @@ pub(crate) async fn owner_leads(
 ) -> Result<bool, StagingError> {
     let leads: bool = client
         .query_one(
-            "select exists(select 1 from pg_locks l \
-             join worker_registry w on true cross join lateral to_jsonb(w) j \
-             where (j->>'staging_pid')::int4 = l.pid \
-               and l.locktype = 'advisory' and l.granted and l.objsubid = 1 \
-               and l.database = (select oid from pg_database where datname = current_database()) \
-               and ((l.classid::int8 << 32) | l.objid::int8) = $1 \
-               and j->>'version' = \
-                   (select to_jsonb(m)->>'attached_version' from trellis_instance m limit 1) \
-               and not (j->>'standby')::boolean)",
+            &format!("select {OWNER_LEADS_SQL}"),
             &[&producer_singleton_lock_key(schema)],
         )
         .await?
         .get(0);
     Ok(leads)
 }
+
+/// [`owner_leads`] as a boolean SQL expression, with the instance's
+/// [`producer_singleton_lock_key`] as `$1`.
+pub(crate) const OWNER_LEADS_SQL: &str = "\
+    exists(select 1 from pg_locks l \
+           join worker_registry w on true cross join lateral to_jsonb(w) j \
+           where (j->>'staging_pid')::int4 = l.pid \
+             and l.locktype = 'advisory' and l.granted and l.objsubid = 1 \
+             and l.database = (select oid from pg_database where datname = current_database()) \
+             and ((l.classid::int8 << 32) | l.objid::int8) = $1 \
+             and j->>'version' = \
+                 (select to_jsonb(m)->>'attached_version' from trellis_instance m limit 1) \
+             and not (j->>'standby')::boolean)";
 
 /// Whether any session in this database holds the session-level advisory
 /// lock `key`. `pg_locks` shows a `bigint` key split across `classid` (the

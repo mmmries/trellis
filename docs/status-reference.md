@@ -623,16 +623,17 @@ transaction start; unset when none is), `warn_bytes` (the bound checked, the
 handle's `ring_warn_bytes`) and `warning`. `Trellis::ring_status` returns the
 same reading without a definition. Each call reads it from the database, so it
 is right with no Trellis process running; it is unset when the ring can't be
-read.
+read, or a ring slot stays locked `ACCESS EXCLUSIVE` for a second.
 
 `warning` is set when `bytes` is over `warn_bytes` or the oldest undrained
 change is more than 5 minutes old, and names the likely cause:
 
-- `DrainBehind { tables }`: a sealed batch is still to drain, or nothing seals.
-  `tables` are the oldest changes' source tables.
-- `ReclaimWaiting`: every sealed batch has drained, and the next seal waits for
-  a drained slot to be reclaimed or for a transaction older than the last
-  batch to end.
+- `DrainBehind { tables }`: a sealed batch is still to drain, or nothing seals
+  (no staging worker leads). `tables` are the source tables of the oldest
+  changes still pending.
+- `ReclaimWaiting`: a staging worker leads, every sealed batch has drained, and
+  the next seal waits for a drained slot to be reclaimed or for a transaction
+  older than the last batch to end.
 - `OverBound`: the ring is over its bound, and its oldest change is young.
 
 It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)

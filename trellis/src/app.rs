@@ -1240,9 +1240,13 @@ impl Trellis {
                         .unwrap_or_default();
                     // Instance-level too; a ring this release can't read
                     // leaves the rest of the status readable.
-                    status.ring = crate::staging::ring_status::read(&client, self.ring_warn_bytes)
-                        .await
-                        .ok();
+                    status.ring = crate::staging::ring_status::read(
+                        &mut client,
+                        self.config.schema(),
+                        self.ring_warn_bytes,
+                    )
+                    .await
+                    .ok();
                     Ok(Some(status))
                 }
                 (Ok(None), _) => Ok(None),
@@ -2065,8 +2069,13 @@ impl Trellis {
     /// Report-only: nothing is paused, dropped or slowed.
     pub async fn ring_status(&self) -> Result<RingStatus, TrellisError> {
         self.call(async {
-            let client = self.pool.get().await?;
-            Ok(crate::staging::ring_status::read(&client, self.ring_warn_bytes).await?)
+            let mut client = self.pool.get().await?;
+            Ok(crate::staging::ring_status::read(
+                &mut client,
+                self.config.schema(),
+                self.ring_warn_bytes,
+            )
+            .await?)
         })
         .await
     }

@@ -429,7 +429,7 @@ async fn report_of(
         None => (None, Vec::new()),
     };
     let ring = match pool.get().await {
-        Ok(client) => super::ring_status::read(&client, ring_warn_bytes)
+        Ok(mut client) => super::ring_status::read(&mut client, pool.schema(), ring_warn_bytes)
             .await
             .ok(),
         Err(_) => None,
