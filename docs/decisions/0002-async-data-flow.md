@@ -327,8 +327,8 @@ state that orders its writes. A 1-1 target owns it per member row
 
 **Decision point.** An aggregate target keeps its ordering state per group,
 not per source row. Each group carries hidden partials, its basis (the
-`pg_snapshot` of the last absolute write to it) and its stamp (the newest
-segment that snapshot saw). Live changes reach it only as signed deltas
+`pg_snapshot` of the last absolute write to it) and its stamp (one past the
+newest segment that snapshot saw, R5). Live changes reach it only as signed deltas
 computed from captured images; absolute writes reach it only through the
 group lock. Maintaining it reads the source on the hot path in one case
 only: a retraction that removes a group's current `MIN` or `MAX` re-reads
@@ -457,8 +457,8 @@ extremes matched a fresh `GROUP BY` in all 680 soak runs.
 - **Must (Rx5, the probe, I1 for extremes):** the probe runs in the page's
   transaction, after its lock statement and its apply, and one statement
   takes the snapshot and the newest segment, re-reads the group's extremes
-  and writes the snapshot as `xbasis` and the segment as `xstamp`
-  ([the probe](../staging-and-claiming/group-basis.md#a-page)). A probe read
+  and writes the snapshot as `xbasis` and the segment plus one as `xstamp`
+  (R5; [the probe](../staging-and-claiming/group-basis.md#a-page)). A probe read
   before the lock misses a change another page applied in between; in my
   model that mutation was wrong.
 - **Must (Rx6, absolute writes):** a build, rebuild, recompute, release and
@@ -578,8 +578,13 @@ image-less change names.
   partials, the basis and the stamp are then one later statement
   ([ADR-0028](0028-locking-and-writing.md), I1). A fresh build's insert of a
   group that has no row is I1's one exception for a group.
-- **Must (R5):** the stamp's segment is read in the same statement as the
-  snapshot, or after it, never before.
+- **Must (R5):** the stamp is the newest segment read in the same statement
+  as the snapshot, plus one. This holds for every absolute write's stamp,
+  a 1-1 Re-derive's and an extreme's `xstamp` included. *Evidence:* a change
+  committed between a fence's capture and its seal's commit is in the next
+  batch, while a snapshot taken in that gap sees the fenced segment as the
+  newest. In my model a zero group stamped without the `+ 1` was collected,
+  and the change was then counted again.
 - **Must (R6):** a recompute is never a single `UPDATE … FROM (GROUP BY)`
   with no prior lock statement.
 - **Must (R8):** each producer states the groups it covers, and covers every
@@ -819,8 +824,8 @@ took 0.28 s and 11 MB of WAL with one `GROUP BY` per partition, against
   ([stage 05](../staging-and-claiming/05-apply-and-exactly-once-deltas.md#the-ledger)).
 - **Must (R4, I4 per group):** a group whose partials are all zero and that
   has a basis stays until the contiguous drained prefix passes its stamp,
-  and its `xstamp` too (Rx7). Only an absolute write sets the stamp: the
-  newest segment holding a change its snapshot saw (R5). A zero group with
+  and its `xstamp` too (Rx7). Only an absolute write sets the stamp: one
+  past the newest segment its snapshot saw (R5). A zero group with
   no basis may go at once, except under a build; a group with any non-zero
   partial is never collected, whatever its row count. The GC never waits on
   a page or a recompute
