@@ -1,6 +1,7 @@
-//! An enum column `=` a string literal (#2037): Postgres reads the literal as
-//! a value of the enum, define refuses a label the enum lacks, and a
-//! relabelled value fails the definition at its next `RESUME`.
+//! An enum column `=`, `<>` or `IS [NOT] DISTINCT FROM` a string literal:
+//! Postgres reads the literal as a value of the enum, define refuses a label
+//! the enum lacks, and a relabelled value fails the definition at its next
+//! `RESUME`.
 //!
 //! Each running test compares the target with the same query written by hand
 //! (ADR-0013) and then runs `self_check` in strict mode, which renders the
@@ -163,6 +164,70 @@ async fn an_enum_equals_a_label_in_a_one_to_one_field_and_an_aggregate() {
     trellis.shutdown().await.expect("shutdown");
 }
 
+/// `<>`, `!=` and `IS [NOT] DISTINCT FROM` with a label, in either order, in
+/// a field and a `WHERE`: the target matches the hand-written query, `NULL`
+/// states included (`<>` is `NULL` there, `IS DISTINCT FROM` is true).
+#[tokio::test]
+async fn an_enum_differs_from_a_label_in_a_field_and_a_where() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = connect(db.dsn()).await;
+    raw.batch_execute(SOURCE).await.expect("source");
+    raw.batch_execute(WORKLOAD[0]).await.expect("seed");
+    let definer = connect_trellis(db.dsn(), false).await;
+    for statement in [
+        "TRANSFORM t FROM s SELECT state <> 'open' AS ne, 'closed' != state AS ne_rev, \
+           state IS DISTINCT FROM 'open' AS dist, 'open' IS NOT DISTINCT FROM state AS same, \
+           CASE WHEN state <> 'closed' THEN 1 ELSE 0 END AS flag",
+        "TRANSFORM w FROM s GROUP BY g SELECT g AS g, COUNT(*) AS n WHERE state <> 'closed'",
+    ] {
+        definer
+            .apply(statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    definer.shutdown().await.expect("shut the definer down");
+    let trellis = connect_trellis(db.dsn(), true).await;
+    wait_live::wait_for_live(&trellis, "t").await;
+    wait_live::wait_for_live(&trellis, "w").await;
+    // The workload leaves no `NULL` state, so set some last: one by update,
+    // one by insert.
+    for sql in WORKLOAD[1..].iter().chain(&[
+        "update s set state = null where id = 6",
+        "insert into s values (7, null, 1)",
+    ]) {
+        raw.execute(*sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    converge(&trellis).await;
+    assert_eq!(
+        differences(
+            &raw,
+            "t",
+            "id, ne, ne_rev, dist, same, flag",
+            "select id, state <> 'open', 'closed' != state, state is distinct from 'open', \
+             'open' is not distinct from state, case when state <> 'closed' then 1 else 0 end \
+             from s",
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        differences(
+            &raw,
+            "w",
+            "g, n",
+            "select g, count(*) from s where state <> 'closed' group by g",
+        )
+        .await,
+        0
+    );
+    audit_converges(&trellis, "t").await;
+    audit_converges(&trellis, "w").await;
+    trellis.shutdown().await.expect("shutdown");
+}
+
 /// A literal that is no label is refused at define, naming the enum.
 #[tokio::test]
 async fn a_literal_that_is_no_label_is_refused_at_define() {
@@ -184,9 +249,18 @@ async fn a_literal_that_is_no_label_is_refused_at_define() {
             "{text}: {refusal}"
         );
     }
-    // `<>` and `NULLIF` stay refused.
     for text in [
-        "TRANSFORM t FROM s SELECT state <> 'open' AS x",
+        "TRANSFORM t FROM s SELECT state <> 'Open' AS x",
+        "TRANSFORM t FROM s SELECT 'pending' != state AS x",
+        "TRANSFORM t FROM s SELECT state IS DISTINCT FROM 'nope' AS x",
+        "TRANSFORM t FROM s GROUP BY g SELECT g AS g, COUNT(*) AS n WHERE state <> 'nope'",
+    ] {
+        let refusal = trellis.apply(text).await.expect_err(text).to_string();
+        assert!(refusal.contains("T0241"), "{text}: {refusal}");
+    }
+    // The orderings and `NULLIF` stay refused.
+    for text in [
+        "TRANSFORM t FROM s SELECT state < 'open' AS x",
         "TRANSFORM t FROM s SELECT NULLIF(state, 'open') AS x",
     ] {
         assert!(trellis.apply(text).await.is_err(), "{text}");
@@ -279,10 +353,25 @@ async fn postgres_resolves_a_bare_literal_to_the_enum_and_refuses_the_rest() {
     assert_eq!(ids("select id from s where state = 'open'").await, [1]);
     assert_eq!(ids("select id from s where 'open' = state").await, [1]);
     assert_eq!(ids("select id from s where state = 'it''s'").await, [2]);
+    assert_eq!(ids("select id from s where state <> 'open'").await, [2]);
+    assert_eq!(ids("select id from s where state != 'open'").await, [2]);
+    assert_eq!(ids("select id from s where 'open' <> state").await, [2]);
+    assert_eq!(
+        ids("select id from s where state is distinct from 'open'").await,
+        [2]
+    );
+    assert_eq!(
+        ids("select id from s where 'open' is not distinct from state").await,
+        [1]
+    );
     for sql in [
         "select id from s where state = 'open'::text",
         "select id from s where state = 'nope'",
         "select id from s where state = 'Open'",
+        "select id from s where state <> 'open'::text",
+        "select id from s where state <> 'nope'",
+        "select id from s where 'nope' != state",
+        "select id from s where state is distinct from 'nope'",
     ] {
         assert!(raw.query(sql, &[]).await.is_err(), "{sql}");
     }

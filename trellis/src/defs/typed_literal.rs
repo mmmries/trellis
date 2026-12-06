@@ -1,92 +1,33 @@
-//! Typed-literal grammar for calculated fields.
+//! Typed-literal grammar for calculated fields: `DATE '2024-01-01'` and the
+//! equivalent `CAST('2024-01-01' AS date)`, the only way to spell a constant
+//! of a type with no bare literal syntax. Both parse to the same
+//! [`super::ast::Expr::TypedLiteral`], as Postgres folds both to
+//! `'2024-01-01'::date`.
 //!
-//! # What this unlocks
+//! [`TYPED_LITERALS`] is the allowlist ([`PgType`] families and the floats),
+//! each keyword with the checker [`super::validate`] runs on its text;
+//! [`render_sql`] is the one renderer. The rule is
+//! `docs/decisions/0004-transform-definition-grammar.md#typed-literals-spell-constants-in-canonical-postgres-form`;
+//! the per-type summary is `docs/type-support.md#typed-literals-and-casts`.
 //!
-//! Before this module, a calculated-field expression could only *spell* a
-//! `Numeric` (`1.5`) or a `Text` (`'hi'`) constant. Every other family the
-//! OID registry recognizes ([`PgType`]) was passthrough-only:
-//! `SELECT created AS created` copied a `date` through, but nothing in the
-//! grammar could produce a `date` that wasn't already sitting on a source
-//! column. `docs/type-support.md` calls that the gap between role 1
-//! (ingest/passthrough) and role 5 (**computed 1-1 target**), and closing it
-//! is what this module does.
+//! What the checkers rely on:
 //!
-//! # The syntax, and why this one
-//!
-//! Two spellings, one meaning:
-//!
-//! ```text
-//! DATE '2024-01-01'              -- Postgres's typed-literal form
-//! CAST('2024-01-01' AS date)     -- standard SQL's cast-of-a-literal form
-//! ```
-//!
-//! Both parse to the same [`super::ast::Expr::TypedLiteral`], because
-//! Postgres itself treats them as the same constant — `EXPLAIN (VERBOSE)
-//! SELECT CAST('2024-01-01' AS date), DATE '2024-01-01'` prints
-//! `'2024-01-01'::date` for both. Since the SQL-rendering oracle
-//! (`super::oracle`) is Postgres, accepting a spelling Postgres folds
-//! identically is exactly what ADR-0004's "immutable subset of PostgreSQL"
-//! philosophy asks for: we borrow SQL's spelling and the oracle can render
-//! our AST back to text Postgres parses to the same node.
-//!
-//! Deliberately **not** accepted:
-//!
-//! * `<expr>::<type>` — Postgres-only sugar that adds a postfix operator to
-//!   a precedence-climbing parser ADR-0004 explicitly flags as delicate
-//!   ("re-verify before adding a second Boolean- or Numeric-returning
-//!   operator at a different precedence tier"), while buying nothing over
-//!   `CAST`. [`super::lexer`] rejects a `:` with a message naming the two
-//!   accepted spellings.
-//! * `CAST(<any non-literal expr> AS <type>)` — a **general** cast, i.e. a
-//!   coercion lattice. That is a much larger design than a typed literal:
-//!   every (source, target) pair needs its own volatility verdict and its own
-//!   rendering rule, and most of the interesting pairs are not
-//!   immutable (`timestamptz` → `date` reads the `TimeZone` GUC). Each type
-//!   family decides its own cast pairs. The integers have decided theirs: the
-//!   same or a wider integer, or `numeric`; `numeric` and `timestamp` keep
-//!   their own type
-//!   ([`super::registry::cast_result_type`]); every other pair is refused by
-//!   name.
-//!
-//! # Why the literal text must be canonical
-//!
-//! [`TYPED_LITERALS`] pairs each accepted type keyword with a checker that
-//! [`super::validate`] runs at definition time, and those checkers are
-//! strict to the point of pedantry: `DATE '2024-1-5'` is rejected even
-//! though Postgres accepts it. Two reasons:
-//!
-//! 1. **Immutability** (ADR-0004's actual admission bar). `pg_proc` says
-//!    `date_in` and `timestamp_in` are **`STABLE`, not `IMMUTABLE`** — a
-//!    fact worth checking rather than assuming, since `jsonb_in` and
-//!    `byteain` right next to them *are* immutable. The reason is that they
-//!    accept relative and session-dependent spellings: `DATE 'today'`
-//!    evaluates to a different date tomorrow, and `TIMESTAMP 'now'` to a
-//!    different instant every call. A checker that admits only an absolute
-//!    ISO-8601 calendar spelling removes exactly that surface, which is what
-//!    lets a `date`/`timestamp` constant be treated as immutable here
-//!    without lying about `provolatile`. A leading-4-digit-year ISO spelling
-//!    also *parses* to the same value under every `DateStyle`.
-//!
-//! 2. **Offline validity.** The check is pure and runs on every path that
-//!    types an expression, including run-time re-inference and hand-built
-//!    ASTs, so a literal Postgres would reject never reaches the renderer.
-//!    It doesn't depend on the running Postgres version and needs no floor
-//!    feature. A newer Postgres that changes an output function can only make
-//!    it stricter than necessary, never wrong: older canonical output stays
-//!    valid input, and Postgres renders both sides of every comparison.
-//!
-//! "Canonical" means Postgres's output under the GUCs
-//! [`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`] pins (`DateStyle`,
-//! `bytea_output`).
-//!
-//! This is the same "safe subset, gaps named explicitly" shape ADR-0004
-//! already documents for `COALESCE`.
-//!
-//! # Which families are in the allowlist
-//!
-//! See [`TYPED_LITERALS`]. The allowlist is deliberately *not* every
-//! [`PgType`]: a family earns a row only once both requirements above can be
-//! met for it.
+//! * "Canonical" means Postgres's output under the GUCs
+//!   [`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`] pins (`DateStyle`,
+//!   `bytea_output`).
+//! * `date_in` and `timestamp_in` are `STABLE`, not `IMMUTABLE`: they accept
+//!   relative spellings (`DATE 'today'`, `TIMESTAMP 'now'`). Admitting only
+//!   an absolute ISO-8601 spelling removes that surface, and a
+//!   leading-4-digit-year ISO spelling parses to the same value under every
+//!   `DateStyle`.
+//! * The check is pure and runs on every path that types an expression,
+//!   run-time re-inference and hand-built ASTs included, so a literal
+//!   Postgres would reject never reaches the renderer. It does not depend on
+//!   the Postgres version and needs no floor feature: older canonical output
+//!   stays valid input.
+//! * `<expr>::<type>` is not accepted: [`super::lexer`] rejects a `:` with a
+//!   message naming the two accepted spellings. A `CAST` over a non-literal
+//!   admits only the pairs in [`super::registry::cast_result_type`].
 
 use super::ast::ValueType;
 use super::pg_type::PgType;
@@ -96,146 +37,65 @@ use crate::float::{self, FloatWidth};
 /// literal text must pass.
 #[derive(Clone, Copy)]
 pub struct TypedLiteralSpec {
-    /// The canonical, uppercased type keyword this literal is spelled with
-    /// (`DATE`, `TIMESTAMP`, ...). Matched case-insensitively by
-    /// [`super::parser`] against an already-uppercased identifier, so
-    /// `date '...'`, `Date '...'` and `DATE '...'` are all the same.
+    /// The canonical, uppercased type keyword (`DATE`, `TIMESTAMP`, ...).
+    /// [`super::parser`] matches it against an already-uppercased
+    /// identifier, and rejoins the one two-word keyword, `DOUBLE PRECISION`,
+    /// before looking it up.
     ///
-    /// Always equal to the uppercase of [`super::ddl::pg_type_name`] for
+    /// Always the uppercase of [`super::ddl::pg_type_name`] for
     /// [`Self::value_type`], so the spelling a user writes is the spelling
-    /// the oracle renders back — the `type_keyword_matches_value_type` test
-    /// pins that. `DOUBLE PRECISION` is the one two-word keyword; see
-    /// [`super::parser`], which rejoins the pair before looking it up.
+    /// the oracle renders back.
     pub keyword: &'static str,
-    /// The type this literal produces, which becomes the field's inferred
-    /// [`ValueType`] and hence its target column's Postgres type
-    /// (`super::ddl::pg_type_name`).
+    /// The type this literal produces: the field's inferred [`ValueType`]
+    /// and hence its target column's Postgres type.
     ///
-    /// It is a full [`ValueType`], not just a [`PgType`], because
-    /// `real`/`double precision` are a first-class [`ValueType::Float`]
-    /// *and* have no bare literal syntax of their own (`pg_typeof(1.5)` is
-    /// `numeric`, not `double precision`), so they both need this grammar
-    /// and aren't an `Other`.
+    /// A full [`ValueType`], not a [`PgType`], because `real`/`double
+    /// precision` are [`ValueType::Float`] and have no bare literal syntax
+    /// (`pg_typeof(1.5)` is `numeric`).
     pub value_type: ValueType,
     /// Checks the literal's text is in this family's canonical Postgres
-    /// output spelling, returning a human-readable description of the
-    /// expected shape on failure. See this module's doc comment for why the
-    /// bar is canonical form and not merely "Postgres would parse it".
+    /// output spelling, returning a description of the expected shape on
+    /// failure.
     pub canonical: fn(&str) -> Result<(), &'static str>,
     /// The release this literal arrived in, which raises the floor of a
     /// definition using it (ADR-0024, [`super::floor`]).
     pub since: super::floor::Release,
 }
 
-/// The type keywords a typed literal may name.
+/// The type keywords a typed literal may name. A family earns a row only
+/// when its text I/O is immutable over the admitted spellings and a checker
+/// can decide canonical form offline. A row does not make a family a key or
+/// an aggregate.
 ///
-/// Scoped to the motivating cases
-/// (`date`/`timestamp`/`bytea`) — enough to prove the mechanism end-to-end
-/// across the three shapes it has to handle: a plain calendar value, a value
-/// with optional sub-second precision, and a binary value whose canonical
-/// text is an escape-prefixed hex string. Promoting a family here is
-/// deliberately *not* the same as fully supporting it: each family's own
-/// epic child still owns its join-key, primary-key and
-/// aggregate roles.
+/// Held back:
 ///
-/// Families held back, and why:
+/// * **`timestamptz`**: no canonical-form checker exists. Its rendering is
+///   deterministic (`TimeZone` is pinned,
+///   [`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`]); `canonical_timetz`
+///   is the template (require a fully-numeric offset).
+/// * **`interval`**: `interval_in` reads `IntervalStyle`, so the same text
+///   parses to different values on different servers: `'-1 2:03:04'` is
+///   `-1 days +02:03:04` under `postgres` and `-1 day -2:03:04` under
+///   `sql_standard`. Trellis pins `IntervalStyle` for its own output only;
+///   a definition installed against one server must stay correct when read
+///   on another.
+/// * **`bit`** (fixed-length): a bare `bit` is `bit(1)` and [`render_sql`]
+///   emits the bare type name, so `'101'::bit` truncates to `'1'`. A bare
+///   `bit varying` is unconstrained.
+/// * **`smallint`, `integer`, `bigint`**: a bare `5` is already `integer`
+///   and a bare `3000000000` `bigint`, so a keyword would be a second
+///   spelling. `smallint` has no bare spelling in Postgres either; adding
+///   it is one row plus a checker.
+/// * **`money`, `json`, `xml`, `tsvector`, `tsquery`**: locale-dependent
+///   text I/O, or no useful immutable equality
+///   (`docs/type-support.md#immutability`).
+/// * **[`PgType::Unrecognized`]**: not a Postgres type keyword (it renders
+///   as `text`).
 ///
-/// * **`jsonb`** — `jsonb_in`/`jsonb_out` are genuinely `IMMUTABLE`,
-///   so the volatility bar is met, but the *canonical form* bar is not
-///   reachable here. Postgres stores `jsonb` parsed, not as text, and
-///   `jsonb_out` re-renders it: object keys are re-sorted by length and then
-///   bytewise (`{"a":1,"bb":2,"c":3}` renders as `{"a": 1, "c": 3, "bb":
-///   2}`), duplicate keys collapse to the last, and numbers are renormalized
-///   (`1e3` renders as `1000`). Checking a literal is already in that form
-///   means implementing `jsonb_in` + `jsonb_out` in Rust — a real `jsonb`
-///   value model, which `jsonb` needs anyway for `jsonb_agg`. (See the
-///   note on `jsonb` below for how the allowlist handles it.)
-/// * **`timestamptz`** — value comparison is immutable, and
-///   *text rendering* now is too: Trellis pins `TimeZone = 'UTC'` on
-///   every connection Trellis opens and in every capture function (see
-///   [`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`]), which is what let
-///   `timestamptz` join the join/`GROUP BY`/primary-key and `MIN`/`MAX`
-///   roles (`crate::temporal::is_bijective_under_text`/
-///   `is_render_consistent`). It is *not* in this table yet regardless: a
-///   typed literal here additionally needs its own canonical-form checker
-///   (this module's narrower "one spelling, checked without a live
-///   connection" bar — see `canonical_time`/`canonical_timetz` for what
-///   that looks like for a sibling family), which does not exist yet. Adding
-///   one is a natural follow-up, not a reopened investigation — `timetz`'s
-///   playbook (require a fully-numeric offset, canonicalize the way
-///   `timestamptz_out` does under the now-pinned `TimeZone`) is the
-///   template — but it is new code this module doesn't have today.
-/// * **`interval`** — the one temporal family that stays out, and
-///   for an *input*-side reason the other five don't have: `interval_in`
-///   reads `IntervalStyle`, so the same literal text parses to different
-///   values on different servers. `'-1 2:03:04'` is `-1 days +02:03:04`
-///   under `IntervalStyle = 'postgres'` and `-1 day -2:03:04` under
-///   `sql_standard`; `'1-2'` is `1 year 2 mons` under both but `P1Y2M`
-///   under `iso_8601` output. This module's "parses to the same value under
-///   any GUC" bar — the half that `crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`
-///   explicitly cannot help with, since a definition installed against one
-///   server must stay correct when read on another — is therefore
-///   unreachable for `interval` without also pinning an input GUC, which
-///   Trellis does not do. (`interval`'s *output* side is fine: Trellis pins
-///   `IntervalStyle`, so every connection renders an interval in the
-///   `postgres` spelling.)
-/// * **`bit`** (fixed-length) — permanently excluded,
-///   not merely waiting: Postgres's *default* typmod for a `bit` literal
-///   cast with no explicit length is `bit(1)`, and [`render_sql`] always
-///   emits the bare, unmodified type name — `'101'::bit` truncates to
-///   `'1'` on a live server (`bit_in` applies the default-typmod
-///   coercion), silently discarding data on the very round trip this
-///   module's "why the literal text must be canonical" section demands.
-///   `bit varying` (below) has no such trap: its bare default is genuinely
-///   unconstrained. See `registry::AGGREGATE_FUNCTION_SPECS`'s `BIT_AND`/
-///   `BIT_OR` doc comment for the same bare-`bit`-defaults-to-`bit(1)`
-///   hazard recurring in the aggregate-target role, and
-///   `validate::reject_unsupported_group_by_key_type`'s `VarBit` arm for
-///   the `GROUP BY` key role's version of it.
-///
-/// `jsonb` *is* in the allowlist below now, despite an earlier
-/// version of this doc comment predicting otherwise. `jsonb_in`/`jsonb_out`
-/// are `IMMUTABLE` (`pg_proc.provolatile`), clearing bar 1 as before. Bar 2
-/// (canonical form) turns out to need only a *checker*, not the
-/// `jsonb_in`/`jsonb_out` reimplementation the earlier prediction assumed:
-/// [`crate::jsonb::canonical_jsonb`] rejects a non-canonical spelling
-/// outright (exponent notation, an out-of-order/duplicate object key, a
-/// non-canonical string escape) rather than normalizing it, which sidesteps
-/// ever having to reproduce `numeric`'s scale-tracking arithmetic — see that
-/// module's doc comment for the full live evidence, including the
-/// `jsonb_agg`/key-role findings this same investigation produced.
-///
-/// `inet`, `cidr`, `macaddr` and `macaddr8` *are* in the
-/// allowlist below now, each clearing both bars: `inet_in`/`cidr_in`/
-/// `macaddr_in`/`macaddr8_in` and their `_out` counterparts are all
-/// `IMMUTABLE` (checked against `pg_proc.provolatile`, the same check
-/// `crate::netaddr`'s module doc runs for the key/aggregate roles), and each
-/// checker below accepts exactly the one spelling the type's *actual*
-/// canonical renderer emits — `network_show` (`<col>::text`) for `inet`/
-/// `cidr`, not `inet_out`'s host-elided form (`crate::netaddr::
-/// canonical_inet`/`canonical_cidr`), and `macaddr_out`/`macaddr8_out`'s one
-/// lowercase colon-grouped spelling for the other two
-/// (`crate::netaddr::canonical_macaddr`/`canonical_macaddr8`).
-/// * **`smallint`, `integer`, `bigint`** — these *do* have literal syntax of
-///   their own, and it is Postgres's own: a bare `5` is
-///   `integer` and a bare `3000000000` is `bigint`, exactly as
-///   `pg_typeof(5)` reports, so `INTEGER '5'` would be a second spelling of
-///   something already spellable. A `smallint` constant is the one gap — it
-///   has no bare spelling in Postgres either. [`TypedLiteralSpec::value_type`]
-///   is a full [`ValueType`], so closing it is a one-row change plus a
-///   canonical checker; it is not done here.
-///
-/// `oid` and `real`/`double precision` *are* in the allowlist
-/// below. The floats are there out of necessity rather than convenience:
-/// unlike the integers, a float constant has **no** bare spelling in
-/// Postgres at all — `select pg_typeof(1.5)` is `numeric` and
-/// `pg_typeof(1.5e0)` is `numeric` too, so without these two rows a
-/// calculated field could not produce a float constant by any syntax.
-/// * **`money`, `json`, `xml`, `tsvector`, `tsquery`** — excluded from the
-///   whole epic by `docs/type-support.md` (locale-dependent text I/O, or no
-///   useful immutable equality), so they can never earn a row here.
-/// * **[`PgType::Unrecognized`]** — not a Postgres type keyword at all (it
-///   renders as `text` in SQL), so it has nothing to spell.
+/// `real`/`double precision` need their rows: a float has no bare spelling
+/// (`pg_typeof(1.5e0)` is `numeric`). `jsonb` needs only a checker, not a
+/// reimplementation of `jsonb_out`: [`crate::jsonb::canonical_jsonb`]
+/// rejects a non-canonical spelling instead of normalizing it.
 pub const TYPED_LITERALS: &[TypedLiteralSpec] = &[
     TypedLiteralSpec {
         keyword: "DATE",
@@ -255,17 +115,11 @@ pub const TYPED_LITERALS: &[TypedLiteralSpec] = &[
         canonical: canonical_bytea,
         since: super::floor::BASELINE,
     },
-    // `time_out` and `timetz_out` are the only two output
-    // functions in the temporal block `pg_proc` marks **IMMUTABLE**
-    // outright — `date_out`, `timestamp_out`, `timestamptz_out` and
-    // `interval_out` are all `STABLE` — and they read no GUC at all,
-    // verified by rendering the same values under `ISO`/`SQL`/`Postgres`/
-    // `German` `DateStyle`s and under three session `TimeZone`s and getting
-    // one answer each time. `time_in`/`timetz_in` are `STABLE` for the
-    // usual reason (`TIME 'now'`, and `timetz`'s zone *abbreviations*
-    // resolve against the session's timezone set), and the canonical
-    // checkers below remove exactly that surface by admitting only a
-    // fully-numeric offset.
+    // `time_out` and `timetz_out` are `IMMUTABLE` and read no GUC (the
+    // other temporal output functions are `STABLE`). `time_in`/`timetz_in`
+    // are `STABLE` (`TIME 'now'`, and `timetz`'s zone abbreviations resolve
+    // against the session's timezone set); the checkers remove that surface
+    // by admitting only a fully-numeric offset.
     TypedLiteralSpec {
         keyword: "TIME",
         value_type: ValueType::Other(PgType::Time),
@@ -278,21 +132,17 @@ pub const TYPED_LITERALS: &[TypedLiteralSpec] = &[
         canonical: canonical_timetz,
         since: super::floor::BASELINE,
     },
-    // `oid` clears both bars this module sets easily: `oidin`
-    // and `oidout` are `IMMUTABLE` (no session state, no relative
-    // spellings), and `oid_out`'s canonical form is plain unsigned decimal,
-    // which needs no normalizer to check.
+    // `oidin`/`oidout` are `IMMUTABLE`, and `oid_out`'s canonical form is
+    // plain unsigned decimal.
     TypedLiteralSpec {
         keyword: "OID",
         value_type: ValueType::Other(PgType::Oid),
         canonical: canonical_oid,
         since: super::floor::BASELINE,
     },
-    // `float4in`/`float8in` and `float4out`/`float8out` are all
-    // `IMMUTABLE` (checked against `pg_proc.provolatile`), and the canonical
-    // form is whatever `float4out`/`float8out` emits — which
-    // `crate::float::render` reproduces exactly, so the checkers below are
-    // simply `crate::float::parse`, the round-trip test itself.
+    // `float4in`/`float8in` and `float4out`/`float8out` are `IMMUTABLE`.
+    // `crate::float::render` reproduces the output functions exactly, so the
+    // checkers are `crate::float::parse`.
     TypedLiteralSpec {
         keyword: "REAL",
         value_type: ValueType::Float(FloatWidth::Float4),
@@ -306,19 +156,16 @@ pub const TYPED_LITERALS: &[TypedLiteralSpec] = &[
         since: super::floor::BASELINE,
     },
     // Canonical form is `network_show`'s (`<col>::text`'s)
-    // always-explicit-netmask spelling, not `inet_out`'s host-elided one —
-    // see `crate::netaddr`'s module doc for why those two differ and which
-    // one every other renderer this engine uses actually produces.
+    // always-explicit-netmask spelling, not `inet_out`'s host-elided one:
+    // see `crate::netaddr`.
     TypedLiteralSpec {
         keyword: "INET",
         value_type: ValueType::Other(PgType::Inet),
         canonical: crate::netaddr::canonical_inet,
         since: super::floor::BASELINE,
     },
-    // `cidr_out` and the `network_show` cast agree unconditionally (a `cidr`
-    // value's whole point is that the netmask matters, so neither renderer
-    // ever elides it) — the extra bar over `INET` is `cidr_in`'s own
-    // host-bits-must-be-zero requirement.
+    // `cidr_out` and `network_show` agree (neither elides the netmask); the
+    // extra bar over `INET` is `cidr_in`'s host-bits-must-be-zero rule.
     TypedLiteralSpec {
         keyword: "CIDR",
         value_type: ValueType::Other(PgType::Cidr),
@@ -337,24 +184,15 @@ pub const TYPED_LITERALS: &[TypedLiteralSpec] = &[
         canonical: crate::netaddr::canonical_macaddr8,
         since: super::floor::BASELINE,
     },
-    // `varbit_in`/`varbit_out` are `IMMUTABLE` and read no GUC
-    // (verified against `pg_proc.provolatile`), and `bit varying`'s bare
-    // (no explicit length) default is genuinely unconstrained — unlike
-    // fixed-length `bit`, whose bare default of `bit(1)` is why it is *not*
-    // in this table (see this module's "which families are held back" note
-    // above). `varbit_out`'s canonical form is the bit string's own `'0'`/
-    // `'1'` characters, with no separator or padding beyond its own stored
-    // bits, so the checker below needs no normalizer.
+    // `varbit_in`/`varbit_out` are `IMMUTABLE` and read no GUC, and a bare
+    // `bit varying` is unconstrained (unlike `bit`, see the doc comment
+    // above). Canonical form is the bit string's own `0`/`1` characters.
     TypedLiteralSpec {
         keyword: "VARBIT",
         value_type: ValueType::Other(PgType::VarBit),
         canonical: canonical_varbit,
         since: super::floor::BASELINE,
     },
-    // `jsonb_in`/`jsonb_out` are `IMMUTABLE`, and
-    // [`crate::jsonb::canonical_jsonb`] is the canonical-form checker — see
-    // this module's "which families are in the allowlist" note and
-    // `crate::jsonb`'s own module doc for the live evidence.
     TypedLiteralSpec {
         keyword: "JSONB",
         value_type: ValueType::Other(PgType::Jsonb),
@@ -363,31 +201,24 @@ pub const TYPED_LITERALS: &[TypedLiteralSpec] = &[
     },
 ];
 
-/// Looks up a typed-literal type keyword by its canonical uppercased name —
-/// the [`TYPED_LITERALS`] counterpart to
-/// [`super::registry::lookup_function`].
+/// Looks up a typed-literal type keyword by its canonical uppercased name.
 pub fn lookup_typed_literal(keyword: &str) -> Option<&'static TypedLiteralSpec> {
     TYPED_LITERALS.iter().find(|spec| spec.keyword == keyword)
 }
 
-/// Renders a typed literal back to Postgres SQL, for every renderer that
-/// turns an [`super::ast::Expr`] into text: the oracle
-/// ([`super::oracle::render_expr_sql`] and [`super::oracle::render_qualified_expr_sql`]),
-/// the 1-1 build, and `staging::self_check`'s recompute leg.
-/// Shared here so the five of them can't drift.
+/// Renders a typed literal back to Postgres SQL. The one renderer for the
+/// oracle ([`super::oracle::render_expr_sql`] and
+/// [`super::oracle::render_qualified_expr_sql`]), the 1-1 build and
+/// `staging::self_check`'s recompute leg, so they can't drift.
 ///
-/// Emits the `'<text>'::<type>` spelling rather than the `<type> '<text>'`
-/// one a user may have written. The two are the same constant to Postgres
-/// (`EXPLAIN (VERBOSE)` prints `'...'::<type>` for both), `::` is what every
-/// other literal arm in those renderers already emits (`'x'::text`,
-/// `1::numeric`), and a trailing cast is unambiguous in every context an
-/// operand can appear in.
+/// Emits `'<text>'::<type>`, not `<type> '<text>'`: Postgres prints that
+/// form for both spellings, every other literal arm emits `::`, and a
+/// trailing cast is unambiguous wherever an operand can appear.
 ///
-/// Quote-escaping is the same `''` doubling the `Text` arms use. Backslashes
-/// need no escaping: `crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS` pins
-/// `standard_conforming_strings` to `on` on every session Trellis opens,
-/// so `'\x0102'` is six literal characters — which is exactly
-/// what a canonical `bytea` literal has to be.
+/// Quotes are doubled. Backslashes need no escaping:
+/// `crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS` pins
+/// `standard_conforming_strings` to `on`, so `'\x0102'` is six literal
+/// characters, as a canonical `bytea` literal has to be.
 pub fn render_sql(value_type: ValueType, text: &str) -> String {
     format!(
         "'{}'::{}",
@@ -396,10 +227,8 @@ pub fn render_sql(value_type: ValueType, text: &str) -> String {
     )
 }
 
-/// `real`'s canonical `float4out` rendering. Delegates to
-/// [`crate::float::parse`], whose contract *is* "accepts exactly what
-/// [`crate::float::render`] emits" — so there is one definition of canonical
-/// float text in this crate rather than a parser here and a renderer there.
+/// `real`'s canonical `float4out` rendering: whatever [`crate::float::parse`]
+/// accepts, which is exactly what [`crate::float::render`] emits.
 fn canonical_float4(text: &str) -> Result<(), &'static str> {
     canonical_float(text, FloatWidth::Float4)
 }
@@ -419,14 +248,9 @@ fn canonical_float(text: &str, width: FloatWidth) -> Result<(), &'static str> {
 }
 
 /// Plain unsigned decimal in `0 ..= 4294967295`, the spelling `oid_out`
-/// emits.
-///
-/// `oid` is Postgres's *unsigned* 32-bit identifier: `oid_out` never emits a
-/// sign, never pads, and never emits a leading zero, so a canonical literal
-/// is just digits with no redundant leading `0`. A negative or
-/// `+`-prefixed spelling is rejected even though `oidin` would accept
-/// `-1` (wrapping it to `4294967295`): its text differs from what the value
-/// renders back as.
+/// emits: no sign, no padding, no leading zero. `-1` is rejected even though
+/// `oidin` accepts it (wrapping to `4294967295`): its text differs from what
+/// the value renders back as.
 fn canonical_oid(text: &str) -> Result<(), &'static str> {
     const SHAPE: &str = "an unsigned decimal in 0..=4294967295, with no sign and no leading zeros";
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -529,13 +353,9 @@ fn canonical_bytea(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A run of only `'0'`/`'1'` characters (any length, including empty) — the
-/// spelling `varbit_out` emits. Unlike every temporal/`bytea`
-/// checker above, there is no relative/session-dependent spelling to reject
-/// (`varbit_in` is `IMMUTABLE`, not `STABLE`) and no separate "canonical vs.
-/// merely parseable" gap to close: every string of `0`s and `1`s `varbit_in`
-/// accepts is already the exact string `varbit_out` renders back, so this
-/// checker is the round-trip property itself, not an approximation of it.
+/// A run of only `'0'`/`'1'` characters (any length, including empty), the
+/// spelling `varbit_out` emits. Every such string `varbit_in` accepts
+/// renders back unchanged, so there is no non-canonical spelling to reject.
 fn canonical_varbit(text: &str) -> Result<(), &'static str> {
     const SHAPE: &str = "expected a canonical bit-varying literal: a run of only `0`/`1` characters \
          (e.g. '101', or '' for a zero-length value), the spelling `varbit_out` emits";
@@ -606,19 +426,14 @@ fn canonical_timetz(text: &str) -> Result<(), &'static str> {
     if hours > 15 {
         return Err(TIMETZ_SHAPE);
     }
-    // `timetz_out` emits the *shortest* offset that still names the value,
-    // dropping a trailing all-zero tail — and only a trailing one. Read off
-    // a live server:
+    // `timetz_out` emits the shortest offset that names the value, dropping
+    // a trailing all-zero tail and only a trailing one. From a live server:
     //
     //   +05:00:00 -> +05        +05:30:00 -> +05:30
     //   +05:00:30 -> +05:00:30  +00:00:30 -> +00:00:30
     //
-    // So a zero *minutes* field is canonical whenever the seconds field is
-    // non-zero — `+05:00:30` is exactly what Postgres prints, and rejecting
-    // it refuses a literal the user
-    // could read straight out of a `select`. The rule is therefore about
-    // the *tail*, not about each field independently: seconds may appear
-    // only if non-zero, and minutes only if minutes or seconds is.
+    // So the rule is about the tail, not each field: seconds may appear only
+    // if non-zero, and minutes only if minutes or seconds is.
     let minutes = match fields.next() {
         Some(field) => Some(zone_field(field)?),
         None => None,

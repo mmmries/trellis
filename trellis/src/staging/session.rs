@@ -1,9 +1,8 @@
-//! The producer singleton, enforced once, at connect time: exactly one
-//! staging worker **per Trellis instance** may run at a time, enforced by a
-//! session-scoped `pg_try_advisory_lock` that releases the instant the
-//! holding connection closes. "Per instance" — not per database — is
-//! load-bearing; see
-//! [`producer_singleton_lock_key`].
+//! The producer singleton, enforced at connect time: exactly one staging
+//! worker **per Trellis instance** may run at a time, enforced by a
+//! session-scoped `pg_try_advisory_lock` that Postgres frees when the
+//! holding connection closes. "Per instance", not per database, is
+//! load-bearing; see [`producer_singleton_lock_key`].
 //!
 //! [`ProducerSession`] owns a standalone `tokio_postgres` connection rather
 //! than a pooled `deadpool_postgres::Client`: the pool's `Fast` recycling
@@ -17,10 +16,8 @@ use tokio_postgres::{Client, GenericClient};
 use super::error::StagingError;
 
 /// The namespace seed the producer-singleton advisory lock key is derived
-/// from. Any unique `i64` works; it is a named constant so a future second
-/// advisory lock doesn't collide with it by accident.
-///
-/// Not itself the lock key — see [`producer_singleton_lock_key`].
+/// from, so a second advisory lock doesn't collide with it by accident. Not
+/// itself the lock key: see [`producer_singleton_lock_key`].
 const PRODUCER_SINGLETON_LOCK_NAMESPACE: u64 = 0x7247_4c53_5453_4747; // "trellis producer" byte soup
 
 /// FNV-1a, 64 bit, of `text`'s bytes: the hash both advisory-lock keys that
@@ -43,46 +40,27 @@ pub(crate) fn fnv1a_64(text: &str) -> u64 {
 ///
 /// # Why this is per-schema and not a global constant
 ///
-/// Postgres advisory locks are keyed by `(database, key)`. The schema a
-/// session's `search_path` happens to be pinned to does not enter into the
-/// lock tag at all. So while this lock was a single global constant, "exactly
-/// one producer may run at a time" was in fact enforced **per
-/// database**, not per Trellis instance — and `docs/instance-identity.md`
-/// promises that "several Trellis instances can coexist in one cluster — even
-/// one database — each isolated within its own schema."
-///
-/// Those two statements cannot both be true. Two correctly-configured
-/// instances sharing one database could never both run: whichever started
-/// second failed its staging setup with
-/// [`StagingError::ProducerAlreadyRunning`], reporting a conflict with a
-/// producer that was not its own and that it had no business seeing. Found by
-/// `generative/tests/two_instance_noise.rs` (its two-instance
-/// side-by-side property), which is also its regression coverage.
-///
-/// Deriving the key from the schema restores the intended scope — one
-/// producer per *instance* — while keeping the lock exactly as cheap and
-/// exactly as session-scoped as before.
+/// Postgres advisory locks are keyed by `(database, key)`; a session's
+/// `search_path` does not enter the lock tag. A global constant would
+/// enforce one producer **per database**, so the second of two instances
+/// sharing a database would fail its staging setup with
+/// [`StagingError::ProducerAlreadyRunning`]
+/// (docs/instance-identity.md#what-coexisting-instances-actually-requires).
 ///
 /// # The derivation
 ///
 /// FNV-1a over the schema's bytes, mixed with
-/// [`PRODUCER_SINGLETON_LOCK_NAMESPACE`] so keys stay clustered in a
-/// recognizably Trellis-ish region of the keyspace rather than spread over an
-/// arbitrary one. FNV-1a is chosen for being tiny, dependency-free, and
-/// stable across processes and builds — `std::hash::DefaultHasher` is
-/// explicitly *not* guaranteed stable across releases, and a key that could
-/// change under the feet of a running fleet would silently un-enforce the
-/// singleton. It needs no cryptographic properties: schema names are
-/// operator-chosen configuration, not adversarial input, and the only
-/// consequence of a collision is two distinct instances in the same database
-/// conservatively refusing to run concurrently, which is a loud, typed error
-/// rather than a correctness bug.
+/// [`PRODUCER_SINGLETON_LOCK_NAMESPACE`]. FNV-1a is tiny, dependency-free,
+/// and stable across processes and builds: `std::hash::DefaultHasher` is
+/// *not* guaranteed stable across releases, and a key that changed under a
+/// running fleet would silently un-enforce the singleton. It needs no
+/// cryptographic properties: schema names are operator-chosen, and a
+/// collision only makes two instances in one database refuse to run
+/// concurrently, a loud, typed error rather than a correctness bug.
 pub fn producer_singleton_lock_key(schema: &str) -> i64 {
     let hash = fnv1a_64(schema);
-    // `as i64` is a plain bit reinterpretation, not a lossy narrowing:
-    // `pg_advisory_lock` takes a signed `bigint`, and every one of the 64
-    // bits is equally good as a key, so wrapping into the negative half of
-    // the range is fine and deliberate.
+    // `as i64` reinterprets the bits: `pg_advisory_lock` takes a signed
+    // `bigint`, so wrapping into the negative half is deliberate.
     (hash ^ PRODUCER_SINGLETON_LOCK_NAMESPACE) as i64
 }
 
@@ -138,8 +116,6 @@ impl ProducerSession {
             .batch_execute(&crate::pool::dedicated_session_setup(schema))
             .await?;
 
-        // Scoped to this instance's own schema, not a global
-        // constant — see `producer_singleton_lock_key`.
         acquire_singleton(&client, schema).await?;
 
         Ok(Self {
@@ -221,10 +197,8 @@ impl ProducerSession {
 
 /// `pg_try_advisory_lock` (non-blocking) rather than `pg_advisory_lock`: a
 /// second producer should fail fast with a typed error, not hang waiting for
-/// a lock the long-lived first producer may never release.
-///
-/// `schema` scopes the key to one Trellis instance — see
-/// [`producer_singleton_lock_key`] for why a global constant was wrong.
+/// a lock the long-lived first producer may never release. `schema` scopes
+/// the key to one Trellis instance ([`producer_singleton_lock_key`]).
 async fn acquire_singleton(client: &Client, schema: &str) -> Result<(), StagingError> {
     let row = client
         .query_one(
@@ -388,10 +362,8 @@ mod tests {
         }
     }
 
-    /// The whole point of the derivation — two instances in the
-    /// same database must not contend for each other's singleton. Pure
-    /// arithmetic, no database needed; the end-to-end proof that two
-    /// instances can then actually both run lives in
+    /// Two instances in the same database must not contend for each other's
+    /// singleton. The end-to-end proof that both then run lives in
     /// `trellis/tests/staging/staging_ring.rs` and
     /// `generative/tests/two_instance_noise.rs`.
     #[test]
@@ -406,22 +378,17 @@ mod tests {
         );
     }
 
-    /// The other half of the contract: the same instance must always land on
-    /// the same key, or the singleton would silently stop being enforced at
-    /// all. Stability across *processes and builds* (not just within one
-    /// call) is why this is FNV-1a rather than `DefaultHasher` — see
-    /// `producer_singleton_lock_key`'s own doc comment.
+    /// The same instance must always land on the same key, across processes
+    /// and builds, or the singleton would silently stop being enforced.
     #[test]
     fn the_same_schema_always_gets_the_same_key() {
         assert_eq!(
             producer_singleton_lock_key("trellis"),
             producer_singleton_lock_key("trellis")
         );
-        // A hardcoded expected value, so a future change to the derivation
-        // that would silently move every deployed instance's key cannot pass
-        // unnoticed — updating this number is the deliberate act of
-        // acknowledging that rollout window (see the upgrade note on
-        // `producer_singleton_lock_key`).
+        // A hardcoded expected value, so a change to the derivation that
+        // would move every deployed instance's key cannot pass unnoticed:
+        // updating this number acknowledges that rollout window.
         assert_eq!(
             producer_singleton_lock_key(crate::config::DEFAULT_SCHEMA),
             EXPECTED_DEFAULT_SCHEMA_KEY

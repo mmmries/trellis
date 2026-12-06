@@ -43,7 +43,7 @@ use trellis::dev::clock::EngineClock;
 use trellis::pool::Pool;
 use trellis::{Config, ErrorCode, Trellis, TrellisOptions};
 
-const OLD: &str = "0.4.0";
+const OLD: &str = env!("CARGO_PKG_VERSION");
 const NEW: &str = "9.9.9-leave-test";
 const NEWER: &str = "9.9.10-leave-test";
 const GRACE: Duration = Duration::from_secs(600);

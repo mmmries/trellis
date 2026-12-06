@@ -1,6 +1,5 @@
-//! Bounded drain paging. See
-//! docs/staging-and-claiming/04-claiming-and-the-fold.md, "Paging a share
-//! larger than the cap".
+//! Bounded drain paging
+//! (docs/staging-and-claiming/04-claiming-and-the-fold.md#paging-a-share-larger-than-the-cap).
 //!
 //! A drain holds at most `ClientOptions::drain_batch_cap` folded records at
 //! once. A share that fits is folded directly; a share that
@@ -196,9 +195,10 @@ impl ClaimScope<'_> {
 ///
 /// The slot's segment is `drained`, and no row of the slot can belong to its
 /// successor's window: a late writer's row, one not visible in the
-/// segment's fence, is by the fence's invariant (docs/staging-and-claiming/
-/// 03-sealing-and-the-fence.md, "The `xmax` trap") a transaction in the
-/// fence's in-progress list. So the segment's fence has an empty list, or
+/// segment's fence, is by the fence's invariant
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-xmax-trap) a
+/// transaction in the fence's in-progress list. So the segment's fence has
+/// an empty list, or
 /// the retire pass counted no late row in the slot (`late_rows`, counted
 /// once those transactions finished), or the successor is drained too (it
 /// took the late rows) or gone (retired, which needs it drained). A slot

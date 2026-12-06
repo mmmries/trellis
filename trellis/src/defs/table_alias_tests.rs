@@ -1,4 +1,4 @@
-//! Table aliases in `JOIN` definitions (#1458): `FROM <table> [AS] <alias>`
+//! Table aliases in `JOIN` definitions: `FROM <table> [AS] <alias>`
 //! and `JOIN <table> [AS] <alias>`. The parser resolves every qualifier that
 //! names an aliased side to the side's bare table name, so the tree past it
 //! is the tree of the same definition written without aliases, apart from

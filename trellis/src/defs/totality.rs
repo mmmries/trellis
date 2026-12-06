@@ -1,10 +1,9 @@
 //! Which `WHERE` predicates are total: none of their constructs can raise an
-//! error for any value of its operand types (ADR-0004, "Partial-data
-//! predicate"). A predicate that raised on some row would fail every
-//! statement that reads that row, where a field's failure holds one key.
+//! error for any value of its operand types (ADR-0004). A predicate that
+//! raised on some row would fail every statement that reads that row, where
+//! a field's failure holds one key.
 //!
-//! The class is the research's (#804, `T-totality.md` §3), checked on
-//! Postgres 15 to 18, in its strict form: column reads, literals,
+//! The class, checked on Postgres 15 to 18: column reads, literals,
 //! comparisons, `IS [NOT] NULL`, `AND`/`OR`/`NOT`, `CASE`/`COALESCE`/`NULLIF`
 //! over those, and the functions and casts that cannot raise. Every other
 //! construct is refused by name ([`check`]). The match over [`Expr`] is

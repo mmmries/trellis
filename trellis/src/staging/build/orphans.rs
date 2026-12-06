@@ -7,9 +7,8 @@
 //! so the target's key index serves the read and the anti-join probes the
 //! ledger by key, whatever the key's columns and types: a key's text
 //! order is the index's only for a single text column. The walk compares
-//! under the collations the target's key index orders by (the #1203 lesson:
-//! a source key re-collated since define orders differently from the
-//! target's).
+//! under the collations the target's key index orders by: a source key
+//! re-collated since define orders differently from the target's.
 //!
 //! A key with a `NULL` part (a target keyed `unique nulls not distinct` over
 //! a nullable source key) is in no row comparison's range, so those rows get
@@ -20,7 +19,7 @@
 //! A batch only names its orphans. Its caller locks each one's entry and
 //! re-derives it from the source, as a page would, and never deletes one by
 //! statement: a row re-inserted and applied between the read and the delete
-//! would be lost (#1481 H3).
+//! would be lost.
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::ToSql;
@@ -231,10 +230,9 @@ mod tests {
     }
 
     /// A walk from a typed cursor reads the target through its key index
-    /// from the cursor and probes the ledger by key (#1490), for an integer
-    /// key, a composite one and a text key of its own collation: no batch
-    /// reads the whole target or the whole ledger, as a cursor on the key's
-    /// text did for any key but a single text column.
+    /// from the cursor and probes the ledger by key, for an integer key, a
+    /// composite one and a text key of its own collation: no batch reads the
+    /// whole target or the whole ledger.
     #[tokio::test]
     async fn a_batch_reads_the_target_by_its_key_index_from_the_cursor() {
         let cluster = testkit::TestCluster::start();
@@ -269,7 +267,7 @@ mod tests {
             ),
             (
                 // A key of its own collation: the ledger's `"C"` text is
-                // compared under `"C"` (#1520), which its index serves.
+                // compared under `"C"`, which its index serves.
                 "public.tu",
                 vec![PrimaryKeyColumn {
                     collation: Some("\"und-x-icu\"".to_string()),

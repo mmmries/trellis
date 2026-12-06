@@ -1,4 +1,4 @@
-//! The case hint on a missed reference (#1508): an unquoted name folds to
+//! The case hint on a missed reference: an unquoted name folds to
 //! lower case, so a name written `OrderTotals` finds nothing when only
 //! `"OrderTotals"` exists. When a folded name finds nothing but a name that
 //! differs from it only in case exists, the refusal names that one and its

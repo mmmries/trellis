@@ -37,7 +37,6 @@
 //! copies does (`super::copies`): the staging worker's pass re-types them in
 //! place when only the catalog changes, and pauses the definition when one
 //! is outgrown. The visible target holds only the declared columns.
-//! `crate::staging::join` writes them.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -99,7 +98,7 @@ impl Position {
     }
 }
 
-/// The most joined tables a `JOIN` may have: a star of 5 tables (#1459).
+/// The most joined tables a `JOIN` may have: a star of 5 tables.
 pub(crate) const MAX_POSITIONS: usize = 4;
 
 /// The first joined table's side: the only one a two-table JOIN has. Code

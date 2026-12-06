@@ -14,7 +14,7 @@
 //!   is started for a call. An interrupt (`Thread#kill`, `Thread#raise`, a
 //!   signal) returns control to Ruby at once and drops the reply; the engine
 //!   ends the call by its own 30-second deadline, and the server stops what
-//!   the call started (issue #599). See [`wait_without_gvl`]. The one wait
+//!   the call started. See [`wait_without_gvl`]. The one wait
 //!   with a thread behind it is [`connect`]'s: it runs `BlockingTrellis::connect`
 //!   (a bare blocking wait on the database) on a thread of its own, once per
 //!   connect.
@@ -604,7 +604,7 @@ fn poisoned() -> PlainError {
 /// reply (through the waker) and Ruby's unblocking function both wake it. The
 /// unblocking function only stops the wait: it never cancels the call, which
 /// ends by its own 30-second deadline, and what it started on the server is
-/// stopped by the server (issue #599). Dropping `future` on an interrupt
+/// stopped by the server. Dropping `future` on an interrupt
 /// discards the reply.
 ///
 /// The outer `Err` is the interrupt's (an exception, or `Thread#kill`'s

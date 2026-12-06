@@ -12,24 +12,24 @@
 //!   batch commits with the job's cursor ([`PlanStage`]), so a job that
 //!   fails or dies during the pass or the walk resumes from its last batch.
 //! - **A chunk** ([`run_chunk`]) runs in the transaction that marks it done,
-//!   under [`CHUNK_LOCK_TIMEOUT`](super::CHUNK_LOCK_TIMEOUT) for every lock it takes on the rows it
-//!   writes, so a page waits at most one chunk's length behind it, and a
-//!   chunk that meets a page holding a lock gives up and retries. Its done
-//!   mark, like each `M` pass or sweep batch's cursor, waits under the
-//!   session's timeout instead ([`under_chunk_lock_timeout`]).
+//!   under [`CHUNK_LOCK_TIMEOUT`](super::CHUNK_LOCK_TIMEOUT) for every lock
+//!   it takes on the rows it writes, so a page waits at most one chunk's
+//!   length behind it, and a chunk that meets a page holding a lock gives up
+//!   and retries. Its done mark, like each `M` pass or sweep batch's cursor,
+//!   waits under the session's timeout instead
+//!   ([`under_chunk_lock_timeout`]).
 //! - **The rebuild sweep** ([`sweep_batch`]) runs after the plan job and
 //!   every chunk, in two passes: `R`'s stale entries, then the orphans,
 //!   target rows no live `R` entry backs. Each batch re-derives what it found
 //!   as a page of `a` Re-derives. Every build start enqueues it (the parent
-//!   module's `start`). A `RESUME` recreates `R` and `M` empty and keeps the
-//!   target, so the rows of `a` rows deleted while the transform was paused
-//!   are backed by nothing, and only the orphan pass removes them (#1481).
-//!   And a page can re-derive an `R` entry after the start against an `M`
-//!   the `M` pass then replaces without a fan-out; when its `a` row is gone
-//!   at its chunk's read, no chunk rewrites it (#2027). So the stale pass's
-//!   bound is not the start but the id of the plan job's first walk
-//!   transaction, which it stores in the sweep row's `start_xid`: an entry
-//!   whose basis could predate the end of the `M` pass is re-derived.
+//!   module's `start`): a `RESUME` recreates `R` and `M` empty and keeps the
+//!   target, so only the orphan pass removes the rows of `a` rows deleted
+//!   while the transform was paused. And a page can re-derive an `R` entry
+//!   after the start against an `M` the `M` pass then replaces without a
+//!   fan-out; when its `a` row is gone at its chunk's read, no chunk rewrites
+//!   it (#2027). So the stale pass's bound is not the start but the id of the
+//!   plan job's first walk transaction, which it stores in the sweep row's
+//!   `start_xid`.
 
 use std::sync::Arc;
 

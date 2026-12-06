@@ -327,27 +327,19 @@ pub fn render_aggregate_select_sql(def: &TransformDef) -> String {
         .expect("aggregate oracle rendering requires a substitutable definition")
 }
 
-/// The set of `def.source` column names any calculated field references —
-/// i.e. every [`Expr::Column`] name that isn't itself *another* calculated
-/// field's name. `crate::capture::columns` uses it to decide which columns a
-/// table's capture trigger images; it leaves out `GROUP BY` keys, which that
-/// caller adds.
+/// The set of `def.source` column names any calculated field references:
+/// every [`Expr::Column`] name that isn't another calculated field's name.
+/// `crate::capture::columns` images these in a table's capture trigger; it
+/// adds the `GROUP BY` keys, which this leaves out.
 ///
-/// A field referencing a source column of its own name (`SELECT c AS c`, an
-/// identity passthrough) is a passthrough, not a reference to another
-/// calculated field, so its own source column is included — the same
-/// `is_self_passthrough` carve-out `validate.rs`'s cycle detection makes (the
-/// build's `SELECT a AS a` has it via `ddl::passthrough_source_column`).
+/// A field reading a source column of its own name (`SELECT c AS c`) is a
+/// passthrough, so its source column is included, as in `validate.rs`'s
+/// cycle detection.
 ///
-/// Unlike `validate.rs`'s version of that carve-out, this one doesn't also
-/// check that `name` actually names a real source column: it takes no
-/// `source_columns` map. That's safe because the caller runs only against
-/// persisted definitions, which `validate()` has already accepted, and
-/// `validate()` rejects a field naming itself when that name isn't a real
-/// source column (`UnresolvedColumn`). It is an invariant enforced by caller
-/// discipline: a caller holding a definition that hasn't been through
-/// `validate()` must thread `source_columns` through here and add the same
-/// guard.
+/// Unlike `validate.rs`, this doesn't check that the name is a real source
+/// column: it takes no `source_columns` map. The caller must hold a
+/// definition `validate()` has accepted, which rejects a field naming itself
+/// when that name isn't a source column (`UnresolvedColumn`).
 pub(crate) fn referenced_source_columns(def: &TransformDef) -> HashSet<String> {
     let field_names: HashSet<&str> = def.fields.iter().map(|f| f.name.as_str()).collect();
 
@@ -413,9 +405,8 @@ fn collect_columns(
 
 /// Renders a calculated-field expression back to the equivalent Postgres
 /// SQL expression text: the statements that write a 1-1 target embed it, so
-/// Postgres computes the field (ADR-0002) — the ADR-0004 claim ("our grammar
-/// is an immutable subset of Postgres semantics") made literal for every
-/// expression. Column references are quoted identifiers, since a source
+/// Postgres computes the field (ADR-0002, ADR-0004). Column references are
+/// quoted identifiers, since a source
 /// column name could collide with a SQL keyword. A literal carries an
 /// explicit cast, except a string literal where Postgres types it from its
 /// neighbour ([`neighbour_typed`]), which is left bare so Postgres types it
@@ -508,11 +499,8 @@ fn render_with(expr: &Expr, column: &dyn Fn(Option<&str>, &str) -> String) -> St
             otherwise,
         } => render_case_sql(branches, otherwise.as_deref(), render, beside),
         Expr::FunctionCall { name, args } if name == "COUNT" && args.is_empty() => {
-            // `COUNT(*)`: the parser's only accepted `COUNT`
-            // shape, but its AST has no argument to render — `count()` is
-            // not valid Postgres, so this renders the `*` back explicitly
-            // rather than falling through to the generic `name(args)` case
-            // below.
+            // `COUNT(*)`, whose AST has no argument: `count()` is not valid
+            // Postgres, so the `*` is rendered back.
             "count(*)".to_string()
         }
         Expr::FunctionCall { name, args } => match super::ast::as_extract(name, args) {
@@ -535,7 +523,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// Whether Postgres types a string literal operand of `op` from the other
-/// operand (#2000): the equality comparisons. A `COALESCE` or `NULLIF`
+/// operand: the equality comparisons. A `COALESCE` or `NULLIF`
 /// argument and a `CASE` result are typed from their neighbours too. Beside
 /// a `char(n)` operand the literal is `char(n)`, whose `=` ignores trailing
 /// blanks; `'…'::text` would compare the operand cast to `text` instead. So

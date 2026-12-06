@@ -1,5 +1,6 @@
-//! The capture gate (`capture::install`, "Widening and the capture gate"): a
-//! per-table WAL position that a capture install or widen records, below
+//! The capture gate
+//! (`docs/staging-and-claiming/01-capture-by-triggers.md#which-definitions-may-start-a-build`):
+//! a per-table WAL position that a capture install or widen records, below
 //! which the rows the old trigger body staged all lie.
 //!
 //! A definition whose build would meet one of those rows, imaged without a

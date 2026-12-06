@@ -1,60 +1,32 @@
-//! The key Trellis keys each table by (`definition_keys`, #1719).
+//! The key Trellis keys each table by (`definition_keys`): one record per
+//! table, taken the first time a definition keys by it
+//! (`docs/decisions/0026-source-keys.md#keeping-the-key`). From then on the
+//! table's row identity ([`super::ddl::identity_key_columns`]) is the index
+//! over exactly the recorded columns, never another unique index.
 //!
-//! A table's row identity ([`super::ddl::identity_key_columns`]) is a choice
-//! among its unique indexes. Trellis makes it once per table, the first time
-//! a definition keys by the table, and records it: one record per table,
-//! whichever definitions read or write it. A target's key comes from its
-//! definition (an aggregate's or `JOIN`'s group columns, a 1-1 target's
-//! source key), never from its indexes; a source's and a `JOIN`'s joined
-//! table's is its row identity when define admits it ([`record`]). From then
-//! on the identity is the index over exactly the recorded columns, so a
-//! user's unique index or constraint on the same table, older than the key
-//! after a `REINDEX CONCURRENTLY` or created first on an adopted or restored
-//! table, never becomes the key.
+//! - [`record`]: define records the key of each table it keys by. A target's
+//!   key comes from its definition ([`target_key`]), never from its indexes.
+//! - [`check`]: a build's start and the re-validation refuse a key they
+//!   can't key by now, by name, rather than guess.
+//! - [`rekey_for_resume`]: a resume applies [`decide`] to each table and
+//!   re-keys a 1-1 target in place to its source's key
+//!   ([`repair_target_key`]).
+//! - [`backfill_in`]: attach records the keys of definitions an earlier
+//!   release stored without one, and pauses those it keyed by a deferrable
+//!   primary key ([`deferrable_reasons`]) or by a key's `INCLUDE` columns.
 //!
 //! # The tie to the relation
 //!
 //! A record holds the oid of the relation it was taken from and the oid of
 //! `definition_keys` itself ([`tied_to`]). A record whose relation oid isn't
-//! the one at the name now was taken from a table since dropped: it is no
-//! record of the new table, so a define over a table dropped and created
-//! again sees the new table's key, whatever definitions of the old one
-//! remain. A table keeps its oid through everything else that changes its
-//! indexes or its storage: `ALTER TABLE ... ADD PRIMARY KEY`, a `REINDEX
-//! CONCURRENTLY`, a rewrite (`ALTER ... TYPE`, `VACUUM FULL`, `CLUSTER`),
-//! `pg_upgrade`. A logical restore creates every table again, under new
-//! oids, and `definition_keys` with them: a record whose stored
-//! `definition_keys` oid isn't the live one came with a restore of the
-//! tables at the same names, so it holds by name until it is tied to them
-//! again ([`retie_restored`]): a schema dump's load (stored oid `0`) at
-//! attach, a logical restore when the capture pass responds to it, for which
-//! the record is the signal (`capture::restore`). A
-//! partition conversion is a drop and a create: the record is the old
-//! table's.
-//!
-//! # A key that changed
-//!
-//! With no index over the recorded columns (dropped or redefined in place),
-//! or a record of a dropped table, a resume decides ([`decide`]): a Trellis
-//! target's key comes back only with its index; a reader of a user table
-//! takes the table's primary key now (it re-records it for every reader of
-//! the table, and rebuilds), and refuses when the table has none rather than
-//! take another unique index. A 1-1 transform's target is keyed by its
-//! source's key, so its resume re-keys the target in place to the key it
-//! takes ([`repair_target_key`]), adding and dropping key columns as define
-//! would create the target now, and records the target's new key, which
-//! pauses the transforms reading the target until their own resume. Anything else that reads the key
-//! (a build's start, a drain) refuses by name rather than key the table by a
-//! guess ([`check`], [`super::ddl::DdlError::RecordedKeyMissing`]).
-//!
-//! Definitions stored before the record existed get theirs at attach
-//! ([`backfill_in`]), from their parsed text; one over a table whose primary
-//! key is deferrable, which an earlier release keyed it by, records that
-//! key's columns and is paused with the remedy ([`deferrable_reasons`]). A
-//! definition built over a source key with `INCLUDE` columns was built by an earlier release over the
-//! included columns too (#1722): the backfill records the corrected key and
-//! pauses it, and its `RESUME` re-keys a 1-1 target in place the same way
-//! ([`repair_target_key`]) and rebuilds.
+//! the one at the name now was taken from a table since dropped (a partition
+//! conversion is a drop and a create): it is no record of the new table. A
+//! table keeps its oid through `ALTER TABLE ... ADD PRIMARY KEY`, `REINDEX
+//! CONCURRENTLY`, a rewrite (`ALTER ... TYPE`, `VACUUM FULL`, `CLUSTER`) and
+//! `pg_upgrade`. A logical restore creates every table again under new oids,
+//! and `definition_keys` with them: a record whose stored `definition_keys`
+//! oid isn't the live one came with a restore, so it holds by name until
+//! [`retie_restored`] ties it again (at attach and on a detected restore).
 
 use tokio_postgres::GenericClient;
 use tokio_postgres::types::Type;
@@ -110,7 +82,7 @@ async fn key_names(
 }
 
 /// The key columns `table` is keyed by, for a record or a released
-/// definition's attach ([`backfill_in`]): its row identity, or a deferrable
+/// definition's attach: its row identity, or a deferrable
 /// primary key's key columns, which no row identity reads but which define
 /// keyed the table by (or an earlier release did), so they stay its key
 /// while it refuses to key by them ([`missing`]).
@@ -143,7 +115,7 @@ async fn key_of(
 /// recorded for a table that doesn't exist or an empty key.
 ///
 /// The record carries the key's encoding ([`encoding_now`]), which stays
-/// until the key is recorded again (#2147).
+/// until the key is recorded again.
 async fn write(
     client: &impl GenericClient,
     table: &str,
@@ -225,8 +197,8 @@ pub(crate) async fn recorded_encoding(
 }
 
 /// The key columns of `table`'s record that render raw and can hold `NULL`
-/// now (`ddl::not_null_sql`): a `DROP NOT NULL` on a key a record before
-/// #2147's encoding took raw over a `NULLS NOT DISTINCT` index, so a `NULL`
+/// now (`ddl::not_null_sql`): a `DROP NOT NULL` on a key an earlier
+/// release's record took raw over a `NULLS NOT DISTINCT` index, so a `NULL`
 /// in them would render as an empty part ([`PauseReason::RawKeyNowNullable`]).
 /// Empty without a record, or when every raw column is still `NOT NULL`.
 pub(crate) async fn raw_now_nullable(
@@ -264,15 +236,15 @@ pub(crate) async fn raw_now_nullable(
 
 /// Records the key of each table a define of `def` keys by: its qualified
 /// `source` and each of a `JOIN`'s qualified `joined` tables, by position
-/// (the `KEY (...)` `def` declares for it, else its row-identity key now unless the table has a
-/// record already, which it keeps) and its qualified `target`
-/// ([`target_key`]), which the define keys and whose record is always its
-/// own. A declared key is the table's for every reader of it: define
-/// refuses one that differs from another reader's
+/// (the `KEY (...)` `def` declares for it, else its row-identity key now
+/// unless the table has a record already, which it keeps) and its qualified
+/// `target` ([`target_key`]), which the define keys and whose record is
+/// always its own. A declared key is the table's for every reader of it:
+/// define refuses one that differs from another reader's
 /// ([`super::source_key::check_one_key`]).
 ///
-/// A record kept keeps its encoding (#2147). Define refuses a table whose
-/// record renders a key column raw that can hold `NULL` now
+/// A record kept keeps its encoding. Define refuses a table whose record
+/// renders a key column raw that can hold `NULL` now
 /// ([`super::source_key::admitted_key`]), so none is kept here.
 pub(crate) async fn record(
     client: &impl GenericClient,
@@ -358,13 +330,10 @@ pub(crate) async fn recorded_for(
         .map(|row| row.get(0)))
 }
 
-/// Ties each record a logical restore or a schema dump's load brought (its
-/// stored `definition_keys` oid isn't the live one) to the table at its name
-/// now, so a drop and create after it unties it again. A record whose table
-/// doesn't exist is left as it is. With `loaded_only`, only a load's (stored
-/// oid `0`): attach ([`backfill_in`]) leaves a restore's records to the
-/// capture pass's response (`capture::restore`), for which they are the
-/// signal.
+/// Ties each record a logical restore brought (its stored `definition_keys`
+/// oid isn't the live one) to the table at its name now, so a drop and
+/// create after the restore unties it again. A record whose table doesn't
+/// exist is left as it is.
 pub(crate) async fn retie_restored(
     client: &impl GenericClient,
     loaded_only: bool,
@@ -635,7 +604,7 @@ pub(crate) enum Rekey {
 }
 
 /// What a resume of a definition does with the key of one table it keys by,
-/// `key`: the rules of a key that changed (see the module doc).
+/// `key` (`docs/decisions/0026-source-keys.md#keeping-the-key`).
 ///
 /// A record that holds (tied to the table, with its index) is kept. A
 /// Trellis target keeps the key its definition gave it: the record is tied
@@ -848,7 +817,7 @@ pub(crate) async fn rekey_for_resume(
             && recorded_encoding(txn, &table).await?.map(|(_, e)| e) != Some(before)
         {
             // Same columns, another encoding: every key the other readers
-            // stored or staged renders the old way (#2147).
+            // stored or staged renders the old way.
             let reason = PauseReason::RawKeyNowNullable {
                 table: table.clone(),
                 columns: columns.clone(),
@@ -881,8 +850,6 @@ pub(crate) struct Rerecord {
 /// refusal it makes. `repaired` is the re-keying [`repair_target_key`]
 /// makes of the target first ([`target_repair`]): the target then has the
 /// index over the repair's key, which is recorded for it.
-/// A resume's outcome reports it before the rest of the re-validation
-/// (`staging::pause_message`).
 pub(crate) async fn rekey(
     client: &impl GenericClient,
     definition: &Definition,
@@ -994,10 +961,8 @@ async fn pause_running_readers(
 /// now: what [`decide`] refuses, and a record tied to the table that has no
 /// index (a resume re-records it first, [`rekey_for_resume`]). A record of a
 /// dropped table refuses only as [`decide`] does: the table at the name is
-/// keyed by its row identity until a resume ties it. The re-validation and
-/// a build's start run it, so the definition is never keyed by a guess. It
-/// also refuses a `NULL` in a key column the record renders raw
-/// ([`null_in_raw_key`]).
+/// keyed by its row identity until a resume ties it. It also refuses a
+/// `NULL` in a key column the record renders raw ([`null_in_raw_key`]).
 pub(crate) async fn check(
     client: &impl GenericClient,
     definition: &Definition,

@@ -529,8 +529,10 @@ parked changes.
   only through `column_status` and the API, not in the target row, and a
   pause stops at aggregates.
 * A held key stays frozen until it is released, or its transform is resumed or
-  dropped: nothing retries it or moves it on by age, and while it waits it holds
-  back the transform's convergence, so `self_check` reports `not_caught_up`.
+  dropped. Nothing moves it on by age, and nothing retries it unless the automatic
+  retry is on or a build of an upstream target completes
+  ([Retry policy](#retry-policy)). While it waits it holds back the transform's
+  convergence, so `self_check` reports `not_caught_up`.
 * The fuse thresholds are fixed counts, not configurable per transform.
 * A drain holdup charges and pauses nothing: the page stays where it is, retried
   every pass and reported by `status` and `self_check`, until its cause is

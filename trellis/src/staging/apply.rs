@@ -1,11 +1,11 @@
-//! Apply ∪ mark-drained (stage 05). See
-//! docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md.
+//! Apply ∪ mark-drained. See
+//! docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#the-three-phases.
 //!
 //! A 1-1 definition's records are applied here; an aggregate's and a
 //! `JOIN`'s are handed to [`super::group_basis`] and [`super::join`] in
 //! Phase 3.
 //!
-//! The design's three phases map onto three functions:
+//! The three phases map onto three functions:
 //!
 //! - Phase 1 (the claim, committed on its own) is `drain_segments`' opening
 //!   block, reusing [`super::claim::claim`] directly. The fold runs after it
@@ -19,10 +19,9 @@
 //!   [`apply_and_mark_drained`].
 //!
 //! [`drain_once`] is the orchestrator tying the three together, including
-//! the version-fence/serialization retry loop the design calls for.
-//! [`next_claimable_segment`] is the "which batch should a free worker pick
-//! up next" query a real drain loop (not assembled here)
-//! would call before it.
+//! the version-fence/serialization retry loop. [`next_claimable_segment`] is
+//! the "which batch should a free worker pick up next" query a drain loop
+//! calls before it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -52,13 +51,11 @@ use super::quarantine;
 use super::target_mutations::TargetMutations;
 
 /// The absolute ceiling on [`FoldedChange::hop_gen`] propagation, a backstop
-/// over and above the schema-derived hop bound doc 05 describes ("one past
-/// its deepest trigger"): even if the catalog's own graph analysis is wrong
-/// or a definition cycle somehow reaches this stage, propagation cannot
-/// wind up more than this many hops before [`ApplyError::HopBoundExceeded`]
-/// stops it. `defs::validate` already rejects definition cycles at
-/// creation time (`detect_cycle`), so this is defense-in-depth, not the
-/// primary guard.
+/// over the schema-derived hop bound
+/// (docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#downstream-propagation-and-why-it-terminates):
+/// even if the catalog's own graph analysis is wrong or a definition cycle
+/// somehow reaches this stage, propagation cannot wind up more than this
+/// many hops before [`ApplyError::HopBoundExceeded`] stops it.
 pub const MAX_HOP_GEN: i32 = 32;
 
 // ---------------------------------------------------------------------
@@ -670,24 +667,14 @@ impl From<crate::error::Error> for ApplyError {
 // ---------------------------------------------------------------------
 
 /// Resolves `src_table` to the fully-qualified identity
-/// [`catalog::transforms_for_source`]/[`catalog::dependents_of`] now require
-/// (ADR-0011: `schema_nodes` keys on qualified identity, so a
-/// bare lookup there silently finds nothing rather than erroring).
+/// [`catalog::transforms_for_source`]/[`catalog::dependents_of`] require
+/// (ADR-0011: `schema_nodes` keys on qualified identity, so a bare lookup
+/// there silently finds nothing rather than erroring).
 ///
-/// A no-op for the common case — `src_table` already contains a `.` — which
-/// covers every row the ring holds: the CDC producer and backfill enumeration
-/// qualify `change.src_table` at the point they stage it, and a propagated
-/// row stages under its target's qualified `target_table`
-/// ([`crate::staging::target_mutations`]). A bare name is a shape only a
-/// hand-staged fixture (or a durable row from before that qualification)
-/// produces; it resolves through [`catalog::resolve_graph_identity`], which
-/// searches the bare-name schema list and then the definitions' target
-/// suffixes. That is a search by name, so no caller holding the qualified
-/// identity should come through here.
-///
-/// The reading side tolerates a bare name rather than rejecting it: ring
-/// rows are durable, and this crate's integration-test fixtures stage bare
-/// names by hand.
+/// A no-op for every row the ring holds, which is staged qualified. A bare
+/// name is a shape only a hand-staged test fixture produces; it resolves
+/// through [`catalog::resolve_graph_identity`], a search by name, so no
+/// caller holding the qualified identity should come through here.
 async fn qualified_schema_node_key(pool: &Pool, src_table: &str) -> Result<String, ApplyError> {
     if src_table.contains('.') {
         return Ok(src_table.to_string());
@@ -741,9 +728,9 @@ impl LiveRowsQuery<'_> {
 
 /// Builds the live read of a batch of keys: one `union all` arm per pattern
 /// of `NULL` key columns among `keys` ([`super::keyset`]), usually just one,
-/// matched by [`ArmSql::bounded_matches`]. Each matched row is returned as its own recomputed key text
-/// and its row as a text-valued `jsonb`. Every caller runs it under
-/// `super::ledger::ENTRY_PLAN_SETTINGS`.
+/// matched by [`ArmSql::bounded_matches`]. Each matched row is returned as
+/// its own recomputed key text and its row as a text-valued `jsonb`. Run it
+/// under `super::ledger::ENTRY_PLAN_SETTINGS`.
 pub(super) fn live_rows_query<'a>(
     source_table: &str,
     pk: &[PrimaryKeyColumn],
@@ -755,8 +742,7 @@ pub(super) fn live_rows_query<'a>(
         .map(|key| Ok(((), ddl::split_pk_key(pk, source_table, key)?)))
         .collect::<Result<_, ApplyError>>()?;
     let k_expr = ddl::pk_key_sql_expr(pk, Some("t"));
-    // An explicit per-column `jsonb_build_object`, not
-    // `to_jsonb(t.*)` — see `row_as_text_jsonb_sql`'s doc comment for why.
+    // Not `to_jsonb(t.*)`: see `row_as_text_jsonb_sql`.
     let doc_expr = row_as_text_jsonb_sql("t", row_columns);
     let source_ident = ddl::qualified_source_table(source_table);
     let mut start = 1;
@@ -793,16 +779,9 @@ pub(super) fn live_rows_query<'a>(
 /// An already-quoted name is quoted twice, finds nothing, and
 /// yields an empty column list.
 ///
-/// Every `to_jsonb(t.*)`-based row decode in this crate needs
-/// this to build an explicit per-column `jsonb_build_object` (see
-/// [`row_as_text_jsonb_sql`]) instead — `to_jsonb` renders a `timestamp`/
-/// `timestamptz` column with its own ISO-8601 writer rather than calling the
-/// column's real output function, so it disagrees with every other `<col>::
-/// text` cast in Trellis specifically for those two types. That divergence
-/// is invisible until the two renderings of one value are compared as raw
-/// text — a join/`GROUP BY`/primary-key key, or a `MIN`/`MAX` fold that
-/// returns one of its inputs verbatim — at which point it reads as *two*
-/// distinct keys/values for one underlying row.
+/// Row decodes need it to build an explicit per-column
+/// `jsonb_build_object` ([`row_as_text_jsonb_sql`]) in place of
+/// `to_jsonb(t.*)`.
 pub async fn live_row_columns(
     client: &impl GenericClient,
     table: &str,
@@ -823,23 +802,17 @@ pub async fn live_row_columns(
 
 /// `to_jsonb(<alias>.*)`'s replacement: an explicit
 /// `jsonb_build_object('<col>', <alias>."<col>"::text, ...)` over `columns`,
-/// so every value lands the same way an ordinary `<col>::text` cast would —
-/// including `timestamp`/`timestamptz`, where `to_jsonb`'s own writer
-/// disagrees with the type's real output function (a space where `::text`
-/// renders one, `to_jsonb` renders a `T`). Downstream, every caller of this
-/// SQL fragment still decodes the result via `jsonb_each_text`, whose key for
-/// each pair is exactly the quoted literal given here — the *raw* column
-/// name, matching the key `to_jsonb(t.*)` itself would have produced, so no
-/// downstream field lookup needs to change.
+/// so every value renders as an ordinary `<col>::text` cast would.
+/// `to_jsonb` renders `timestamp`/`timestamptz` with its own ISO-8601 writer
+/// (a `T` where `::text` renders a space), which reads as two distinct
+/// values wherever the renderings are compared as raw text: a join,
+/// `GROUP BY` or primary-key key, or a `MIN`/`MAX` returning its input.
+/// Callers decode the result with `jsonb_each_text`; each key is the raw
+/// column name.
 ///
-/// `columns` is expected non-empty in practice (every table this crate reads
-/// has a primary key, so [`live_row_columns`] never returns an empty list for
-/// a real relation) — an empty slice still renders valid SQL
-/// (`jsonb_build_object()`), just an empty object, rather than panicking.
-///
-/// A row wider than 50 columns is several `jsonb_build_object` calls joined
-/// with `||` (see [`jsonb_build_object_sql`]): one call takes at most 100
-/// arguments.
+/// An empty `columns` renders an empty object. A row wider than 50 columns
+/// is several `jsonb_build_object` calls joined with `||` (see
+/// [`jsonb_build_object_sql`]): one call takes at most 100 arguments.
 pub fn row_as_text_jsonb_sql(alias: &str, columns: &[String]) -> String {
     let pairs: Vec<String> = columns
         .iter()
@@ -857,60 +830,25 @@ type Provenance = (Option<std::time::SystemTime>, Option<PgLsn>);
 // Phase 2: compute
 // ---------------------------------------------------------------------
 
-/// ADR-0009 decision 5: buffers one applied change's per-transform
-/// hop latency/throughput observation, from data [`compute`]'s by-source
-/// grouping already has in hand — no new I/O, no new join. `transform` is
-/// the consuming definition's target table (this crate's one "transform
-/// name," per `ApplyError::ColumnNotPaused`/`DefinitionNotLive`'s own
-/// `transform` fields). `change`'s [`FoldedChange::src_changed`] is
-/// `Some` for a change that traces back to a real source commit (the
-/// histogram's eventual `.observe()` value is `now - src_changed`, `now`
-/// sampled fresh at flush time — see [`flush_apply_metrics`]), `None` for a
-/// bare recompute trigger with no origin timestamp to measure against —
-/// such a change still counts toward throughput, just not latency.
-/// Its [`FoldedChange::row_count`] is the number of staged ring rows the
-/// change folded: `trellis_changes_applied_total` counts staged
-/// rows, while both latency histograms still observe once per
-/// folded change.
+/// ADR-0009 decision 5: buffers one applied change's per-transform hop
+/// latency/throughput observation, from data [`compute`] already has in
+/// hand. `transform` is the consuming definition's target table.
+/// [`FoldedChange::src_changed`] is `None` for a recompute with no origin
+/// timestamp: it counts toward throughput, not latency.
+/// [`FoldedChange::row_count`] is the number of staged ring rows the change
+/// folded: `trellis_changes_applied_total` counts staged rows, while both
+/// latency histograms observe once per folded change.
 ///
-/// **Buffers, does not record**: `compute` (Phase 2) has no transaction
-/// and no locks, and [`drain_once`]/[`drain_many`]'s "reload, recompute,
-/// retry" loop calls it again, from scratch, on the very same `folded`
-/// input, for a version-fence miss or a rolled-back Phase 3 failure —
-/// [`classify_and_retry`]'s `VersionFenceMiss`/`Transient` classes both
-/// return "retry unchanged." Recording straight into the global registry
-/// here would count a change that took N attempts to actually land into
-/// `trellis_changes_applied_total` and both latency histograms N times
-/// instead of once, worst exactly under the
-/// lock-contention/version-fence-race conditions where accurate throughput
-/// numbers matter most. So this buffers into `transform_observations` (one
-/// entry per call) and flushes only once, after the winning attempt's
-/// transaction actually commits (`flush_apply_metrics`, called from
-/// `drain_once`/`drain_many` right after their own `txn.commit().await?`).
-/// That also measures latency against the commit, not a pre-commit
-/// timestamp: `flush_apply_metrics` samples `SystemTime::now()` itself, at
-/// commit time, rather than reusing whatever this function would have
-/// sampled during planning.
+/// **Buffers, does not record**: the drain's retry loop calls `compute`
+/// again on the same `folded` input after a version-fence miss or a
+/// rolled-back Phase 3, so recording here would count a change that took N
+/// attempts N times. [`flush_apply_metrics`] records once, after the winning
+/// attempt commits, and samples `now` then, so latency is measured against
+/// the commit.
 ///
-/// Called once per applied change per consuming definition — both the 1-1
-/// write/delete dispatch and the aggregate accumulate path below call this
-/// at the point each of their per-change loops already visits every folded
-/// change, so this reuses grouping/iteration `compute` performs regardless
-/// of whether metrics are recorded, per the ADR's "effectively free"
-/// framing.
-///
-/// Every `Some(src_changed)` this function sees is also buffered
-/// into `end_to_end_origins`, keyed by `transform` — one origin timestamp
-/// per applied change, same as the per-transform histogram observes. This
-/// is *not* itself gated on terminal-ness: at the point every call site
-/// below runs, `compute` hasn't yet determined which targets in this batch
-/// are terminal (that's `compute`'s downstream-reader lookup, computed once,
-/// after every source's changes have been evaluated — see the end of
-/// [`compute`]). Buffering here and filtering to only the terminal targets'
-/// entries there reuses that one dedup'd downstream-reader lookup instead of
-/// adding a second one per change; the filtered result is itself stored on
-/// [`ApplyPlan`] (not flushed) for the same retry-safety reason as
-/// `transform_observations`.
+/// Every `Some(src_changed)` is also buffered into `end_to_end_origins`,
+/// keyed by `transform`, whether or not the target is terminal: `compute`
+/// only knows which targets are terminal at its end, and filters then.
 fn buffer_transform_apply_metrics(
     transform: &str,
     change: &FoldedChange,
@@ -945,22 +883,15 @@ struct TransformObservation {
 /// One key's write into a target table: the source row it is written from,
 /// as a text-valued jsonb object (a staged image, or the Re-derive read's
 /// row), which [`apply_target`]'s upsert evaluates the fields over
-/// ([`TargetPlan::fields`]), plus the `hop_gen` it carries forward if this
-/// write propagates downstream.
-///
-/// `src_changed` is the triggering
-/// [`FoldedChange::src_changed`], carried forward the same way `hop_gen` is
-/// — so a downstream `Recompute` row this write's own propagation stages
-/// (see [`apply_and_mark_drained_many`]'s step 4) keeps a real origin
-/// instead of losing it at this hop.
+/// ([`TargetPlan::fields`]), plus the `hop_gen`, `src_changed` and
+/// `origin_lsn` it carries forward if this write propagates downstream.
 #[derive(Debug, Clone)]
 struct TargetWrite {
     pk_text: String,
     image: String,
     hop_gen: i32,
     src_changed: Option<std::time::SystemTime>,
-    /// The triggering [`FoldedChange::origin_lsn`], carried
-    /// forward exactly as `src_changed` is.
+    /// The triggering [`FoldedChange::origin_lsn`].
     origin_lsn: Option<PgLsn>,
 }
 
@@ -1001,14 +932,9 @@ struct TargetPlan {
     render: Arc<super::one_to_one_render::OneToOneRender>,
     records: Vec<OneToOneRecord>,
     /// The persisted, fully-qualified `"schema.table"` identity of this
-    /// target (`Definition::target_table`, ADR-0011) —
-    /// carried alongside the bare `def.def.target` this plan is keyed by
-    /// (see [`ApplyPlan::targets`]'s doc comment on why the map key itself
-    /// stays bare) so [`apply_target`] can bind the *right* physical table
-    /// into its `INSERT`/`UPDATE`/`DELETE` SQL, rather than leaving a
-    /// target explicitly qualified into a non-default schema to
-    /// resolve against whatever `search_path` the executing session
-    /// happens to carry.
+    /// target (`Definition::target_table`, ADR-0011), which [`apply_target`]
+    /// binds into its SQL: the map key ([`ApplyPlan::targets`]) is bare, and
+    /// would resolve against the session's `search_path`.
     qualified_target: String,
     /// The ring's spelling of the source table, which the Re-derive read
     /// reads.
@@ -1018,28 +944,17 @@ struct TargetPlan {
 }
 
 /// One target table this batch must clear in full before its own keyed
-/// writes/deletes apply (a truncate on `src_table` clears every
-/// row a 1-1 transform ever derived from it). `pk` is the target's primary
-/// key shape — reused, per [`compute`]'s existing convention, from the
-/// truncated source's own PK introspection (a 1-1 target's key column
-/// mirrors its source's) — needed so Phase 3's `DELETE ... RETURNING` can
-/// name the right column. `hop_gen` is the triggering truncate sentinel's
-/// own `hop_gen`, carried forward so keys the clear physically removes
-/// propagate downstream at `hop_gen + 1`, exactly like any other
-/// physically-changed key.
-///
-/// `src_changed` is the triggering truncate sentinel's own `src_changed`,
-/// fan-in tie-broken by `min` across
-/// however many truncated sources resolve to this same target — see
-/// [`earliest_src_changed`]'s doc comment for why `min`, not `max`, is the
-/// right merge here.
+/// writes/deletes apply (a truncate on `src_table` clears every row a 1-1
+/// transform ever derived from it). `pk` is the target's primary key shape,
+/// taken from the truncated source's (a 1-1 target's key mirrors its
+/// source's). `hop_gen` is the truncate sentinel's, so keys the clear
+/// removes propagate downstream at `hop_gen + 1`. `src_changed` is the
+/// sentinel's, merged by [`earliest_src_changed`] across truncated sources.
 #[derive(Debug, Clone)]
 struct ClearPlan {
     pk: Vec<PrimaryKeyColumn>,
     hop_gen: i32,
-    /// Same role as [`TargetPlan::qualified_target`]: the persisted,
-    /// fully-qualified target identity this clear's `DELETE FROM` must bind,
-    /// rather than the bare map key it's stored under.
+    /// As [`TargetPlan::qualified_target`].
     qualified_target: String,
     src_changed: Option<std::time::SystemTime>,
     origin_lsn: Option<PgLsn>,
@@ -1050,12 +965,8 @@ struct ClearPlan {
 }
 
 /// The aggregate-target counterpart to [`ClearPlan`] — see
-/// [`ApplyPlan::aggregate_clears`]'s doc comment. Unlike [`ClearPlan`], its
-/// `pk` is the target's own `GROUP BY` identity, not the truncated source's
-/// key. `qualified_target` plays the
-/// same role [`ClearPlan::qualified_target`]/[`TargetPlan::qualified_target`]
-/// do: the persisted, fully-qualified identity the `DELETE FROM` must bind,
-/// not the bare map key this is stored under.
+/// [`ApplyPlan::aggregate_clears`]. Its `pk` is the target's own `GROUP BY`
+/// identity, not the truncated source's key.
 #[derive(Debug, Clone)]
 struct AggregateClearPlan {
     hop_gen: i32,
@@ -1083,25 +994,14 @@ enum AggregateState {
     Neither,
 }
 
-/// The fan-in tie-break for [`StagedChange::Recompute::src_changed`]:
-/// when more than one change in a batch
-/// feeds the same propagated key (forward propagation's `changed` map), the
-/// **earliest** (`min`) of their origins wins — the oldest/earliest
-/// source-commit timestamp captures the slowest straggler in the group,
-/// matching the p99/stall-visibility intent these latency histograms exist
-/// for. This is deliberately the opposite of `hop_gen`'s own fan-in
-/// tie-break (`max`, propagation depth: the deepest contributor sets the
-/// bound) — same shape of merge, different direction, because the two
-/// numbers answer different questions ("how stale is the staler input" vs.
-/// "how deep is the deepest input").
+/// The fan-in tie-break for [`StagedChange::Recompute::src_changed`]: when
+/// more than one change in a batch feeds the same propagated key, the
+/// **earliest** origin wins, so latency shows the slowest straggler. The
+/// opposite direction from `hop_gen`'s fan-in (`max`: the deepest
+/// contributor sets the bound).
 ///
-/// `None` never wins over a real `Some`: an origin-less contributor (a
-/// backfill-enumerated recompute, or any other change with no traceable
-/// source commit) doesn't get to blank out a known origin its fan-in sibling
-/// carried — it simply contributes nothing to the merge. Only when *every*
-/// contributor is origin-less does the result stay `None`.
-///
-/// `pub(super)` so `quarantine` and `target_mutations` fan in the same way.
+/// `None` never wins over a `Some`: the result is `None` only when every
+/// contributor is origin-less.
 pub(super) fn earliest_src_changed(
     a: Option<std::time::SystemTime>,
     b: Option<std::time::SystemTime>,
@@ -1634,9 +1534,9 @@ mod tests {
     /// A [`live_rows_query`] batch that includes
     /// `NULL`-keyed groups (an aggregate target read as a source) still
     /// probes the table's `UNIQUE NULLS NOT DISTINCT` index, at a
-    /// single-column and a composite key, and still finds every key's row.
-    /// Before the fix, one `NULL` key switched the whole batch's match on
-    /// that column to `is not distinct from`, which can't use the index, so
+    /// One `NULL` key must not switch the whole batch's match on that
+    /// column to `is not distinct from`, which can't use the index: the
+    /// plan would be a nested loop over a sequential scan.
     /// the plan was a nested loop over a sequential scan.
     #[tokio::test]
     async fn live_rows_query_probes_the_index_when_a_batch_binds_a_null() {
@@ -2556,20 +2456,19 @@ pub struct ApplyPlan {
     /// reaches the seam and a transform chained off the aggregate target
     /// sees it.
     aggregate_clears: BTreeMap<String, AggregateClearPlan>,
-    /// The (non-truncate) folded records whose `(src_table,
-    /// key)` is poisoned for a definition that reads it, each paired with
-    /// that definition's id — left out of that definition's plan only
-    /// (every other reader applies it), and instead parked into
-    /// `poison_held` for it by [`apply_and_mark_drained`], in the same
-    /// Phase-3 transaction, before the drained mark. See
-    /// `quarantine::park_batch_contribution`'s doc comment for why this must
-    /// happen even when this batch didn't cause the key's eviction.
+    /// The (non-truncate) folded records whose `(src_table, key)` is
+    /// poisoned for a definition that reads it, each paired with that
+    /// definition's id: left out of that definition's plan only, and parked
+    /// into `poison_held` for it by [`apply_and_mark_drained`], in the same
+    /// Phase-3 transaction, before the drained mark. This must happen even
+    /// when this batch didn't cause the key's eviction (see
+    /// `quarantine::park_batch_contribution`).
     poisoned_park: Vec<(i64, FoldedChange)>,
-    /// Every non-truncate `(src_table, key)` this batch computed
-    /// against for at least one definition — cleared from `key_deaths` by
-    /// [`apply_and_mark_drained`] on a successful commit, per doc 06's "a
-    /// clean drain clears the counters for the keys it just applied", for
-    /// every definition the key isn't poisoned for.
+    /// Every non-truncate `(src_table, key)` this batch computed against
+    /// for at least one definition: cleared from `key_deaths` by
+    /// [`apply_and_mark_drained`] on a successful commit, for every
+    /// definition the key isn't poisoned for
+    /// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#quarantine-when-a-change-deterministically-kills-its-worker).
     applied_keys: Vec<(String, String)>,
     /// How many of those keys were an automatic retry of a held key,
     /// set when the page clears their death counters
@@ -2577,23 +2476,15 @@ pub struct ApplyPlan {
     /// [`flush_apply_metrics`] once the page commits. Shared, so a clone of
     /// the plan sees the same count.
     retries_succeeded: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Every
-    /// [`TransformObservation`] [`buffer_transform_apply_metrics`]
-    /// buffered during this `compute` call, in place of recording each one
-    /// immediately — drained by [`flush_apply_metrics`] into
-    /// [`crate::metrics::record_transform_latency`]/
-    /// [`crate::metrics::increment_changes_applied`] only once the batch
-    /// this plan belongs to actually commits, so a plan a retry discards
-    /// (version-fence miss, rolled-back Phase 3 failure) never reaches the
-    /// registry at all. See [`buffer_transform_apply_metrics`]'s doc comment
-    /// for why eager recording here was the bug.
+    /// Every [`TransformObservation`] [`buffer_transform_apply_metrics`]
+    /// buffered during this `compute` call, recorded by
+    /// [`flush_apply_metrics`] only once the batch this plan belongs to
+    /// commits, so a plan a retry discards never reaches the registry.
     transform_observations: Vec<TransformObservation>,
-    /// The terminal-transform-only counterpart to `transform_observations`,
-    /// above: `end_to_end_origins` (the accumulator `compute` builds while
-    /// evaluating every source) filtered down, once each target's
-    /// downstream readers are known, to only the targets with no downstream reader of their own,
-    /// for [`crate::metrics::record_end_to_end_latency`]. Buffered for the
-    /// same retry-safety reason.
+    /// `compute`'s `end_to_end_origins` filtered down to the targets with no
+    /// downstream reader of their own, for
+    /// [`crate::metrics::record_end_to_end_latency`]. Buffered for the same
+    /// retry-safety reason.
     end_to_end_origins: HashMap<String, Vec<std::time::SystemTime>>,
 }
 
@@ -2609,23 +2500,19 @@ pub struct ApplyPlan {
 /// `folded.retain`) match it against a ring row's `src_table` as an exact
 /// string.
 ///
-/// A key that no longer passes the key gate (a type off the
-/// allowlist, or no key at all) halts the page while any definition that
-/// isn't frozen reads the table ([`catalog::has_unfrozen_reader`], under the
-/// canonical `source_key`): one that applies would key its rows wrongly or
-/// not at all. A table whose readers are all frozen (paused, capture-failed
-/// or quarantined) is skipped instead. Its changes drain with the page,
-/// which marks its claim drained whatever the plan holds, exactly as a
-/// paused definition's share is dropped when `catalog::transforms_for_source`
-/// leaves it out, and a resume rebuilds from the source. Asked only on the
-/// error, so a drain over usable keys reads nothing more. The answer is
+/// A key that fails the key gate (a type off the allowlist, or no key at
+/// all) halts the page while any definition that isn't frozen reads the
+/// table ([`catalog::has_unfrozen_reader`], under the canonical
+/// `source_key`): one that applies would key its rows wrongly or not at all.
+/// A table whose readers are all frozen is skipped instead: its changes
+/// drain with the page, as a paused definition's share is dropped, and a
+/// resume rebuilds from the source. Asked only on the error. The answer is
 /// fenced: the caller holds `source_key`'s version, and a definition, its
 /// resume and its edit each bump it, so a page can't commit a skip after a
 /// reader it didn't see.
 ///
 /// The halt pauses every such reader and what is downstream of it
-/// (`super::halt`, which pauses the reader in the
-/// drain), so the page's retry finds none and skips the table.
+/// (`super::halt`), so the page's retry finds none and skips the table.
 async fn source_key_for_apply(
     pool: &Pool,
     qualified_source: &str,
@@ -2745,26 +2632,20 @@ fn definition_share<'c, 'f>(
     )
 }
 
-/// Phase 2 (design doc: "no transaction, no locks"): builds the write of
-/// every folded change against the transform currently reading its
-/// source table (the fields are evaluated by Phase 3's upsert), grouped by (unqualified) `src_table` so each source's
-/// catalog version is loaded — and fenced against — exactly once.
+/// Phase 2 (no transaction, no locks): builds the write of every folded
+/// change against the transform currently reading its source table (the
+/// fields are evaluated by Phase 3's upsert), grouped by canonical
+/// `src_table` so each source's catalog version is loaded, and fenced
+/// against, exactly once.
 ///
 /// Reloads the catalog fresh on every call, including retries: this is
-/// what makes [`drain_once`]'s retry-on-fence-miss loop "reload, recompute"
-/// rather than needing any separate invalidation path.
+/// what makes the retry-on-fence-miss loop "reload, recompute" with no
+/// separate invalidation path.
 ///
-/// ADR-0009 decision 3: this span is the "hop" half of the
-/// source-commit → hop → hop → apply tree — one span per compute pass over
-/// a folded batch, with a per-source-table `tracing::debug!` event inside
-/// the loop below (not a nested span: the loop body's accumulators
-/// (`targets`, `versions`, `end_to_end_origins`, ...) are threaded through
-/// by mutable reference across many `.await` points, and a held span guard
-/// across those would make this function's future non-`Send` for no benefit
-/// — an event carries the same `src_table`/`changes` information without
-/// that cost). [`apply_target`] (Phase 3) is this tree's next, more
-/// fine-grained span, one per consuming transform. The span is
-/// [`compute_page`]'s, which this calls and [`drain_batch`] calls directly.
+/// ADR-0009 decision 3: the span is [`compute_page`]'s, one per compute
+/// pass over a folded batch, with a per-source-table `tracing::debug!` event
+/// inside the loop. Not a nested span: a span guard held across the loop's
+/// `.await` points would make the future non-`Send`.
 #[cfg(any(test, feature = "internals"))]
 pub async fn compute(pool: &Pool, folded: &[FoldedChange]) -> Result<ApplyPlan, ApplyError> {
     compute_page(pool, folded, None, None, false).await
@@ -2854,8 +2735,7 @@ impl KeyExclusion {
 /// same way). [`drain_batch`] asks for it on the retry after Postgres
 /// refused the drain a read or write (`42501`, see [`HaltRetry`]), and so do
 /// that call's isolation probes: the halt has paused the definitions reading
-/// the refused table, so the page must not read it again. Asked only then,
-/// so a drain that was refused nothing reads nothing more.
+/// the refused table, so the page must not read it again.
 #[tracing::instrument(
     name = "staging.compute",
     skip(pool, folded, focus, definitions),
@@ -2876,23 +2756,16 @@ pub(super) async fn compute_page(
     // them. Whole-key poison is per transform: a poisoned key is left
     // out of the apply of each definition it's poisoned for, decided per
     // source below, and every other reader applies it. Truncate sentinels
-    // are never candidates: a truncate is whole-keyspace, not a key
-    // quarantine can attribute anything to.
+    // are never candidates: a truncate is whole-keyspace.
     //
-    // Every quarantine table — `poison` included — is keyed on the
-    // *canonical* (qualified, where resolvable) identity of a source table, not
-    // the raw ring spelling, so each distinct `src_table` in this batch is
-    // resolved once here and that canonical value is what this exclusion query,
-    // `applied_keys` (`clear_key_deaths`) and `poisoned_park`
-    // (`park_batch_contribution`) all use below. Matching raw would miss a key
-    // already poisoned under the other spelling of its own table and
-    // re-evaluate (then re-poison) it.
-    //
-    // `by_source` and the version fence (`versions`) key on the
-    // same canonical identity, so truncates are resolved here too (their
-    // fence entry needs it). Keying either on the bare table-name suffix
-    // merged same-named tables in different schemas into one bucket and one
-    // fence row.
+    // Every quarantine table, `by_source` and the version fence
+    // (`versions`) key on the *canonical* (qualified, where resolvable)
+    // identity of a source table, not the raw ring spelling, so each
+    // distinct `src_table` in this batch is resolved once here, truncates
+    // included. Matching raw would miss a key already poisoned under the
+    // other spelling of its own table, and a bare-name key would merge
+    // same-named tables in different schemas into one bucket and one fence
+    // row.
     let mut canonical_srcs = quarantine::CanonicalSrcTables::default();
     for change in folded {
         canonical_srcs.get(pool, &change.src_table).await?;
@@ -2916,10 +2789,9 @@ pub(super) async fn compute_page(
     tracing::Span::current().record("poisoned", poisoned.len());
 
     let mut by_source: HashMap<String, Vec<&FoldedChange>> = HashMap::new();
-    // Truncate sentinels never enter the keyed by-source
-    // evaluation loop below — they carry no key of their own (see
-    // `append::TRUNCATE_SENTINEL_KEY`) and produce no write/delete;
-    // they're handled separately, right after that loop.
+    // Truncate sentinels carry no key of their own (see
+    // `append::TRUNCATE_SENTINEL_KEY`) and produce no write/delete; they're
+    // handled after the keyed loop below.
     let mut truncated: Vec<&FoldedChange> = Vec::new();
     let mut poisoned_park: Vec<(i64, FoldedChange)> = Vec::new();
     let mut applied_keys: Vec<(String, String)> = Vec::new();
@@ -2928,12 +2800,7 @@ pub(super) async fn compute_page(
             truncated.push(change);
             continue;
         }
-        // Canonical, per this function's `poisoned` comment above: the
-        // exclusion match, the parked row's own `src_table`
-        // (`poison_held` is keyed canonically, and the
-        // qualified spelling is the ring invariant a release would replay it
-        // under anyway), and `applied_keys`, whose only consumer is
-        // `clear_key_deaths` against the canonically-keyed `key_deaths`.
+        // Canonical, as `poisoned` above.
         by_source
             .entry(canonical_of(&change.src_table))
             .or_default()
@@ -2950,24 +2817,17 @@ pub(super) async fn compute_page(
     // 1-1 `JOIN` targets, in target order too.
     let mut join1_targets: BTreeMap<String, super::join_one_to_one::JoinOneToOnePlan> =
         BTreeMap::new();
-    // Every `Some(src_changed)` origin timestamp
-    // `buffer_transform_apply_metrics` sees below, buffered per consuming
-    // target — filtered into `ApplyPlan::end_to_end_origins` only for
-    // targets the downstream-reader check at the end of this
-    // function finds terminal (see that call site's comment). Not itself
-    // part of `ApplyPlan` — only the terminal-filtered subset is.
+    // Every `Some(src_changed)` origin `buffer_transform_apply_metrics`
+    // sees below, per consuming target; only the terminal targets' entries
+    // reach `ApplyPlan::end_to_end_origins` (end of this function).
     let mut end_to_end_origins: HashMap<String, Vec<std::time::SystemTime>> = HashMap::new();
     // Each evaluated definition's persisted, fully-qualified `target_table`,
     // by the bare `def.def.target` every plan map above is keyed on (bare
-    // target suffixes are globally unique, so the pairing is one to one).
-    // The downstream-reader check at the end of this function asks about the
-    // qualified identity; carrying it here means no bare name is ever
-    // resolved back to a node by searching the schema list.
+    // target suffixes are globally unique). The downstream-reader check at
+    // the end of this function asks about the qualified identity, so no
+    // bare name is resolved back to a node by searching the schema list.
     let mut qualified_targets: HashMap<String, String> = HashMap::new();
-    // Every observation `buffer_transform_apply_metrics` below makes is
-    // buffered here and carried out on `ApplyPlan`, flushed post-commit by
-    // [`flush_apply_metrics`]. See `buffer_transform_apply_metrics`'s doc
-    // comment for why eager recording here would be a bug.
+    // Flushed post-commit by [`flush_apply_metrics`].
     let mut transform_observations: Vec<TransformObservation> = Vec::new();
 
     for (source_key, mut changes) in by_source {
@@ -2979,12 +2839,10 @@ pub(super) async fn compute_page(
         let version = catalog::source_table_version(pool, &source_key).await?;
         versions.entry(source_key.clone()).or_insert(version);
 
-        // The source identity this batch's own CDC producer staged
-        // (ADR-0011) — the ring's own spelling of `change.src_table`,
-        // which `SourceTableDropped` below must echo back verbatim. Every
-        // change in this bucket resolves to the same canonical `source_key`
-        // by construction (`by_source` grouped on it), so any one
-        // of them names the right physical table for the reads below.
+        // The ring's own spelling of `change.src_table` (ADR-0011), which
+        // `SourceTableDropped` below must echo back verbatim. Every change
+        // in this bucket resolves to the same canonical `source_key`, so any
+        // one of them names the right physical table for the reads below.
         let qualified_source = changes[0].src_table.as_str();
 
         if skip_frozen && !has_unfrozen_reader(pool, &source_key).await? {
@@ -2996,15 +2854,10 @@ pub(super) async fn compute_page(
             continue;
         }
 
-        // `source_key` alone determines the source table's primary key, not
-        // the individual definition — introspected once per
-        // source here and reused both below (every definition subscribed to
-        // this source) and by the row decode below (every change, whichever
-        // definition it's evaluated against). A dropped source is
-        // [`ApplyError::SourceTableDropped`] (carrying the
-        // ring's spelling); `None` is a key that can't be used on a table no
-        // definition applies, whose changes are dropped with
-        // the page. See [`source_key_for_apply`].
+        // The source's primary key, read once per source. A dropped source
+        // is [`ApplyError::SourceTableDropped`]; `None` is a key that can't
+        // be used on a table no definition applies, whose changes are
+        // dropped with the page. See [`source_key_for_apply`].
         let Some(pk) = source_key_for_apply(pool, qualified_source, &source_key).await? else {
             continue;
         };
@@ -3017,14 +2870,10 @@ pub(super) async fn compute_page(
             Vec<super::one_to_one_render::ImageColumn>,
         )> = None;
 
-        // `qualified_source` (via `qualified_schema_node_key`):
         // `schema_nodes`/`schema_edges` key on qualified identity
-        // (ADR-0011), so `transforms_for_source` (a thin `dependents_of`
-        // wrapper) needs an exact qualified match here. `qualified_source` is
-        // already fully qualified for every real row, including a
-        // downstream-propagation hop's (staged under the upstream target's
-        // `target_table`); `qualified_schema_node_key` only resolves the bare
-        // spelling a hand-staged fixture uses.
+        // (ADR-0011), so `transforms_for_source` needs an exact qualified
+        // match. `qualified_schema_node_key` only resolves the bare spelling
+        // a hand-staged fixture uses.
         let mut defs = catalog::transforms_for_source(
             pool,
             &qualified_schema_node_key(pool, qualified_source).await?,
@@ -3219,20 +3068,14 @@ pub(super) async fn compute_page(
                     what: "an aggregate the group basis doesn't take",
                 });
             }
-            // ADR-0003 (column-level quarantine): a column
-            // the fuse has paused is left out of this plan's rendered fields,
-            // so `apply_target`'s generated SQL never mentions it at all —
-            // decision: freeze at the last successfully computed value, don't
-            // null it out or keep reattempting a formula that's already fused
-            // off. Empty for every definition with nothing currently paused —
-            // the overwhelmingly common case — so this is a cheap, indexed
-            // no-op read then.
+            // ADR-0003 (column-level quarantine): a column the fuse has
+            // paused is left out of this plan's rendered fields, so
+            // `apply_target`'s SQL never mentions it and it stays frozen at
+            // its last computed value.
             let paused = quarantine::paused_columns_for(pool, &def.def).await?;
 
-            // `pk` is this source's full (possibly
-            // composite) primary key — a `KeySpace::OneToOne` target's own primary
-            // key now mirrors the source's in full, at whatever arity it
-            // has, rather than narrowing to one column.
+            // A `KeySpace::OneToOne` target's primary key mirrors the
+            // source's in full, at whatever arity it has.
             let target_pk = pk.clone();
             let (columns, image_columns) = match &source_row_columns {
                 Some(columns) => columns.clone(),
@@ -3257,10 +3100,7 @@ pub(super) async fn compute_page(
                     pk: target_pk,
                     render: Arc::clone(&render),
                     records: Vec::new(),
-                    // The persisted, fully-qualified identity
-                    // — not re-derived, since `def` (this source's own
-                    // catalog `Definition`) already carries it. See
-                    // `TargetPlan::qualified_target`'s doc comment.
+                    // See `TargetPlan::qualified_target`.
                     qualified_target: def.target_table.clone(),
                     qualified_source: qualified_source.to_string(),
                     row_columns: columns,
@@ -3302,18 +3142,15 @@ pub(super) async fn compute_page(
         );
     }
 
-    // Truncate clears: for each truncated src_table, resolve its
-    // targets via the catalog and record a full clear for each — the same
-    // "resolve targets from the catalog" step the by-source loop above runs
-    // per key, just once per truncated source instead of once per key.
+    // Truncate clears: for each truncated src_table, resolve its targets
+    // via the catalog and record a full clear for each.
     let mut clears: BTreeMap<String, ClearPlan> = BTreeMap::new();
     let mut aggregate_clears: BTreeMap<String, AggregateClearPlan> = BTreeMap::new();
     for change in &truncated {
         let source_key = canonical_of(&change.src_table);
-        // Fence this source too, even though nothing evaluated against it —
+        // Fence this source too, even though nothing evaluated against it:
         // a definition change against a truncated source, landing mid-drain,
-        // must trip Phase 3's version fence exactly like it would for a
-        // source this batch actually evaluated `f()` against.
+        // must trip Phase 3's version fence.
         let version = catalog::source_table_version(pool, &source_key).await?;
         versions.entry(source_key.clone()).or_insert(version);
 
@@ -3321,13 +3158,10 @@ pub(super) async fn compute_page(
         let Some(pk) = source_key_for_apply(pool, &change.src_table, &source_key).await? else {
             continue;
         };
-        // `&change.src_table` (qualified), not `source_key` — see
-        // the by-source loop above's identical comment on its own
-        // `transforms_for_source` call. A truncate sentinel is only ever
-        // staged by capture, qualified (a cleared upstream target propagates
-        // per-key changes, not a sentinel), so `qualified_schema_node_key` is
-        // a no-op here in practice — routed through it anyway for a
-        // hand-staged bare fixture, as the by-source loop is.
+        // `&change.src_table` (qualified), not `source_key`, as in the
+        // by-source loop above. A truncate sentinel is only ever staged by
+        // capture, qualified (a cleared upstream target propagates per-key
+        // changes, not a sentinel).
         let defs = catalog::transforms_for_source(
             pool,
             &qualified_schema_node_key(pool, &change.src_table).await?,
@@ -3390,10 +3224,9 @@ pub(super) async fn compute_page(
                         // `source_primary_key`. The clear only renders this
                         // identity through `pk_key_sql_expr` (a `::text` of
                         // each column) to report cleared groups to the seam,
-                        // so the key-type gate buys nothing here — and a
-                        // `numeric` `GROUP BY` is still admitted, so the gate
-                        // halted the instance on every such truncate. A
-                        // chained reader can't depend on this key's text
+                        // and a `numeric` `GROUP BY` is admitted, so the
+                        // key-type gate would halt on every such truncate.
+                        // A chained reader can't depend on this key's text
                         // being stable: chaining off an aggregate whose
                         // identity fails the gate is refused.
                         let pk = {
@@ -3434,9 +3267,7 @@ pub(super) async fn compute_page(
                     }
                 }
                 KeySpace::OneToOne => {
-                    // Same full, un-narrowed primary key as
-                    // the by-source loop's identical `TargetPlan` construction
-                    // above.
+                    // The full primary key, as in the by-source loop above.
                     let target_pk = pk.clone();
                     clears
                         .entry(def.def.target.clone())
@@ -3458,10 +3289,9 @@ pub(super) async fn compute_page(
                         });
                 }
             }
-            // A TRUNCATE is a genuine applied change to every direct
-            // downstream target, same as a row-driven change — recorded
-            // once per def per truncated source, mirroring the row-driven
-            // by_source loop above (ADR-0009 decision 5).
+            // A TRUNCATE is an applied change to every direct downstream
+            // target: recorded once per def per truncated source (ADR-0009
+            // decision 5).
             buffer_transform_apply_metrics(
                 &def.def.target,
                 change,
@@ -3477,10 +3307,8 @@ pub(super) async fn compute_page(
     all_targets.extend(join_targets.keys());
     all_targets.extend(join1_targets.keys());
     all_targets.extend(aggregate_clears.keys());
-    // Only the
-    // terminal-filtered subset of `end_to_end_origins` survives into
-    // `ApplyPlan` — flushed post-commit by `flush_apply_metrics`, not
-    // recorded here.
+    // Only the terminal-filtered subset of `end_to_end_origins` survives
+    // into `ApplyPlan`.
     let mut terminal_end_to_end_origins: HashMap<String, Vec<std::time::SystemTime>> =
         HashMap::new();
     // Every plan entry is made after its definition's `qualified_targets`
@@ -3496,23 +3324,16 @@ pub(super) async fn compute_page(
             continue;
         }
         // `schema_nodes` keys on qualified identity (ADR-0011), so the
-        // reader lookup takes the definition's own persisted `target_table`
-        // — the identity Phase 3 stages the propagated rows under (see
-        // `target_mutations`) — not the bare `target`. Resolving the bare
-        // name searches the schema list and can land on an unrelated table
-        // of that name, which has no readers.
+        // reader lookup takes the definition's own persisted `target_table`,
+        // the identity Phase 3 stages the propagated rows under. Resolving
+        // the bare name searches the schema list and can land on an
+        // unrelated table of that name, which has no readers.
         let has_downstream = !catalog::transforms_for_source(pool, qualified_target)
             .await?
             .is_empty();
-        // ADR-0009 decision 2: end-to-end latency is only ever
-        // recorded for a *terminal* transform — one with no downstream
-        // reader of its own — reusing this exact "does anything read
-        // `target`" lookup rather than a second one. An intermediate hop
-        // (`has_downstream` true) still gets its per-transform latency from
-        // `buffer_transform_apply_metrics` above; it simply never carries
-        // through to `ApplyPlan::end_to_end_origins`, so its origins in the
-        // local `end_to_end_origins` accumulator are dropped once this
-        // function returns.
+        // ADR-0009 decision 2: end-to-end latency is recorded only for a
+        // *terminal* transform, one with no downstream reader of its own.
+        // An intermediate hop still gets its per-transform latency.
         if !has_downstream && let Some(origins) = end_to_end_origins.get(target) {
             terminal_end_to_end_origins.insert(target.clone(), origins.clone());
         }
@@ -3535,26 +3356,13 @@ pub(super) async fn compute_page(
     })
 }
 
-/// Flushes `plan`'s
-/// buffered metrics observations — [`ApplyPlan::transform_observations`]
-/// into [`crate::metrics::record_transform_latency`]/
-/// [`crate::metrics::increment_changes_applied`], [`ApplyPlan::end_to_end_origins`]
-/// into [`crate::metrics::record_end_to_end_latency`] — sampling
-/// `SystemTime::now()` fresh, right here, rather than reusing whatever
-/// [`compute`] would have sampled during planning.
+/// Flushes `plan`'s buffered metrics observations
+/// ([`ApplyPlan::transform_observations`],
+/// [`ApplyPlan::end_to_end_origins`]), sampling `SystemTime::now()` here.
 ///
-/// Must only be called once a batch's `apply_and_mark_drained`/
-/// `apply_and_mark_drained_many` call has actually committed. `compute`
-/// (Phase 2: no transaction, no locks) can run more than once for the same
-/// folded input — [`drain_once`]/[`drain_many`]'s retry loop calls it again
-/// on a version-fence miss or a rolled-back Phase 3 failure
-/// (`classify_and_retry`'s `VersionFenceMiss`/`Transient` classes) — so a
-/// `plan` built by a losing attempt must never reach this function; only
-/// the plan behind the attempt whose transaction actually commits should.
-/// Both `drain_once` and `drain_many` share this one helper (called right
-/// after their own `txn.commit().await?`) rather than each recording
-/// inline, since both hand it the exact same `&ApplyPlan` shape regardless
-/// of how many segments that attempt coalesced.
+/// Must only be called once the batch's Phase 3 has committed: `compute`
+/// can run more than once for the same folded input (the retry loop), so a
+/// `plan` built by a losing attempt must never reach this function.
 fn flush_apply_metrics(plan: &ApplyPlan) {
     let retried = plan
         .retries_succeeded
@@ -3798,7 +3606,7 @@ async fn settle_one_to_one_target(
     // Which Apply images are member rows, decided before the entries are
     // touched: to everything below, an image whose `WHERE` is not `TRUE` is
     // a delete (ADR-0002, Apply), so a change that leaves a row failing
-    // writes a tombstone like any delete (#1991 rule 16).
+    // writes a tombstone like any delete.
     let failing = failing_apply_keys(txn, plan, &by_key).await?;
     // An Apply's image, `None` for a delete or a row that is no member.
     let apply_image = |r: &OneToOneRecord| -> Option<Option<String>> {
@@ -3993,39 +3801,25 @@ async fn failing_apply_keys<'a>(
 
 /// Runs one target table's ordered pre-lock, then its no-op-suppressed
 /// upsert and delete, reporting every key Postgres actually wrote or deleted
-/// (as opposed to every key this batch merely *proposed* — the
-/// no-op-suppression `WHERE ... IS DISTINCT FROM ...` guard can mean a
-/// proposed write physically changes nothing) to `mutations`, with the
-/// key's prior image (which covers an image-bearing delete). Returns only
-/// the counts.
+/// (not every key proposed: the `IS DISTINCT FROM` guard can make a write a
+/// no-op) to `mutations`, with the key's prior image. Returns only the
+/// counts.
 ///
 /// The pre-lock takes every key this call touches (write or delete) `FOR
-/// UPDATE`, ordered ascending, in one round trip — the deadlock-avoidance
-/// convention doc 05 calls for between concurrent workers writing
-/// overlapping target rows. At arity 1 it binds the whole key set as a
-/// single `text[]` parameter; a composite (arity > 1) key instead binds one
-/// typed array per column and joins the target to that bound keyset.
-/// A key with a `NULL` part (a target over a nullable-keyed source)
-/// is locked and deleted by a statement per `NULL` pattern
-/// after the others ([`super::keyset`]) —
-/// either way the parameter count is `O(pk.len())`, not `O(batch size)`, so
-/// — unlike the upsert below — it never approaches the bind-parameter cap
-/// regardless of batch size. Because this transaction already holds every
-/// lock it needs before the upsert/delete run, chunking those into multiple
-/// statements below doesn't reopen the ordering gap the pre-lock exists to
-/// close: two transactions racing on overlapping keys still each take every
-/// lock, in the same ascending order, before either writes anything.
+/// UPDATE`, in key order, before anything is written
+/// (docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap).
+/// At arity 1 it binds the whole key set as one `text[]`; a composite key
+/// binds one typed array per column and joins the target to that keyset. A
+/// key with a `NULL` part (a target over a nullable-keyed source) is locked
+/// and deleted by a statement per `NULL` pattern after the others
+/// ([`super::keyset`]). Because the transaction holds every lock before the
+/// upsert/delete run, chunking those into several statements doesn't reopen
+/// the ordering gap: two transactions racing on overlapping keys each take
+/// every lock, in the same order, before either writes.
 ///
-/// ADR-0009 decision 3: the finest-grained span in the
-/// propagation tree — one per consuming transform per batch, downstream of
-/// fold (`docs/observability.md`'s "Logs and traces" section), the exact
-/// same grouping `buffer_transform_apply_metrics` observes its
-/// per-transform latency histogram from. `transform` (this target's own
-/// name — this crate's one "transform name," per
-/// `ApplyError::ColumnNotPaused`/`DefinitionNotLive`'s own `transform`
-/// fields) matches the metrics facade's `transform` label exactly, so a
-/// trace and a Prometheus series for the same transform are easy to
-/// cross-reference by eye.
+/// ADR-0009 decision 3: the finest-grained span in the propagation tree, one
+/// per consuming transform per batch. `transform` matches the metrics
+/// facade's `transform` label.
 #[tracing::instrument(
     name = "staging.apply_target",
     skip(txn, target, plan, plan_writes, plan_deletes),
@@ -4051,11 +3845,8 @@ async fn apply_target(
 
     let arity = plan.pk.len();
     let pk_idents: Vec<String> = plan.pk.iter().map(|c| quote_ident(&c.name)).collect();
-    // `plan.qualified_target` (the persisted identity), not a bare
-    // `quote_ident(target)` — a target explicitly qualified into a
-    // non-default schema isn't necessarily on this connection's
-    // pinned `search_path`. See `TargetPlan::qualified_target`'s doc comment
-    // and `ddl::qualified_target_table_ident`'s.
+    // The persisted identity, not a bare `quote_ident(target)`: see
+    // `TargetPlan::qualified_target`.
     let target_ident = ddl::qualified_target_table_ident(&plan.qualified_target);
     let field_idents: Vec<String> = plan
         .render
@@ -4076,12 +3867,11 @@ async fn apply_target(
     };
     let lock_key_expr = ddl::pk_key_sql_expr(&plan.pk, Some("t"));
 
-    // `write.pk_text`/`delete.pk_text` is this target's
-    // shared key-contract text, not raw key values: decode each one through
-    // `decode_target_pk_parts` before treating it as a key value (or a
-    // lock/match key) anywhere below. A `NULL` part is a real
-    // SQL `NULL` in the target's `unique nulls not distinct` key, written
-    // as one and matched by `is null` (`super::keyset`), never the sentinel text.
+    // `pk_text` is the shared key-contract text, not raw key values: decode
+    // each through `decode_target_pk_parts` before using it as a key value
+    // or a lock/match key. A `NULL` part is a real SQL `NULL` in the
+    // target's `unique nulls not distinct` key, written as one and matched
+    // by `is null` (`super::keyset`), never the sentinel text.
     let decoded_writes: Vec<Vec<Option<String>>> = plan_writes
         .iter()
         .map(|w| decode_target_pk_parts(&plan.pk, target, &w.pk_text))
@@ -4091,11 +3881,9 @@ async fn apply_target(
         .map(|d| decode_target_pk_parts(&plan.pk, target, &d.pk_text))
         .collect::<Result<_, _>>()?;
 
-    // Deduplicated lock keys (in their decoded form, so a batch never
-    // locks the same physical row twice under two differently-encoded
-    // spellings of the same key) — the actual lock *order* comes from each
-    // branch's own `order by` below, not from this collection's order, so a
-    // plain dedup is all that's needed here.
+    // Deduplicated in decoded form, so a batch never locks one physical row
+    // twice under two encodings of its key. The lock *order* comes from each
+    // statement's `order by`, not from this collection's.
     let mut lock_key_parts: Vec<&Vec<Option<String>>> = decoded_writes
         .iter()
         .chain(decoded_deletes.iter())
@@ -4145,12 +3933,9 @@ async fn apply_target(
         let on_conflict =
             super::one_to_one_render::on_conflict_by_text(&target_ident, &pk_idents, &field_idents);
 
-        // The composite key's own canonical identity text —
-        // what this statement's `RETURNING` reports as each written row's
-        // key, matching `ddl::pk_key_sql_expr`'s row-identity encoding at any
-        // arity (a bare `{col}::text` at arity 1) so a downstream chained
-        // definition's live re-fetch
-        // parses it back the same way.
+        // The key's canonical identity text (`ddl::pk_key_sql_expr`), which
+        // `RETURNING` reports for each written row, so a chained
+        // definition's live re-fetch parses it back the same way.
         let returning_pk_expr = ddl::pk_key_sql_expr(&plan.pk, None);
 
         // The fields are evaluated here, over each key's row
@@ -4219,17 +4004,12 @@ async fn apply_target(
         }
     }
 
-    // A key can appear in both `plan.writes` and `plan.deletes` (e.g. two
-    // differently-qualified `src_table` spellings folding to the same
-    // catalog source and disagreeing on whether the row is still live —
-    // see `compute`'s per-change write/delete dispatch), and the write
-    // wins. The write and the delete are separate sequential statements
-    // (above/below), so the delete runs against a snapshot that already
-    // includes the write; this enforces "the write wins" explicitly: never
-    // delete a key this same call just wrote. Compared as
-    // decoded keys, encoded to one canonical text
-    // so a composite key compares as a whole tuple, not accidentally by its
-    // first column alone, and a `NULL` part as itself.
+    // A key can appear in both `plan.writes` and `plan.deletes` (two
+    // spellings of one `src_table` disagreeing on whether the row is live),
+    // and the write wins: the delete is a later statement, whose snapshot
+    // includes the write, so it must never delete a key this call just
+    // wrote. Compared as decoded keys encoded to one canonical text, so a
+    // composite key compares as a whole tuple and a `NULL` part as itself.
     let write_keys: std::collections::HashSet<String> = writable
         .iter()
         .map(|(_, parts)| ddl::encode_pk_key(&plan.pk, parts))
@@ -4241,9 +4021,8 @@ async fn apply_target(
             .iter()
             .filter(|k| !write_keys.contains(&ddl::encode_pk_key(&plan.pk, k))),
     );
-    // `t.`-qualified (the composite delete's `exists (...)` subquery
-    // introduces a second relation into scope, so an unqualified column
-    // reference would become ambiguous).
+    // `t.`-qualified: the composite delete's `exists (...)` subquery brings
+    // a second relation into scope.
     let returning_pk_expr = ddl::pk_key_sql_expr(&plan.pk, Some("t"));
     for (pattern, arm) in &delete_keys.arms {
         let params: Vec<_> = arm.params().collect();
@@ -4261,13 +4040,11 @@ async fn apply_target(
 
     // Report every physically-changed key to the seam, with the
     // `hop_gen`/`src_changed` of the change that produced it and the prior
-    // image the pre-lock captured (`None` for a key this call created). Keyed
-    // by the key text the statements' `RETURNING` renders
-    // (`ddl::pk_key_sql_expr`): each record's key is decoded and encoded
-    // again (`ddl::encode_pk_key`), so it reaches the lookup in that one
-    // canonical form whatever spelling it was staged in. A deleted row's
-    // prior image is what lets a downstream aggregate find the group it left
-    // (a recompute hint rather than a delta).
+    // image the pre-lock captured (`None` for a key this call created).
+    // Keyed by the key text `RETURNING` renders (`ddl::pk_key_sql_expr`):
+    // each record's key is decoded and encoded again
+    // (`ddl::encode_pk_key`), so it reaches the lookup in that one canonical
+    // form whatever spelling it was staged in.
     let mut origin_of: HashMap<String, (i32, Provenance)> = HashMap::new();
     for (pk_text, hop_gen, src_changed, origin_lsn) in plan_writes
         .iter()
@@ -4306,11 +4083,9 @@ async fn apply_target(
 
 /// A source `TRUNCATE`'s clear of one target (every row of a 1-1 target,
 /// every group of an aggregate one): a plain `DELETE FROM <target>`, each
-/// removed row's key (in `pk`'s shared key-contract encoding,
-/// `ddl::pk_key_sql_expr` — for an aggregate target its `GROUP BY`
-/// columns) and, when something reads
-/// the target, its image reported to `mutations` as the key's prior image.
-/// Returns how many rows it deleted.
+/// removed row's key (`ddl::pk_key_sql_expr` over `pk`) and, when something
+/// reads the target, its image reported to `mutations` as the key's prior
+/// image. Returns how many rows it deleted.
 pub(super) async fn clear_target(
     txn: &Transaction<'_>,
     qualified_target: &str,
@@ -4348,51 +4123,42 @@ pub(super) async fn clear_target(
     Ok(cleared)
 }
 
-/// Phase 3 (design doc: "apply ∪ mark-drained are one transaction"). Given
-/// `plan` (Phase 2's output) and the claim it belongs to, runs, inside
+/// Phase 3
+/// (docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#2-apply--mark-drained-are-one-transaction).
+/// Given `plan` (Phase 2's output) and the claim it belongs to, runs, inside
 /// `txn`:
 ///
 /// 1. **The version fence**: `FOR SHARE`s every source table `plan`
 ///    evaluated against and compares its current version to the one loaded
 ///    at compute time. A mismatch means a definition changed mid-drain;
 ///    this returns [`ApplyError::VersionFenceMiss`] without writing
-///    anything, for [`drain_once`] to retry against the reloaded catalog.
+///    anything, for the drain to retry against the reloaded catalog.
 /// 2. **Truncate clears**, one plain `DELETE FROM <target>` per
 ///    [`ApplyPlan::clears`] entry, run *before* that target's own ordered
 ///    pre-lock + upsert/delete below: a truncate-bearing batch always seals
 ///    with `bucket_count = 1` (`seal::seal_phase2`) and is drained under
 ///    `next_claimable_segment`'s barrier (no predecessor or successor
-///    segment concurrently draining the same target), so within this one
-///    transaction "clear, then write" is exactly what makes a same-batch
-///    post-truncate insert (already computed into `plan.targets` by
-///    [`compute`]) survive, while anything the truncate is meant to erase
-///    does not.
-/// 3. **The 1-1 targets on their ledgers** ([`settle_one_to_one_target`],
-///    the sorted entry lock, the Re-derive read, the entries'
-///    ADR-0002 I2 test, then the ordered pre-lock + upsert/delete of only
-///    the keys it changed ([`apply_target`]).
+///    segment concurrently draining the same target), so "clear, then
+///    write" is what makes a same-batch post-truncate insert survive.
+/// 3. **The 1-1 targets on their ledgers** ([`settle_one_to_one_target`]):
+///    the sorted entry lock, the Re-derive read, the entries' ADR-0002 I2
+///    test, then the ordered pre-lock + upsert/delete of only the keys it
+///    changed ([`apply_target`]).
 /// 4. **Downstream propagation**: every key a step above physically changed
-///    (write or delete — no-op-suppressed writes don't count) was reported to
-///    a [`TargetMutations`]; for every such target some `live`
-///    definition reads, it stages an image-less `Recompute` at `hop_gen + 1`
-///    carrying the key's prior image, enforcing [`MAX_HOP_GEN`] first. See
-///    `staging::target_mutations` for why this seam, not CDC, is how a
-///    chained hop hears about its upstream target. A definition created
-///    between Phase 2 and this commit that starts reading a target is not
-///    missed: its build derives it from current target state.
+///    was reported to a [`TargetMutations`], which stages it for the
+///    target's applying readers at `hop_gen + 1`, enforcing [`MAX_HOP_GEN`]
+///    first (`staging::target_mutations`). A definition created between
+///    Phase 2 and this commit that starts reading a target is not missed:
+///    its build derives it from current target state.
 /// 5. **The completion statement**: deletes this claim's `seg_claims` rows
-///    and ORs their buckets into `segments.drained_mask`, flipping
-///    `state` to `'drained'` once every bucket has drained — one statement,
-///    so "this claim released" and "its buckets marked drained" can never
-///    observably happen one without the other. Empty `DELETE ... RETURNING`
-///    means the claim was already gone — [`ApplyError::ClaimLost`].
+///    and ORs their buckets into `segments.drained_mask`, flipping `state`
+///    to `'drained'` once every bucket has drained, in one statement, so
+///    "this claim released" and "its buckets marked drained" never happen
+///    one without the other. Empty `DELETE ... RETURNING` means the claim
+///    was already gone: [`ApplyError::ClaimLost`].
 /// 6. A `pg_notify` on `wake_channel`, for anything awaiting convergence.
 ///
-/// A thin single-segment wrapper over [`apply_and_mark_drained_many`] —
-/// every step below is shared verbatim with the multi-segment path; this
-/// function exists only to keep the single-segment public signature (and
-/// the every-`drain_once`-drains-exactly-one-segment contract every
-/// existing caller and test relies on).
+/// A single-segment wrapper over [`apply_and_mark_drained_many`].
 pub async fn apply_and_mark_drained(
     txn: &Transaction<'_>,
     seg_seq: i64,
@@ -4410,31 +4176,21 @@ pub async fn apply_and_mark_drained(
     })
 }
 
-/// The [`apply_and_mark_drained`] steps generalized over `seg_seqs` — the
-/// segment-coalescing seam. `plan` (Phase 2's output) was
-/// computed once over every coalesced segment's *merged* folded changes
-/// ([`super::fold::merge_folded_changes`]), so steps 1-4 below (version
-/// fence, truncate clears, ordered writes, downstream propagation) already
-/// run exactly once for the whole batch: one pass for however many sealed
-/// segments this call coalesces, not one per sealed segment. Only step
-/// 5 (completion) is inherently per-segment: each `seg_seq` in `seg_seqs`
-/// has its own `seg_claims` rows and its own `drained_mask`, so "this
-/// claim's buckets are drained" must still be recorded once per segment,
-/// all in this same transaction — the one place this function's cost still
-/// scales with segment count, and it is O(1) per segment (no source-table
-/// work), unlike the passes above it.
+/// The [`apply_and_mark_drained`] steps over `seg_seqs`, the coalesced
+/// segments. `plan` was computed once over every segment's *merged* folded
+/// changes ([`super::fold::merge_folded_changes`]), so steps 1-4 run once
+/// for the whole batch. Only step 5 (completion) is per-segment: each
+/// `seg_seq` has its own `seg_claims` rows and `drained_mask`, all recorded
+/// in this same transaction.
 ///
-/// `seg_seqs` must be the segments this call actually holds at least one
-/// claimed bucket on (never a segment this worker claimed nothing from —
-/// see [`drain_many`]'s `owned` filtering), and, since [`ApplyPlan::versions`]
-/// etc. are shared across all of them, must never mix a truncate-bearing
-/// segment with any other (see [`next_claimable_segments`]'s barrier).
+/// `seg_seqs` must be the segments this call holds at least one claimed
+/// bucket on (see [`drain_many`]'s `owned` filtering), and, since
+/// [`ApplyPlan::versions`] etc. are shared across all of them, must never
+/// mix a truncate-bearing segment with any other (see
+/// [`next_claimable_segments`]'s barrier).
 ///
-/// ADR-0009 decision 3: the batch-level span in the propagation
-/// tree's apply phase — parent of every [`apply_target`]/ledger apply span
-/// this call makes (one per
-/// consuming transform), since each of those runs inside this async fn's own
-/// `#[tracing::instrument]`-created span.
+/// ADR-0009 decision 3: the batch-level span in the propagation tree's
+/// apply phase, parent of every [`apply_target`]/ledger apply span.
 pub async fn apply_and_mark_drained_many(
     txn: &Transaction<'_>,
     seg_seqs: &[i64],
@@ -4456,10 +4212,10 @@ pub async fn apply_and_mark_drained_many(
 #[derive(Debug, Clone)]
 pub(crate) struct SegmentStep {
     pub(crate) seg_seq: i64,
-    /// `None`: the pre-paging contract [`apply_and_mark_drained_many`] keeps
-    /// for its direct callers (the quarantine probe, tests): complete whatever
-    /// buckets `claimed_by` holds, [`ApplyError::ClaimLost`] only if it holds
-    /// none. The drain itself always passes `Some`.
+    /// `None`: for [`apply_and_mark_drained_many`]'s direct callers (the
+    /// quarantine probe, tests): complete whatever buckets `claimed_by`
+    /// holds, [`ApplyError::ClaimLost`] only if it holds none. The drain
+    /// itself always passes `Some`.
     pub(crate) page: Option<PageClaim>,
 }
 
@@ -4475,7 +4231,7 @@ pub(crate) struct PageClaim {
     /// `Some(k)`: more pages follow, so the transaction heartbeats the claim
     /// and advances `buckets`' cursors to `k`. `None`: this page ends
     /// `buckets`' share, so the transaction releases them and ORs them into
-    /// `drained_mask`, as the unpaged drain always did.
+    /// `drained_mask`.
     pub(crate) next: Option<fold::PageKey>,
 }
 
@@ -4489,11 +4245,8 @@ pub(crate) struct PageClaim {
 /// bumps both: a page that held the second while it queued on the first,
 /// behind a define that held the first, would close a cycle with it.
 ///
-/// `source_key` is the canonical (qualified, where resolvable) source
-/// identity `compute` keyed `versions` on, and
-/// `source_table_versions.source_table` is qualified, so this
-/// matches exactly — see `defs::source_table_version`, which reads the same
-/// row the same way.
+/// `versions` is keyed on the canonical source identity, as
+/// `source_table_versions.source_table` is.
 async fn hold_version_fences(
     txn: &Transaction<'_>,
     versions: &BTreeMap<String, Option<i64>>,
@@ -4588,19 +4341,17 @@ pub(crate) async fn apply_page(
 
     let mut keys_written = 0usize;
     let mut keys_deleted = 0usize;
-    // Every target write below reports its physically-changed
-    // keys here, and step 4 turns them into downstream `Recompute` rows. See
-    // `staging::target_mutations` — no writer hands its keys back to this
-    // function, so none can skip propagation.
+    // Every target write below reports its physically-changed keys here,
+    // and step 4 stages them downstream (`staging::target_mutations`).
     let mut mutations = TargetMutations::new();
     // Planted bug: the write token read here, before any row lock. See
     // `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]
     mutations.plant_early_token(txn).await?;
 
-    // 2. Truncate clears, before this target's own upsert/delete below —
-    // see this function's doc comment on why "clear, then write" is safe
-    // here specifically (single-bucket batch, barrier-drained).
+    // 2. Truncate clears, before this target's own upsert/delete below
+    // (safe because the batch is single-bucket and barrier-drained: see
+    // `apply_and_mark_drained`).
     for clear in plan.clears.values() {
         one_to_one_ledger::truncate(
             txn,
@@ -4704,16 +4455,12 @@ pub(crate) async fn apply_page(
     lock_definition_rows(txn, &definitions).await?;
 
     // 3e. Park this batch's own folded contribution for every
-    // already-poisoned key it's excluding, before the drained mark below —
-    // "parked work is the source of truth" means every excluding batch must
-    // do this itself, in the same transaction, not just the batch that
-    // caused the eviction. See `quarantine::park_batch_contribution`'s doc
-    // comment for why this runs unconditionally rather than only on the
-    // batch that tripped the threshold. Attributed to the lowest (earliest)
-    // of the coalesced segments — `poison_held`'s `seg_seq` is audit
-    // bookkeeping ("which batch's contribution is this"), not something
-    // later correctness depends on picking exactly right among several
-    // equally-valid coalesced segments.
+    // already-poisoned key it's excluding, before the drained mark below:
+    // every excluding batch does this itself, in the same transaction, not
+    // just the batch that caused the eviction
+    // (`quarantine::park_batch_contribution`). Attributed to the lowest of
+    // the coalesced segments: `poison_held`'s `seg_seq` is audit
+    // bookkeeping, not something correctness depends on.
     quarantine::park_batch_contribution(txn, &plan.floors, steps[0].seg_seq, &plan.poisoned_park)
         .await?;
 
@@ -4733,13 +4480,9 @@ pub(crate) async fn apply_page(
     }
 
     // 4. Downstream propagation, with the hop bound checked before staging
-    // anything. Every key a write above physically changed, for
-    // every target some `live` definition reads, becomes one image-less
-    // `Recompute` at `hop_gen + 1` carrying the key's prior image — see
-    // `staging::target_mutations`. `lsn: None`, like every other row this
-    // step stages: a propagated hop has no source LSN of its own. (A target
-    // the seam feeds images for gets a CDC-shaped row with the write token
-    // as its `lsn` instead.)
+    // anything (`staging::target_mutations`). A `Recompute` carries `lsn:
+    // None`: a propagated hop has no source LSN of its own. An image-fed
+    // target's CDC-shaped row carries the write token.
     let propagation = mutations.into_staged(txn).await?;
     let recompute_changes = propagation.changes;
     let mut hop_bound_tables = propagation.hop_bound_tables;
@@ -4768,20 +4511,16 @@ pub(crate) async fn apply_page(
     }
     append::append(txn, &recompute_changes).await?;
 
-    // 4b. A clean drain clears the death counters for every key
-    // it just applied (not the poisoned ones it parked above) — doc 06's
-    // "clean drain clears counters for keys it applied."
+    // 4b. A clean drain clears the death counters for every key it just
+    // applied (not the poisoned ones it parked above).
     let retried = quarantine::clear_key_deaths(txn, &plan.applied_keys).await?;
     plan.retries_succeeded
         .store(retried, std::sync::atomic::Ordering::Relaxed);
 
-    // 5. Completion: release each coalesced segment's claim and mark its
-    // buckets drained, in one statement per segment — inherently per-segment
-    // (each has its own `seg_claims` rows and `drained_mask`), unlike steps
-    // 1-4 above, which already ran once for the whole coalesced batch.
-    //
-    // A page that isn't its buckets' last instead checks the
-    // claim and advances their cursor. See `end_segment_step`.
+    // 5. Completion, one statement per segment (each has its own
+    // `seg_claims` rows and `drained_mask`). A page that isn't its buckets'
+    // last instead checks the claim and advances their cursor. See
+    // `end_segment_step`.
     let mut segments_drained = Vec::with_capacity(steps.len());
     for step in steps {
         let batch_drained = end_segment_step(txn, step, claimed_by).await?;
@@ -4799,17 +4538,9 @@ pub(crate) async fn apply_page(
     txn.execute("select pg_notify($1, '')", &[&wake_channel])
         .await?;
 
-    // Every DML statement this Phase 3 pass will ever issue
-    // against `txn` has now run (including the completion statement above,
-    // which is what actually marks this claim's buckets drained, and the
-    // `pg_notify` just above, whose payload Postgres won't actually deliver
-    // until commit) — nothing below this point writes anything. This is
-    // "moves computed, not yet persisted": the caller (`drain_once`/
-    // `drain_many`) commits `txn` immediately after this call returns, and
-    // not one statement earlier. See `pause_before_commit_for_tests`'s own
-    // doc comment for why a test-only hook sits exactly here. Compiled out
-    // entirely (call site included) unless this crate is built for tests or
-    // with `test-util` — see that function's doc comment.
+    // Every statement this Phase 3 pass issues against `txn` has now run;
+    // the caller commits immediately after this returns. The test-only
+    // hooks sit exactly here: see `pause_before_commit_for_tests`.
     #[cfg(any(test, feature = "test-util"))]
     pause_before_commit_for_tests().await;
     // Test-only pause point. See `super::interleave`.
@@ -4942,9 +4673,9 @@ async fn end_segment_step(
     }
 
     // Lock the segment row before deleting any of its claims: the lock order
-    // `claim::claim` documents. Deleting first, then waiting
-    // here on a claim that holds the row, deadlocked with that claim's
-    // insert waiting on this delete.
+    // `claim::claim` documents. Deleting first, then waiting here on a claim
+    // that holds the row, deadlocks with that claim's insert waiting on this
+    // delete.
     let bucket_count: i16 = txn
         .query_one(
             "select bucket_count from segments where seg_seq = $1 for no key update",
@@ -5013,41 +4744,25 @@ async fn end_segment_step(
 
 /// The hook for a genuine `SIGKILL`-mid-drain test (not an in-process
 /// simulation): a no-op unless the environment names a trigger file, in
-/// which case — only once that file actually exists — this blocks forever
-/// right after every write [`apply_and_mark_drained_many`]'s Phase 3 pass
-/// makes and right before its caller commits `txn`.
+/// which case, once that file exists, this blocks forever right after every
+/// write [`apply_and_mark_drained_many`]'s Phase 3 pass makes and right
+/// before its caller commits `txn`.
 ///
-/// Two env vars, both read fresh on every call (cheap; this only ever runs
-/// under `cfg(any(test, feature = "test-util"))` — see this crate's
-/// `Cargo.toml` `test-util` feature doc comment):
+/// Two env vars, both read fresh on every call:
 ///
 /// - `TRELLIS_TEST_PAUSE_TRIGGER`: a path. If unset, or if the path doesn't
-///   exist yet, this returns immediately — an ordinary, unpaused commit.
-///   Checking *existence* (rather than gating on the env var alone) is what
-///   lets a long-running subprocess engine pause on-demand: the env var is
-///   fixed for the process's whole lifetime, but a test can create this file
-///   at exactly the moment it wants the *next* Phase 3 commit — and only
-///   that one — to pause, letting every earlier commit (schema setup,
-///   seeding) proceed normally.
+///   exist yet, this returns immediately. Checking *existence* lets a
+///   long-running subprocess engine pause on demand: the test creates the
+///   file at the moment it wants the *next* Phase 3 commit to pause.
 /// - `TRELLIS_TEST_PAUSE_MARKER`: a path this touches right before parking,
-///   once the trigger above has fired — so the test, polling for this file
-///   (`generative::backend::subprocess::SubprocessBackend::wait_for_pause`,
-///   the same existence-polling idea as `testkit::crash::wait_until`, just
-///   async), can observe "now paused, transaction open, not yet committed"
-///   deterministically instead of guessing with a sleep before sending
+///   so the test, polling for this file
+///   (`generative::backend::subprocess::SubprocessBackend::wait_for_pause`),
+///   observes "paused, transaction open, not yet committed" before sending
 ///   `SIGKILL`.
 ///
-/// Blocking here is sound specifically because Phase 3 is one transaction
-/// (this module's own doc comment, "apply ∪ mark-drained is one
-/// transaction"): every statement this pass issued against `txn` is still
-/// uncommitted, so a `SIGKILL` landing anywhere inside this pause drops the
-/// connection and Postgres rolls the whole batch back — nothing partially
-/// applied, nothing "half-drained." A fresh engine's next drain of the same
-/// (still-`'draining'`, still-claimed-until-`reclaim_ttl`-or-liveness-catches-it)
-/// segment redoes Phase 2 and Phase 3 in full, which is exactly the
-/// atomicity `generative::backend::subprocess::SubprocessBackend`'s
-/// SIGKILL-mid-Phase-3 regression test exists to prove holds across a real
-/// crash, not just a simulated one.
+/// Blocking here is sound because Phase 3 is one transaction: every
+/// statement this pass issued is still uncommitted, so a `SIGKILL` inside
+/// this pause drops the connection and Postgres rolls the whole batch back.
 #[cfg(any(test, feature = "test-util"))]
 async fn pause_before_commit_for_tests() {
     let Ok(trigger_path) = std::env::var("TRELLIS_TEST_PAUSE_TRIGGER") else {
@@ -5066,10 +4781,7 @@ async fn pause_before_commit_for_tests() {
     {
         crate::instance_log::warn!(?err, marker_path, "failed to write Phase 3 pause marker");
     }
-    // Never resolves on its own: the only way out is an external kill (the
-    // intended path) or the process exiting some other way (e.g. the test
-    // binary itself tearing down without ever arming the trigger, which
-    // never reaches this branch in the first place).
+    // Never resolves on its own: the only way out is an external kill.
     std::future::pending::<()>().await;
 }
 
@@ -5086,13 +4798,11 @@ pub struct ApplyOutcome {
     pub pages: usize,
 }
 
-/// What one successful [`apply_and_mark_drained_many`] call did — the
-/// coalesced-segment counterpart to [`ApplyOutcome`]:
-/// the same physically-written/deleted key counts, now totalled across
-/// every segment this call drained from, plus each individual segment's own
-/// `(seg_seq, batch_drained)` completion result — a coalesced call can flip
-/// some of its segments to `'drained'` while leaving others still short a
-/// peer's bucket, exactly as any one of them would on its own.
+/// What one successful [`apply_and_mark_drained_many`] call did: the counts
+/// of [`ApplyOutcome`] totalled across every segment this call drained
+/// from, plus each segment's own `(seg_seq, batch_drained)` completion
+/// result. A coalesced call can flip some of its segments to `'drained'`
+/// while leaving others still short a peer's bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManyApplyOutcome {
     pub keys_written: usize,
@@ -5209,12 +4919,10 @@ pub struct DrainHooks {
 /// single-segment form of. Returns `Ok(None)` if this call's claim won (and
 /// already owned) nothing.
 ///
-/// ADR-0009 decision 3: the outermost span in the propagation
-/// tree's apply phase — parent, across however many retries and pages this
-/// call takes, of every [`compute`]/[`apply_and_mark_drained`] span (and,
-/// through those, every per-transform [`apply_target`] span). `attempt` is
-/// recorded once per loop iteration, so its final exported value is however
-/// many attempts the last page took.
+/// ADR-0009 decision 3: the outermost span in the propagation tree's apply
+/// phase, parent of every [`compute`]/[`apply_and_mark_drained`] span across
+/// retries and pages. `attempt` is recorded once per loop iteration, so its
+/// final exported value is however many attempts the last page took.
 #[tracing::instrument(
     name = "staging.drain_once",
     skip(pool, wake_channel),
@@ -5283,7 +4991,7 @@ pub async fn drain_many(
 /// share, estimated from `segments.row_count` (rows over buckets, times the
 /// buckets held), fits the cap, each segment folds in full, with a `limit cap
 /// + 1` guard, and the merged records run one compute-and-apply pass whose
-/// transaction completes every held bucket: the pre-paging drain, one page.
+/// transaction completes every held bucket: one page.
 /// [`next_claimable_segments`] only coalesces segments whose row counts sum
 /// under the cap, so a coalesced batch takes this path.
 ///
@@ -5303,9 +5011,8 @@ pub async fn drain_many(
 ///
 /// Returns `Ok(None)` if this call's claims won nothing at all.
 ///
-/// ADR-0009 decision 3: [`drain_once`]'s doc comment describes the
-/// span this creates — same role, just parenting a coalesced batch's spans
-/// instead of a single segment's.
+/// ADR-0009 decision 3: the span is [`drain_once`]'s, parenting a coalesced
+/// batch's spans.
 #[tracing::instrument(
     name = "staging.drain_many",
     skip(pool, wake_channel),
@@ -5657,10 +5364,9 @@ async fn pause(
 
 /// Phase 2 (compute) and Phase 3 (apply, then `steps`' claim endings) over one
 /// batch of folded records, retrying on a version-fence miss, a transient
-/// failure, or an isolated-and-evicted poison key — the design doc's
-/// "reload, recompute, retry" loop, using [`FenceMissBackoff`] between
-/// attempts. One call is one page: the direct path's whole share, or one page
-/// of an oversized one.
+/// failure, or an isolated-and-evicted poison key ("reload, recompute,
+/// retry"), using [`FenceMissBackoff`] between attempts. One call is one
+/// page: the direct path's whole share, or one page of an oversized one.
 async fn drain_batch(
     pool: &Pool,
     mut folded: Vec<FoldedChange>,
@@ -5669,15 +5375,9 @@ async fn drain_batch(
     wake_channel: &str,
     mut lose_commit_reply: bool,
 ) -> Result<ManyApplyOutcome, ApplyError> {
-    // Every retry-classification helper below (`classify_and_retry`,
-    // `isolate_and_evict`) takes one representative `seg_seq` purely as
-    // audit/probe bookkeeping (which batch's contribution a parked poison
-    // row names; which real claim a rollback-only probe transaction's
-    // completion step exercises) — never as something correctness depends
-    // on picking exactly right among several equally-valid coalesced
-    // segments. The lowest of this call's segments is as good a
-    // representative as any; see `apply_page`'s doc comment on the same
-    // choice for `poisoned_park`.
+    // One representative `seg_seq` for the retry helpers' audit/probe
+    // bookkeeping; correctness doesn't depend on which coalesced segment it
+    // is, so the lowest serves (as for `poisoned_park` in `apply_page`).
     let representative_seg_seq = steps[0].seg_seq;
 
     // A primary key redefined since capture was installed pauses
@@ -5703,7 +5403,7 @@ async fn drain_batch(
         checked => checked?,
     }
     // A `NULL` in a key column the table's record renders raw pauses the
-    // table's readers before the page computes anything for them (#2217).
+    // table's readers before the page computes anything for them.
     super::null_key::pause_readers_of_null_keys(pool, &folded).await?;
 
     let mut backoff = FenceMissBackoff::new();
@@ -5735,10 +5435,8 @@ async fn drain_batch(
                 attempt -= 1;
                 continue;
             }
-            // Every other Phase 2 failure goes through the exact same
-            // classification the Phase 3 branch below uses, and isolation
-            // must attribute it the same way regardless of which phase
-            // first tripped over it.
+            // Every other Phase 2 failure is classified as a Phase 3 one is,
+            // so isolation attributes it the same way whichever phase met it.
             Err(err) => {
                 classify_and_retry(
                     pool,
@@ -5805,11 +5503,8 @@ async fn drain_batch(
             }
             Ok(outcome) => {
                 crate::metrics::record_page_transaction(began.elapsed());
-                // Only
-                // flush `plan`'s buffered metrics now, once this attempt's
-                // transaction has actually committed — never from inside
-                // `compute` itself, which the loop above may have called
-                // more than once for this same `folded` input.
+                // Flushed only now that this attempt's transaction has
+                // committed (see `flush_apply_metrics`).
                 flush_apply_metrics(&plan);
                 // The fuses of the rows a 1-1 `JOIN`'s fan-out held, which
                 // take locks of their own (`super::join_one_to_one::held`).
@@ -5826,12 +5521,12 @@ async fn drain_batch(
                 return Ok(outcome);
             }
             Err(err) => {
-                // Isolation can run for many probes, each with
-                // its own compute and pooled connection. Holding this page's
-                // plan and connection across it cost about 1.5x the page's
-                // plan in memory, and one pooled connection sitting idle for
-                // the whole isolation, which on a small pool left the probes'
-                // own checkouts waiting on it until they timed out. A retry
+                // Isolation can run for many probes, each with its own
+                // compute and pooled connection. Holding this page's plan
+                // and connection across it costs about 1.5x the page's plan
+                // in memory and one pooled connection idle for the whole
+                // isolation, which on a small pool leaves the probes' own
+                // checkouts waiting on it until they time out. A retry
                 // recomputes the plan and checks out a connection anyway.
                 drop(client);
                 drop(plan);
@@ -5865,11 +5560,9 @@ async fn end_session(client: &impl GenericClient) -> ApplyError {
 }
 
 /// Classifies `err` (per [`quarantine::classify`]) and either retries or
-/// propagates, shared by both [`drain_once`] and [`drain_many`]'s Phase 2
-/// and Phase 3 failure arms, the page's COMMIT included, so a bad key
-/// is attributed identically
-/// regardless of which phase — or which of the two orchestrators —
-/// first surfaced it.
+/// propagates. Shared by the Phase 2 and Phase 3 failure arms, the page's
+/// COMMIT included, so a bad key is attributed identically whichever phase
+/// surfaced it.
 ///
 /// `Ok(())` means "retry with `folded` unchanged": a version fence miss or a
 /// transient failure, within [`MAX_APPLY_ATTEMPTS`]; a halt, see [`halt`];
@@ -5973,8 +5666,7 @@ async fn retry_or_surface(
     }
     match quarantine::classify(&err) {
         // Version fence miss: reload schema and retry, backing off only on
-        // consecutive misses — `FenceMissBackoff` is exactly that state
-        // machine, reused as-is.
+        // consecutive misses (`FenceMissBackoff`).
         quarantine::FailureClass::VersionFenceMiss => {
             if attempt >= MAX_APPLY_ATTEMPTS {
                 crate::instance_log::warn!(
@@ -6105,7 +5797,8 @@ async fn retry_or_surface(
             {
                 Ok(outcome) => outcome,
                 // A probe's own halting failure is no different from the
-                // page's (doc 06's "What must never be quarantined").
+                // page's
+                // (docs/staging-and-claiming/06-cleanup-and-reclaim.md#quarantine-when-a-change-deterministically-kills-its-worker).
                 Err(probe_err)
                     if quarantine::classify(&probe_err) == quarantine::FailureClass::Halting =>
                 {
@@ -6315,10 +6008,9 @@ struct HaltRetry {
 
 /// The next batch a free worker should pick up: the lowest-`seg_seq`
 /// segment that is `'sealed'` or `'draining'` and not yet fully drained
-/// (`drained_mask` short of `(1 << bucket_count) - 1`). Ordered ascending
-/// so batches drain roughly in creation order, though nothing here enforces
-/// that strictly — a worker could still be mid-drain on an earlier segment
-/// while this returns a later one.
+/// (`drained_mask` short of `(1 << bucket_count) - 1`). Batches drain
+/// roughly in creation order, but nothing enforces it: a worker can be
+/// mid-drain on an earlier segment while this returns a later one.
 ///
 /// Only fenced segments come back. The seal decides a batch's
 /// `has_truncate`, `row_count` and `bucket_count` in the statement that
@@ -6327,19 +6019,17 @@ struct HaltRetry {
 /// time its caller claims it, with a truncate this query never saw, and be
 /// coalesced behind a predecessor the barrier says must drain first.
 ///
-/// The one exception is the truncate barrier: a truncate is
-/// whole-keyspace, but drains are per-bucket, parallel, and — per the
-/// paragraph above — explicitly *not* ordered, so a truncate is a
+/// The one exception is the truncate barrier: a truncate is whole-keyspace,
+/// but drains are per-bucket, parallel and unordered, so a truncate is a
 /// two-directional drain barrier. Predecessors must drain first (else an
 /// earlier batch's insert would apply after the truncate and wrongly
 /// survive); successors must not drain first (else a later batch's
 /// post-truncate insert would be wiped when the truncate's clear runs). Let
 /// `B` be the lowest `seg_seq` among undrained truncate-bearing segments
 /// (`segments.has_truncate`, decided with the fence — see `seal::seal_phase2`);
-/// this query never returns a segment past `B`. Because this query always
-/// returns the *lowest* eligible `seg_seq`, `B` itself is only ever handed
-/// out once every segment below it has drained — one clause gives both
-/// directions of the barrier.
+/// this query never returns a segment past `B`. Because it always returns
+/// the *lowest* eligible `seg_seq`, `B` itself is only handed out once every
+/// segment below it has drained: one clause gives both directions.
 ///
 /// Sealed segments are fenced strictly in order (R9 in ADR-0002: the
 /// barrier needs them planned in order): the seal gate
@@ -6353,10 +6043,9 @@ pub async fn next_claimable_segment(
     Ok(next_claimable_segments(client, 1).await?.into_iter().next())
 }
 
-/// [`next_claimable_segment`] generalized to return several claimable
-/// segments at once, for [`drain_many`] to coalesce —
-/// the batch a burst of quickly-sealing segments needs so each one doesn't
-/// pay its own full compute-and-apply pass.
+/// [`next_claimable_segment`] returning several claimable segments at once,
+/// for [`drain_many`] to coalesce, so a burst of quickly-sealing segments
+/// doesn't pay a full compute-and-apply pass each.
 ///
 /// Bounded by `drain_batch_cap`, not a segment count. The
 /// first segment always comes back, however large; the ones after it come
@@ -6369,22 +6058,13 @@ pub async fn next_claimable_segment(
 /// folded records they produce, so a coalesced batch's shares fit the cap by
 /// construction.
 ///
-/// Runs the exact same barrier-respecting query [`next_claimable_segment`]
-/// does (see its doc comment for the truncate barrier `B`). The only
-/// additional rule this adds is the one [`drain_many`]'s doc comment calls
-/// out as its caller-side invariant: **a truncate-bearing segment is never
-/// coalesced with another segment.** Because `B` is by definition the
-/// *lowest* seg_seq among undrained truncate-bearing segments and this query
-/// never returns anything past `B`, the only truncate-bearing segment that
-/// can ever appear in the result set is `B` itself, and — being the
-/// barrier's own upper bound — it is always the *last* (highest-`seg_seq`)
-/// row, never the first. So: walk the ascending rows, taking ordinary
-/// (non-truncate) segments into the batch; the moment a truncate-bearing row
-/// is reached, stop — returning it alone if the batch collected so far is
-/// otherwise empty (it's the lowest claimable segment, so it must be handed
-/// out on its own), or returning what's already been collected without it
-/// otherwise (it'll be handed out alone on some future call, once nothing
-/// ordinary remains ahead of it).
+/// Runs the same barrier-respecting query as [`next_claimable_segment`],
+/// and adds one rule: **a truncate-bearing segment is never coalesced with
+/// another segment.** The only truncate-bearing segment that can appear in
+/// the result is `B` itself, always the *last* row. So: walk the ascending
+/// rows, taking ordinary segments into the batch, and stop at a
+/// truncate-bearing row, returning it alone if the batch is otherwise
+/// empty, or what's already collected without it otherwise.
 pub async fn next_claimable_segments(
     client: &impl GenericClient,
     drain_batch_cap: usize,

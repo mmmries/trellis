@@ -1,12 +1,8 @@
-//! The segment lifecycle's legal-transition graph (stage 03) —
-//! see the `stateDiagram-v2` in
-//! docs/staging-and-claiming/03-sealing-and-the-fence.md.
+//! The segment lifecycle's legal-transition graph
+//! (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-state-machine).
 //!
 //! [`SegmentState::can_transition_to`] is the *one* function that owns this
-//! graph. Stage 03 only ever drives `Active -> Sealed`; `Draining`/`Drained`
-//! are here so the graph is complete from the start and a later stage
-//! (claiming, apply) extends this function instead of re-deriving the edges
-//! at a new call site.
+//! graph: a new edge is added there, never re-derived at a call site.
 
 /// One `segments.state` value. All four are valid `segments.state` CHECK values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +35,7 @@ impl SegmentState {
 
     /// Whether `self -> next` is a legal edge. Self-loops (`active ->
     /// active` on every append, `draining -> draining` on every heartbeat)
-    /// aren't registry-state transitions at all — they don't touch
-    /// `segments.state` — so they're deliberately not edges here.
+    /// don't touch `segments.state`, so they are not edges here.
     pub fn can_transition_to(self, next: SegmentState) -> bool {
         use SegmentState::*;
         matches!(

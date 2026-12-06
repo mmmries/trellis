@@ -135,8 +135,8 @@ match beats schema order, so a user's `public.strpos(varchar, text)` or
 expression means, and `IS DISTINCT FROM` looks up `=` through the path and
 can't be qualified. With only Trellis's schema on the path, built-ins can't be
 shadowed: Trellis creates no operators there, and its only functions there are
-its own trigger and wake-channel functions, which take no arguments and share
-no built-in's name. Trellis's SQL schema-qualifies every source and target
+its own trigger and wake-channel functions and `trellis_fence`, none of which
+shares a built-in's name. Trellis's SQL schema-qualifies every source and target
 table instead. What can't be pinned per session, such as a column's collation
 for text ordering, or the time zone database behind `'America/New_York'`, is
 refused.

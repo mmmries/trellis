@@ -11,16 +11,12 @@
 //!    `PGDATABASE` environment variables, plus the TLS ones (`PGSSLMODE`,
 //!    `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`), assembled into a DSN.
 //!
-//! The Postgres schema Trellis manages its own objects under is likewise
-//! resolved from `TRELLIS_SCHEMA`, defaulting to [`DEFAULT_SCHEMA`]. The
-//! schema *transform target tables* are created under is a separate,
-//! independently configurable setting — resolved from `TRELLIS_TARGET_SCHEMA`,
-//! defaulting to [`DEFAULT_TARGET_SCHEMA`] (`public`) — deliberately decoupled
-//! from the Trellis-managed catalog schema above: defaulting
-//! target tables into the same schema as the catalog made every new
-//! transform a potential name collision with Trellis's own future
-//! catalog/state objects.
-//!
+//! The Postgres schema Trellis manages its own objects under is resolved
+//! from `TRELLIS_SCHEMA`, defaulting to [`DEFAULT_SCHEMA`]. The schema
+//! *transform target tables* are created under is a separate setting,
+//! resolved from `TRELLIS_TARGET_SCHEMA` and defaulting to
+//! [`DEFAULT_TARGET_SCHEMA`] (`public`), so a new transform can't collide
+//! with Trellis's own catalog objects.
 //!
 //! Pool sizing is not part of a [`Config`]: a handle's call pool is sized by
 //! [`crate::TrellisOptions::max_call_pool_size`] and
@@ -32,22 +28,16 @@ use std::fmt;
 use std::time::Duration;
 
 /// The default Postgres schema Trellis's own objects (staging tables, the
-/// refinery migration ledger, and eventually the transform catalog) live
-/// under. Kept separate from `public` so an install's footprint can be
-/// inspected or dropped without touching application schemas that happen to
-/// share the database. This is a deliberate but minimal choice for now —
-/// later work may need finer-grained namespacing (e.g. per-workspace
-/// schemas). See `docs/instance-identity.md`.
+/// migration ledger, the transform catalog) live under. Kept separate from
+/// `public` so an install's footprint can be inspected or dropped without
+/// touching application schemas that share the database. See
+/// `docs/instance-identity.md`.
 pub const DEFAULT_SCHEMA: &str = "trellis";
 
 /// The default Postgres schema transform *target* tables are created
-/// under — `public`, matching the default schema every other DDL statement
-/// (e.g. a bare `CREATE TABLE`) would land in absent an explicit schema.
-/// Deliberately distinct from [`DEFAULT_SCHEMA`]: target tables are
-/// application data a user queries directly, not part of Trellis's own
-/// managed footprint, so defaulting them into the Trellis instance schema
-/// (as an earlier POC did) meant a high chance of future name conflicts as
-/// Trellis grows its own catalog/state tables in that schema.
+/// under: `public`, where a bare `CREATE TABLE` would land. Distinct from
+/// [`DEFAULT_SCHEMA`]: target tables are application data a user queries
+/// directly, not part of Trellis's own managed footprint.
 pub const DEFAULT_TARGET_SCHEMA: &str = "public";
 
 /// The default cap on a handle's call pool
@@ -66,10 +56,9 @@ pub const DEFAULT_CALL_POOL_MAX_SIZE: usize = 20;
 
 /// The default timeout [`crate::pool::Pool::get`] waits for a free connection
 /// before failing with a typed [`crate::Error::Pool`] error, instead of
-/// deadpool's default of waiting forever. Long enough that a
-/// normal, brief load spike doesn't spuriously fail, but bounded so a
-/// genuinely exhausted pool surfaces as a loud, diagnosable error instead of
-/// a silent, permanent stall. The call pool's value is
+/// deadpool's default of waiting forever: long enough for a brief load
+/// spike, bounded so an exhausted pool surfaces as an error instead of a
+/// permanent stall. The call pool's value is
 /// [`crate::TrellisOptions::call_pool_wait_timeout`].
 pub const DEFAULT_CALL_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -159,11 +148,9 @@ impl Config {
     }
 
     /// Builds a [`Config`] from an explicit DSN and schema, validating the
-    /// schema via `validate_schema_name` and defaulting the target schema
-    /// to `DEFAULT_TARGET_SCHEMA` (override via [`Config::with_target_schema`]).
-    /// This is the one place a `Config` is actually constructed —
-    /// [`Config::resolve`] and [`Config::from_dsn`] both resolve a schema
-    /// and hand it to this — so there is no path to a `Config` carrying an
+    /// schema and defaulting the target schema to `DEFAULT_TARGET_SCHEMA`
+    /// (override via [`Config::with_target_schema`]). Every other
+    /// constructor goes through this one, so no `Config` carries an
     /// unvalidated schema name.
     pub fn with_schema(dsn: impl Into<String>, schema: impl Into<String>) -> Result<Self, Error> {
         let schema = schema.into();
@@ -179,8 +166,7 @@ impl Config {
     }
 
     /// Returns `self` with its target schema overridden to `target_schema`,
-    /// validated via `validate_schema_name` just like [`Config::with_schema`]
-    /// validates the instance schema.
+    /// validated like the instance schema.
     pub fn with_target_schema(mut self, target_schema: impl Into<String>) -> Result<Self, Error> {
         let target_schema = target_schema.into();
         validate_schema_name(&target_schema)?;
@@ -391,9 +377,9 @@ fn quote_kv(value: &str) -> String {
 ///
 /// Every value is single-quoted with `\` and `'` backslash-escaped, so it
 /// reaches the connection exactly as given. A URL would need each part
-/// percent-encoded instead: interpolated raw, a `PGPASSWORD` holding `@`
-/// moved the rest of the password into the host, and a `PGHOST` socket
-/// directory (`/var/run/postgresql`) became part of the database name.
+/// percent-encoded instead: raw, a `PGPASSWORD` holding `@` moves the rest
+/// of the password into the host, and a `PGHOST` socket directory
+/// (`/var/run/postgresql`) becomes part of the database name.
 fn keyword_value_dsn(
     host: &str,
     port: &str,

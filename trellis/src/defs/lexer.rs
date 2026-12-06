@@ -1,7 +1,6 @@
-//! Hand-rolled lexer for the transform-definition grammar. The language is
-//! small (keywords, identifiers, numeric literals, a handful of symbols) so
-//! a lookup-table lexer + recursive-descent parser is simplest; no
-//! parser-combinator crate is needed.
+//! Hand-rolled lexer for the transform-definition grammar. Identifiers,
+//! numbers and operator runs are lexed as Postgres's `scan.l` lexes them
+//! (ADR-0022).
 
 use super::error::ParseError;
 
@@ -343,10 +342,8 @@ pub(crate) fn lex_in(input: &str, identifiers: Identifiers) -> Result<Vec<Token>
             continue;
         }
 
-        // Postgres's `<expr>::<type>` cast sugar. Caught here,
-        // at the character the user actually typed, so it gets a message
-        // naming the two spellings this grammar *does* accept rather than
-        // the lexer's generic "unexpected character ':'". See
+        // Postgres's `<expr>::<type>` cast sugar, caught here so the message
+        // names the two spellings this grammar accepts. See
         // `super::typed_literal` for why `::` isn't one of them.
         if c == ':' {
             return Err(ParseError::UnsupportedCastOperator);

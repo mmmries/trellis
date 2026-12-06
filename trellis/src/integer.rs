@@ -8,7 +8,8 @@
 //! boundary look at it.
 //!
 //! `oid` is not an [`IntWidth`]: Postgres gives it no arithmetic operators and
-//! it is unsigned, so it stays `PgType::Oid` (see `docs/type-support.md`).
+//! it is unsigned, so it stays `PgType::Oid`
+//! (`docs/type-support.md#exact-integers`).
 
 use std::fmt;
 
@@ -51,9 +52,7 @@ impl IntWidth {
 
     /// The inverse of [`Self::pg_name`], for decoding a persisted catalog
     /// token. `None` for anything else, so an unknown token becomes a named
-    /// `CatalogError::UnknownValueType` rather than a silent misparse — the
-    /// same forward-compat guard [`crate::defs::pg_type::PgType::from_name`]
-    /// gives its own tokens.
+    /// `CatalogError::UnknownValueType` rather than a silent misparse.
     pub fn from_pg_name(text: &str) -> Option<IntWidth> {
         Some(match text {
             "smallint" => IntWidth::Int2,

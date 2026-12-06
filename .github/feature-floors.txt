@@ -182,6 +182,7 @@ feature TypeRule(GroupByKey(Inet)) 0.2.0
 feature TypeRule(GroupByKey(VarBit)) 0.2.0
 feature TypeRule(GroupByKey(Enum)) 0.2.0
 feature TypeRule(Comparison(EnumBesideStringLiteral)) 0.4.0
+feature TypeRule(Comparison(EnumBesideStringLiteralOther)) 0.5.0
 feature Value(ExtractField("year")) 0.2.0
 feature Value(ExtractField("quarter")) 0.2.0
 feature Value(ExtractField("month")) 0.2.0
@@ -1024,3 +1025,6 @@ admit comparison(NotEqual, Float(Float8), number literal) = Ok(()) by Comparison
 admit comparison(IsDistinctFrom, Float(Float8), number literal) = Ok(()) by Comparison(FloatBesideNumberLiteral) 0.2.0
 admit comparison(IsNotDistinctFrom, Float(Float8), number literal) = Ok(()) by Comparison(FloatBesideNumberLiteral) 0.2.0
 admit comparison(Equal, Other(Enum("enum:public.e")), string literal) = Ok(()) by Comparison(EnumBesideStringLiteral) 0.4.0
+admit comparison(NotEqual, Other(Enum("enum:public.e")), string literal) = Ok(()) by Comparison(EnumBesideStringLiteralOther) 0.5.0
+admit comparison(IsDistinctFrom, Other(Enum("enum:public.e")), string literal) = Ok(()) by Comparison(EnumBesideStringLiteralOther) 0.5.0
+admit comparison(IsNotDistinctFrom, Other(Enum("enum:public.e")), string literal) = Ok(()) by Comparison(EnumBesideStringLiteralOther) 0.5.0

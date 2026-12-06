@@ -273,15 +273,6 @@ failures pause its definition, whose resume rebuilds it from the source, and
 until that resume the row and the correction stay queued as the record of why.
 No other correction, definition or source waits on it.
 
-A change staged before the DDL can still be in the ring when the correction
-runs. The correction starts by stamping the definition's `build_seg`, as a
-rebuild does: a page with a batch at or below it re-derives its keys from the
-source instead of applying their changes, so an unapplied insert into a dropped
-leaf becomes a tombstone rather than a row. It then waits for the transactions
-open at the stamp to end, so no page that read the old `build_seg` can still
-write a key the walk has no entry for. Waiting for the ring to fold through a
-position would never finish on a busy ring, whose active segment is never empty.
-
 My cleanup measurements deleted a leaf's routed rows from a model target, a
 virtual sum with no real Apply, then re-aggregated the leaf. That closed the
 oracle diff in every lifecycle cell I measured on `HASH`, `RANGE` and `LIST`,

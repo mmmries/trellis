@@ -1,26 +1,12 @@
 //! An internal facade over the `metrics`/`metrics-exporter-prometheus`
-//! in-process registry (`docs/decisions/0009-observability-decisions.md`).
+//! in-process registry (ADR-0009).
 //!
-//! Call sites elsewhere in this crate (`staging::apply::flush_apply_metrics`,
-//! today — called from `staging::apply::drain_once`/`drain_many` once a
-//! batch's apply transaction has actually committed; see that function's doc
-//! comment for why recording happens there and not from `staging::apply::compute`
-//! itself, which merely buffers the data these functions end up recording)
-//! record through the plain functions below rather than reaching for the
-//! `metrics` crate's own macros/types directly — so a future change to the
-//! recording backend (a different facade, a second exporter, richer label
-//! sets) stays contained to this one module instead of touching every call
-//! site.
-//!
-//! This module builds and populates the in-process registry, and exposes it
-//! as [`Metrics::render_prometheus`] (Prometheus text
-//! exposition, obtained through [`crate::app::Trellis::metrics`] or
-//! [`crate::blocking::BlockingTrellis::metrics`], matching
-//! `docs/observability.md`'s `trellis.metrics().render_prometheus()` sketch).
-//! Cross-process aggregation (summing buckets/counters across every engine
-//! process scraping into the same Prometheus) is deliberately left to
-//! Prometheus itself, not persisted by this crate — see
-//! `docs/observability.md`'s "Retention" section.
+//! Call sites elsewhere in this crate record through the plain functions
+//! below rather than the `metrics` crate's own macros, so the recording
+//! backend stays contained to this module. [`Metrics::render_prometheus`]
+//! exposes the registry as Prometheus text. Cross-process aggregation is
+//! left to Prometheus
+//! (`docs/observability.md#retention-left-to-prometheus-not-trellis`).
 //!
 //! ## One label on every series
 //!
@@ -46,22 +32,15 @@
 //!
 //! ## Recorder installation
 //!
-//! `metrics`'s macros (`counter!`/`histogram!`/`gauge!`) record against
-//! whichever [`metrics::Recorder`] is currently installed as the process's
-//! *global* recorder — a single, process-wide registry, not one per
-//! [`crate::app::Trellis`] instance, matching `docs/observability.md`'s "one
-//! in-process registry" design. [`ensure_installed`] lazily builds a
+//! The `metrics` macros record against the process's *global*
+//! [`metrics::Recorder`]: one registry per process, not one per
+//! [`crate::app::Trellis`]. [`ensure_installed`] lazily builds a
 //! [`metrics_exporter_prometheus::PrometheusRecorder`] (recorder + text
-//! encoder only — the exporter's optional Hyper-listener feature is not
-//! enabled in `Cargo.toml`, so this never binds a socket) and installs it
-//! the first time any recording function in this module runs. Installation
-//! is idempotent and best-effort: if a global recorder is already installed
-//! (a second call racing the [`OnceLock`], or — someday — an embedder
-//! installing its own before this crate's first call), later attempts
-//! simply lose and every macro call below still records into *this*
-//! module's own handle instead of whatever won, since nothing else in this
-//! process installs a recorder yet. A real multi-installer story is out of
-//! scope for this issue.
+//! encoder only: the exporter's Hyper-listener feature is not enabled, so
+//! this never binds a socket) and installs it the first time any recording
+//! function runs. Installation is idempotent and best-effort: if a global
+//! recorder is already installed, the install loses. Nothing else in this
+//! process installs one.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -88,22 +67,16 @@ const INSTANCE_UP_METRIC: &str = "trellis_instance_up";
 /// gauges age out. Counters and histograms never expire.
 pub const GAUGE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// ADR-0009 decision 6: exponential bucket boundaries spanning ~10ms-60s
-/// (`docs/observability.md`'s "sub-second to tens-of-seconds propagation
-/// range"), applied as a single global default to every histogram this
-/// crate records — per-transform latency today; end-to-end latency
-/// is expected to reuse the same set rather than introduce its own.
+/// ADR-0009 decision 6: exponential bucket boundaries spanning ~10ms-60s,
+/// the single global default of every latency histogram this crate records.
 pub const LATENCY_BUCKETS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 60.0,
 ];
 
 /// Per-transform hop latency: time from a change becoming available at a
-/// transform's input to its output being applied (`docs/observability.md`'s
-/// "What 'latency' means"). Labeled `transform` — the transform's target
-/// table name, the same identifier `staging::quarantine::resume_column`'s
-/// `transform` parameter and `ApplyError::ColumnNotPaused`/`DefinitionNotLive`
-/// already use, not a separate "transform name" field (there isn't one —
-/// see [`crate::defs::ast::TransformDef`]).
+/// transform's input to its output being applied
+/// (`docs/observability.md#what-latency-means`). Labeled `transform`: the
+/// transform's target table name.
 const TRANSFORM_LATENCY_METRIC: &str = "trellis_transform_latency_seconds";
 
 /// Staged ring rows each transform folded and applied: one
@@ -116,12 +89,10 @@ const TRANSFORM_LATENCY_METRIC: &str = "trellis_transform_latency_seconds";
 const CHANGES_APPLIED_METRIC: &str = "trellis_changes_applied_total";
 
 /// End-to-end latency: time from the *source* commit to the *terminal*
-/// transform's apply (`docs/observability.md`'s "What 'latency' means",
-/// ADR-0009 decision 2). Labeled `transform` — same convention as
-/// [`TRANSFORM_LATENCY_METRIC`] — but only ever recorded for a transform
-/// whose target has no downstream reader of its own (a DAG sink), never for
-/// an intermediate hop: keyed by terminal transform only, summed across
-/// every source feeding it, not by source->sink pair.
+/// transform's apply (ADR-0009 decision 2). Labeled `transform`, and only
+/// recorded for a transform whose target has no downstream reader (a DAG
+/// sink): keyed by terminal transform, summed across every source feeding
+/// it, not by source->sink pair.
 const END_TO_END_LATENCY_METRIC: &str = "trellis_end_to_end_latency_seconds";
 
 /// ADR-0009 decision 5's cheap, system-level gauge: a count of `segments`
@@ -438,12 +409,8 @@ fn described_recorder(
 }
 
 /// Registers a `# HELP` description for every metric this module records,
-/// once, on the recorder [`described_recorder`] builds. Without this,
-/// `metrics-exporter-prometheus` still renders a `# TYPE` line per series
-/// (inferred from the macro used to record it — `histogram!`/`counter!`/
-/// `gauge!`) but omits `# HELP` entirely, since it has no description to
-/// put there; the exposition is meant to be self-documenting for an
-/// operator reading a raw scrape, so every series gets one.
+/// once, on the recorder [`described_recorder`] builds. Without one the
+/// exporter renders a `# TYPE` line per series but no `# HELP`.
 fn describe_metrics() {
     metrics::describe_histogram!(
         JOIN_LOCK_WAIT_METRIC,
@@ -603,54 +570,39 @@ pub fn ensure_installed() {
     let _ = handle();
 }
 
-/// Records one observation of [`TRANSFORM_LATENCY_METRIC`] for `transform`.
-/// Called from `staging::apply::flush_apply_metrics` once per
-/// applied change that carries an origin timestamp (`FoldedChange::src_changed`
-/// is `None` for a bare recompute trigger with no source change behind it —
-/// nothing to measure latency against, so callers skip this and call only
-/// [`increment_changes_applied`] for such a change) — only once the batch
-/// that produced the observation has actually committed, per that
-/// function's own doc comment.
+/// Records one observation of [`TRANSFORM_LATENCY_METRIC`] for `transform`:
+/// once per applied change that carries an origin timestamp (a bare
+/// recompute trigger has none, so only [`increment_changes_applied`] counts
+/// it), after the batch that produced it has committed.
 pub fn record_transform_latency(transform: &str, latency: Duration) {
     ensure_installed();
     metrics::histogram!(TRANSFORM_LATENCY_METRIC, INSTANCE_LABEL => instance(), "transform" => transform.to_string())
         .record(latency.as_secs_f64());
 }
 
-/// Records one observation of [`END_TO_END_LATENCY_METRIC`] for `transform`
-/// Called from `staging::apply::flush_apply_metrics`
-/// (same post-commit timing as [`record_transform_latency`] — see that
-/// function's doc comment) once per applied change whose *consuming*
-/// transform is terminal (no downstream reader — see
-/// [`crate::defs::catalog::transforms_for_source`]) and that carries an
-/// origin timestamp, mirroring
-/// [`record_transform_latency`]'s `src_changed` gate exactly: the value
-/// observed is the same `now - src_changed` duration, just gated to
-/// terminal transforms and recorded under a different metric name. Reuses
-/// [`LATENCY_BUCKETS`], the same global bucket set every histogram in this
-/// module shares (ADR-0009 decision 6) — no separate boundary set for this
-/// metric.
+/// Records one observation of [`END_TO_END_LATENCY_METRIC`] for `transform`:
+/// the same `now - src_changed` duration as [`record_transform_latency`],
+/// at the same post-commit point, only for a change whose *consuming*
+/// transform is terminal (no downstream reader, see
+/// [`crate::defs::catalog::transforms_for_source`]).
 pub fn record_end_to_end_latency(transform: &str, latency: Duration) {
     ensure_installed();
     metrics::histogram!(END_TO_END_LATENCY_METRIC, INSTANCE_LABEL => instance(), "transform" => transform.to_string())
         .record(latency.as_secs_f64());
 }
 
-/// Increments [`CHANGES_APPLIED_METRIC`] by `rows` for `transform`. Called
-/// once per applied folded change, from the same post-commit flush as
-/// [`record_transform_latency`], with `rows` the number of staged ring rows
-/// that change folded (`FoldedChange::row_count`).
+/// Increments [`CHANGES_APPLIED_METRIC`] by `rows` for `transform`: the
+/// staged ring rows one applied folded change folded
+/// (`FoldedChange::row_count`).
 pub fn increment_changes_applied(transform: &str, rows: u64) {
     ensure_installed();
     metrics::counter!(CHANGES_APPLIED_METRIC, INSTANCE_LABEL => instance(), "transform" => transform.to_string())
         .increment(rows);
 }
 
-/// Sets [`STAGING_SEGMENTS_METRIC`] for `state` to `count` — ADR-0009
-/// decision 5's cheap segment-state gauge, refreshed on-demand (today: once
-/// per [`crate::client`]'s housekeeping pass, every
-/// `ClientOptions::housekeeping_interval`) rather than incremented on the
-/// hot append/fold path. The count is also kept for
+/// Sets [`STAGING_SEGMENTS_METRIC`] for `state` to `count`, refreshed on
+/// [`crate::client`]'s housekeeping pass rather than incremented on the hot
+/// append/fold path (ADR-0009 decision 5). The count is also kept for
 /// [`refresh_instance_gauges`], which keeps the series alive while the
 /// instance runs but its housekeeping is not reaching this call (a
 /// reconcile pass that takes longer than [`GAUGE_IDLE_TIMEOUT`], say).
@@ -996,19 +948,11 @@ impl Drop for RunningInstance {
 /// embedder-facing entry point for Prometheus exposition.
 ///
 /// Obtained via [`crate::app::Trellis::metrics`] (or
-/// [`crate::blocking::BlockingTrellis::metrics`]), matching
-/// `docs/observability.md`'s `trellis.metrics().render_prometheus()` sketch.
-/// Carries no fields: per the module doc comment's "Recorder installation"
-/// section, recording happens against one process-wide global registry, not
-/// one scoped to a particular `Trellis` connection, so there's no per-instance
-/// state to hold. Every handle in the process renders the same body: each
-/// series carries its instance's `trellis_instance` label. It's a named type rather than a bare free function so the
-/// `trellis.metrics().render_prometheus()` method chain reads naturally and
-/// so a future addition (another export format, say) has an obvious home;
-/// [`Metrics::new`] is public too since some callers (this crate's own
-/// integration tests, the CLI's `--prometheus-bind` listener) read the
-/// registry without going through a full [`crate::app::Trellis`]
-/// connection.
+/// [`crate::blocking::BlockingTrellis::metrics`]). Carries no fields:
+/// recording happens against one process-wide registry, so every handle in
+/// the process renders the same body, each series carrying its instance's
+/// `trellis_instance` label. [`Metrics::new`] reads the registry without a
+/// [`crate::app::Trellis`] connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Metrics {
     _private: (),
@@ -1140,11 +1084,9 @@ mod tests {
     }
 
     /// A thread with a local recorder set (a test's own registry) can be the
-    /// first to build the global one. Its descriptions
-    /// must still land on the global recorder: they used to follow the
-    /// local one, and every `# HELP` line was missing from the process's
-    /// scrape (which failed the test below whenever a test with a local
-    /// recorder ran first).
+    /// first to build the global one. Its descriptions must still land on
+    /// the global recorder, or every `# HELP` line is missing from the
+    /// process's scrape.
     #[test]
     fn a_local_recorder_does_not_take_the_descriptions() {
         let local = PrometheusBuilder::new().build_recorder();
@@ -1502,7 +1444,7 @@ mod tests {
     }
 
     /// Each instance's gauges keep their own value, and the
-    /// build chunk maximum is per instance (it was one process-wide static).
+    /// build chunk maximum is per instance.
     #[test]
     fn each_instances_gauges_keep_their_own_value() {
         local(None, |render| {
@@ -1816,13 +1758,10 @@ mod tests {
         assert_eq!(escape_label_value("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
     }
 
-    /// A snapshot test on the rendered body. A byte-exact snapshot isn't a good fit here: the
-    /// registry is one process-wide global (see the module doc comment's
-    /// "Recorder installation" section) shared by every test in this binary,
-    /// so the exact set/order of series `render_prometheus()` returns
-    /// depends on whichever other tests happened to run first in this
-    /// process — not something this test controls or should pin to. Instead
-    /// this asserts the *shape* is valid Prometheus text exposition format:
+    /// The rendered body's shape. A byte-exact snapshot doesn't fit: the
+    /// registry is one process-wide global shared by every test in this
+    /// binary, so the set and order of series depend on which tests ran
+    /// first. Instead this asserts valid Prometheus text exposition format:
     /// every metric this crate records gets a `# HELP`/`# TYPE` pair, and
     /// every non-comment sample line parses as `name{labels} value`.
     #[test]

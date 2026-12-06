@@ -1,10 +1,8 @@
 //! A table's live columns, as Postgres reports them now: the one
 //! `pg_attribute` read every check of a definition's tables builds on.
 //!
-//! Define, a resume's re-validation, `ALTER TRANSFORM`, the definition floor
-//! and the capture pass's key-type check all read a table's columns through
-//! [`LiveTable::read`], and each takes the view it needs from the result: the
-//! validator's typed columns ([`LiveTable::typed`],
+//! [`LiveTable::read`] reads them, and each check takes the view it needs:
+//! the validator's typed columns ([`LiveTable::typed`],
 //! [`LiveTable::value_types`]), a key column's collation, a column's copy
 //! type, or its recorded key type ([`LiveColumn::ty`]).
 
@@ -175,8 +173,7 @@ impl LiveTable {
     /// registry can't place at all (an array, a range, a composite, a
     /// domain, `citext`) is left out, so the validator reports a reference to
     /// it as an unknown column: everything downstream needs its real Postgres
-    /// type, and `Unrecognized` isn't one. Promoting those families is
-    /// `docs/type-support.md`'s deferred work (#122).
+    /// type, and `Unrecognized` isn't one.
     pub(crate) fn typed(&self) -> HashMap<String, JoinColumnInfo> {
         self.columns
             .iter()

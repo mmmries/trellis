@@ -1,30 +1,20 @@
-//! Convergence and the read-your-writes predicate (stage 07). See
-//! docs/staging-and-claiming/07-convergence-and-await.md — this module
-//! implements the four-condition predicate, the cheap gate, the (never
-//! polled) observability count, and the caller-side await poll, in that
-//! order below.
+//! Convergence and the read-your-writes predicate (stage 07,
+//! docs/staging-and-claiming/07-convergence-and-await.md): the four-condition
+//! predicate, the cheap gate, the (never polled) observability count, and the
+//! caller-side await poll, in that order below.
 //!
-//! **Condition 4, the quarantine/poison band** (doc section "What the
-//! await waits for", "Parked quarantine work is counted"): the `poison_held` table is
-//! what this term reads — not `poison` (the marker; a poisoned key with
-//! nothing parked yet has nothing pending) and not `key_deaths` (a pure
-//! counter, no origin position of its own). A row parked in `poison_held`
-//! keeps its original `origin_lsn`/`lsn` from the batch that excluded it
-//! (see `quarantine::park_batch_contribution`), so it gates the predicate
-//! exactly like an un-drained ring row would, until [`quarantine::release_key`]
-//! replays it back onto the active batch and it drains for real. This is
-//! what makes convergence never report "converged" across a parked key.
+//! **Condition 4, the quarantine/poison band**
+//! (docs/staging-and-claiming/07-convergence-and-await.md#what-the-await-waits-for)
+//! reads `poison_held` — not `poison` (the marker; a poisoned key with
+//! nothing parked yet has nothing pending) and not `key_deaths` (a counter
+//! with no origin position). A parked row keeps the `origin_lsn`/`lsn` of the
+//! batch that excluded it (see `quarantine::park_batch_contribution`), so it
+//! gates the predicate like an un-drained ring row until
+//! [`quarantine::release_key`] replays it onto the active batch.
 //!
-//! **The trap this module exists to avoid:** a per-batch summary band
-//! (`min_origin_lsn`/`max_lsn`, aggregated inside the seal's phase-1 flip
-//! transaction) is the obvious optimization for condition 3 —
-//! one indexed comparison per batch instead of a scan — and it is wrong: a
-//! band aggregated inside the flip describes what that transaction could
-//! see, not the slot, so a straddler or a phase-gap writer
-//! (docs/staging-and-claiming/03-sealing-and-the-fence.md) can each land in
-//! the slot outside it and produce a false `converged`. `segments` carries
-//! no such band (the doc's "The trap: no per-batch summary band"), and
-//! condition 3 below asks the slot directly instead.
+//! **No per-batch summary band:** `segments` carries no
+//! `min_origin_lsn`/`max_lsn`, and condition 3 asks the slot directly; see
+//! docs/staging-and-claiming/07-convergence-and-await.md#the-trap-no-per-batch-summary-band.
 
 use std::time::{Duration, Instant};
 
@@ -36,13 +26,8 @@ use super::append::{RING_SIZE, ring_table_name};
 use super::error::StagingError;
 
 /// Builds one fragment per ring slot (`seg_0..seg_3`) via `f(ring_slot,
-/// table_name)`, then joins them with `sep`. Every predicate below that must
-/// reason about "every ring table" shares this rather than each hand-rolling
-/// its own unroll of `RING_SIZE`.
-///
-/// `pub(crate)`: other modules' ring scans (`defs::catalog`,
-/// `staging::self_check_ring`) share the same "reason about every ring
-/// table" pattern.
+/// table_name)`, then joins them with `sep`: the one unroll of `RING_SIZE`
+/// every "every ring table" predicate shares.
 pub(crate) fn per_ring_table(sep: &str, f: impl Fn(i16, &str) -> String) -> String {
     (0..RING_SIZE)
         .map(|slot| {
@@ -55,9 +40,8 @@ pub(crate) fn per_ring_table(sep: &str, f: impl Fn(i16, &str) -> String) -> Stri
 
 /// `converged_through(token)`: true iff every un-reflected effect of a
 /// commit at or below `token` is already reflected. **One SQL statement**,
-/// so all conditions are evaluated against one committed snapshot — see the
-/// doc's "The predicate" section for why splitting this into separate
-/// queries reintroduces the race it's built to close.
+/// so all conditions are evaluated against one committed snapshot
+/// (docs/staging-and-claiming/07-convergence-and-await.md#the-predicate).
 ///
 /// - **No condition 1**. Trigger capture writes a change's
 ///   ring rows in the writer's own transaction, so every commit at or below
@@ -70,8 +54,8 @@ pub(crate) fn per_ring_table(sep: &str, f: impl Fn(i16, &str) -> String) -> Stri
 ///   is written as `(select min(origin_lsn) from seg_N) <= token` — a
 ///   `Limit 1` plan over the `origin_lsn` index regardless of statistics —
 ///   never `exists(...)`, because the active slot grows continuously and no
-///   `ANALYZE` cadence keeps a growing table's histogram current (doc:
-///   "Making the honest question cheap").
+///   `ANALYZE` cadence keeps a growing table's histogram current
+///   (docs/staging-and-claiming/07-convergence-and-await.md#making-the-honest-question-cheap).
 /// - **Condition 3** — no *non-active* slot holds a still-pending row with
 ///   `origin_lsn <= token`, under one definition of "pending": the row's
 ///   owning `segments` row has `state <> 'drained'`. This is `exists(...)`
@@ -80,32 +64,27 @@ pub(crate) fn per_ring_table(sep: &str, f: impl Fn(i16, &str) -> String) -> Stri
 ///   `super::seal::seal_phase2`), so the planner has real statistics to seek
 ///   with. Deliberately **not** narrowed to "buckets not drained" or
 ///   "band-only" — a part-drained batch's whole slot counts as pending, the
-///   safe over-report the doc's "The trap" section demands.
-/// - **Condition 4** — the quarantine/poison band: no `poison_held` row for
-///   this `origin_lsn is null or origin_lsn <= $1`. Same NULL-gates-old
-///   reasoning as condition 2/3 below, since a parked recompute-shaped row
-///   carries no `origin_lsn` either.
+///   safe over-report.
+/// - **Condition 4** — the quarantine/poison band: no `poison_held` row with
+///   `origin_lsn is null or origin_lsn <= $1` (a parked recompute-shaped row
+///   carries no `origin_lsn` either).
 /// - **Condition 5** — no 1-1 `JOIN` pending fan-out (`join1_fan_out`) with
 ///   `origin_lsn is null or origin_lsn <= $1`: its marker carries the
 ///   earliest origin of the `b` changes some of its rows don't reflect yet.
 ///
 /// `origin_lsn = '0/0'` means "unknown, conservatively old" and is `<=` any
-/// token, so a zero-origin pending row always gates conditions 2 and 3 —
-/// that falls out of plain `<=` with no special-casing. A SQL `NULL`
-/// `origin_lsn` means the same "unknown", so it's handled explicitly alongside the
-/// `<=` comparison (`origin_lsn is null or origin_lsn <= token`) rather than
-/// folded into it: `NULL <= token` is itself `NULL`, which three-valued SQL
-/// logic would otherwise let quietly vanish from a `WHERE` filter or an
-/// aggregate instead of gating the row.
+/// token, so plain `<=` gates a zero-origin row. A `NULL` `origin_lsn` means
+/// the same and is tested explicitly (`origin_lsn is null or origin_lsn <=
+/// token`): `NULL <= token` is `NULL`, which a `WHERE` filter or an
+/// aggregate would drop instead of gating the row.
 ///
-/// Which rows carry an origin: a capture trigger stamps every row
-/// it writes with `pg_current_wal_insert_lsn()`, and every row a drain derives
-/// for a downstream transform inherits the earliest origin of the changes that
-/// produced it (unknown if any was). Rows of genuinely unknown origin stay
-/// `NULL`: a 1-1 build's `NULL`-key `Recompute`s (ADR-0002's "What `live`
-/// promises" relies on them gating every token) and the propagation of a write
-/// made outside a drain. A missing origin can only make a wait longer, never
-/// let it return early.
+/// A capture trigger stamps every row it writes with
+/// `pg_current_wal_insert_lsn()`, and a row a drain derives for a downstream
+/// transform inherits the earliest origin of the changes that produced it
+/// (unknown if any was). Rows of unknown origin stay `NULL`: a 1-1 build's
+/// `NULL`-key `Recompute`s (ADR-0002's "What `live` promises" relies on them
+/// gating every token) and the propagation of a write made outside a drain.
+/// A missing origin can only make a wait longer, never let it return early.
 ///
 /// The engine itself only polls through [`await_converged`], which inlines
 /// [`converged_sql`] into its bounded poll; this typed, unbounded form is
@@ -176,23 +155,17 @@ enum HeldScope {
 ///
 /// `held` scopes conditions 4 and 5 ([`HeldScope`]).
 fn converged_sql(token: &str, held: HeldScope) -> String {
-    // `origin_lsn` is nullable — a row of unknown origin (a build's `NULL`-key
-    // `Recompute`, say) reads NULL here, not `'0/0'`. Both are "unknown", and the doc pins
-    // "unknown" to "conservatively old" — a NULL must gate exactly like the
-    // explicit sentinel would. Two things go wrong if that's left implicit:
-    // `min(origin_lsn)` silently ignores NULL rows rather than forcing the
-    // minimum down to "always gates", and a bare `origin_lsn <= $1` in a
-    // `WHERE` clause silently *excludes* NULL rows instead of matching them
-    // — either one is a false `converged` waiting to happen the day a batch
-    // turns out to be recompute-only. Below, `... or origin_lsn is null`
-    // covers that case explicitly, in a form the `origin_lsn` btree index
-    // still serves directly (a plain existence probe on the same index,
-    // rather than a rewrite of the indexed expression a `coalesce(...)`
-    // wrapper would otherwise force) — so no plan quality is traded away to
-    // get the NULL case right. The outer `coalesce(..., false)` on
-    // condition 2 is the separate, unrelated fix for the *empty*-table case:
-    // `min()` over zero rows is NULL too, and that must mean "nothing to
-    // gate on", not "unknown, so block everything".
+    // A NULL `origin_lsn` (a build's `NULL`-key `Recompute`, say) must gate
+    // like `'0/0'`. Left implicit, `min(origin_lsn)` ignores NULL rows and a
+    // bare `origin_lsn <= $1` in a `WHERE` clause excludes them: a false
+    // `converged` the day a batch is recompute-only. `... or origin_lsn is
+    // null` covers it in a form the `origin_lsn` btree index still serves (an
+    // existence probe on the same index; a `coalesce(...)` wrapper would
+    // rewrite the indexed expression). The outer `coalesce(..., false)` on
+    // condition 2 is for the *empty*-table case: `min()` over zero rows is
+    // NULL too, and that must mean "nothing to gate on", not "unknown, so
+    // block everything".
+    //
     // Conditions 2 and 3 read `segment_pointer`, not the `ring_slot_mirror`
     // sequence ring writers resolve their slot from. Between a
     // seal's phase 1 commit and its phase 2 mirror set, writers still land in
@@ -242,22 +215,18 @@ fn converged_sql(token: &str, held: HeldScope) -> String {
     // `exists` is false) — a false `converged`.
     //
     // **A `'drained'` owner does not, on its own, clear a row.** A phase-gap
-    // straggler (docs/staging-and-claiming/03-sealing-and-the-fence.md, "The
-    // scoping bug worth knowing about") can physically land in `r`'s slot
-    // *after* its owning segment's own fence (`s.fence_snapshot`) was
-    // captured — by construction it can never become visible in that
-    // immutable fence, so `s` can reach `'drained'` (every row *it* actually
-    // scanned got folded and applied) while this one straggler row sits
-    // there, folded by nobody. Only the immediate successor's own fenced
-    // read (`fenced_window`'s predecessor-half union clause) can ever claim
-    // it, and that only runs once the successor itself seals
-    // (`seal::seal_if_active_nonempty`'s empty-segment seals). Until
-    // then this row is still genuinely pending, so a `'drained'` owner only
-    // clears `r` when `r` itself was actually visible in that owner's own
-    // fence — never unconditionally. Without this, a straggler landing right
-    // as the ring goes quiet reports `converged` while its target never gets
-    // written — the exact silent-loss shape this predicate exists to
-    // prevent.
+    // straggler
+    // (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-phase-gap-straggler)
+    // can land in `r`'s slot *after* its owning segment's fence
+    // (`s.fence_snapshot`) was captured. It can never become visible in that
+    // immutable fence, so `s` can reach `'drained'` while the straggler sits
+    // there, folded by nobody. Only the immediate successor's fenced read
+    // (`fenced_window`'s predecessor-half union clause) can claim it, and
+    // that only runs once the successor itself seals
+    // (`seal::seal_if_active_nonempty`'s empty-segment seals). So a
+    // `'drained'` owner clears `r` only when `r` was visible in that owner's
+    // own fence. Without this, a straggler landing right as the ring goes
+    // quiet reports `converged` while its target never gets written.
     let condition3 = per_ring_table(" union all ", |slot, table| {
         format!(
             "select 1 from {table} r \
@@ -283,18 +252,14 @@ fn converged_sql(token: &str, held: HeldScope) -> String {
     )
 }
 
-/// "Is anything pending at all?" — the cheap gate the doc's "Ask for the
-/// sign, not the number" table describes: `exists(...)` over every slot
-/// (active tail included) whose owning segment isn't `drained`, so it
-/// short-circuits on the first pending row rather than scanning everything.
-/// No token: this asks whether *anything* is pending anywhere, not whether
-/// a particular position has cleared.
+/// "Is anything pending at all?" — the cheap gate
+/// (docs/staging-and-claiming/07-convergence-and-await.md#ask-for-the-sign-not-the-number):
+/// `exists(...)` over every slot (active tail included) whose owning segment
+/// isn't `drained`, short-circuiting on the first pending row. No token.
 ///
-/// Unlike [`converged_through`]'s condition 2/3 split, this doesn't need to
-/// special-case the active slot's statistics: it takes no `origin_lsn`
-/// bound, so there's no inequality selectivity for the planner to guess at
-/// either way — a plain existence check is cheap on any slot regardless of
-/// `ANALYZE` cadence.
+/// Unlike [`converged_through`]'s condition 2/3 split, this needs no special
+/// case for the active slot's statistics: with no `origin_lsn` bound there is
+/// no inequality selectivity for the planner to guess at.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn has_pending(client: &impl GenericClient) -> Result<bool, StagingError> {
     let arms = per_ring_table(" union all ", |slot, table| {
@@ -306,9 +271,8 @@ pub async fn has_pending(client: &impl GenericClient) -> Result<bool, StagingErr
              )"
         )
     });
-    // A parked `poison_held` row is pending too — it hasn't
-    // drained, it's excluded from the active batch until release replays it.
-    // So is a 1-1 `JOIN`'s pending fan-out.
+    // A parked `poison_held` row is pending too (excluded from the active
+    // batch until release replays it). So is a 1-1 `JOIN`'s pending fan-out.
     let sql = format!(
         "select exists ({arms} union all select 1 from poison_held \
          union all select 1 from join1_fan_out)"
@@ -319,9 +283,8 @@ pub async fn has_pending(client: &impl GenericClient) -> Result<bool, StagingErr
 
 /// "How much is pending?" — observability only. **Never poll this**: it is
 /// a full `count(*)` across every ring slot, linear in the number of pending
-/// rows with no index to serve it (there is no inequality here to seek
-/// against — every row counts). Every polled consumer wants [`has_pending`]
-/// or [`converged_through`]'s sign, not this number.
+/// rows with no index to serve it. Every polled consumer wants
+/// [`has_pending`] or [`converged_through`]'s sign, not this number.
 #[cfg(any(test, feature = "internals"))]
 pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingError> {
     let arms = per_ring_table(" union all ", |slot, table| {
@@ -333,8 +296,6 @@ pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingEr
              )"
         )
     });
-    // Every parked `poison_held` row counts as pending too, and so does each
-    // 1-1 `JOIN`'s pending fan-out.
     let sql = format!(
         "select coalesce(sum(c), 0)::bigint from \
          ({arms} union all select count(*) as c from poison_held \
@@ -355,9 +316,9 @@ pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingEr
 /// segment isn't `drained`, or while it is a phase-gap straggler its
 /// segment's fence can't see. Condition 2's active-slot arm is subsumed here,
 /// since the active segment is never `drained`. A row of unknown origin
-/// (`NULL`) is conservatively old. `recompute`, `truncate` and
-/// `schema_changed` rows carry no image a reader could miss a column of, so
-/// they don't hold the gate.
+/// (`NULL`) is conservatively old. `recompute`, `truncate`, `node_truncate`
+/// and `schema_changed` rows carry no image a reader could miss a column of,
+/// so they don't hold the gate.
 ///
 /// A row held in `poison_held` doesn't count. Its release stages an
 /// image-less `Recompute` (`quarantine::release_key`), so its images never
@@ -426,8 +387,8 @@ async fn pending_through(
 /// own connection. The caller must run this *after* its mutation has
 /// committed — taken any earlier, it would bound the write from below
 /// instead of above, and [`await_converged`] could return before the write
-/// is actually reflected (docs/staging-and-claiming/07-convergence-and-await.md,
-/// "Watermark tokens").
+/// is actually reflected
+/// (docs/staging-and-claiming/07-convergence-and-await.md#watermark-tokens).
 ///
 /// The *insert* position, not `pg_current_wal_lsn()`'s *write* position:
 /// a writer with `synchronous_commit = off` gets its commit
@@ -445,9 +406,7 @@ pub async fn watermark_token(client: &impl GenericClient) -> Result<PgLsn, Stagi
 
 /// Polls [`converged_through`] until it reports `true` or `timeout` is
 /// exhausted. Backoff starts at 5ms and doubles to a 250ms ceiling
-/// (monotonic — never resets within one call), which keeps the poll cheap
-/// for a token that clears quickly without hammering the database on a
-/// token that takes a while.
+/// (monotonic — never resets within one call).
 ///
 /// `timeout` bounds the whole call, including a poll that blocks (on a lock,
 /// say) rather than returning: each poll runs under a
@@ -457,10 +416,7 @@ pub async fn watermark_token(client: &impl GenericClient) -> Result<PgLsn, Stagi
 /// a blocked poll overruns the deadline by at most that floor.
 ///
 /// The engine's own workers do the actual draining; this only waits for
-/// them. On timeout, returns [`StagingError::ConvergenceTimeout`] — a named
-/// variant, not a generic "values not stabilizing" message (see the error
-/// variant's own doc comment for why that framing is actively misleading
-/// here).
+/// them. On timeout, returns [`StagingError::ConvergenceTimeout`].
 ///
 /// Takes a plain [`Client`], not a transaction: each poll is its own
 /// implicit transaction, and the timeout it sets must not outlive it.
@@ -592,9 +548,10 @@ const SERVER_REPORT_GRACE: Duration = Duration::from_secs(1);
 /// passed is the budget firing and becomes
 /// [`StagingError::ConvergenceTimeout`]; the server's timer ran at least the
 /// (rounded-up, floored) budget, which is at least the remaining budget, from
-/// after it was computed, so it can't arrive earlier. One that arrives before the deadline is someone else's (the
-/// session's own shorter `statement_timeout`, a `pg_cancel_backend`) and
-/// stays a [`StagingError::Db`], like any other failure. The poll sets no
+/// after it was computed, so it can't arrive earlier. One that arrives before
+/// the deadline is someone else's (the session's own shorter
+/// `statement_timeout`, a `pg_cancel_backend`) and stays a
+/// [`StagingError::Db`], like any other failure. The poll sets no
 /// `lock_timeout`, so a `55P03` is always the session's own.
 ///
 /// [`SERVER_REPORT_GRACE`] past its budget, the poll gives up client-side
@@ -640,11 +597,7 @@ async fn poll_within_deadline(
 
 // --- Boundary marker: the loose observability view lives on the other side ---
 //
-// A "list every pending row" helper (docs/staging-and-claiming/
-// 07-convergence-and-await.md, "No loose view feeds the predicate") belongs
-// *below this line*, not above it: it is a read view, not a fenced one, and
-// may include a straggler the fold will attribute to a later batch. That's
-// fine for a consumer that subtracts or reports unapplied rows
-// (`staging::self_check_ring`) — over-exempting and over-reporting are both
-// conservative there — but it must never be wired into [`converged_through`]
-// or any other fenced/strict read above.
+// A "list every pending row" helper belongs *below this line*: it is a read
+// view, not a fenced one, and must never be wired into [`converged_through`]
+// or any other fenced/strict read above
+// (docs/staging-and-claiming/07-convergence-and-await.md#no-loose-view-feeds-the-predicate).

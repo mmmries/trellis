@@ -1,5 +1,5 @@
 //! Golden SQL of every statement generator of [`GroupTargetPlan`], for a
-//! matrix of group shapes (#1870): a refactor of how the statements are
+//! matrix of group shapes: a refactor of how the statements are
 //! assembled must leave their text unchanged, byte for byte, since the
 //! statements are plan-sensitive. See [`crate::staging::golden_sql`].
 

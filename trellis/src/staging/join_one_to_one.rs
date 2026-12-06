@@ -3,156 +3,46 @@
 //!
 //! A 1-1 `JOIN` keeps one target row per `a` row, joined to at most one `b`
 //! row, over four hidden tables ([`crate::defs::join_one_to_one`]): `R`, an
-//! entry per `a` row on the 1-1 ledger's ordering state, holding the join key
-//! and the `a` columns the fields read; `M`, the same per `b` row; `J`, a lock
-//! row per join key; and the pair's truncate lock row. Neither side reads the
-//! other's source, only its copy under `J`.
+//! entry per `a` row; `M`, the same per `b` row; `J`, a lock row per join
+//! key; and the pair's truncate lock row. Neither side reads the other's
+//! source, only its copy under `J`. A star (more than one joined table) is
+//! the same path indexed by position: an `M` per joined table, and `J`'s rows
+//! and `a`'s key per position. The two-table JOIN is its one-position case.
 //!
-//! A star (more than one joined table) is the same path indexed by
-//! position: an `M` per joined table, `J`'s rows per position, and `a`'s key
-//! one per position. The two-table JOIN is its one-position case. Each
-//! joined table's change is of its own position; a key, and K below, is per
-//! position, and a step over `M` runs for each position in position order.
+//! # Entry points
 //!
-//! # One page ([`apply_page`])
+//! - [`apply_page`]: one page, in one transaction. Its steps, by number:
+//!   1. the fold, or a Re-derive of every id
+//!      ([`super::ledger::page_may_predate_build`]);
+//!   2. the lock row, then the key set K;
+//!   3. `J`, sorted by `(position, key)`;
+//!   4. the `R` entries, the root's and the fan-out rows' in one statement,
+//!      then `M`'s ([`super::one_to_one_ledger::lock_entries`]), each
+//!      followed by the held-key check ([`ApplyError::JoinKeyMoved`]). The
+//!      entry lock also orders the writers of a `NULL`-keyed row, which has
+//!      no `J` row;
+//!   5. the Re-derive read;
+//!   6. I2, then the copied columns;
+//!   7. recompute and write ([`write_a_changes`], [`write_target`]), then
+//!      each position's fan-out within the page's budget
+//!      ([`fan_out::budget`]).
+//! - [`definition_locks`], [`truncate_sides`], [`start_rebuilds`]: the
+//!   definition rows a page takes before its lock row, and a `TRUNCATE`.
+//! - [`fan_out`]: pending markers and their chunks. [`held`]: the rows a page
+//!   holds in quarantine. [`build`]: a build's pages.
 //!
-//! A page carries changes and Re-derives of either side, in one transaction
-//! under `READ COMMITTED`, in the model's order (#1375). Each step is a rule
-//! an ablation showed necessary; the plant that removes it is in brackets.
+//! # Rules
 //!
-//! 1. **Fold.** Only the newest change per id of each side goes through I2;
-//!    a Re-derive of an id replaces that id's changes. A page whose segment
-//!    may predate the build re-derives every id
-//!    ([`super::ledger::page_may_predate_build`]).
-//! 2. **Lock row and key set.** The pair's lock row `FOR SHARE`. Then the key
-//!    set K: for each side, every change's new key, the key its entry (`R`
-//!    or `M`) holds for each id, and the live key of each Re-derive row (read
-//!    unlocked from its table, which keeps the retry below rare); for the `b`
-//!    side also each change's old key from its first change's pre-image
-//!    [`join1_old_key_unlocked`]. An `a` row's keys are one per position, so
-//!    a root writer's K holds its new key and the key `R` holds at every
-//!    position [`star_root_skip_j_*`]. A key with a `NULL` part is left out
-//!    at its position: it matches nothing there and takes no `J` row.
-//! 3. **`J`.** K, every side's keys together, inserted sorted `on conflict
-//!    do nothing`, then locked `FOR UPDATE` in one statement sorted by
-//!    `(position, key)` [`join1_no_j_lock`, `star_j_unsorted`]. Nothing reads `M`, or `R` for a fan-out, before
-//!    this [`join1_m_before_j`].
-//! 4. **Entries.** The `R` placeholders and entry lock, then `M`'s
-//!    ([`super::one_to_one_ledger::lock_entries`], I5)
-//!    [`join1_no_placeholder`, `join1_no_entry_lock`]. The `R` statement
-//!    also locks the entries of every row the page's joined changes fan
-//!    out to: the R-entry rule (#1459). A joined change's fan-out keys are
-//!    its keys in K (new, old and the key `M` holds), and of their rows
-//!    the page locks those it recomputes itself, within the fan-out budget
-//!    (one per page, summed over positions, [`fan_out::budget`]). Root
-//!    entries and fan-out rows of every position are locked in **one**
-//!    sorted statement: split per position, two pages fanning out at
-//!    crossing positions deadlock [`star_r_split`]. Nothing reads `M`
-//!    before it [`star_own_j_only`, `star_r_after_m`, `star_last_no_r`].
-//!    After each lock, every held key is checked: a root entry's at every
-//!    position against K, a joined entry's against the page's fan-out keys
-//!    at its position, not K: a key K holds only for a root item
-//!    would let the page recompute rows on it without their `R` entries
-//!    [`star_recheck_j`, `star_recheck_skip_last`]. One outside its set
-//!    moved after K was read, so the page rolls back with
-//!    [`ApplyError::JoinKeyMoved`] and retries [`join1_no_recheck`,
-//!    `star_late_skip_*`]. The entry lock also orders the writers of a
-//!    `NULL`-keyed row, which has no `J` row.
-//! 5. **Re-derive read.** For each side, one statement reads its Re-derive
-//!    rows live and `pg_current_snapshot()`, which becomes those entries'
-//!    basis [`join1_snapshot_after_read`]. A key it reads outside its set
-//!    (K, or a joined row's fan-out keys; the row moved after the unlocked
-//!    read) rolls the page back the same way
-//!    [`join1_rd_no_key`, `join1_brd_no_key`]: taking that key's `J` late
-//!    would break the lock order. A `b` Re-derive's entry fans out like a
-//!    `b` change's.
-//! 6. **I2.** The entries are updated by ADR-0002's I2 (an Apply must not be
-//!    in the entry's basis, must be past its applied position and above the
-//!    floor) [`join1_vis_only`, `join1_lsn_only`]; a Re-derive sets the basis
-//!    and leaves the applied position alone. Then each side's key and read
-//!    columns are written for the entries that changed; a row that is gone
-//!    has its key cleared, so it matches nothing.
-//! 7. **Recompute and write.** Each changed `a` row's target row is rendered
-//!    from `R` and, at each position, the newest live `M` entry on its key
-//!    there (a `LEFT JOIN LATERAL` per position); a row that no longer
-//!    exists, or one with no match at an `INNER` position, is deleted
-//!    ([`write_a_changes`]). Then the fan-out of each position in position
-//!    order ([`fan_out`]): every other live `R` entry on a key a changed `M` entry
-//!    held before the page or holds after it is recomputed the same way, in
-//!    sorted keyset batches of 10k, one statement each, a position's
-//!    batches apart from the next's (#1464 Q2: the `R` entries order every
-//!    writer of a row), for the keys within the budget; every other key is
-//!    left to the chunks of its pending marker ([`fan_out`]'s module), which
-//!    the page writes. Fields are rendered SQL, never evaluated in Rust. A
-//!    field that fails on a row of either write holds that row of `a` in
-//!    quarantine on this first failure, once a bisection under savepoints
-//!    has named the rows and fields, and the rest of the page commits
-//!    ([`held`]); a row held already is left out of the fan-out.
-//!
-//! The lock order is the lock row, `J` sorted, `R` entries (the root's and
-//! the fan-out rows) sorted in one statement, `M` entries sorted, then
-//! target rows, sorted within each statement. A page
-//! that may hold rows of `a` in quarantine (one with `a` records, or whose
-//! fan-out may hold rows) takes its definition's row `FOR KEY SHARE` before
-//! the lock row ([`definition_locks`]), as a rebuild's start takes it before
-//! the lock row. The
-//! target rows are not locked ahead across statements, and need not be: each
-//! one is written only by a page that holds `J` for the key its `R` entry
-//! has, or that row's `R` entry. An `a` page holds `J` for every key its
-//! entries hold at every position (the held-key check), and a `b` page reads
-//! the entries it fans out to after locking their key, which no writer of an
-//! entry can leave or reach without the same lock, and locks those entries.
-//! Two writers of one row share a lock that orders them: two root writers
-//! `J` and `R`, a root writer and a joined one `J` at that position, and
-//! writers at two positions the row's `R` entry. So they queue before
-//! either locks the target row, whatever order their statements take, and a
-//! chunk of a pending fan-out takes the same `J` row (at one position, where
-//! `J` alone orders it).
-//!
-//! **Readers.** Every write of the target is recorded in the seam
-//! (`super::target_mutations`) when something reads the target: a page's
-//! writes of its `a` changes' rows and of its inline fan-out, each fan-out
-//! chunk's, and the build's (its chunks', its sweep's and a quarantine
-//! release's Re-derive, [`build`]). Each row is locked and its prior image
-//! read before the write ([`write_target`]), and the downstream rows are
-//! staged in the writer's own transaction. An `a` row's carries its changes'
-//! origin merged with the page's `b` changes', a fan-out row's the `b`
-//! changes' (a chunk's: its marker's), and a build's an unknown origin. A reader
-//! applies them as each page and chunk commits, so between two chunks it may
-//! see a key's rows joined partly to the old `b` row and partly to the new:
-//! the read contract, exact after `await_converged`, which the marker holds
-//! back.
-//!
-//! # A `TRUNCATE` ([`truncate_sides`], [`definition_locks`], [`start_rebuilds`])
-//!
-//! A page that carries a `TRUNCATE` of any of the JOIN's tables takes the
-//! lock row `FOR UPDATE` instead, so it waits for the pages and chunks in
-//! flight and every other page waits for it, and settles the truncate before
-//! its changes: each truncated table's ledger (`R`, or its position's `M`) is
-//! emptied and its floor raised, a `TRUNCATE` of `a` empties the target, and
-//! any deletes the definition's pending fan-outs at every position.
-//! `J` keeps its rows. The ledger is emptied by `DELETE`,
-//! not `TRUNCATE`: a sweep or `M` pass batch reads `R` or `M` before it takes
-//! the lock row, and a `TRUNCATE`'s `ACCESS EXCLUSIVE` lock would wait for
-//! that read while the batch waited for the lock row. A `TRUNCATE` of `b`
-//! changes every target row, which one transaction would not hold, so the
-//! page starts a rebuild of the target and the build's chunks rewrite the
-//! rows (a `LEFT` row keeps its old `b` columns until the chunk reaches it).
-//! However many joined tables one page truncates, it starts one rebuild.
-//! It takes the definitions' rows of every target whose `b` it truncates, in
-//! id order, before its first lock row, as a rebuild's start does
-//! (`super::build::start_rebuilds`), and starts the rebuilds after it has
-//! marked its segments drained, as seal phase 1 takes a segment's row before
-//! the segment pointer. The drain's barrier orders the truncate's batch
-//! against every other.
-//!
-//! # A build ([`build`])
-//!
-//! A fresh build, a `RESUME` or a rebuild in place (`request_backfill`, a
-//! catch-up) is made of pages: Re-derive pages of every `b` row without the
-//! fan-out, then chunks of `a`'s primary key, then a rebuild sweep of the
-//! stale entries and of the target rows no `R` entry backs. Each runs the
-//! steps above, so it orders against the drain's pages as a page does.
+//! - The lock rules, why they are exact, and a `TRUNCATE`:
+//!   docs/decisions/0021-one-to-one-join-transforms.md#no-writer-reads-another-tables-source-only-its-copy-under-j-and-the-rows-r-entry
+//! - The copies, I2 and a Re-derive's late-key retry:
+//!   docs/decisions/0021-one-to-one-join-transforms.md#each-table-keeps-a-trellis-owned-copy-ordered-by-adr-0002s-1-1-ledger
+//! - The lock order (ADR-0028 I5):
+//!   docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap
+//! - Fan-out chunks, and what a reader sees between two:
+//!   docs/decisions/0021-one-to-one-join-transforms.md#a-b-changes-fan-out-runs-in-chunks-under-a-pending-marker
+//! - The plant that removes each rule:
+//!   docs/staging-and-claiming/08-invariants-and-pins.md#rules-without-an-id
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -342,10 +232,10 @@ fn cast_to(column: &ImageColumn, expr: &str) -> String {
 /// A source column can be re-collated after define, between deterministic
 /// collations, which pauses nothing, while `R`, `M` and `J` keep the
 /// collation they were created with. A cast of a key text under the source's
-/// collation, compared with a hidden column inside a subquery, then met two
-/// implicit collations and Postgres chose neither (`42P22`); the hidden
+/// collation, compared with a hidden column inside a subquery, meets two
+/// implicit collations and Postgres chooses neither (`42P22`). The hidden
 /// table's own is the one every statement over it, and the sort of its lock
-/// order, runs under (#1567).
+/// order, runs under.
 async fn under_hidden_collations(
     client: &impl tokio_postgres::GenericClient,
     columns: Vec<ImageColumn>,
@@ -389,17 +279,12 @@ impl JoinShape {
             }
             let a = super::one_to_one_render::image_columns(&**client, &definition.source_table)
                 .await?;
-            // `R` and `J` keep the collations their columns were created
-            // with, and a source column can be re-collated since (between
-            // deterministic collations, which pauses nothing). Every cast of
-            // `a`'s key text compared with them runs under the hidden
-            // column's own collation, so two collations never meet.
-            //
-            // A joined table needs no such alignment. `M`'s columns are only
-            // ever assigned from a cast (`write_entries`), which compares
-            // no collation, and the keys of `M` meet `R` and `J` through
-            // `a`'s column types (`JoinedPosition::key`), never through
-            // `M`'s own.
+            // `a`'s columns take `R`'s collations
+            // ([`under_hidden_collations`]). A joined table needs no such
+            // alignment. `M`'s columns are only ever assigned from a cast
+            // (`write_entries`), which compares no collation, and the keys
+            // of `M` meet `R` and `J` through `a`'s column types
+            // (`JoinedPosition::key`), never through `M`'s own.
             let schema_name = pool.schema();
             let hidden =
                 |table: HiddenTable| format!("{schema_name}.{}", table.name(definition.id));
@@ -672,9 +557,9 @@ impl JoinShape {
     /// [`b_alias`]), and the lateral row `s` the fields read. `from` is the
     /// relation that supplies `r`. Newest is by applied position, an entry no
     /// Apply has written (a build's or a Re-derive's) last, then by `b`'s
-    /// key, as the #1375 model reads it. Two live entries share a key only
-    /// while a hand-off between `b` rows is applied out of order, and the
-    /// later of its two changes recomputes the key.
+    /// key. Two live entries share a key only while a hand-off between `b`
+    /// rows is applied out of order, and the later of its two changes
+    /// recomputes the key.
     fn joined_sql(&self, from: &str) -> String {
         let s = if self.s_columns.is_empty() {
             "(select 1 as __none) s".to_string()
@@ -790,7 +675,7 @@ pub(crate) struct JoinOneToOnePlan {
     /// The changes of each joined table, by position (index 0 is position 1).
     b: Vec<Vec<Record>>,
     /// The page's `TRUNCATE` of any of the JOIN's tables, which it settles
-    /// before its changes (the module doc).
+    /// before its changes ([`truncate_sides`]).
     truncate: Option<Truncate>,
     /// Whether a changed `M` entry fans out to the `R` entries on its keys.
     /// Only the build's `M` pass ([`build::m_batch`],
@@ -1454,11 +1339,10 @@ async fn lock_fan_rows(
     Ok(())
 }
 
-/// The R-entry rule's lock statements of a page's fan-out rows on `inline`
-/// (#1459 Decision item 1): one set, locked with the page's root entries
-/// (`root`: whether it has any) in one statement. Planted bugs change it;
-/// the second part is the rows a planted bug locks only after the page's
-/// writes. See `crate::plant`.
+/// The R-entry rule's lock statements of a page's fan-out rows on `inline`:
+/// one set, locked with the page's root entries (`root`: whether it has any)
+/// in one statement. Planted bugs change it; the second part is the rows a
+/// planted bug locks only after the page's writes. See `crate::plant`.
 fn fan_lock_groups(shape: &JoinShape, inline: &PageKeys, root: bool) -> (Vec<PageKeys>, PageKeys) {
     #[cfg(any(test, feature = "test-util"))]
     if shape.is_star() {
@@ -1516,12 +1400,11 @@ fn fan_lock_groups(shape: &JoinShape, inline: &PageKeys, root: bool) -> (Vec<Pag
 /// taken `FOR UPDATE`, and the ids of those whose page truncates `b` for
 /// [`start_rebuilds`]. The page takes them with every other definition row
 /// it needs, in one id order, after its other targets and before its first
-/// 1-1 `JOIN` lock row (`super::apply::apply_page`). A rebuild's start takes every definition's
-/// row it rebuilds `FOR UPDATE`, in id order, before it takes their lock rows
-/// (`crate::intake::catch_up`, `super::build::BuildStarts::stamp`): a page
-/// that held one target's lock row, or another definition's row taken out of
-/// order, while it queued on a definition's row would close a cycle with a
-/// start.
+/// 1-1 `JOIN` lock row. A rebuild's start takes every definition's row it
+/// rebuilds `FOR UPDATE`, in id order, before it takes their lock rows: a
+/// page that held one target's lock row, or another definition's row taken
+/// out of order, while it queued on a definition's row would close a cycle
+/// with a start.
 ///
 /// - A page that truncates `b` takes its definition's row `FOR UPDATE`.
 /// - A page that may hold a row of `a` takes it `FOR KEY SHARE`, the lock
@@ -1575,13 +1458,12 @@ pub(crate) fn definition_locks<'a>(
 
 /// A page's `TRUNCATE` of any of its tables, under the lock row held `FOR
 /// UPDATE`, before the page's changes: each truncated table's ledger (`R`,
-/// or the `M` of its position) is emptied and its floor raised to the truncate's `lsn`, so a change from
-/// before it that still reaches a page is refused (ADR-0002 I2); and a
-/// truncated `a` empties the target, through the seam. `J` keeps its rows,
-/// as it keeps every key any table has held. A truncated `b`, at any
-/// position, leaves the target to the one rebuild [`start_rebuilds`]
-/// starts, however many positions the page truncates. Returns how many target
-/// rows it deleted.
+/// or the `M` of its position) is emptied and its floor raised to the
+/// truncate's `lsn`, so a change from before it that still reaches a page is
+/// refused (ADR-0002 I2); and a truncated `a` empties the target, through
+/// the seam. `J` keeps its rows. A truncated `b`, at any position, leaves
+/// the target to the one rebuild [`start_rebuilds`] starts. Returns how many
+/// target rows it deleted.
 async fn truncate_sides(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -1617,8 +1499,7 @@ async fn truncate_sides(
         let (keep, no_floor) = (false, false);
         // A `DELETE`, not a `TRUNCATE`: a sweep or `M` pass batch reads the
         // ledger before it takes the lock row this page holds, and would wait
-        // for the page while a `TRUNCATE` waited for its read (the module
-        // doc).
+        // for the page while a `TRUNCATE` waited for its read.
         if !keep {
             txn.batch_execute(&format!("delete from {}", ledger.ident))
                 .await?;
@@ -1648,13 +1529,9 @@ async fn truncate_sides(
 
 /// Starts the rebuilds of the targets `ids` ([`definition_locks`])
 /// after a `TRUNCATE` of their `b`, in the page's transaction (ADR-0021):
-/// every target row may hold the `b` side of a row that is gone, so the
-/// build's chunks, not the page, rewrite them. Each definition reads
-/// `backfilling` from the commit, and keeps applying; a `LEFT` row keeps its
-/// old `b` columns, and an `INNER` row its place, until the rebuild reaches
-/// it. A definition that doesn't apply any more (paused since the page read
-/// the catalog) is left to its `RESUME`, whose build recreates `R` and `M`
-/// and re-derives every row. The caller holds the definitions' rows and
+/// the build's chunks, not the page, rewrite the target rows. A definition
+/// that doesn't apply any more (paused since the page read the catalog) is
+/// left to its `RESUME`. The caller holds the definitions' rows and
 /// their lock rows `FOR UPDATE`, and calls this after it has locked its
 /// segments' rows to mark them drained: the start's segment stamp takes the
 /// segment pointer `FOR SHARE`, and seal phase 1 takes the sealed segment's
@@ -1674,8 +1551,9 @@ pub(crate) async fn start_rebuilds(txn: &Transaction<'_>, ids: &[i64]) -> Result
 }
 
 /// The live join key of each of `keys`' rows of `side`'s table (whose
-/// primary key is `pk`), read unlocked: the Re-derives' part of K. A key is
-/// its columns' text, `None` for a `NULL` part; no row contributes none.
+/// primary key is `pk`), read unlocked: the Re-derives' part of K, which
+/// keeps the late-key retry rare. A key is its columns' text, `None` for a
+/// `NULL` part; no row contributes none.
 async fn live_keys(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -1842,7 +1720,7 @@ pub(crate) struct JStatements<'a> {
 }
 
 /// `J`'s insert-then-lock over `groups`, each a position's keys in position
-/// order (ADR-0021, #1765): one `INSERT … ON CONFLICT DO NOTHING` with no
+/// order (ADR-0021): one `INSERT … ON CONFLICT DO NOTHING` with no
 /// conflict target, so every position's partial unique index is an arbiter,
 /// sorted by `(position, key)`; then one `FOR UPDATE` over every position's
 /// rows sorted the same way. Each key text is cast to its column's type at
@@ -2474,9 +2352,10 @@ const MAX_NAMED_FAN_OUT_ROWS: usize = 8;
 /// bisects the rows down to those whose fields fail ([`fan_out_failure`]):
 /// the page holds each in quarantine on this first failure ([`held::hold`]),
 /// parked with the earliest origin of the page's changes of that row and its
-/// `b` changes, and writes every other row. Step 6 has written the held row's change into `R`; its target
-/// row stays as it was, since nothing writes a held row's target from its
-/// `R` entry, until its release re-derives both from the live row ([`held`]).
+/// `b` changes, and writes every other row. Step 6 has written the held
+/// row's change into `R`; its target row stays as it was, since nothing
+/// writes a held row's target from its `R` entry, until its release
+/// re-derives both from the live row ([`held`]).
 /// A bisection that can't name every failing row within
 /// [`MAX_FAN_OUT_PROBES`] attempts halts the transform. A build's page writes
 /// without the savepoint and leaves a failure to its caller.
@@ -2527,7 +2406,7 @@ async fn write_a_changes(
     }
 }
 
-/// Step 7's fan-out (the module doc) of the changes of the joined table at
+/// Step 7's fan-out of the changes of the joined table at
 /// `at`: the target row of every live `R` entry on `keys` there is
 /// recomputed from `R` and the newest live `M` entry at each position, but
 /// the `written` ones, which the page's `a` changes wrote already, and

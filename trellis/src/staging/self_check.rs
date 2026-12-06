@@ -1,159 +1,45 @@
-//! `self_check`: a production recompute audit (ADR-0013).
+//! `self_check`: a production recompute audit (ADR-0013). It compares a
+//! persisted target with an equivalent recompute query that Postgres runs,
+//! so a silently stale target is found with no error or metric to show it.
 //!
-//! Trellis's one hard correctness promise is byte-identical convergence to a
-//! from-scratch recompute at any caught-up LSN. The failure mode this module
-//! guards against is a *silently stale target*: a wrong answer with no error
-//! raised and no metric out of range, invisible without an independent
-//! recompute. `self_check` makes that recompute a shipped,
-//! operator-callable capability instead of something only the test suite can
-//! perform — see [`crate::app::Trellis::self_check`] for the public facade
-//! and [`super::self_check_job`] for the background job behind it.
+//! [`crate::app::Trellis::self_check`] is the public facade and
+//! [`super::self_check_job`] the background job behind it, which walks a
+//! target one keyset page ([`SelfCheckScope`]) at a time. This module is one
+//! page: [`check_page`] and the [`audit`] under it, which runs in order
 //!
-//! # Postgres is the oracle; the comparison is two-way
+//! 1. the capture audit ([`super::capture_audit`]). A fault is reported as
+//!    [`Divergence::Capture`] with no comparison
+//!    (`docs/decisions/0013-self-check-production-recompute-audit.md#the-capture-audit-runs-first`).
+//! 2. the status read. Only a definition that reports `live` is compared;
+//!    any other is [`SelfCheckOutcome::NotLive`]
+//!    (`docs/decisions/0013-self-check-production-recompute-audit.md#only-a-live-definition-is-compared`).
+//! 3. the convergence wait ([`caught_up`]) and the comparison
+//!    ([`compare_once`]): one statement reads the target and the recompute
+//!    under one snapshot, the source read minus the ring rows the target
+//!    hasn't applied ([`super::self_check_ring`]). Under
+//!    [`SelfCheckMode::Standard`] a divergence the page can't vouch for is
+//!    reported only if it survives a re-check after a fresh wait
+//!    (`docs/decisions/0013-self-check-production-recompute-audit.md#quiescence-distinguish-diverged-from-not-yet-caught-up`).
 //!
-//! `self_check` compares the persisted target against an equivalent
-//! recompute *query* executed by Postgres. The engine computes no value
-//! itself, so there is no second engine-side computation to compare with.
+//! A 1-1 target is compared here ([`page_sql`], [`diff_page`]), an aggregate
+//! on the group basis by [`super::self_check_groups`], a `JOIN` target by
+//! [`super::self_check_joins`] and a 1-1 `JOIN` target by
+//! [`super::self_check_join_one_to_one`]. A page finds its keys by the key's
+//! raw columns ([`super::self_check_keyset`]).
 //!
-//! # The leaf renderer is independent of the write path
+//! [`render_leaf`], [`FieldInliner`] and their walk [`render_audit`] render
+//! an expression to SQL for the audit alone
+//! (`docs/decisions/0013-self-check-production-recompute-audit.md#the-audit-query-is-rendered-independently-of-the-write-path`).
+//! They call neither [`crate::defs::oracle::render_expr_sql`], which the
+//! write path uses, nor `defs::backfill::substitute_all_fields`, nor
+//! `generative::oracle`'s renderer; the generative suite's
+//! `self_check_cross_check.rs` keeps the renderers from drifting apart. Only
+//! a number literal's type is the write path's ([`number_literal`]).
 //!
-//! [`render_leaf`] below renders a calculated-field expression to SQL text
-//! from scratch. It deliberately does **not** call
-//! [`crate::defs::oracle::render_expr_sql`] or any of its siblings in
-//! `defs::oracle` — those are used by the *production write path*
-//! (the Re-derive build's 1-1 chunks, and
-//! `staging::group_basis`'s aggregate apply), not just by
-//! tests. Auditing backfilled rows with a renderer the backfill path itself
-//! uses would check the write path against itself: a rendering bug would
-//! agree with itself, and the audit would pass on a wrong answer. This
-//! renderer shares no code with `defs::oracle`'s, or with
-//! `generative::oracle`'s own independent SQL renderer — the generative
-//! suite's cross-check test (`generative/tests/self_check_cross_check.rs`)
-//! is what keeps the two from silently drifting apart.
-//!
-//! A 1-1 field that reads another calculated field by name is recomputed with
-//! that field's expression inlined ([`FieldInliner`]), by the same independent
-//! walk: it shares no code with `defs::backfill::substitute_all_fields`, and is
-//! bounded by a node budget and a nesting limit so a definition define would
-//! refuse fails the job with an error rather than expanding.
-//!
-//! # The capture audit comes first
-//!
-//! Before it waits or compares anything, `self_check` checks from the
-//! catalog that every table the target is computed from is still captured
-//! as `capture::install` installed it: all five triggers present, `ENABLE
-//! ALWAYS` and calling their functions, the functions `SECURITY DEFINER` and
-//! owned by the Trellis role, that role still holding the privileges the
-//! functions use, and the table still outside any partition or inheritance
-//! hierarchy ([`super::capture_audit`]). It also checks that no
-//! such table's row-level security applies to the Trellis role or the
-//! caller's, which would filter the recompute's reads as well as the
-//! engine's, that the target's doesn't apply to the caller's, standing in
-//! for the workers' that write it, and that no logical-replication
-//! subscription replicates into a table it is computed from, whose
-//! changes capture never sees. A fault there is reported as [`Divergence::Capture`], without a
-//! recompute comparison: the convergence wait can't see a broken capture (it
-//! is a predicate over ring rows, and the broken capture writes none), and
-//! the comparison would only show its symptom, or agree with it.
-//!
-//! # Quiescence: "diverged" vs "not yet caught up"
-//!
-//! A single snapshot is not sufficient under live load: a correctly-working
-//! target legitimately lags its source by CDC apply latency. `self_check`
-//! takes a watermark token, awaits convergence through it (bounded by a
-//! timeout — on timeout it reports [`SelfCheckOutcome::NotCaughtUp`], never a
-//! divergence; any other failure of the wait is an `Err`, see [`caught_up`]),
-//! then reads the target and runs the recompute in a single statement, so
-//! under one snapshot ([`compare_once`]).
-//!
-//! A commit after the token is in the source that statement reads, and the
-//! target may not have applied it yet. A 1-1 target, an aggregate on the group basis and a
-//! `JOIN` target compare against the source minus the ring rows the target
-//! hasn't applied yet, read in the same statement
-//! ([`super::self_check_ring`]): capture writes a change's ring row in the
-//! change's own transaction, so that is exactly what the target has applied,
-//! and a divergence is reported from one pass. Under
-//! [`SelfCheckMode::Standard`], a divergence the comparison can't vouch for
-//! (one on a key or group an unsubtractable ring row may touch) is reported only if it survives a re-check after a *fresh* await —
-//! a genuine divergence is stable; a convergence race resolves.
-//! [`SelfCheckMode::Strict`] skips the re-check: it is sound only when the
-//! caller has already stopped writes to the audited tables (so there is no
-//! race left to resolve), and is what a caller that can quiesce (e.g. the
-//! generative suite, after `ManualBackend::quiesce`) should reach for.
-//!
-//! # Only a `live` definition is compared
-//!
-//! The convergence wait is a predicate over the staging ring
-//! ([`converge::await_converged`]); it never looks at a definition's status,
-//! and a repair that rebuilds a definition (an explicit `request_backfill`, a
-//! resume, an `ALTER TRANSFORM`, a capture re-install) does its work in
-//! background jobs the ring knows nothing about. A comparison made while the
-//! definition is being built would therefore agree or disagree with a state
-//! the build is about to change. So `self_check` compares only a definition
-//! that reports `live` (`Trellis::status`), and reports any other as
-//! [`SelfCheckOutcome::NotLive`] with its status, after the capture audit and
-//! before the wait. A `live` definition reading an upstream that is being
-//! rebuilt reports `catching_up` and isn't compared either: that upstream's
-//! rebuild is about to change its target too. `live` is strict:
-//! every job of a rebuild is done before the definition reads it again, and
-//! a repair's own transaction moves the definition out of it, so a caller
-//! that polls for `live` and then checks is checking after the repair.
-//!
-//! # Scope: 1-1 targets, group-basis aggregates, JOIN targets and 1-1 JOIN targets
-//!
-//! A 1-1 target is compared row by row against its source. An aggregate on
-//! the group basis ([`super::group_basis`]) is
-//! compared a page of groups at a time by [`super::self_check_groups`]: each
-//! group's hidden partials against a `GROUP BY` of the source, and its
-//! visible row against the partials. A `JOIN` target
-//! ([`super::join`]) is compared by [`super::self_check_joins`]: its visible
-//! rows and `T`'s partials against the definition's `JOIN … GROUP BY`, and
-//! `P`, `M` and `J` against their tables. A 1-1 `JOIN` target
-//! ([`super::self_check_join_one_to_one`]) is compared with the live join, and
-//! its `R` and `M` with their sources. All detect and never repair
-//! (ADR-0013).
-//!
-//! # How a page finds its keys
-//!
-//! A page reads its keys by a comparison on the key's raw columns,
-//! `(k1, …, kn) > (c1, …, cn) order by k1, …, kn limit L`, on the source and
-//! on the target ([`super::self_check_keyset`]), not by the key's encoded
-//! text. The text is the key a divergence is reported by and the cursor a
-//! walk saves; it orders nothing. A 1-1 target pages by its source's
-//! primary key, which has its index, so each page is a range scan of both
-//! sides and a walk reads each table about once: its cost is linear in the
-//! rows, where paging by the text, which no index orders, would read the
-//! whole source on every page: N / L times the table. An aggregate or a
-//! `JOIN` pages its source by its group or join columns and is index-ordered
-//! only if the source has an index leading with them
-//! ([`super::self_check_groups`], [`super::self_check_joins`]).
-//!
-//! # One page at a time
-//!
-//! This module compares one keyset page ([`SelfCheckScope`]) of a target:
-//! [`check_page`] and the audit under it. The public `self_check` is a
-//! background job built from those pages, one per pass of a worker task
-//! ([`super::self_check_job`]): it registers a row and
-//! returns, a worker walks the target's keyspace page by page, and the
-//! caller polls the row. No page runs inside a public call.
-//!
-//! # Column-level quarantine
-//!
-//! A paused column ([`crate::staging::quarantine`]) holds a deliberately
-//! stale value, so comparing it would report a false divergence on exactly
-//! the targets an operator is most likely to be inspecting — `self_check`
-//! excludes any currently-paused column of the audited transform from the
-//! comparison entirely (see [`paused_columns`]).
-//!
-//! # Held keys
-//!
-//! A key the audited definition holds in quarantine
-//! ([`crate::staging::quarantine`]) has a target row the definition stopped
-//! writing, and a key with changes parked holds back the convergence wait.
-//! Every page's report names how many keys the definition holds and since when
-//! ([`SelfCheckPage::held_keys`]), read once the audit is done, so a
-//! `Converged` page that never reached one, or a `NotCaughtUp` it causes,
-//! can't hide it.
+//! A paused column is left out of the comparison ([`paused_columns`]). The
+//! keys the definition holds and the open drain failures are reported with
+//! every page ([`SelfCheckPage::held_keys`]), read once the audit is done, so
+//! a `Converged` page that never reached one can't hide it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -180,22 +66,19 @@ use super::quarantine::{self, HeldKeys};
 use super::self_check_keyset::Keyset;
 use super::self_check_ring::Ring;
 
-/// One page's worth of bound for a [`check_page`] call — see the module doc
-/// comment's "Bounded, keyset-scoped, mandatory" section. `after` is a
-/// keyset cursor (the last key seen by a previous call's
-/// [`SelfCheckPage::next_after`]; `None` starts from the beginning of the
-/// target's keyspace), and `limit` caps how many distinct keys this one call
-/// examines. There is deliberately no `Default` impl that would let a caller
-/// construct an effectively-unbounded scope by omission — every field must
-/// be named explicitly at the call site.
+/// One page's bound for a [`check_page`] call. `after` is a keyset cursor (a
+/// previous call's [`SelfCheckPage::next_after`]; `None` starts from the
+/// beginning of the target's keyspace), and `limit` caps how many distinct
+/// keys this one call examines. There is deliberately no `Default` impl: a
+/// caller can't construct an unbounded scope by omission.
 #[derive(Debug, Clone)]
 pub struct SelfCheckScope {
     pub after: Option<String>,
     pub limit: i64,
 }
 
-/// Standard (default) vs. strict auditing — see the module doc comment's
-/// "Quiescence" section.
+/// Standard (default) vs. strict auditing: whether a divergence that may be
+/// lag is re-checked before it is reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SelfCheckMode {
@@ -205,49 +88,43 @@ pub enum SelfCheckMode {
     ///
     /// **An aggregate on the group basis or a `JOIN` target** compares
     /// against the source minus the ring rows the target hasn't applied yet,
-    /// in the one statement that reads the target
-    /// (`super::self_check_ring`). Under one snapshot that is exactly
-    /// what the target has applied, however hot its groups are, so a
-    /// divergence on such a page is reported from one pass. Only a
+    /// in the one statement that reads the target. Under one snapshot that
+    /// is exactly what the target has applied, however hot its groups are,
+    /// so a divergence on such a page is reported from one pass. Only a
     /// divergence on a group the subtraction can't vouch for is re-checked:
     /// one an unapplied change with no usable image (a `Recompute`) may
     /// touch, or a held key whose parked origin is unknown, every group
     /// while the source has an unapplied `TRUNCATE`, partition truncate or
     /// schema change, and every group of a `JOIN`'s target part while either
     /// table has any such change. The trade-off: a change stuck in the ring
-    /// is subtracted rather than reported here. It shows up as a
-    /// `SelfCheckPage::drain_failures` entry or a held key
-    /// (`SelfCheckPage::held_keys`) instead.
+    /// is subtracted rather than reported here. It shows up as a drain
+    /// failure or a held key on the report instead.
     ///
     /// **A 1-1 target** compares each row of a page against what the target
     /// has applied of it, in the same statement that reads the target
-    /// (`super::self_check_ring`): the row before the key's unapplied
-    /// changes its page would apply (no row, if there was none), or the live source row when the ring holds no such change
-    /// for the key. A divergence on
-    /// a key so compared is reported from one pass. Only a divergence on a
-    /// key the comparison can't vouch for is re-checked: one with an
-    /// unapplied change that has no usable image (a `Recompute`), a held key
-    /// whose parked origin is unknown, or any key while the source has an
-    /// unapplied `TRUNCATE`, partition truncate or schema change.
+    /// (`super::self_check_ring`): the row before the key's unapplied changes
+    /// its page would apply (no row, if there was none), or the live source
+    /// row when the ring holds no such change for the key. A divergence on a
+    /// key so compared is reported from one pass. Only a divergence on a key
+    /// the comparison can't vouch for is re-checked: one with an unapplied
+    /// change that has no usable image (a `Recompute`), a held key whose
+    /// parked origin is unknown, or any key while the source has an unapplied
+    /// `TRUNCATE`, partition truncate or schema change.
     ///
     /// For those fallbacks, a known and accepted limitation: **the re-check's
-    /// guarantee is identity stability, not value non-transience.**
-    /// `await_then_compare` takes its watermark token and runs
-    /// `converge::await_converged` on one connection borrowed from the
-    /// pool, then `compare_once` runs its statement on a separate
-    /// `pool.get()` call, which may hand back a *different* connection. A
-    /// commit landing in that gap is visible to the source read but not yet
-    /// applied to the target. Two independent passes can each catch this
-    /// same lag race on the same hot `(key, column)`, with a different
-    /// transient value each time, and because divergences are matched by
-    /// identity (key/column) across passes rather than by exact value (see
-    /// `DivergenceIdentity`), such a case is reported as a stable, real
-    /// divergence even though it is still just lag.
+    /// guarantee is identity stability, not value non-transience.** The
+    /// convergence wait and the comparison may run on different pooled
+    /// connections, and a commit landing between them is visible to the
+    /// source read but not yet applied to the target. Two passes can each
+    /// catch this lag race on the same hot `(key, column)`, with a different
+    /// transient value each time, and because divergences are matched across
+    /// passes by identity (key/column) rather than by exact value, such a
+    /// case is reported as a stable divergence even though it is still lag.
     ///
     /// Matching by exact value instead would trade this narrow
     /// false-positive risk for false *negatives*: a genuinely-broken column
-    /// that happens to change value on every pass under active writes would
-    /// then be silently suppressed, which is worse for an audit tool.
+    /// that changes value on every pass under active writes would be
+    /// silently suppressed, which is worse for an audit tool.
     ///
     /// In short: a [`SelfCheckOutcome::Diverged`] under `Standard` means the
     /// target differs from what its applied changes say, except on the
@@ -286,35 +163,28 @@ pub struct SelfCheckPage {
     /// awaiting anything, it is the WAL position when the capture audit read
     /// the catalog.
     pub checked_through: PgLsn,
-    /// How many distinct keys this call actually compared — the union of
-    /// every key seen on either side of the comparison, within `scope`'s
-    /// page. Zero for a report whose outcome is
-    /// [`SelfCheckOutcome::NotCaughtUp`], or that reports
-    /// [`Divergence::Capture`] faults (the comparison never ran).
+    /// How many distinct keys this call compared: the union of the keys on
+    /// either side, within `scope`'s page. Zero when the comparison never
+    /// ran ([`SelfCheckOutcome::NotCaughtUp`], [`SelfCheckOutcome::NotLive`]
+    /// or [`Divergence::Capture`] faults).
     pub rows_compared: i64,
     /// The keyset cursor a following call should pass as
     /// [`SelfCheckScope::after`] to continue past this page — the key this
-    /// page's bound actually ended at, which is the *lower* of the two
-    /// sides' last keys, in the order both sides are paged in (the key's
-    /// own columns in order, `NULL` last, each collatable one under one
-    /// collation, see [`super::self_check_keyset`]), whenever either side hit
-    /// [`SelfCheckScope::limit`] (keys past it fell off one side's page and
-    /// are deliberately left for the next call rather than diffed against a
-    /// truncated counterpart). `None` means neither side hit the limit, so
-    /// this page reached the end of the target's keyspace and a following
-    /// call would have nothing to do.
+    /// page's bound ended at: the *lower* of the two sides' last keys, in
+    /// the page's order ([`super::self_check_keyset`]), whenever either side
+    /// hit [`SelfCheckScope::limit`] (keys past it are left for the next
+    /// call rather than diffed against a truncated counterpart). `None`
+    /// means neither side hit the limit, so this page reached the end of the
+    /// target's keyspace.
     pub next_after: Option<String>,
     pub outcome: SelfCheckOutcome,
     /// The keys the audited definition holds in quarantine when the audit
-    /// ends, `None` if it holds none. Reported with every outcome,
-    /// because a held key is one the audit can't vouch for: the definition
-    /// leaves its changes out, so its target row stays as it was when the
-    /// key was poisoned. It is a page's [`SelfCheckOutcome::Diverged`] row
-    /// once its source row changes, if the page reaches it, and a key with
-    /// changes parked holds back convergence, so the audit reports
-    /// [`SelfCheckOutcome::NotCaughtUp`] until it is released. Sample the
-    /// keys with `Trellis::sample_quarantined` and release each with
-    /// `Trellis::release_key`, or resume the definition.
+    /// ends, `None` if it holds none. Reported with every outcome: the
+    /// definition leaves a held key's changes out, so its target row stays
+    /// as it was when the key was poisoned, and a key with changes parked
+    /// holds back convergence, so the audit reports
+    /// [`SelfCheckOutcome::NotCaughtUp`] until it is released
+    /// (`Trellis::release_key`, or a resume of the definition).
     pub held_keys: Option<HeldKeys>,
     /// Every page the drain keeps failing on with nothing charged or paused,
     /// oldest first, whichever definitions read its tables: an
@@ -324,9 +194,9 @@ pub struct SelfCheckPage {
     pub drain_failures: Vec<DrainFailure>,
 }
 
-/// What `self_check` found — see the module doc comment's "Quiescence"
-/// section for why [`SelfCheckOutcome::NotCaughtUp`] is a distinct outcome
-/// from [`SelfCheckOutcome::Diverged`] rather than folded into it.
+/// What `self_check` found. [`SelfCheckOutcome::NotCaughtUp`] is a distinct
+/// outcome from [`SelfCheckOutcome::Diverged`]: a target that is merely
+/// lagging is never reported as diverged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SelfCheckOutcome {
@@ -350,8 +220,8 @@ pub enum SelfCheckOutcome {
     /// [`SelfCheckOutcome::NotCaughtUp`]; poll the definition's status until
     /// it is `live` and check again. A rebuild a repair starts
     /// ([`crate::Trellis::request_backfill`]) is visible here from the call's
-    /// return, so a caller that checks right after one is told so rather
-    /// than shown a comparison the rebuild is still about to change.
+    /// return, so a check right after one reports it rather than a
+    /// comparison the rebuild is about to change.
     NotLive(TransformStatus),
 }
 
@@ -385,13 +255,12 @@ pub enum Divergence {
     /// installed: a trigger is missing, disabled or calls the wrong
     /// function, a capture function is missing or has the wrong owner, the
     /// role the functions run as lost a privilege, the table joined a
-    /// partition or inheritance hierarchy (see
-    /// `super::capture_audit`), its row-level security applies to the
-    /// Trellis role, which would filter its reads, this audit's too
-    /// (or the target's does, which would filter its writes),
-    /// or a logical-replication subscription replicates into it. Its
-    /// changes may not be reaching the target at all, so `self_check` reports these before, and instead
-    /// of, a recompute comparison.
+    /// partition or inheritance hierarchy, its row-level security applies to
+    /// the Trellis role, which would filter its reads, this audit's too (or
+    /// the target's does, which would filter its writes), or a
+    /// logical-replication subscription replicates into it. Its changes may
+    /// not be reaching the target at all, so `self_check` reports these
+    /// before, and instead of, a recompute comparison.
     Capture(CaptureFault),
 }
 
@@ -404,14 +273,13 @@ pub enum SelfCheckError {
     /// No transform is registered under this target table name.
     TargetNotFound(String),
     /// The target is neither 1-1, an aggregate on the group basis, a
-    /// `JOIN` that applies nor a 1-1 `JOIN` — see the module doc comment's "Scope" section.
+    /// `JOIN` that applies nor a 1-1 `JOIN`.
     UnsupportedKeySpace {
         target: String,
     },
     /// `SelfCheckScope::limit` wasn't a positive row count. Refused rather
-    /// than run: a zero/negative limit compares nothing at all, and would
-    /// otherwise report a cheerful `Converged` over an empty page — an audit
-    /// that silently checks nothing is worse than one that declines.
+    /// than run: a zero or negative limit compares nothing, and would
+    /// otherwise report `Converged` over an empty page.
     InvalidScope {
         limit: i64,
     },
@@ -452,11 +320,9 @@ pub enum SelfCheckError {
 }
 
 impl SelfCheckError {
-    /// This error's stable, coarse [`ErrorCode`] category
-    /// (`docs/decisions/0008-public-api-design.md`, decision 3) — delegates
-    /// to the wrapped error's own `code()` wherever one nests here, matching
-    /// [`crate::app::TrellisError::code`]'s own composition-through-nesting
-    /// convention.
+    /// This error's stable, coarse [`ErrorCode`] category (ADR-0008,
+    /// decision 3). A variant that wraps another error reports that error's
+    /// `code()`, as [`crate::app::TrellisError::code`] does.
     pub fn code(&self) -> ErrorCode {
         match self {
             SelfCheckError::TargetNotFound(_) => ErrorCode::NotFound,
@@ -600,10 +466,8 @@ impl From<crate::error::Error> for SelfCheckError {
     }
 }
 
-/// Audits one keyset page of `target_table` — see the module doc comment for
-/// the full design. The background job ([`super::self_check_job`]) runs this
-/// once per pass of its worker, each from where the last ended; it is
-/// not reached from a public call.
+/// Audits one keyset page of `target_table` (the module doc): [`audit`] plus
+/// the [`findings`] a report carries. Not reached from a public call.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn check_page(
     pool: &Pool,
@@ -624,7 +488,7 @@ pub async fn check_page(
 
 /// [`check_page`] through a [`crate::Trellis`] handle, for the tests of the
 /// page-level comparison (its keyset paging, collation and report fields),
-/// which `Trellis::self_check`'s background job no longer exposes.
+/// which `Trellis::self_check`'s background job doesn't expose.
 #[cfg(any(test, feature = "internals"))]
 pub trait CheckPageExt {
     /// One page of the comparison of `target_table`, as the job's worker runs
@@ -766,7 +630,8 @@ async fn read_group_shape(
     Ok(Some(shape))
 }
 
-/// Whether `def` is a `JOIN` that applies ([`super::join::applies`]): audited by [`super::self_check_joins`].
+/// Whether `def` is a `JOIN` that applies ([`super::join::applies`]):
+/// audited by [`super::self_check_joins`].
 fn joined(def: &Definition) -> bool {
     super::join::applies(&def.def)
 }
@@ -837,12 +702,10 @@ pub(crate) async fn audit(
         return Err(SelfCheckError::InvalidScope { limit: scope.limit });
     }
 
-    // A table whose capture is broken may not be feeding the target
-    // at all, so that is reported first, and alone. A recompute comparison
-    // would only show the symptom, and the convergence wait before it would
-    // pass, because convergence is a predicate over ring rows the broken
-    // capture never wrote. Nothing here is a race a re-check could resolve:
-    // it is one catalog read of installed state.
+    // A broken capture is reported first, and alone: the convergence wait
+    // would pass (it is a predicate over ring rows the broken capture never
+    // wrote) and a comparison would only show the symptom. It is one catalog
+    // read of installed state, so there is no race for a re-check to resolve.
     let capture = {
         let client = pool.get().await?;
         let faults = capture_audit::audit(&**client, pool.schema(), def).await?;
@@ -866,12 +729,10 @@ pub(crate) async fn audit(
         });
     }
 
-    // Only a `live` definition is compared (see the module doc's
-    // "Only a `live` definition is compared"). After the capture audit, a
-    // fact about the catalog that holds whatever the status, and before the
-    // wait and the comparison, which a definition that is being built would
-    // pass or fail for reasons that have nothing to do with its steady
-    // state.
+    // Only a `live` definition is compared: after the capture audit, a
+    // catalog fact that holds whatever the status, and before the wait and
+    // the comparison, which a definition being built would pass or fail for
+    // reasons that have nothing to do with its steady state.
     //
     // `live` here is the status an operator reads (`Trellis::status`), not the
     // stored one: a stored-`live` definition behind a not-live upstream
@@ -902,12 +763,9 @@ pub(crate) async fn audit(
         });
     }
 
-    // This audit now keys on the source's full (possibly
-    // composite) primary key, through the shared key-contract text
-    // (`ddl::pk_key_sql_expr`) rather than a single named column.
+    // A 1-1 target is keyed by its source's primary key, whatever its arity.
     // An aggregate on the group basis or a `JOIN` is keyed by its `GROUP BY`
-    // columns (its target's identity), and compared by
-    // `super::self_check_groups` or `super::self_check_joins`.
+    // columns (its target's identity).
     let group = read_group_shape(pool, def).await?;
     let pk = if group.is_some() || joined(def) {
         let client = pool.get().await?;
@@ -951,10 +809,9 @@ pub(crate) async fn audit(
     }
 
     // `Strict` reports the first pass. So does `Standard` when no divergence
-    // falls on a key the pass couldn't vouch for exactly: a group-basis or
-    // `JOIN` page compares against the source minus the ring rows its target
-    // hasn't applied yet (`super::self_check_ring`), so what it finds is the
-    // target's, not lag.
+    // falls on a key the pass couldn't vouch for exactly: the page compared
+    // against the source minus the ring rows its target hasn't applied yet
+    // (`super::self_check_ring`), so what it finds is the target's, not lag.
     if !rechecks(mode, &divergences, &pass1.uncertain) {
         return Ok(SelfCheckPage {
             target: target_table.to_string(),
@@ -967,11 +824,9 @@ pub(crate) async fn audit(
         });
     }
 
-    // ADR-0013: a divergence the pass couldn't vouch for (one on a key an
-    // image-less or otherwise unsubtractable ring row touches) is reported as real only if
-    // it survives a re-check after a fresh await. Re-run the exact same
-    // bounded comparison from scratch, behind a brand-new watermark
-    // token/await, and keep what reproduces.
+    // ADR-0013: a divergence the pass couldn't vouch for is reported only if
+    // it survives a re-check: the same bounded comparison behind a fresh
+    // watermark token and await.
     let pass2 =
         match await_then_compare(pool, def, group.as_ref(), &pk, &scope, &paused, timeout).await? {
             AwaitOutcome::NotCaughtUp { attempted } => {
@@ -1086,19 +941,11 @@ fn reproduced(first: &[Divergence], second: Vec<Divergence>) -> Vec<Divergence> 
         .collect()
 }
 
-/// A [`Divergence`]'s identity for the purpose of deciding whether it
-/// "reproduced" across a re-check (ADR-0013) — everything except the actual
-/// `persisted`/`recomputed` text of a [`Divergence::Cell`], which is allowed
-/// to differ between the two passes (a target genuinely mid-catch-up can
-/// hold a different, still-wrong value on each pass and still be the *same*
-/// stable divergence) as long as the cell keeps diverging at all.
-///
-/// Matching by identity rather than by exact value is what makes the
-/// cross-connection lag window documented on [`SelfCheckMode::Standard`]
-/// possible on a re-checked page: a hot `(key, column)` caught mid-lag on
-/// both passes, with two different transient values, matches here and is
-/// reported as stable. See that doc comment for why this is the accepted
-/// tradeoff rather than a bug.
+/// A [`Divergence`]'s identity for deciding whether it reproduced across a
+/// re-check: everything except the `persisted`/`recomputed` text of a
+/// [`Divergence::Cell`], which may differ between the two passes as long as
+/// the cell keeps diverging. [`SelfCheckMode::Standard`] documents the lag
+/// window this leaves on a re-checked page, and why it is accepted.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DivergenceIdentity {
     Cell { key: String, column: String },
@@ -1143,10 +990,8 @@ pub(super) struct ComparePass {
 }
 
 /// [`await_then_compare`]'s result: either the target never caught up to
-/// the fresh token it awaited (carrying that token, so the caller can report
-/// exactly which LSN it failed to reach rather than fetching yet another,
-/// even-fresher one just for the report), or it did and the bounded
-/// comparison ran.
+/// the fresh token it awaited (carried, so the report names the LSN it
+/// failed to reach), or it did and the bounded comparison ran.
 enum AwaitOutcome {
     NotCaughtUp { attempted: PgLsn },
     CaughtUp(ComparePass),
@@ -1250,8 +1095,7 @@ async fn compare_once(
         .collect();
 
     // One statement reads both sides, so both read the same snapshot
-    // (ADR-0013, comparison under one
-    // snapshot), and it trims both pages to the same bound.
+    // (ADR-0013), and it trims both pages to the same bound.
     let client = pool.get().await?;
     let mut keyset = Keyset::resolve(&client, pk).await?;
     keyset.set_cursor(scope.after.as_deref())?;
@@ -1302,22 +1146,21 @@ async fn compare_once(
 /// ([`Keyset`]), and both trimmed to the same end in SQL.
 ///
 /// `$1` is [`SelfCheckScope::limit`]; the cursor ([`SelfCheckScope::after`]) is
-/// in the statement ([`Keyset::set_cursor`]). Each row is `(recomputed, page_end, key,
-/// compared values…)`: `recomputed` says which side the row is from, and
-/// `page_end` is the page's bound, the same on every row.
+/// in the statement ([`Keyset::set_cursor`]). Each row is `(side, page_end,
+/// key, compared values)`: `side` is 1 for a recomputed row, 2 for a
+/// persisted one, 3 for a key the page can't vouch for and 4 when it can
+/// vouch for none; `page_end` is the page's bound, the same on every row.
 ///
 /// Why the trim: the two `LIMIT`ed reads are independent, so whenever a
 /// divergence makes the two sides' key sets differ, their pages end at
 /// *different* keys. A target missing one row inside the page pulls one key
 /// in on the persisted side that the recompute side's own limit cut off.
-/// Diffing the raw pages would report that key as an `ExtraRow` only because
-/// it fell off the other side's page: a deterministic false divergence (it
-/// reproduces on the re-check, so the ADR's re-check can't filter it), and
-/// the cursor would skip past it, so no later page would compare it either.
-/// So whichever side(s) filled the limit bound the page, and the *lowest*
-/// such bound is its end ([`Keyset::ranked`]). Keys past it are dropped from
-/// both sides and left for the next page, which starts after `page_end`. A
-/// page where neither side filled the limit reached the end of the keyspace:
+/// Diffing the raw pages would report that key as an `ExtraRow`: a
+/// deterministic false divergence (it reproduces on the re-check), and the
+/// cursor would skip past it, so no later page would compare it either. So
+/// the *lowest* last key of the sides that filled the limit ends the page
+/// ([`Keyset::ranked`]), and keys past it are left for the next page. A page
+/// where neither side filled the limit reached the end of the keyspace:
 /// `page_end` is null.
 fn page_sql(
     def: &Definition,
@@ -1326,10 +1169,8 @@ fn page_sql(
     comparable: &[&FieldDef],
     columns: ImageColumns,
 ) -> Result<String, SelfCheckError> {
-    // `pk_key_sql_expr` is the source/target's shared key-contract text at
-    // whatever arity the key has: a bare `{col}::text` at arity
-    // 1. It is the key's identity, the text a divergence is reported by; the
-    // page is ordered and bounded by the raw columns.
+    // The key text is the key's identity, which a divergence is reported by;
+    // the page is ordered and bounded by the raw columns.
     let key = ddl::pk_key_sql_expr(keyset.columns(), None);
     let refs = keyset.refs(None);
     let carried = keyset.select_carried(&refs);
@@ -1607,14 +1448,10 @@ pub(super) fn diff_page(
     }
 }
 
-/// Every column `self_check` must currently exclude from comparison for
-/// `transform_table` — deliberately a fresh copy of the identical one-line
-/// query [`crate::staging::quarantine::paused_columns_for`] already runs
-/// (that helper is `pub(super)`, scoped to `staging::quarantine`'s own
-/// callers, and `defs::backfill::paused_columns_for` already duplicates it
-/// too, for the same layering reason: see that pair's own doc comments).
-///
-/// Closed over `def`'s alias readers, as that original is.
+/// The columns of `def`'s target that are paused, which the comparison
+/// leaves out: a paused column holds a deliberately stale value. A copy of
+/// [`crate::staging::quarantine::paused_columns_for`]'s query, kept apart
+/// from the write path's, and closed over `def`'s alias readers as that is.
 pub(super) async fn paused_columns(
     pool: &Pool,
     def: &crate::defs::ast::TransformDef,
@@ -1636,11 +1473,10 @@ pub(super) async fn paused_columns(
 /// The columns `def`'s target table is expected to physically have (its
 /// primary key, plus every calculated field) vs. what it actually has —
 /// [`Divergence::MissingColumn`]/[`Divergence::ExtraColumn`], ADR-0013's
-/// schema-drift divergence kind. Cheap (one `pg_attribute` read), checked
-/// once per `self_check` call rather than per comparison pass — schema
-/// drift isn't something a convergence race could produce or resolve, so it
-/// doesn't participate in the re-check dance `self_check` runs for
-/// row-level divergences.
+/// schema-drift divergence kind. One `pg_attribute` read, outside the
+/// comparison's statement: no convergence race produces or resolves schema
+/// drift. A re-check reads it again, and [`reproduced`] filters it like any
+/// other divergence.
 async fn check_schema(
     pool: &Pool,
     def: &Definition,
@@ -1676,10 +1512,8 @@ async fn check_schema(
                 column: column.clone(),
             }),
     );
-    // Deterministic order (`HashSet::difference` isn't) so two runs over an
-    // unchanged schema report identical `Vec` contents/order — matters for
-    // the re-check identity comparison in `self_check` above, and for a
-    // caller/test asserting on the exact `Vec`.
+    // Deterministic order (`HashSet::difference` isn't), so two runs over an
+    // unchanged schema report the same `Vec`.
     divergences.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     Ok(divergences)
 }
@@ -1939,16 +1773,12 @@ fn render_in_or_between<'e, R: AuditRender<'e>>(
     })
 }
 
-/// Renders a calculated-field expression to Postgres SQL text — the "small"
-/// leaf renderer ADR-0013 requires be duplicated for an honest audit rather
-/// than shared with the write path or with either test-only oracle (see the
-/// module doc comment's "The leaf renderer is independent of the write path"
-/// section). Structurally similar to `defs::oracle::render_expr_sql` and
-/// `generative::oracle`'s own `render_expr` (the same small grammar has only
-/// so many reasonable ways to walk it), but written fresh, here, and
-/// genuinely independent of both: neither of those functions is called from
-/// anywhere in the audit. Its walk, [`render_audit`], is the audit's own,
-/// shared by the audit's other renderers and by nothing on the write path.
+/// Renders a calculated-field expression to Postgres SQL text: the leaf
+/// renderer ADR-0013 requires be duplicated rather than shared with the
+/// write path (the module doc). It resembles `defs::oracle::render_expr_sql`
+/// and `generative::oracle`'s `render_expr` but calls neither. Its walk,
+/// [`render_audit`], is shared by the audit's other renderers and by nothing
+/// on the write path.
 pub(super) fn render_leaf(expr: &Expr) -> String {
     /// Every column read as its quoted name.
     struct Leaf;

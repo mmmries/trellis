@@ -3,248 +3,48 @@
 //! "test-util"))`**, like [`crate::plant`] and the pre-commit pause in
 //! [`super::apply`].
 //!
-//! The interleaving tests (`tests/one_to_one/one_to_one_ledger_interleavings.rs`) freeze one drain
-//! worker between two steps of its page transaction, do something else (commit
-//! a source write, drain another batch on another worker), then let it go. No
-//! test sleeps or polls for convergence.
+//! # Pauses
 //!
-//! # How a test uses it
+//! A test freezes one worker between two steps, does something else, then
+//! lets it go; nothing sleeps or polls for convergence.
 //!
-//! 1. Build a [`PauseScope`] and [`PauseScope::arm`] a [`PausePoint`] for one
-//!    target, naming an advisory lock key the test already holds on a
-//!    connection of its own (a *session* lock, `pg_advisory_lock`).
-//! 2. Run the drain inside [`with_scope`]. The scope is a tokio task-local,
-//!    so an armed point only fires in that drain's own task: two drains
-//!    running at once, or other tests in the same binary, never see it.
-//! 3. When the page reaches the point for that target, the hook sends a
-//!    [`Reached`] naming its backend and then blocks on
-//!    `pg_advisory_xact_lock_shared(key)` inside the page transaction, with
-//!    the session's `lock_timeout` lifted for that one wait. The test learns
-//!    the worker is frozen from the channel, not by polling.
-//! 4. The test releases its session lock. The page carries on.
+//! 1. [`PauseScope::arm`] a [`PausePoint`] for one target, naming an
+//!    advisory lock key the test already holds as a *session* lock on a
+//!    connection of its own. Each variant documents the step it follows.
+//! 2. Run the drain (or build, release, pause, resume, reconcile pass)
+//!    inside [`with_scope`]. The scope is a tokio task-local, so the point
+//!    fires only in that task: other drains and tests never see it.
+//! 3. At the point, [`pause_at`] sends a [`Reached`] naming its backend and
+//!    blocks on `pg_advisory_xact_lock_shared(key)` inside the transaction.
+//!    The test learns the worker is frozen from the channel, not by polling.
+//! 4. The test releases its session lock and the worker carries on.
 //!
-//! Each arming fires once. A page that never reaches its point (the step
-//! doesn't run for this page) leaves the arming unfired; the test's driver
-//! reports that as a failure when the drain returns.
-//!
-//! The blocking lock is an advisory lock rather than an in-process channel so
-//! that the frozen worker is visible to Postgres as an ordinary lock wait in
-//! `pg_locks`, with its page transaction open and every lock it took so far
-//! still held.
-//!
-//! # Where the points sit
-//!
-//! The names are the ledger design's steps (ADR-0002, "Apply" and
-//! "Re-derive"). A 1-1 target is on its ledger (`super::one_to_one_ledger`):
-//!
-//! | Point | 1-1 target |
-//! |---|---|
-//! | [`PausePoint::AfterPlaceholders`] | after the placeholder insert, before the entry lock |
-//! | [`PausePoint::AfterEntryLock`] | after the sorted entry lock |
-//! | [`PausePoint::AfterRederiveRead`] | directly after the one read-and-snapshot statement, when the page re-derives any key |
-//! | [`PausePoint::BeforeCommit`] | after the page's last write |
-//!
-//! An aggregate (`super::group_basis`) fires `BeforeGroupLock` after it
-//! stages its sides, `AfterEntryLock` after
-//! its sorted group lock, before the statement that reads the groups' bases,
-//! `BeforeExtremeProbe` after that statement when a group's `MIN`/`MAX` is to
-//! be re-read, `AfterGroupUpsert` after its last write, and `BeforeCommit`.
-//!
-//! A `JOIN` target (`super::join`) fires, in order:
-//! `BeforeJoinLock` after the pair's lock row, `AfterJoinKeyInsert` after
-//! its `J` insert, `AfterJoinLock` after its sorted `J` lock,
-//! `AfterEntryLock` after its `P` and `M` cell locks, `BeforeJoinTargetLock`
-//! after its product, `AfterJoinTargetLock` after its `T` group lock,
-//! `AfterGroupUpsert` after its `T` write, and `BeforeCommit`. A build's
-//! cell write of a side fires [`PausePoint::AfterJoinCellMatch`] between
-//! its match statement and its write.
-//!
-//! A 1-1 `JOIN` target (`super::join_one_to_one`) fires, in order:
-//! `BeforeJoin1Lock` after the pair's lock row and its key set,
-//! `AfterJoin1KeyInsert` after its `J` insert, `AfterJoinLock` after its
-//! sorted `J` lock, `AfterPlaceholders` and `AfterEntryLock` around its `R`
-//! entry lock (labelled by the ledger; the statement also locks the rows its
-//! joined changes fan out to), `AfterJoin1RLock` after it (labelled by the
-//! target), `AfterJoin1REntryLock` once it has checked their held keys, the
-//! same three around its `M` entry lock with `AfterJoin1MEntryLock` last,
-//! `AfterJoin1Read` after a Re-derive's read, `BeforeJoin1Recompute` before
-//! its target write and fan-out, `AfterJoin1PositionFanOut` after each
-//! position's fan-out, and `BeforeCommit`. A chunk of its pending fan-out
-//! (`super::join_one_to_one::fan_out`) fires `AfterJoin1FanOutLock` once it
-//! holds its key's `J` row and marker, `AfterJoin1FanOutRLock` once it has
-//! locked its batch's `R` entries, and `BeforeJoin1FanOutCommit` after its
-//! last write.
-//!
-//! A 1-1 build chunk (`super::build::one_to_one::run_chunk`) fires
-//! [`PausePoint::AfterChunkKeyRead`] after its unlocked key read,
-//! `AfterPlaceholders` and `AfterEntryLock` around its entry lock, and
-//! `AfterRederiveRead` directly after its read-and-write statement
-//! (uncommitted). [`PausePoint::BeforeChunkTransaction`] is a chunk's alone:
-//! after a claimed chunk is planned and before its transaction begins (any
-//! Re-derive chunk `super::build::run_rederive` runs, a field build's
-//! included). A test runs either inside [`with_scope`] as it would a drain.
-//!
-//! A key release (`super::quarantine::release_key`) fires
-//! [`PausePoint::BeforeReleaseCommit`] for the key's table after its last
-//! write. A test runs it inside [`with_scope`] as it would a drain.
-//!
-//! Each pair of a column pause's cascade (`super::quarantine::cascade_pause`)
-//! fires [`PausePoint::AfterCascadeFenceBump`] for the reader's transform
-//! after its fence bump, before it checks its upstream column is still
-//! paused. A test runs the pause inside [`with_scope`].
-//!
-//! The walk also fires [`PausePoint::AfterCascadeDependentsRead`] for an
-//! upstream's transform after it reads that column's dependents, holding
-//! nothing, before the first of their pairs.
-//!
-//! A define or `ALTER TRANSFORM` fires [`PausePoint::AfterUpstreamPausesRead`]
-//! for its own target after it reads the paused columns its definition
-//! reads. A test runs the define inside [`with_scope`].
-//!
-//! Each pair of a column resume (`super::quarantine::resume_column`) fires
-//! [`PausePoint::AfterResumedColumnDeleted`] for its target after it deletes
-//! the resumed column's row, before it releases that column's readers.
-//! A resume of a column that stays paused with a sibling it reads
-//! fires [`PausePoint::BeforeSiblingHeldResume`] for its target, holding the
-//! column-pause lock, before it clears the column's `local_fuse`. The
-//! walk fires [`PausePoint::AfterResumePairDefinitionRead`] for a pair's
-//! target after it reads the pair's definition, holding nothing.
-//! A test runs the resume inside [`with_scope`].
-//!
-//! A drain's eviction (`super::quarantine::isolate_and_evict`) fires
-//! [`PausePoint::BeforeEvictionLocks`] for each definition's bare target
-//! after its transaction begins, before it takes the definition's fuse gate
-//! and row. A test runs the isolation inside [`with_scope`].
-//!
-//! A Re-derive plan job's batch (`super::build::run_plan`) fires
-//! [`PausePoint::AfterPlanHold`] for the definition's target after it holds
-//! the definition row and its claim, before it inserts its chunks. A test
-//! runs the job inside [`with_scope`].
-//!
-//! Each page of a partition correction (`super::partition_correction`) fires
-//! [`PausePoint::BeforeCorrectionCommit`] for the definition's target after
-//! it has re-derived its keys and recorded its progress, before it commits.
-//! A test runs the correction inside [`with_scope`]. A correction on the
-//! group basis fires it after its recompute, and fires
-//! [`PausePoint::BeforeCorrectionRecompute`] before it, once it has
-//! enumerated the groups to recompute.
-//!
-//! A partitioned source's every-pass sweep (`crate::capture::complement`)
-//! fires [`PausePoint::AfterSweepCatalogRead`] for the source after its
-//! catalog reads, before its search. A test runs the reconcile pass
-//! inside [`with_scope`].
-//!
-//! A partitioned source's deep check (`crate::capture::partitions`) fires
-//! [`PausePoint::BeforeConstraintFetch`] for the source after it reads and
-//! classifies the tree, before it fetches the constraint texts, and
-//! [`PausePoint::BeforeFingerprintRead`] after the pass's check that the
-//! source's name still holds the recorded root, before it reads the
-//! fingerprints. A test runs the reconcile pass inside
-//! [`with_scope`].
-//!
-//! A group-basis build or rebuild (`super::group_basis::rebuild`, run by a
-//! fresh build's plan job or a rebuild's sweep job in `super::build`) fires
-//! [`PausePoint::AfterRebuildEnumerate`] for the definition's target once it
-//! has enumerated its groups, before it locks them, [`PausePoint::AfterRebuildLock`] for
-//! the definition's target once it has locked its groups, before the
-//! statement that takes its snapshot, and [`PausePoint::BeforeRebuildCommit`]
-//! after its last write, before it commits. A fresh build's write-once
-//! form also fires [`PausePoint::InsideBuildWrite`] inside its first
-//! statement ([`pause_in_statement`]). Over a partitioned
-//! source the job is a transaction per leaf, and each fires
-//! [`PausePoint::BeforeRebuildCommit`] (an armed point fires once, at the
-//! first); between two of them it fires [`PausePoint::BetweenRebuildStructures`].
-//! A test runs the job inside [`with_scope`].
-//!
-//! A later part that replaces a step moves its hook with it.
+//! Each arming fires once; one that never fires is the test driver's failure
+//! to report. The wait is an advisory lock, not an in-process channel, so the
+//! frozen worker is an ordinary lock wait in `pg_locks` with its transaction
+//! open and its locks held. [`pause_in_statement`] and
+//! [`pause_between_transactions`] are the forms for a wait inside one
+//! statement and for one that must hold no snapshot.
 //!
 //! # Stalls
 //!
-//! The generative concurrent tier can't freeze a worker by hand: its drains
-//! run on the engine's own worker tasks, outside any [`PauseScope`]. What it
-//! can do is make the entry-lock step slow now and then, the way a busy or
-//! descheduled worker is ([`set_stall`]). While a stall is
-//! set, every page or build chunk that reaches [`PausePoint::AfterPlaceholders`]
-//! or [`PausePoint::AfterEntryLock`] sleeps a random time up to it, mostly
-//! short (the cube of a uniform draw, so about one in five sleeps is over
-//! half the maximum). Those two points bound the windows two races need:
-//! between a page's placeholder insert and its entry lock, a tombstone it
-//! found can be collected (the `early_tombstone_gc` plant) while a later
-//! segment drains past it; between its entry lock and its write, a build
-//! chunk that skipped the lock reads the entry stale (the
-//! `chunk_without_entry_lock` plant). A stall changes when things happen,
-//! never what any step does, so a correct engine converges under it.
-//!
-//! It applies wherever the table above puts those two points, on purpose: a
-//! 1-1 page, an aggregate target's page (at its group lock) and a build
-//! chunk alike. A busy worker is slow at whatever page it is running, and a
-//! chunk racing a 1-1 page needs that page held as much as one on its own
-//! path does.
-//!
-//! With [`set_group_lock_stall`], an aggregate's page also stalls before its
-//! group lock ([`PausePoint::BeforeGroupLock`]), with its sides staged and
-//! nothing locked, so a later segment's page of the same group can take the
-//! lock, apply and commit first: the out-of-order drain the `MIN`/`MAX`
-//! extremes' basis exists for (#1117).
-//!
-//! A group-basis build or rebuild stalls the same way between its
-//! enumeration and its lock statement ([`PausePoint::AfterRebuildEnumerate`],
-//! a busy build worker), where a page that commits is seen by a snapshot
-//! taken after the locks and missed by one taken before them (the
-//! `gb_build_snapshot_before_locks` plant). A fresh build's write-once form
-//! also sleeps inside its first statement ([`PausePoint::InsideBuildWrite`],
-//! a uniform draw up to the stall), after its snapshot and before its
-//! insert, so pages apply to groups the snapshot missed: the stragglers its
-//! second statement rewrites.
-//!
-//! A commit stall ([`set_commit_stall`]) does the same at
-//! [`PausePoint::BeforeCommit`], between a page's last write and its
-//! commit: the window in which another page that skipped a lock reads what
-//! the first wrote but hasn't committed (the `JOIN` tier's `join_no_j_lock`
-//! and `join_t_skip_lock` plants).
-//!
-//! A lock-step stall ([`set_lock_step_stall`]) holds a share of a 1-1
-//! `JOIN` page's lock steps, each on its own draw: from
-//! `BeforeJoin1Lock` to `AfterJoin1PositionFanOut` above, and a fan-out
-//! chunk's `AfterJoin1FanOutLock` and `AfterJoin1FanOutRLock`. It sleeps a
-//! uniform time up to its maximum, so a held step is often long: the
-//! window in which a star's writer at another position, or a writer moving
-//! the page's row, commits between two of the page's steps (the star
-//! tier's R-entry and late-key plants). A re-derived share
-//! ([`set_rederived_pages`]) has a share of the 1-1 `JOIN` pages that hold
-//! changes re-derive them instead, as a page that may predate a build does:
-//! each reads its rows live, unlocked, before its key lock, and sleeps up
-//! to the lock-step stall between the two, so a row that moves meanwhile
-//! takes the late-key retry. A Re-derive is exact whenever it runs, so
-//! neither changes what a correct engine converges to.
-//!
-//! A stall is process-wide, like a plant, and an armed [`PauseScope`] point
-//! ignores it. Every page of every engine in the process takes it, so a
-//! harness that sets one runs nothing else in that process meanwhile (the
-//! generative tier runs its steady-load cases only in its planted-bug
-//! sweep's own processes) and clears it when the run ends, however it ends.
+//! The generative concurrent tier's drains run on the engine's own worker
+//! tasks, outside any [`PauseScope`], so it makes steps randomly slow
+//! instead: [`set_stall`], [`set_group_lock_stall`], [`set_commit_stall`],
+//! [`set_lock_step_stall`] and [`set_rederived_pages`], each documented with
+//! the race window it opens. A stall changes when things happen, never what
+//! a step does, so a correct engine converges under it. A stall is
+//! process-wide, like a plant, and an armed point ignores it: a harness that
+//! sets one runs nothing else in the process and clears it when the run ends.
 //!
 //! # Knobs by database
 //!
-//! The knobs a test sets to give one scenario its shape, and the counter it
-//! reads back, are kept per database: the count of `JoinKeyMoved` retries
-//! ([`join_key_moves`]), the forced ones ([`force_join_key_moves`]), and the
-//! 1-1 `JOIN` fan-out chunk, chunk lock timeout and warning threshold
-//! (`super::join_one_to_one::fan_out::set_chunk_rows_in`,
-//! `super::join_one_to_one::fan_out::set_chunk_lock_timeout_in`,
-//! `super::join_one_to_one_status::set_fan_out_warning_rows_in`). Each test
-//! has a database of its own, so tests that set them run in parallel in one
-//! binary. The engine reads them where it reads the process-wide value, on
-//! the session it is running (`current_database()`), so they hold on
-//! whatever task runs the page: a drain the test awaits, one it spawned, or
-//! a worker the engine spawned itself. A task-local like [`PauseScope`]
-//! would not cross a `tokio::spawn`. Until a test sets one, a reader asks
-//! its session nothing, so a process that never sets one (a benchmark, a
-//! generative run) pays no round trip; the counter asks only when a page
-//! has raised `JoinKeyMoved` and is rolling back.
-//!
-//! The stalls stay process-wide: they model a busy worker for every engine
-//! in a run, and their only callers set them for the whole process.
+//! The `JoinKeyMoved` counter ([`join_key_moves`], [`force_join_key_moves`])
+//! and the 1-1 `JOIN` fan-out chunk, lock timeout and warning threshold are
+//! kept per database, so tests that set them run in parallel in one binary.
+//! The engine reads them by `current_database()` on the session it runs, so
+//! they hold across a `tokio::spawn`, which a task-local would not. Until a
+//! test sets one, a reader asks its session nothing.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -256,7 +56,6 @@ use tokio::sync::oneshot;
 use tokio_postgres::GenericClient;
 
 /// A step of a drain page's transaction a test can freeze a worker after.
-/// See the module doc for where each sits today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PausePoint {
     /// After a 1-1 target's placeholder insert, before its entry lock:
@@ -472,7 +271,8 @@ pub enum PausePoint {
     /// After a group-basis rebuild has replaced every group and marked its
     /// job done, just before it commits, for the definition's target
     /// (`super::build`'s rebuild job). Readers still see the old
-    /// values here.
+    /// values here. Over a partitioned source each leaf's transaction
+    /// reaches it; an armed point fires once, at the first.
     BeforeRebuildCommit,
     /// Between two transactions of a rebuild of a partitioned source's
     /// leaves, after one leaf committed and before the next begins, for the
@@ -509,7 +309,7 @@ struct Arming {
     reached: oneshot::Sender<Reached>,
 }
 
-/// The points armed for one drain task. See the module doc.
+/// The points armed for one drain task.
 #[derive(Default)]
 pub struct PauseScope {
     armings: Mutex<Vec<Arming>>,
@@ -549,8 +349,7 @@ impl PauseScope {
     }
 }
 
-/// The knobs and counters of one database (see the module doc's "Knobs by
-/// database").
+/// The knobs and counters of one database.
 #[derive(Debug, Default, Clone, Copy)]
 struct DatabaseKnobs {
     /// How many `JoinKeyMoved` the database's 1-1 `JOIN` pages have raised.
@@ -699,44 +498,62 @@ pub(crate) async fn fan_out_chunk_lock_timeout<C: GenericClient>(
         .and_then(|knobs| knobs.fan_out_chunk_lock_timeout))
 }
 
-/// The longest stall, in microseconds; 0 for none. See the module doc's
-/// "Stalls".
+/// The longest stall, in microseconds; 0 for none.
 static STALL_MAX_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the longest stall a page or a build chunk takes at its entry-lock
 /// step, and a fresh build inside its first statement, or clears it with
-/// `None`. See the module doc's "Stalls".
+/// `None`.
+///
+/// Every 1-1 page, aggregate page (at its group lock) and build chunk that
+/// reaches [`PausePoint::AfterPlaceholders`] or [`PausePoint::AfterEntryLock`]
+/// sleeps a random time up to it, mostly short (the cube of a uniform draw).
+/// Those points bound two race windows: between a page's placeholder insert
+/// and its entry lock, a tombstone it found can be collected (the
+/// `early_tombstone_gc` plant); between its entry lock and its write, a
+/// build chunk that skipped the lock reads the entry stale (the
+/// `chunk_without_entry_lock` plant).
+///
+/// A group-basis build or rebuild stalls the same way at
+/// [`PausePoint::AfterRebuildEnumerate`], where a page that commits is seen
+/// by a snapshot taken after the locks and missed by one taken before them
+/// (the `gb_build_snapshot_before_locks` plant). A fresh build's write-once
+/// form also sleeps inside its first statement
+/// ([`PausePoint::InsideBuildWrite`]), after its snapshot and before its
+/// insert, so pages apply to groups the snapshot missed.
 pub fn set_stall(max: Option<Duration>) {
     let micros = max.map_or(0, |max| u64::try_from(max.as_micros()).unwrap_or(u64::MAX));
     STALL_MAX_MICROS.store(micros, Ordering::Relaxed);
 }
 
 /// Whether the stall ([`set_stall`]) also holds a group-basis page before
-/// its group lock ([`PausePoint::BeforeGroupLock`]). See the module doc's
-/// "Stalls".
+/// its group lock ([`PausePoint::BeforeGroupLock`]).
 static GROUP_LOCK_STALL: AtomicBool = AtomicBool::new(false);
 
 /// Makes the stall ([`set_stall`]) also hold a group-basis aggregate's page
 /// before its group lock, or stops it. Off by default, so the tiers that set
-/// a stall without it keep their shape.
+/// a stall without it keep their shape. The page has its sides staged and
+/// nothing locked, so a later segment's page of the same group can lock,
+/// apply and commit first: the out-of-order drain the `MIN`/`MAX` extremes'
+/// basis exists for (#1117).
 pub fn set_group_lock_stall(on: bool) {
     GROUP_LOCK_STALL.store(on, Ordering::Relaxed);
 }
 
-/// The longest commit stall, in microseconds; 0 for none. See the module
-/// doc's "Stalls".
+/// The longest commit stall, in microseconds; 0 for none.
 static COMMIT_STALL_MAX_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the longest stall a page takes between its last write and its
-/// commit ([`PausePoint::BeforeCommit`]), or clears it with `None`. See the
-/// module doc's "Stalls".
+/// commit ([`PausePoint::BeforeCommit`]), or clears it with `None`: the
+/// window in which another page that skipped a lock reads what the first
+/// wrote but hasn't committed (the `JOIN` tier's `join_no_j_lock` and
+/// `join_t_skip_lock` plants).
 pub fn set_commit_stall(max: Option<Duration>) {
     let micros = max.map_or(0, |max| u64::try_from(max.as_micros()).unwrap_or(u64::MAX));
     COMMIT_STALL_MAX_MICROS.store(micros, Ordering::Relaxed);
 }
 
-/// The longest lock-step stall, in microseconds; 0 for none. See the module
-/// doc's "Stalls".
+/// The longest lock-step stall, in microseconds; 0 for none.
 static LOCK_STEP_STALL_MAX_MICROS: AtomicU64 = AtomicU64::new(0);
 
 /// The share of lock steps that stall, in thousandths.
@@ -744,7 +561,11 @@ static LOCK_STEP_STALL_PER_MILLE: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the longest stall a 1-1 `JOIN` page or fan-out chunk takes at a
 /// lock step, and the share of its lock steps, in thousandths, that take
-/// one; `None` clears it. See the module doc's "Stalls".
+/// one; `None` clears it. Each step draws on its own and sleeps a uniform
+/// time up to the maximum, so a held step is often long: the window in which
+/// a star's writer at another position, or a writer moving the page's row,
+/// commits between two of the page's steps (the star tier's R-entry and
+/// late-key plants).
 pub fn set_lock_step_stall(max: Option<Duration>, per_mille: u16) {
     let micros = max.map_or(0, |max| u64::try_from(max.as_micros()).unwrap_or(u64::MAX));
     LOCK_STEP_STALL_PER_MILLE.store(u64::from(per_mille.min(1000)), Ordering::Relaxed);
@@ -757,7 +578,8 @@ static REDERIVED_PAGES_PER_MILLE: AtomicU64 = AtomicU64::new(0);
 
 /// Has the share `per_mille` (in thousandths) of the 1-1 `JOIN` pages that
 /// hold changes re-derive them, as a page that may predate a build does; 0
-/// stops it. See the module doc's "Stalls".
+/// stops it. A Re-derive is exact whenever it runs, so this does not change
+/// what a correct engine converges to.
 pub fn set_rederived_pages(per_mille: u16) {
     REDERIVED_PAGES_PER_MILLE.store(u64::from(per_mille.min(1000)), Ordering::Relaxed);
 }
@@ -845,8 +667,8 @@ pub async fn with_scope<F: Future>(scope: Arc<PauseScope>, drain: F) -> F::Outpu
 }
 
 /// The hook: unless the running task's [`PauseScope`] armed `point` for
-/// `target`, a no-op, or a stall when one is set (see the module doc's
-/// "Stalls"). When it is armed, it reports [`Reached`] and blocks, inside
+/// `target`, a no-op, or a stall when one is set ([`set_stall`]). When it
+/// is armed, it reports [`Reached`] and blocks, inside
 /// the page transaction `client` is running, until the test releases the
 /// lock.
 pub(crate) async fn pause_at<C: GenericClient>(
@@ -863,11 +685,10 @@ pub(crate) async fn pause_at<C: GenericClient>(
         return Ok(());
     };
     // The page's session caps every lock wait at `locks::LOCK_TIMEOUT` (I7),
-    // and the pause is a lock wait. Capped, a pause the test held past it
-    // would roll the page back with `55P03`, the drain would retry the page
-    // with the arming already spent, and the test would carry on against an
-    // interleaving it never forced, and could pass. So the pause's own wait
-    // is uncapped, and the page gets its setting back for everything after.
+    // and the pause is a lock wait. Capped, a pause held past it would roll
+    // the page back with `55P03`, the drain would retry with the arming
+    // spent, and the test could pass against an interleaving it never
+    // forced. So this wait is uncapped and the setting is restored after.
     let row = client
         .query_one(
             "select pg_backend_pid(), current_setting('lock_timeout')",
@@ -903,7 +724,7 @@ pub(crate) struct InStatement {
 
 /// [`pause_at`] inside the statement `client` runs next: unless `point` is
 /// armed for `target`, `None`, or the stall at
-/// [`PausePoint::InsideBuildWrite`] (see the module doc's "Stalls"). When
+/// [`PausePoint::InsideBuildWrite`] ([`set_stall`]). When
 /// it is armed, reports [`Reached`] and returns
 /// a `FROM` item that waits on the pause lock wherever the statement reads
 /// it. The test, once it sees the backend blocked, knows the statement's

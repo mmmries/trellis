@@ -3,80 +3,49 @@
 //!
 //! [`super::schema_change::pause_readers_of_retyped`] compares every column
 //! Trellis created from the source's types ([`crate::defs::copies`]) with the
-//! type define would give it from the live schema. That costs a handful of
-//! queries per definition per table, every `reconcile_interval`, and nearly
-//! every pass finds nothing changed. This module lets the pass skip the
-//! comparison for a definition whose inputs are exactly what they were when
-//! the comparison last found every column current.
+//! type define would give it from the live schema, every `reconcile_interval`.
+//! The pass skips that comparison for a definition whose *stamp* equals the
+//! one recorded when the comparison last found every column current
+//! ([`skippable`], [`record`]).
 //!
 //! # What the skip rests on
 //!
-//! The comparison is a function of:
-//!
-//! 1. the definition, its source and target (the *context*); and
-//! 2. the catalog state of every relation the comparison reads
-//!    ([`crate::defs::copies::inputs`]): the source, the target and, for a
-//!    `JOIN`, its joined table and its hidden tables.
-//!
-//! The *stamp* of a definition is its context and the [`fingerprint`] of each
-//! of those relations. A fingerprint covers the relation's oid (a dropped and
-//! re-created table is another one), every `pg_attribute` row (number, name,
-//! type, modifier, collation, nullability, dropped flag) and the `xmin` of
-//! that row, and the `xmin` of every `pg_index` row. A change to a column
-//! writes a new row version, so its `xmin` is new: a column re-typed and
-//! re-typed back is not the fingerprint it was. The pass skips a definition
-//! only when its stamp equals the one recorded when its comparison found no
-//! column of the table drifted.
-//!
-//! # The fingerprints are read before the checks
+//! A stamp ([`Fingerprints::stamp`]) is the definition, its source and target,
+//! and the [`fingerprint`] of every relation the comparison reads
+//! ([`crate::defs::copies::inputs`]). A fingerprint covers the relation's oid,
+//! every `pg_attribute` row and its `xmin`, and the `xmin` of every `pg_index`
+//! row. A change to a column writes a new row version with a new `xmin`, so a
+//! column re-typed and re-typed back is not the fingerprint it was.
 //!
 //! The pass reads every fingerprint once ([`Fingerprints::read`]) before any
-//! check runs, and records that stamp, not one read afterwards. A change that
-//! commits between the fingerprint read and a check is seen by the check but
-//! not by the stamp it records, so the next pass's stamp differs and the
-//! definition is checked again, at the cost of one more comparison. Were the
-//! stamp read after the check, a change in between would be recorded as
-//! checked, and skipped from then on. And because a fingerprint can't return
-//! to an earlier value, a stamp that is equal now says the relations were not
-//! changed at any point since it was read, so what the check read is what the
-//! relations hold now.
+//! check runs, and records that stamp. A change that commits between the read
+//! and a check is seen by the check but not by the recorded stamp, so the next
+//! pass checks again. A stamp read after the check would record that change as
+//! checked and skip it from then on. Because a fingerprint can't return to an
+//! earlier value, an equal stamp says the relations did not change since.
 //!
 //! # What it can miss
 //!
-//! - A change after the pass read its fingerprints is found by the next
-//!   pass, as a change after a check always was; a skipped definition is
-//!   checked against the state as of the start of the pass, not of the
-//!   moment. Detection of a change that commits during a pass is at most one
-//!   `reconcile_interval` later than without the memo.
-//! - What the comparison reads outside the relations' columns and indexes:
-//!   a type's own definition (an `ALTER TYPE ... RENAME`), the operators and
-//!   functions define's type inference resolves an expression's type with,
-//!   `search_path`. None of them changes a column's type oid or modifier,
+//! - A change that commits during a pass is found by the next one.
+//! - What the comparison reads outside the relations' columns and indexes (a
+//!   type's own definition, the operators and functions type inference
+//!   resolves, `search_path`). None changes a column's type oid or modifier,
 //!   which is what drift is.
-//! - `xmin` is 32 bits. Vacuum freezing a row keeps its `xmin` (Postgres
-//!   marks the row frozen in its header bits), so a freeze changes no
-//!   fingerprint; a repeat of an `xmin` needs a wraparound of the transaction
-//!   counter between two passes.
+//! - `xmin` is 32 bits. A vacuum freeze keeps a row's `xmin`, so a repeat
+//!   needs a wraparound of the transaction counter between two passes.
 //!
-//! The capture pass's re-check of a 1-1 `JOIN`'s unique key on its joined
-//! table skips the same way, on that table's fingerprint alone
-//! ([`key_skippable`]), in a memo of its own, and so does its check of the
-//! index backing a table's declared `KEY (...)` ([`backing_skippable`]).
+//! # The other memos
 //!
-//! Its check of a `MIN`/`MAX` definition's probe indexes skips the same way
-//! while every probe index was met, and it also holds, for each index it
-//! found missing or invalid, the time it first found it so
-//! ([`ProbeMemo`]): the definition pauses only once the index has read
-//! missing on every check for [`EXTREME_INDEX_GRACE`] ([`grace`]). That time
-//! lives in this process only, so a restart, or another process taking over
-//! the staging worker, starts the clock again, which can only delay a pause.
+//! The 1-1 `JOIN` unique-key re-check ([`key_skippable`]) and the declared
+//! `KEY (...)` backing-index check ([`backing_skippable`]) skip the same way,
+//! each in a memo of its own. The `MIN`/`MAX` probe-index check also holds
+//! the time it first found each index missing ([`ProbeMemo`]): the definition
+//! pauses only after [`EXTREME_INDEX_GRACE`] ([`grace`]). That time lives in
+//! this process only, so a restart can only delay a pause.
 //!
-//! Nothing resets the memo for correctness: every input of the comparison is
-//! in the stamp. It is dropped for a definition when its comparison finds a
-//! column drifted, when it is paused (its table is checked without it), and
-//! for an instance when its staging worker stops here
-//! ([`forget_instance`]); a restarted process starts empty, and its first
-//! pass checks everything.
+//! Nothing resets a memo for correctness: every input is in the stamp. A
+//! definition's entry is dropped when a column drifted or it is paused, an
+//! instance's when its staging worker stops here ([`forget_instance`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};

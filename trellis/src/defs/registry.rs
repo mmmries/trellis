@@ -1,12 +1,11 @@
 //! The function/operator registry ADR-0004 requires: the grammar's accepted
-//! operators and functions must equal the set the SQL renderer emits (the
-//! renderer consumes this list too), so it lives as a plain, reusable
-//! table rather than being baked into the parser's control flow.
+//! operators and functions equal the set the SQL renderer emits, so the
+//! parser, validator and renderer all read these tables.
 //!
-//! The text functions (`strpos`, `octet_length`, `char_length`,
-//! `regexp_count`) each carry their arity and argument/
-//! return [`ValueType`]s so the parser, validator, and renderer all read
-//! the same source of truth rather than each hardcoding a function's shape.
+//! Start from [`OPERATORS`] and [`operator_rule`], [`FUNCTIONS`] and
+//! [`resolve_function`], [`AGGREGATE_FUNCTION_SPECS`] and [`aggregate_rule`],
+//! and [`cast_rule`]. Each admitted case is a [`TypeRule`] that declares its
+//! release (ADR-0024).
 
 use super::ast::{Operator, ValueType};
 use super::floor::{BASELINE, Release};
@@ -22,32 +21,20 @@ pub struct OperatorSpec {
     /// The operator's **canonical** operand types — the signature named in a
     /// [`super::validate::ValidationError::TypeMismatch`].
     ///
-    /// This is *not* the admissibility test: exact integers
-    /// have their own [`ValueType`], so each operator covers a family of
-    /// Postgres operators rather than one signature, and
-    /// [`operator_result_type`] is what decides both whether a pair of
-    /// operands is admissible and what the result type is. There is
-    /// correspondingly no `return_type` field any more — a `+`'s result
-    /// depends on its operands (`int4 + int4` is `integer`, `int4 +
-    /// numeric` is `numeric`), so a constant could only have been wrong.
+    /// This is *not* the admissibility test: each operator covers a family
+    /// of Postgres operators, and [`operator_result_type`] decides both
+    /// whether a pair of operands is admissible and the result type, which
+    /// depends on the operands (`int4 + int4` is `integer`, `int4 +
+    /// numeric` is `numeric`).
     pub arg_types: (ValueType, ValueType),
-    /// Binding strength [`super::parser`]'s precedence-climbing loop uses
-    /// to group `a OP1 b OP2 c`: higher binds tighter, so an operator with
-    /// a higher `precedence` grabs its operands before a lower-precedence
-    /// one does. All operators here are left-associative, so operators at
-    /// the *same* level still group left-to-right (`a + b + c` parses as
-    /// `(a + b) + c`).
-    ///
-    /// Levels are spaced out (not packed as 0, 1, 2, ...) so a new operator
-    /// can be slotted between two existing levels later without
-    /// renumbering everything else. Use the [`precedence`] constants below
-    /// rather than a raw number.
+    /// Binding strength [`super::parser`]'s precedence-climbing loop uses:
+    /// higher binds tighter. All operators here are left-associative. Use
+    /// the [`precedence`] constants rather than a raw number.
     pub precedence: u8,
 }
 
-/// Named precedence levels, standard SQL/Postgres order — highest binds
-/// tightest. Gaps are left between levels for future operators (e.g. `NOT`
-/// or `AND`/`OR`, both lower than comparison) without renumbering.
+/// Named precedence levels, in Postgres's order: highest binds tightest.
+/// Gaps are left between levels for future operators.
 pub mod precedence {
     /// `OR`.
     pub const OR: u8 = 2;
@@ -74,33 +61,9 @@ pub mod precedence {
 
 /// The full set of operators this grammar supports.
 ///
-/// # Precedence table
-///
-/// [`super::parser`] parses binary operators with a real precedence-climbing
-/// loop keyed off each [`OperatorSpec::precedence`] here, so `a OP1 b OP2 c`
-/// groups the way a precedence-aware grammar (e.g. Postgres's) would, not
-/// flat-left-to-right. `+` sits at [`precedence::ADDITIVE`] and `>` at
-/// [`precedence::COMPARISON`], so e.g. `a > b + c` parses as `a > (b + c)`
-/// (`+` binds tighter and grabs `b` and `c` first), matching Postgres.
-///
-/// This matters beyond just matching Postgres's grouping: before this table
-/// existed, correctness relied on an accident of the type lattice — `+` is
-/// `(Numeric, Numeric) -> Numeric` and `>` is `(Numeric, Numeric) ->
-/// Boolean`, so the *wrong* flat-parse regrouping of `a > b + c` (as
-/// `(a > b) + c`) happened to get caught by [`super::validate`]'s type
-/// checker rather than silently computing a wrong-but-plausible answer. See
-/// `mod::tests::mixed_operators_respect_precedence` for the regression test
-/// pinning real precedence (renamed from `flat_parse_of_mixed_operators_is_
-/// caught_by_type_checking`, which pinned the old, wrong behavior).
-///
-/// Without a real precedence table, that safety net would have been only
-/// an emergent property of the current operator set: the day a second
-/// Numeric-returning operator (e.g. `-`, `*`) or a second Boolean-returning
-/// operator (e.g. `<`, `=`) is added at a "compatible" spot in the type
-/// lattice, both possible flat-parse regroupings of some `a OP1 b OP2 c`
-/// could type-check (just to different results) with no type error to catch
-/// the mistake. Assigning every new operator a real [`precedence`] level
-/// (rather than leaving it flat) is what keeps that from happening.
+/// Every operator needs a real [`precedence`] level: [`super::parser`]
+/// groups `a OP1 b OP2 c` by it, and the type checker does not catch a
+/// wrong grouping whose operands still type-check.
 pub const OPERATORS: &[OperatorSpec] = &[
     OperatorSpec {
         symbol: "+",
@@ -238,10 +201,7 @@ impl Operator {
 }
 
 /// Looks up an operator's spec by its own [`Operator`] variant (as opposed
-/// to [`lookup_operator`], keyed by concrete syntax) — what
-/// [`super::parser`] wants for [`OperatorSpec::precedence`], and what
-/// [`super::validate`]'s type-checker names in a `TypeMismatch` once
-/// [`operator_result_type`] has rejected an operand.
+/// to [`lookup_operator`], keyed by concrete syntax).
 pub fn operator_spec(operator: Operator) -> &'static OperatorSpec {
     OPERATORS
         .iter()
@@ -250,19 +210,12 @@ pub fn operator_spec(operator: Operator) -> &'static OperatorSpec {
 }
 
 /// The result type of `op` applied to operands of `lhs`/`rhs` type, or
-/// `None` if Postgres has no such operator or the grammar refuses it — the
-/// **overload-resolution** replacement for the old "compare both operands to
-/// [`OperatorSpec::arg_types`] for exact equality" check.
+/// `None` if Postgres has no such operator or the grammar refuses it.
 ///
-/// Exact equality was sufficient while every arithmetic/comparison operand
-/// was the single [`ValueType::Numeric`] bucket. It stops being sufficient
-/// the moment exact integers have their own type: Postgres has a *family* of
-/// `+` operators (`int2pl`, `int4pl`, `int24pl`, `numeric_add`, …) plus an
-/// implicit `int -> numeric` coercion, so `int4_col + 1` is `integer` while
-/// `int4_col + numeric_col` is `numeric`. This function encodes exactly that
-/// and nothing more — it is deliberately **not** a general coercion lattice
-/// (`super::typed_literal` rejects building one for the same reason), just
-/// the closed set of combinations the registered operators admit:
+/// Postgres has a family of `+` operators (`int2pl`, `int4pl`, `int24pl`,
+/// `numeric_add`, …) plus an implicit `int -> numeric` coercion. This is
+/// deliberately **not** a general coercion lattice, just the closed set of
+/// combinations the registered operators admit:
 ///
 /// | lhs | rhs | `+` `-` `*` | `/` | `%` | `>` |
 /// |---|---|---|---|---|---|
@@ -279,24 +232,17 @@ pub fn operator_spec(operator: Operator) -> &'static OperatorSpec {
 /// Postgres truncates the quotient, and `%` has no float form in Postgres.
 ///
 /// `Integer + Numeric -> Numeric` mirrors Postgres promoting the integer
-/// operand through its implicit cast and then running `numeric_add`, which
-/// is *unbounded* — so a mixed-type sum correctly cannot overflow, while an
-/// all-integer one correctly can (the SQL raises on overflow).
-/// The renderer emits the same operator, so Postgres types the sum as this
-/// table does; if the two disagreed, the target column's declared type and
-/// the value written into it would disagree too.
+/// through its implicit cast and running `numeric_add`, which is unbounded:
+/// a mixed-type sum cannot overflow, while an all-integer one can. The
+/// renderer emits the same operator, so this table must type the result as
+/// Postgres does, or the target column's declared type and the value
+/// written into it disagree.
 ///
-/// The float rows look asymmetric and are not: Postgres has
-/// `float4pl`/`float8pl`/`float48pl`/`float84pl` and nothing else, so *any*
-/// mix of a float with a non-float resolves by casting **both** operands to
-/// `double precision`. Verified against a live server rather than reasoned
-/// from the cast table — `select pg_typeof(1.5::real + 1::int)`,
-/// `pg_typeof(1.5::real + 1.5::numeric)` and `pg_typeof(1.5::real +
-/// 1::smallint)` are all `double precision`, while `pg_typeof(1.5::real +
-/// 1.5::real)` is `real`. Note this differs from how `COALESCE` unifies the
-/// same pair (`coalesce(1::real, 1::numeric)` is `real`); see `validate`'s
-/// `common_numeric_type`, which models that separately because Postgres
-/// does.
+/// Postgres has `float4pl`/`float8pl`/`float48pl`/`float84pl` and nothing
+/// else, so any mix of a float with a non-float casts **both** operands to
+/// `double precision` (checked with `pg_typeof` on a live server). `COALESCE`
+/// unifies the same pair differently (`coalesce(1::real, 1::numeric)` is
+/// `real`); `validate`'s `common_numeric_type` models that separately.
 pub fn operator_result_type(op: Operator, lhs: ValueType, rhs: ValueType) -> Option<ValueType> {
     operator_rule(op, lhs, rhs).map(Admitted::into_type)
 }
@@ -356,7 +302,6 @@ pub fn operator_rule(op: Operator, lhs: ValueType, rhs: ValueType) -> Option<Adm
             (ValueType::Float(_), _) | (_, ValueType::Float(_)) => return None,
             _ => arithmetic(),
         },
-        // Comparisons and `AND`/`OR` returned above.
         _ => unreachable!("comparisons and logic returned above"),
     })
 }
@@ -454,10 +399,12 @@ pub enum ComparisonRule {
     /// A float beside a bare number literal (`validate`'s
     /// `comparison_type`).
     FloatBesideNumberLiteral,
-    /// An enum column beside a string literal, under `=` only: Postgres
-    /// reads the literal as a value of the enum, and a label the enum lacks
-    /// fails the statement, so define checks it against the live labels.
+    /// An enum column beside a string literal, under `=`: Postgres reads the
+    /// literal as a value of the enum, and a label the enum lacks fails the
+    /// statement, so define checks it against the live labels.
     EnumBesideStringLiteral,
+    /// The same pair under `<>`, `IS DISTINCT FROM` and `IS NOT DISTINCT FROM`.
+    EnumBesideStringLiteralOther,
     /// Two booleans.
     Boolean,
     /// Two uuids.
@@ -602,6 +549,7 @@ impl TypeRule {
                 | ComparisonRule::TextEquality
                 | ComparisonRule::Temporal => BASELINE,
                 ComparisonRule::EnumBesideStringLiteral => Release::new(0, 4, 0),
+                ComparisonRule::EnumBesideStringLiteralOther => Release::new(0, 5, 0),
             },
             TypeRule::Cast(rule) => match rule {
                 CastRule::IntegerWidening
@@ -850,10 +798,9 @@ pub const CAST_TARGETS: &[CastTargetSpec] = &[
 ];
 
 /// Postgres's exact, permanent synonyms for the [`CAST_TARGETS`], accepted in
-/// `CAST` target position only (issue #1455): `int` and `int4` for `integer`,
-/// `int8` for `bigint`, `decimal` for `numeric`. Every other place a type name
-/// appears (typed literals, column names) is unchanged, and rendering always
-/// emits the canonical name.
+/// `CAST` target position only: `int` and `int4` for `integer`, `int8` for
+/// `bigint`, `decimal` for `numeric`. Rendering always emits the canonical
+/// name.
 pub const CAST_TARGET_ALIASES: &[(&str, ValueType)] = &[
     ("int", ValueType::Integer(IntWidth::Int4)),
     ("int4", ValueType::Integer(IntWidth::Int4)),
@@ -934,10 +881,8 @@ pub fn cast_target_spec(value_type: ValueType) -> Option<&'static CastTargetSpec
 /// A cast to the operand's own type is the identity in Postgres: the value
 /// and its text are unchanged, so `numeric(12,2)` `1.50` stays `1.50` (a
 /// target without a modifier adds no rounding) and a `timestamp(3)` keeps its
-/// fractional digits. That is what lets a correct `SUM(CAST(qty AS bigint))`
-/// keep defining after `qty` widens from `integer` to `bigint`. Both operand
-/// and target are modifier-free [`ValueType`]s, so the identity is the same
-/// type. Each admitted pair is a [`CastRule`], which declares its release.
+/// fractional digits. That lets `SUM(CAST(qty AS bigint))` keep defining
+/// after `qty` widens from `integer` to `bigint`.
 ///
 /// `date` to `timestamp` is exact and `IMMUTABLE`, but not total: a date past
 /// 294276 AD is out of range for `timestamp`, which is a data error (class 22)
@@ -1009,17 +954,14 @@ pub(crate) const PADDING_SENSITIVE_FUNCTIONS: &[&str] = &["OCTET_LENGTH"];
 #[cfg(test)]
 pub(crate) const PADDING_BLIND_FUNCTIONS: &[&str] = &["CHAR_LENGTH", "STRPOS", "REGEXP_COUNT"];
 
-/// Function names the grammar accepts as calculated-field functions,
-/// each rendered as the Postgres function of the same name (per ADR-0004:
-/// the grammar and renderer function sets are one list).
+/// Function names the grammar accepts as calculated-field functions, each
+/// rendered as the Postgres function of the same name.
 ///
-/// The four text functions return Postgres `integer` (`int4`), not `numeric` —
-/// checked against `pg_proc.prorettype` for `strpos`/`octet_length`/
-/// `char_length`/`regexp_count`. The numeric functions (`ABS`, `CEIL`,
-/// `FLOOR`, `ROUND`, `TRUNC`) are typed by their argument, so a name has one
-/// entry per signature ([`function_overloads`], [`resolve_function`]). Declaring them as [`ValueType`] integers is what
-/// makes `char_length(t) + 1` type — and overflow — the way Postgres does,
-/// and what declares the derived column `integer` rather than `numeric`.
+/// The four text functions return Postgres `integer` (`pg_proc.prorettype`),
+/// so `char_length(t) + 1` types and overflows as Postgres does. The numeric
+/// functions (`ABS`, `CEIL`, `FLOOR`, `ROUND`, `TRUNC`) are typed by their
+/// argument, so a name has one entry per signature ([`function_overloads`],
+/// [`resolve_function`]).
 pub const FUNCTIONS: &[FunctionSpec] = &[
     FunctionSpec {
         name: "STRPOS",
@@ -1144,10 +1086,6 @@ pub const FUNCTIONS: &[FunctionSpec] = &[
 ];
 
 /// Every overload of the function named `name` (canonical uppercase).
-///
-/// A name with one signature has one entry. The numeric functions have
-/// several, because Postgres types them by argument: `ABS` of a `smallint`
-/// is `smallint`, of a `numeric` is `numeric`.
 pub fn function_overloads(name: &str) -> impl Iterator<Item = &'static FunctionSpec> + '_ {
     FUNCTIONS.iter().filter(move |spec| spec.name == name)
 }
@@ -1365,45 +1303,23 @@ pub fn lookup_aggregate_function(name: &str) -> Option<&'static FunctionSpec> {
         .find(|spec| spec.name == name)
 }
 
-/// The result type of aggregate `name` over an argument of type `arg` —
-/// [`operator_result_type`]'s aggregate twin, and for the same
-/// reason: once exact integers are their own type, an aggregate's result
-/// type is a *function of its argument's* type in Postgres, not a constant.
+/// The result type of aggregate `name` over an argument of type `arg`, or
 /// `None` for an argument type the aggregate doesn't accept.
 ///
-/// The rules are Postgres's own (`pg_aggregate` → `pg_proc.prorettype`), and
-/// two of them are the kind of thing that looks wrong until you check:
+/// The rules are Postgres's own (`pg_aggregate` → `pg_proc.prorettype`,
+/// checked with `pg_typeof` on a live server):
 ///
-/// * `sum(smallint)` and `sum(integer)` return **`bigint`** — Postgres
-///   widens, because a sum of many `int4`s routinely leaves `int4`. It does
-///   still raise `22003` once the sum leaves `bigint`.
-/// * `sum(bigint)` returns **`numeric`**, not `bigint` — the same reasoning
-///   one step further up, and it is why a `bigint` sum cannot overflow.
-/// * `avg(<any exact integer>)` returns `numeric`; the average of integers
-///   is not an integer.
-///
-/// The float rows are *not* the integer rows'
-/// shape — Postgres does not widen a float sum, because a binary float's
-/// exponent range already covers what widening would buy:
-///
+/// * `sum(smallint)` and `sum(integer)` return **`bigint`**, and raise
+///   `22003` once the sum leaves `bigint`.
+/// * `sum(bigint)` returns **`numeric`**, so a `bigint` sum cannot overflow.
+/// * `avg(<any exact integer>)` returns `numeric`.
 /// * `sum(real)` returns **`real`** and `sum(double precision)` returns
-///   `double precision` — each keeps its argument's type, unlike
-///   `sum(int4) -> bigint`.
-/// * `avg(real)` returns **`double precision`**, not `real` — Postgres
-///   accumulates a `real` average in `float8`. `avg(double precision)` is
-///   `double precision`.
+///   `double precision`: Postgres does not widen a float sum.
+/// * `avg(real)` returns **`double precision`**, as `avg(double precision)`
+///   does.
 ///
-/// All verified with `select pg_typeof(<agg>(x)) from (values
-/// (1.5::real)) t(x)` against a live server, not read off the docs.
-///
-/// `COUNT` is deliberately absent and keeps the constant `Numeric` return
-/// type its [`AGGREGATE_FUNCTION_SPECS`] row declares. It is arity-0
-/// `COUNT(*)` row-counting in this grammar — type-agnostic by construction,
-/// which is why `docs/type-support.md` omits it from every per-type
-/// aggregate cell. Postgres types `count(*)` as `bigint`; aligning that is
-/// orthogonal to the exact-integer split (it would change a derived
-/// column's type for definitions that reference no integer at all) and is
-/// not done here.
+/// `COUNT` is absent: its type is the constant its
+/// [`AGGREGATE_FUNCTION_SPECS`] row declares, whatever the argument.
 pub fn aggregate_result_type(name: &str, arg: ValueType) -> Option<ValueType> {
     aggregate_rule(name, arg).map(Admitted::into_type)
 }
@@ -1473,10 +1389,9 @@ pub fn extreme_type_admitted(value_type: ValueType) -> bool {
     )
 }
 
-/// Identifiers known to be non-immutable (depend on database/session state
-/// rather than solely their inputs), called out per
-/// `docs/expressions.md#immutability` so a rejection can name the
-/// immutability rule rather than reporting a generic unknown-function error.
+/// Identifiers known to be non-immutable (they depend on database or session
+/// state), listed so a rejection can name the rule
+/// (`docs/expressions.md#immutability`) instead of an unknown function.
 pub const NON_IMMUTABLE_NAMES: &[&str] = &[
     "NOW",
     "CURRENT_TIMESTAMP",
@@ -1644,9 +1559,6 @@ mod tests {
 
     /// Every aggregate maps a float argument to a float result and an exact
     /// argument to an exact one.
-    ///
-    /// Pinned so a future aggregate that returns `numeric` for a float
-    /// argument fails loudly.
     #[test]
     fn aggregate_results_stay_in_their_arguments_family() {
         let args = IntWidth::ALL
