@@ -4137,9 +4137,10 @@ pub(super) async fn clear_target(
 ///    [`ApplyPlan::clears`] entry, run *before* that target's own ordered
 ///    pre-lock + upsert/delete below: a truncate-bearing batch always seals
 ///    with `bucket_count = 1` (`seal::seal_phase2`) and is drained under
-///    `next_claimable_segment`'s barrier (no predecessor or successor
-///    segment concurrently draining the same target), so "clear, then
-///    write" is what makes a same-batch post-truncate insert survive.
+///    [`claimable_segments`]' per-table barrier (no segment holding the
+///    truncated table drains beside it; a `JOIN`'s other table is held off
+///    by its lock row), so "clear, then write" is what makes a same-batch
+///    post-truncate insert survive.
 /// 3. **The 1-1 targets on their ledgers** ([`settle_one_to_one_target`]):
 ///    the sorted entry lock, the Re-derive read, the entries' ADR-0002 I2
 ///    test, then the ordered pre-lock + upsert/delete of only the keys it
@@ -4187,7 +4188,7 @@ pub async fn apply_and_mark_drained(
 /// bucket on (see [`drain_many`]'s `owned` filtering), and, since
 /// [`ApplyPlan::versions`] etc. are shared across all of them, must never
 /// mix a truncate-bearing segment with any other (see
-/// [`next_claimable_segments`]'s barrier).
+/// [`next_claimable_segments`]).
 ///
 /// ADR-0009 decision 3: the batch-level span in the propagation tree's
 /// apply phase, parent of every [`apply_target`]/ledger apply span.
@@ -6007,35 +6008,38 @@ struct HaltRetry {
 }
 
 /// The next batch a free worker should pick up: the lowest-`seg_seq`
-/// segment that is `'sealed'` or `'draining'` and not yet fully drained
+/// claimable segment, `'sealed'` or `'draining'` and not yet fully drained
 /// (`drained_mask` short of `(1 << bucket_count) - 1`). Batches drain
 /// roughly in creation order, but nothing enforces it: a worker can be
 /// mid-drain on an earlier segment while this returns a later one.
 ///
 /// Only fenced segments come back. The seal decides a batch's
-/// `has_truncate`, `row_count` and `bucket_count` in the statement that
-/// publishes its fence, so before that they are column defaults,
-/// not the batch's. A segment returned here unfenced could be fenced by the
+/// `has_truncate`, table lists, `row_count` and `bucket_count` in the
+/// statement that publishes its fence, so before that they are column
+/// defaults, not the batch's. A segment returned here unfenced could be fenced by the
 /// time its caller claims it, with a truncate this query never saw, and be
 /// coalesced behind a predecessor the barrier says must drain first.
 ///
-/// The one exception is the truncate barrier: a truncate is whole-keyspace,
-/// but drains are per-bucket, parallel and unordered, so a truncate is a
-/// two-directional drain barrier. Predecessors must drain first (else an
-/// earlier batch's insert would apply after the truncate and wrongly
-/// survive); successors must not drain first (else a later batch's
-/// post-truncate insert would be wiped when the truncate's clear runs). Let
-/// `B` be the lowest `seg_seq` among undrained truncate-bearing segments
-/// (`segments.has_truncate`, decided with the fence — see `seal::seal_phase2`);
-/// this query never returns a segment past `B`. Because it always returns
-/// the *lowest* eligible `seg_seq`, `B` itself is only handed out once every
-/// segment below it has drained: one clause gives both directions.
+/// The one exception is the truncate barrier (R9 in ADR-0002), per table at
+/// batch grain. A truncate is whole-table, but drains are per-bucket,
+/// parallel and unordered, so it orders its batch against the batches that
+/// share a table with it, in both directions. A batch is claimable unless an
+/// undrained truncate-bearing batch below it shares a table with it (else a
+/// later post-truncate insert could be wiped by the clear). A
+/// truncate-bearing batch is claimable once no undrained batch below it holds
+/// a table it truncates (else an earlier insert would apply after the clear
+/// and survive). A batch of other tables passes: a truncate raises only its
+/// own table's floors and resets the other side's structures to values that
+/// don't depend on that side's history
+/// (`docs/decisions/0019-join-transforms.md#truncate-of-either-side-excludes-writers-of-both-behind-a-two-sided-barrier`).
+/// The table sets are `segments.src_tables` and `truncated_tables`, decided
+/// with the fence (`seal::seal_phase2`); `NULL`, a batch an older release
+/// sealed, means every table.
 ///
-/// Sealed segments are fenced strictly in order (R9 in ADR-0002: the
-/// barrier needs them planned in order): the seal gate
-/// (`seal::seal_phase1`) refuses to seal a segment while its predecessor's
-/// fence is unpublished, so no segment past one whose `has_truncate` is
-/// still undecided is ever fenced, and none is returned here.
+/// Sealed segments are fenced strictly in order (the barrier needs them
+/// planned in order): the seal gate (`seal::seal_phase1`) refuses to seal a
+/// segment while its predecessor's fence is unpublished, so every segment
+/// below a fenced one has its tables decided.
 #[cfg(any(test, feature = "internals"))]
 pub async fn next_claimable_segment(
     client: &impl GenericClient,
@@ -6058,46 +6062,33 @@ pub async fn next_claimable_segment(
 /// folded records they produce, so a coalesced batch's shares fit the cap by
 /// construction.
 ///
-/// Runs the same barrier-respecting query as [`next_claimable_segment`],
-/// and adds one rule: **a truncate-bearing segment is never coalesced with
-/// another segment.** The only truncate-bearing segment that can appear in
-/// the result is `B` itself, always the *last* row. So: walk the ascending
-/// rows, taking ordinary segments into the batch, and stop at a
-/// truncate-bearing row, returning it alone if the batch is otherwise
-/// empty, or what's already collected without it otherwise.
+/// Walks [`claimable_segments`] in ascending order and adds one rule: **a
+/// truncate-bearing segment is never coalesced with another segment.** It
+/// comes back alone when it is the lowest claimable segment, and is skipped
+/// otherwise: every segment the query returns above it shares no table it
+/// truncates, so the ones taken may skip it. A coalesced batch need not be
+/// contiguous.
 pub async fn next_claimable_segments(
     client: &impl GenericClient,
     drain_batch_cap: usize,
 ) -> Result<Vec<i64>, ApplyError> {
-    let rows = client
-        .query_typed(
-            "select seg_seq, has_truncate, row_count from segments \
-             where state in ('sealed', 'draining') \
-               and fence_snapshot is not null \
-               and drained_mask <> ((1::bigint << bucket_count) - 1) \
-               and seg_seq <= coalesce( \
-                   (select min(seg_seq) from segments \
-                    where has_truncate \
-                      and drained_mask <> ((1::bigint << bucket_count) - 1)), \
-                   seg_seq \
-               ) \
-             order by seg_seq asc",
-            &[],
-        )
-        .await?;
+    let rows = claimable_segments(client).await?;
 
     let cap = drain_batch_cap as i64;
     let mut rows_taken: i64 = 0;
     let mut batch = Vec::with_capacity(rows.len());
-    for row in rows {
-        let seg_seq: i64 = row.get(0);
-        let has_truncate: bool = row.get(1);
-        let row_count: i64 = row.get(2);
+    for ClaimableSegment {
+        seg_seq,
+        has_truncate,
+        row_count,
+    } in rows
+    {
         if has_truncate {
             if batch.is_empty() {
                 batch.push(seg_seq);
+                break;
             }
-            break;
+            continue;
         }
         if batch.is_empty() {
             // The first segment always comes back. When it is over the cap it
@@ -6114,4 +6105,71 @@ pub async fn next_claimable_segments(
         batch.push(seg_seq);
     }
     Ok(batch)
+}
+
+/// One row of [`claimable_segments`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimableSegment {
+    pub seg_seq: i64,
+    pub has_truncate: bool,
+    pub row_count: i64,
+}
+
+/// Every segment a worker may claim now under [`next_claimable_segment`]'s
+/// barrier, ascending: fenced, `'sealed'` or `'draining'`, not fully drained,
+/// and not held back by the per-table truncate barrier. One statement, so a
+/// poll stays one round trip.
+///
+/// The anti-join runs once per undrained segment against the undrained
+/// segments below it, and the registry holds a handful of rows, since a
+/// drained segment is deleted when its slot retires. With no undrained
+/// truncate-bearing segment it compares two booleans per pair and touches no
+/// array; an idle poll has no candidate and runs it zero times.
+///
+/// A segment that is claimable stays claimable: the segments below it only
+/// drain, and their table sets are fixed at the fence. So a caller may claim
+/// what this returned after it returns, and a worker of an older release,
+/// whose barrier is the global one, claims only what this would return.
+pub async fn claimable_segments(
+    client: &impl GenericClient,
+) -> Result<Vec<ClaimableSegment>, ApplyError> {
+    // `NULL` table lists (a batch an older release sealed) are every table.
+    let barrier = "and not exists ( \
+             select 1 from segments l \
+             where l.seg_seq < s.seg_seq \
+               and l.drained_mask <> ((1::bigint << l.bucket_count) - 1) \
+               and ((l.has_truncate \
+                     and (l.src_tables is null or s.src_tables is null \
+                          or l.src_tables && s.src_tables)) \
+                 or (s.has_truncate \
+                     and (s.truncated_tables is null or l.src_tables is null \
+                          or s.truncated_tables && l.src_tables))))";
+    // Planted bug: no truncate barrier at all. See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let barrier = if crate::plant::visit(crate::plant::Plant::DrainBarrierOff) {
+        ""
+    } else {
+        barrier
+    };
+    let rows = client
+        .query_typed(
+            &format!(
+                "select s.seg_seq, s.has_truncate, s.row_count from segments s \
+                 where s.state in ('sealed', 'draining') \
+                   and s.fence_snapshot is not null \
+                   and s.drained_mask <> ((1::bigint << s.bucket_count) - 1) \
+                   {barrier} \
+                 order by s.seg_seq asc"
+            ),
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| ClaimableSegment {
+            seg_seq: row.get(0),
+            has_truncate: row.get(1),
+            row_count: row.get(2),
+        })
+        .collect())
 }

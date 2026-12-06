@@ -16,9 +16,9 @@ tables it feeds. The machinery lives in `staging::apply`, `staging::fold`, and
 
 ## The ordering hazard
 
-A TRUNCATE is **whole-keyspace**, but drains are **per-bucket, parallel, and out
-of `seg_seq` order** (`next_claimable_segment` does not enforce order). So a
-truncate is a **two-directional drain barrier**:
+A TRUNCATE is **whole-table**, but drains are **per-bucket, parallel, and out
+of `seg_seq` order**. So a truncate is a **two-directional drain barrier** for
+the batches that hold its table:
 
 - **Predecessors must drain first** — else an earlier insert applies *after* the
   truncate clears the target and wrongly survives.
@@ -32,11 +32,17 @@ Enforcement:
    `DELETE` + any same-batch post-truncate writes. A batch over the drain cap
    pages, but the sentinel sorts first and the bucket's cursor orders the pages,
    so the clear still lands first.
-2. **Barrier in `next_claimable_segment`.** `has_truncate` is recorded on the
-   `segments` registry at seal. Let `B` = min `seg_seq` among undrained
-   truncate-bearing segments; a worker may be handed segment `s` only when
-   `s <= B`. Since the query returns the lowest undrained `s`, `B` is handed out
-   only after every `s < B` drains — both directions from one clause.
+2. **Per-table barrier in `claimable_segments`.** The seal records each
+   batch's `src_tables` and `truncated_tables` on the `segments` registry. A
+   batch is claimable unless an undrained truncate-bearing batch below it
+   shares a table with it. A truncate-bearing batch is claimable once no
+   undrained batch below it holds a table it truncates. `NULL` lists (a batch
+   an older release sealed) are every table. A batch of other tables passes a
+   truncate, even when a `JOIN` reads both: a truncate raises only its own
+   table's floors and resets the other side's structures to values that don't
+   depend on that side's history
+   ([ADR-0019](../decisions/0019-join-transforms.md#truncate-of-either-side-excludes-writers-of-both-behind-a-two-sided-barrier)).
+3. **Drains alone.** A truncate-bearing batch is never coalesced with another.
 
 **Both flags are decided over the fenced window, when the fence is published**
 ([03](03-sealing-and-the-fence.md), "The batch is sized when its fence is
@@ -48,12 +54,12 @@ and that can be a batch the flip never saw it in:
 - a writer still open at `S_k` puts it in batch *k+1*, whose window reads slot
   *k* too.
 
-So `has_truncate` and `bucket_count` are computed over the whole window,
-in the same statement that publishes `S_k`, and `next_claimable_segment` only
-hands out fenced segments. Deciding them from the slot at the flip would let a
+So `has_truncate`, the table lists and `bucket_count` are computed over the
+whole window, in the same statement that publishes `S_k`, and
+`claimable_segments` only hands out fenced segments. Deciding them from the slot at the flip would let a
 straddling truncate escape the barrier.
 
-Truncates are rare; fully serializing the drain around one is the right
+Truncates are rare; serializing a table's drain around one is the right
 correctness/throughput trade.
 
 ## Per-key fold correctness

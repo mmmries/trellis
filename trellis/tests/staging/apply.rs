@@ -2518,6 +2518,200 @@ async fn next_claimable_segments_stops_at_the_first_undrained_truncate() {
 }
 
 // ---------------------------------------------------------------------------
+// The truncate barrier is per table (R9, rule 11 of #2193): the claim pins.
+// The final targets of these orders are pinned by `join`'s
+// `truncate_barrier`.
+
+/// Seals one batch holding a row of each of `tables` (a `TRUNCATE` of
+/// `truncate`, if given, first) into `slot`.
+async fn seal_batch(
+    client: &mut Client,
+    slot: &str,
+    truncate: Option<&str>,
+    tables: &[&str],
+) -> i64 {
+    if let Some(table) = truncate {
+        insert_truncate_row(client, slot, table).await;
+    }
+    for table in tables {
+        insert_cdc_row(
+            client,
+            slot,
+            table,
+            "k",
+            "insert",
+            None,
+            Some(r#"{"v":"k"}"#),
+        )
+        .await;
+    }
+    pipeline::seal(client).await
+}
+
+async fn mark_drained(client: &Client, seg_seq: i64) {
+    client
+        .execute(
+            "update segments \
+             set state = 'drained', drained_mask = (1::bigint << bucket_count) - 1 \
+             where seg_seq = $1",
+            &[&seg_seq],
+        )
+        .await
+        .expect("mark drained");
+}
+
+async fn claimable(client: &Client) -> Vec<i64> {
+    apply::claimable_segments(client)
+        .await
+        .expect("claimable segments")
+        .iter()
+        .map(|s| s.seg_seq)
+        .collect()
+}
+
+/// Forward order: a batch of other tables is claimable above an undrained
+/// truncate, and a coalesced claim takes it past the truncate, which waits
+/// for the earlier batch of its own table.
+#[tokio::test]
+async fn a_batch_of_other_tables_passes_an_undrained_truncate() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect_raw(db.dsn()).await;
+
+    let seg1 = seal_batch(&mut client, "seg_0", None, &["orders"]).await;
+    let seg2 = seal_batch(&mut client, "seg_1", Some("orders"), &[]).await;
+    let seg3 = seal_batch(&mut client, "seg_2", None, &["customers"]).await;
+
+    assert_eq!(
+        claimable(&client).await,
+        vec![seg1, seg3],
+        "the truncate waits for seg1; seg3 shares no table with it"
+    );
+    assert_eq!(
+        apply::next_claimable_segments(&client, 10)
+            .await
+            .expect("claim list"),
+        vec![seg1, seg3],
+        "the coalesced claim skips the truncate it may not hold"
+    );
+
+    mark_drained(&client, seg1).await;
+    assert_eq!(claimable(&client).await, vec![seg2, seg3]);
+    assert_eq!(
+        apply::next_claimable_segments(&client, 10)
+            .await
+            .expect("claim list"),
+        vec![seg2],
+        "the lowest claimable segment is the truncate: it drains alone"
+    );
+
+    mark_drained(&client, seg3).await;
+    assert_eq!(claimable(&client).await, vec![seg2]);
+}
+
+/// Forward order with the truncate lowest: the batch of the truncated table
+/// waits, the batch of another table doesn't, and the truncate comes back
+/// alone.
+#[tokio::test]
+async fn only_the_truncated_tables_batches_wait_for_the_truncate() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect_raw(db.dsn()).await;
+
+    let seg1 = seal_batch(&mut client, "seg_0", Some("orders"), &[]).await;
+    let seg2 = seal_batch(&mut client, "seg_1", None, &["orders", "customers"]).await;
+    let seg3 = seal_batch(&mut client, "seg_2", None, &["customers"]).await;
+
+    assert_eq!(claimable(&client).await, vec![seg1, seg3]);
+    assert_eq!(
+        apply::next_claimable_segments(&client, 10)
+            .await
+            .expect("claim list"),
+        vec![seg1]
+    );
+
+    // A peer holds seg1: seg3 still drains, seg2 still waits.
+    mark_drained(&client, seg3).await;
+    assert_eq!(claimable(&client).await, vec![seg1]);
+    mark_drained(&client, seg1).await;
+    assert_eq!(claimable(&client).await, vec![seg2]);
+}
+
+/// Reverse order: a truncate waits only for earlier batches that hold a
+/// table it truncates.
+#[tokio::test]
+async fn a_truncate_waits_only_for_earlier_batches_of_its_table() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect_raw(db.dsn()).await;
+
+    let seg1 = seal_batch(&mut client, "seg_0", None, &["customers"]).await;
+    let seg2 = seal_batch(&mut client, "seg_1", Some("orders"), &["orders"]).await;
+
+    assert_eq!(claimable(&client).await, vec![seg1, seg2]);
+    assert_eq!(
+        apply::next_claimable_segments(&client, 10)
+            .await
+            .expect("claim list"),
+        vec![seg1],
+        "a truncate above the lowest claimable segment is not coalesced"
+    );
+    // The truncate drains first; the earlier batch is still claimable.
+    mark_drained(&client, seg2).await;
+    assert_eq!(claimable(&client).await, vec![seg1]);
+}
+
+/// A batch an older release sealed records no tables (`NULL`): it holds and
+/// truncates every table, so it orders like the global barrier.
+#[tokio::test]
+async fn batches_with_no_recorded_tables_serialize_fully() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect_raw(db.dsn()).await;
+
+    let seg1 = seal_batch(&mut client, "seg_0", None, &["customers"]).await;
+    let seg2 = seal_batch(&mut client, "seg_1", Some("orders"), &[]).await;
+    let seg3 = seal_batch(&mut client, "seg_2", None, &["items"]).await;
+    let forget = async |client: &Client, segs: &[i64]| {
+        client
+            .execute(
+                "update segments set src_tables = null, truncated_tables = null \
+                 where seg_seq = any($1)",
+                &[&segs],
+            )
+            .await
+            .expect("forget the tables");
+    };
+
+    // Every list recorded: seg2 and seg3 are claimable with seg1.
+    assert_eq!(claimable(&client).await, vec![seg1, seg2, seg3]);
+
+    // seg1 unrecorded: the truncate waits for it (it may hold `orders`).
+    forget(&client, &[seg1]).await;
+    assert_eq!(claimable(&client).await, vec![seg1, seg3]);
+
+    // The truncate unrecorded too: it truncates every table, so seg3 waits.
+    forget(&client, &[seg2]).await;
+    assert_eq!(claimable(&client).await, vec![seg1]);
+
+    // Only the truncate unrecorded: the same.
+    client
+        .execute(
+            "update segments set src_tables = '{customers}', truncated_tables = '{}' \
+             where seg_seq = $1",
+            &[&seg1],
+        )
+        .await
+        .expect("record seg1");
+    assert_eq!(claimable(&client).await, vec![seg1]);
+
+    mark_drained(&client, seg1).await;
+    assert_eq!(claimable(&client).await, vec![seg2]);
+    mark_drained(&client, seg2).await;
+    assert_eq!(claimable(&client).await, vec![seg3]);
+}
+
+// ---------------------------------------------------------------------------
 // Two batches for the same key, applied out of order.
 //
 // Segments drain in any order and nothing orders one batch's Phase 3 against

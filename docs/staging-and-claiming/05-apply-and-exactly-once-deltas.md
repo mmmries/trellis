@@ -189,7 +189,7 @@ table:
 | Aggregate group increments (`+new − old`, per change) | yes | **no** | exactly-once (the three properties above), and the group's basis test |
 | Aggregate absolute writes (a build's or a recompute's `GROUP BY`) | **no** | yes | the group lock and the basis, below |
 | 1-1 field writes and deletes, from an image or a Re-derive read | **no** | yes | the 1-1 ledger's entry lock and I2 test, below |
-| Truncate | no | yes | the drain barrier (full serialization) |
+| Truncate | no | yes | the per-table drain barrier (R9), and floors raised only for the truncated table |
 
 I2 is one test on a 1-1 ledger: an Apply changes its entry only if its
 source transaction is not visible in the entry's `__basis`, its `lsn` is above
@@ -355,13 +355,14 @@ truncate floor (`ledger_truncate_floor`) to the truncate's `lsn`. `TRUNCATE` tak
 every later writer's above it; a write later in the truncating transaction
 itself is above it too, since the truncate's own ring row moves the WAL insert
 position on. The floor is the second line of defence: the drain barrier
-already orders the truncate's batch after every earlier one and before every
-later one (no segment above an undrained truncate's is claimable,
-`next_claimable_segments`; see [truncate-propagation-spec.md](truncate-propagation-spec.md)),
-and the fold voids its own batch's rows from before it. Segments are fenced
-in order (the seal gate seals none past an unfenced predecessor), so no
-segment past a truncate's is claimable before the truncate's `has_truncate`
-is decided.
+already orders the truncate's batch after every earlier batch of its table
+and before every later one (`claimable_segments`; see
+[truncate-propagation-spec.md](truncate-propagation-spec.md)), and the fold
+voids its own batch's rows from before it. A batch of other tables may drain
+on either side of it, so a truncate raises only its own table's floors: the
+truncated ledger's, or the truncated side's hidden table's. Segments are
+fenced in order (the seal gate seals none past an unfenced predecessor), so
+no segment past a truncate's is claimable before its tables are decided.
 
 **Release.** Releasing a quarantined key
 (`staging::release_key`) stages one `Recompute` of it and discards the parked

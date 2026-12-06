@@ -371,6 +371,10 @@ fn chained_sweep_tier() -> SweepTier {
         &[PlantPath::SourceDdl],
         generative::plant_sweep::NO_SOURCE_DDL,
     ));
+    not_gated.extend(not_on_path(
+        &[PlantPath::DrainOrder],
+        generative::plant_sweep::NO_DRAIN_ORDER,
+    ));
     SweepTier {
         name: generative::baseline_quarantine::JOIN_CHAINED_TIER,
         known_misses: CHAINED_KNOWN_MISSES,

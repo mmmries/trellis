@@ -910,6 +910,35 @@ pub enum Plant {
     /// No sweep tier gates it: only the source-DDL property draws a disabled
     /// trigger (`generative::plant_sweep`'s `PlantPath::SourceDdl`).
     CaptureSkipTriggerState,
+    /// The drain hands out every undrained fenced segment: no truncate
+    /// barrier (R9), so a batch drains before an earlier truncate of its own
+    /// table, or a truncate before an earlier batch of its table.
+    ///
+    /// Pinned by `staging`'s `apply`
+    /// `next_claimable_segments_stops_at_the_first_undrained_truncate` and
+    /// `only_the_truncated_tables_batches_wait_for_the_truncate`, `join`'s
+    /// `truncate_barrier` `a_batch_of_the_truncated_table_waits_for_the_truncate`,
+    /// and caught by that module's property.
+    DrainBarrierOff,
+    /// A forward-order-only fault (#2193 M2): a 1-1 `JOIN`'s `TRUNCATE` of
+    /// its `FROM` table keeps the target rows whose position-1 `M` entry was
+    /// applied after the truncate. Under the per-table barrier a batch of the
+    /// joined table can drain before an earlier truncate of the `FROM` table,
+    /// and its rows survive the clear; under the global barrier it never
+    /// fires.
+    ///
+    /// Pinned by `join`'s `truncate_barrier`
+    /// `forward_a_batch_of_the_joined_tables_drains_before_an_earlier_truncate`.
+    Join1TruncateKeepsLaterJoined,
+    /// A reverse-order-only fault (#2193 M3, rule 35): an aggregate `JOIN`'s
+    /// `TRUNCATE` of the joined table also raises the `FROM` side's (`P`'s)
+    /// truncate floor, so an earlier `FROM`-side batch that drains after it
+    /// is refused.
+    ///
+    /// Pinned by `join`'s `truncate_barrier`
+    /// `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`
+    /// and `a_truncate_raises_only_its_own_tables_floors`.
+    JoinTruncateRaisesFromFloor,
 }
 
 impl Plant {
@@ -1015,6 +1044,9 @@ impl Plant {
         Plant::NullKeyAsEmpty,
         Plant::HeartbeatOnEngineClock,
         Plant::CaptureSkipTriggerState,
+        Plant::DrainBarrierOff,
+        Plant::Join1TruncateKeepsLaterJoined,
+        Plant::JoinTruncateRaisesFromFloor,
     ];
 
     /// The name [`PLANT_ENV`] takes.
@@ -1121,6 +1153,9 @@ impl Plant {
             Plant::NullKeyAsEmpty => "null_key_as_empty",
             Plant::HeartbeatOnEngineClock => "heartbeat_on_engine_clock",
             Plant::CaptureSkipTriggerState => "capture_skip_trigger_state",
+            Plant::DrainBarrierOff => "drain_barrier_off",
+            Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
+            Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",
         }
     }
 
@@ -1144,6 +1179,8 @@ impl Plant {
                 | Plant::SeamTokenEarly
                 | Plant::CaptureSlotFromSnapshot
                 | Plant::CaptureSkipNestedReread
+                | Plant::DrainBarrierOff
+                | Plant::Join1TruncateKeepsLaterJoined
         )
     }
 }

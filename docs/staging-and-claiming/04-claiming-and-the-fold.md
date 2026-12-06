@@ -292,7 +292,10 @@ a `limit cap + 1` guard (the estimate assumes routes spread evenly across
 buckets).
 A share over the cap, a tripped guard, or a bucket with a cursor from an earlier
 claimant pages instead. Segments coalesce into one drain only while their row
-counts sum under the cap, so a segment over the cap drains alone.
+counts sum under the cap, so a segment over the cap drains alone. A
+truncate-bearing segment never coalesces: it drains alone when it is the
+lowest claimable segment and is skipped otherwise, so a coalesced drain may
+skip segments ([the truncate barrier](truncate-propagation-spec.md#the-ordering-hazard)).
 
 **Page order.** Pages are keyset ranges on `(route, src_table, key)`, compared
 byte-wise. `route` is the stored hash that already defines buckets, so the sort

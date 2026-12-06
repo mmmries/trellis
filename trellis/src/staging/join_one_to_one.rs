@@ -1470,6 +1470,13 @@ async fn truncate_sides(
     truncate: &Truncate,
     mutations: &mut TargetMutations,
 ) -> Result<usize, ApplyError> {
+    // Planted bug: the clear keeps rows joined after the truncate. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let kept = match truncate.from {
+        Some(lsn) => planted_keep_later_joined(txn, shape, lsn).await?,
+        None => false,
+    };
     let sides = truncate
         .from
         .map(|lsn| (Side::From, lsn))
@@ -1515,7 +1522,7 @@ async fn truncate_sides(
     if truncate.from.is_none() {
         return Ok(0);
     }
-    super::apply::clear_target(
+    let cleared = super::apply::clear_target(
         txn,
         &shape.target,
         &shape.pk,
@@ -1524,7 +1531,49 @@ async fn truncate_sides(
         truncate.origin_lsn,
         mutations,
     )
-    .await
+    .await?;
+    #[cfg(any(test, feature = "test-util"))]
+    if kept {
+        let target = ddl::qualified_target_table_ident(&shape.target);
+        txn.batch_execute(&format!(
+            "insert into {target} select * from pg_temp.planted_keep"
+        ))
+        .await?;
+    }
+    Ok(cleared)
+}
+
+/// [`crate::plant::Plant::Join1TruncateKeepsLaterJoined`]: copies the target
+/// rows whose position-1 `M` entry was applied after `lsn` into
+/// `pg_temp.planted_keep`, for the caller to put back after its clear. True
+/// when it fired.
+#[cfg(any(test, feature = "test-util"))]
+async fn planted_keep_later_joined(
+    txn: &Transaction<'_>,
+    shape: &JoinShape,
+    lsn: PgLsn,
+) -> Result<bool, ApplyError> {
+    use crate::plant::{Plant, fires, visit};
+    if !visit(Plant::Join1TruncateKeepsLaterJoined) {
+        return Ok(false);
+    }
+    let target = ddl::qualified_target_table_ident(&shape.target);
+    let key = ddl::pk_key_sql_expr(&shape.pk, Some("t"));
+    txn.batch_execute(&format!(
+        "drop table if exists pg_temp.planted_keep; \
+         create temp table planted_keep on commit drop as select t.* from {target} t \
+         where exists (select 1 from {r} r join {m} mm on mm.k = r.k1 \
+                       where r.__from_key = ({key}) and not mm.__tombstone \
+                         and mm.__applied_lsn > '{lsn}'::pg_lsn)",
+        r = shape.r.ident,
+        m = shape.positions[0].m.ident,
+    ))
+    .await?;
+    let kept: i64 = txn
+        .query_one("select count(*) from pg_temp.planted_keep", &[])
+        .await?
+        .get(0);
+    Ok(fires(Plant::Join1TruncateKeepsLaterJoined, kept > 0))
 }
 
 /// Starts the rebuilds of the targets `ids` ([`definition_locks`])

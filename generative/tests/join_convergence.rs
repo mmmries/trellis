@@ -443,6 +443,10 @@ fn join_sweep_tier() -> SweepTier {
         generative::plant_sweep::NO_SOURCE_DDL,
     ));
     not_gated.extend(not_on_path(
+        &[PlantPath::DrainOrder],
+        generative::plant_sweep::NO_DRAIN_ORDER,
+    ));
+    not_gated.extend(not_on_path(
         &[PlantPath::SourceKey],
         generative::plant_sweep::NO_SOURCE_KEY,
     ));
