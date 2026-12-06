@@ -2705,8 +2705,78 @@ async fn batches_with_no_recorded_tables_serialize_fully() {
         .expect("record seg1");
     assert_eq!(claimable(&client).await, vec![seg1]);
 
+    // Only the batch above the truncate unrecorded (an older release sealed
+    // it after this one sealed the truncate): it may hold `orders`, so it
+    // waits.
+    client
+        .execute(
+            "update segments set src_tables = '{orders}', truncated_tables = '{orders}' \
+             where seg_seq = $1",
+            &[&seg2],
+        )
+        .await
+        .expect("record seg2");
+    forget(&client, &[seg3]).await;
+    assert_eq!(claimable(&client).await, vec![seg1, seg2]);
+
     mark_drained(&client, seg1).await;
     assert_eq!(claimable(&client).await, vec![seg2]);
+    mark_drained(&client, seg2).await;
+    assert_eq!(claimable(&client).await, vec![seg3]);
+}
+
+/// A truncate-bearing batch holds back a later batch that shares any table
+/// with it, not only one of the tables it truncates: rule 11's "shares a
+/// table" is the literal reading.
+#[tokio::test]
+async fn a_truncate_holds_back_every_table_of_its_batch() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect_raw(db.dsn()).await;
+
+    let seg1 = seal_batch(&mut client, "seg_0", Some("orders"), &["customers"]).await;
+    let seg2 = seal_batch(&mut client, "seg_1", None, &["customers"]).await;
+    let seg3 = seal_batch(&mut client, "seg_2", None, &["items"]).await;
+
+    assert_eq!(claimable(&client).await, vec![seg1, seg3]);
+    mark_drained(&client, seg1).await;
+    assert_eq!(claimable(&client).await, vec![seg2, seg3]);
+}
+
+/// A claimed batch (`draining`, no bucket drained yet) holds the barrier in
+/// both directions until every bucket has drained.
+#[tokio::test]
+async fn a_claimed_batch_holds_the_barrier_until_it_drains() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect_raw(db.dsn()).await;
+
+    let seg1 = seal_batch(&mut client, "seg_0", None, &["orders"]).await;
+    let seg2 = seal_batch(&mut client, "seg_1", Some("orders"), &[]).await;
+    let seg3 = seal_batch(&mut client, "seg_2", None, &["orders"]).await;
+    let claim = async |client: &Client, seg_seq: i64| {
+        client
+            .execute(
+                "update segments set state = 'draining' where seg_seq = $1",
+                &[&seg_seq],
+            )
+            .await
+            .expect("claim");
+    };
+
+    claim(&client, seg1).await;
+    assert_eq!(
+        claimable(&client).await,
+        vec![seg1],
+        "seg1 still holds `orders`"
+    );
+    mark_drained(&client, seg1).await;
+    claim(&client, seg2).await;
+    assert_eq!(
+        claimable(&client).await,
+        vec![seg2],
+        "the claimed truncate holds seg3"
+    );
     mark_drained(&client, seg2).await;
     assert_eq!(claimable(&client).await, vec![seg3]);
 }
