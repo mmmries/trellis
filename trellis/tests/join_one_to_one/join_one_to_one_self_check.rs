@@ -632,6 +632,31 @@ async fn a_key_with_two_live_m_entries_is_reported() {
             );
         }
     }
+    // The target reads the newest entry: the older row of key 30 changed
+    // last, and key 40's two new rows, applied together, tie on it and the
+    // higher key wins.
+    step(&mut d, "update public.b set img = 333 where bid = 3").await;
+    step(
+        &mut d,
+        "insert into public.b values (11, 40, 1111, 'd11'), (12, 40, 1212, 'd12')",
+    )
+    .await;
+    for kind in KINDS {
+        let h = hidden(&d, kind).await;
+        let col = format!("{}.live_entries", h.m_name);
+        for limit in [1, 1000] {
+            let walked = walk(&d, &kind.target(), limit).await;
+            assert_eq!(
+                walked.divergences,
+                sorted(vec![
+                    cell("20", &col, Some("2"), Some("1")),
+                    cell("30", &col, Some("2"), Some("1")),
+                    cell("40", &col, Some("3"), Some("1")),
+                ]),
+                "{kind:?} at {limit}, the newest entry read"
+            );
+        }
+    }
 }
 
 // ------------------------------------------------------- changes in flight
@@ -783,6 +808,69 @@ async fn a_planted_error_beside_pending_changes_is_reported_exactly() {
             ),
         )
         .await;
+    }
+}
+
+/// With [`PENDING`], two more images of `b`'s key 20, `b`'s key 60 set
+/// `NULL` and a `b` row inserted on a `NULL` key, all unapplied: a planted
+/// error on an `a` row joined to a pending image of `b` is reported as the
+/// row before the change, at every page size, and an `a` row on a `NULL`
+/// key joins none of them.
+#[tokio::test]
+async fn a_planted_error_on_a_row_joined_to_a_pending_image_is_reported() {
+    let d = start(true).await;
+    for sql in PENDING {
+        write(&d, sql).await;
+    }
+    write(
+        &d,
+        "update public.b set img = img + 1 where bid = 2; \
+         update public.b set img = img + 1 where bid = 2; \
+         update public.b set k = null where bid = 6; \
+         insert into public.b values (9, null, 900, 'k9')",
+    )
+    .await;
+    for kind in KINDS {
+        for limit in [1, 3, 1000] {
+            let (found, all, keys) = compare_walk(&d, &kind.target(), limit).await;
+            assert_eq!(found, Vec::new(), "{kind:?} at {limit}");
+            assert!(!all && keys.is_empty(), "{kind:?} at {limit}");
+        }
+    }
+    for kind in KINDS {
+        let t = kind.name();
+        let user = d.user().await;
+        // a03 on b3 (img pending), a09 on b2 (two images), a12 on b5 (its
+        // key handed to b8), a13 on b6 (its key set `NULL`), a05 on a `NULL`
+        // key (`LEFT` only).
+        let mut expected = Vec::new();
+        for id in ["a03", "a09", "a12", "a13", "a05"] {
+            let row = user
+                .query_opt(
+                    &format!("select total::text from public.{t} where id = $1"),
+                    &[&id],
+                )
+                .await
+                .expect("a target row");
+            let Some(row) = row else {
+                assert_eq!((kind, id), (Kind::Inner, "a05"));
+                continue;
+            };
+            let v: String = row.get(0);
+            let planted = (v.parse::<i64>().expect("an integer") + 1).to_string();
+            expected.push(cell(id, "total", Some(&planted), Some(&v)));
+        }
+        user.batch_execute(&format!(
+            "update public.{t} set total = total + 1 \
+             where id in ('a03', 'a09', 'a12', 'a13', 'a05')"
+        ))
+        .await
+        .expect("plant");
+        let expected = sorted(expected);
+        for limit in [1, 3, 1000] {
+            let (found, _, _) = compare_walk(&d, &kind.target(), limit).await;
+            assert_eq!(found, expected, "{kind:?} at {limit}");
+        }
     }
 }
 
@@ -1541,6 +1629,45 @@ async fn a_target_page_joins_only_its_window_of_a() {
             .expect("explain the page");
             crate::support::plans::assert_page_bounded(&explained, 3);
             assert!(explained.contains("a_pkey"), "{kind:?}\n{explained}");
+        }
+    }
+}
+
+/// With changes to `b` not applied yet, a page of the target part decodes
+/// `b`'s pending images once and matches them to its window in one pass: a
+/// lateral that read them once per window row costs the window times `b`'s
+/// backlog.
+#[tokio::test]
+async fn a_target_page_decodes_the_pending_images_of_b_once() {
+    let mut d = start(true).await;
+    step(
+        &mut d,
+        "insert into public.a select 'b' || lpad(i::text, 4, '0'), (i % 70) * 10, i, 's' \
+         from generate_series(1, 400) i",
+    )
+    .await;
+    d.ctl
+        .batch_execute("analyze public.a; analyze public.b")
+        .await
+        .expect("analyze");
+    write(
+        &d,
+        "update public.b set img = img + 1; \
+         insert into public.b select i, i * 10, i, 'n' from generate_series(7, 69) i",
+    )
+    .await;
+    for kind in KINDS {
+        for after in [None, Some("a10"), Some("b0100")] {
+            let explained = trellis::staging::self_check::explain_page_executed(
+                d.pool(),
+                &kind.target(),
+                after,
+                3,
+            )
+            .await
+            .expect("explain the page");
+            crate::support::plans::assert_read_once(&explained, "__b_pend");
+            crate::support::plans::assert_read_once(&explained, "__b_img");
         }
     }
 }

@@ -50,7 +50,8 @@
 //!
 //! Cost: `t`, `r` and `m` range-scan the source's primary key index and
 //! probe the ledger by its primary key (`t` also each position's table by
-//! its join key, for its window of `a` rows only); `ro` and `mo` look a page
+//! its join key, for its window of `a` rows only, and decodes each
+//! position's pending images once per page); `ro` and `mo` look a page
 //! of ledger keys up in the source by primary key; `d` reads and counts
 //! `M`'s entries by its join-key index.
 
@@ -187,6 +188,13 @@ pub(super) fn check_renders(def: &Definition) -> Result<(), SelfCheckError> {
     }
     Ok(())
 }
+
+/// The columns [`Audit::expected_target`] adds to a position's picked rows:
+/// the `a` key a row is picked for, its entry's `applied_lsn` and its key
+/// text, by which the newest is picked.
+const PICKED_FOR: &str = "__trellis_for";
+const PICKED_LSN: &str = "__trellis_lsn";
+const PICKED_KEY: &str = "__trellis_key";
 
 /// One side of the join: its source, the hidden ledger that copies it and the
 /// columns the ledger holds.
@@ -388,17 +396,24 @@ impl Audit<'_> {
     }
 
     /// The expected target of the `a` rows `rows` (a CTE of rows of
-    /// [`Side::applied`], `a` as `R` has applied it): each with the fields
-    /// of the row on its key at each position, as that position's `M` has
-    /// applied it, the newest live entry's when a key has several (a derived
-    /// table named `e`, its columns `a`'s primary key's and `__f<i>` for each
-    /// field). `on_collations` is [`Self::on_collations`].
+    /// [`Side::applied`], `a` as `R` has applied it, keyed by `__k`): each
+    /// with the fields of the row on its key at each position, as that
+    /// position's `M` has applied it, the newest live entry's when a key has
+    /// several. Returns the CTEs it reads (each ending `, `, after `rows`'s)
+    /// and a derived table named `e`, its columns `a`'s primary key's and
+    /// `__f<i>` for each field. `on_collations` is [`Self::on_collations`].
+    ///
+    /// Each position's rows are picked for every `a` row at once, then
+    /// joined to `rows` by `__k`: a lateral per `a` row would read the
+    /// position's pending images once per row, so a page would cost the
+    /// window times the position's backlog. The pending images are decoded
+    /// once, in their own CTE.
     fn expected_target(
         &self,
         rows: &str,
         pk: &[PrimaryKeyColumn],
         on_collations: &[Vec<Option<String>>],
-    ) -> String {
+    ) -> (String, String) {
         let mut columns: Vec<String> = pk
             .iter()
             .map(|c| format!("a.{n} as {n}", n = quote_ident(&c.name)))
@@ -409,36 +424,50 @@ impl Audit<'_> {
                 .enumerate()
                 .map(|(i, f)| format!("({}) as __f{i}", f.sql)),
         );
-        let laterals: Vec<String> = self
-            .joined
-            .iter()
-            .zip(on_collations)
-            .map(|(joined, collations)| {
-                let side = &joined.side;
-                let ring = side.ring(self.id());
-                let key = ddl::pk_key_sql_expr(&side.pk, Some("x"));
-                format!(
-                    "{join} (select x.* from {applied} x \
-                             left join {m} mm on mm.{key_col} = ({key}) collate \"C\" \
-                                 and not mm.{tomb} \
-                             where {on} \
-                             order by mm.{applied_lsn} desc nulls last, {key} collate \"C\" desc \
-                             limit 1) {alias} on true",
-                    join = if joined.left {
-                        "left join lateral"
-                    } else {
-                        "join lateral"
-                    },
-                    applied = side.applied(&ring),
-                    m = side.ledger.ident,
-                    key_col = quote_ident(schema::KEY_COLUMN),
-                    tomb = quote_ident(schema::TOMBSTONE_COLUMN),
-                    applied_lsn = quote_ident(schema::APPLIED_LSN_COLUMN),
-                    on = Self::on(joined, collations),
-                    alias = joined.alias(),
-                )
-            })
-            .collect();
+        let mut ctes = String::new();
+        let mut joins = Vec::with_capacity(self.joined.len());
+        for (joined, collations) in self.joined.iter().zip(on_collations) {
+            let side = &joined.side;
+            let ring = side.ring(self.id());
+            let [live, pending] = side.applied_branches(&ring);
+            let key = ddl::pk_key_sql_expr(&side.pk, Some("c"));
+            let on = Self::on(joined, collations);
+            let images = format!("__{}_img", side.tag);
+            let pick = format!("__{}_pick", side.tag);
+            // The live rows are probed per `a` row by the table's join-key
+            // index, as a lateral: `offset 0` keeps Postgres from flattening
+            // it into a join that, under a small estimate of `rows`, reads
+            // the whole table per page. The images are joined to `rows` in
+            // one pass. The apply's rule picks the latest applied entry,
+            // then the highest key: `distinct on` keeps the first row of
+            // each `a` key in that order.
+            ctes.push_str(&format!(
+                "{images} as materialized ({pending}), \
+                 {pick} as materialized ( \
+                     select distinct on ({A}) * from ( \
+                         select mm.{applied_lsn} as {LSN}, ({key}) collate \"C\" as {KEY}, c.* \
+                         from (select a.__k as {A}, x.* from {rows} a \
+                               cross join lateral \
+                                   (select x.* from ({live}) x where {on} offset 0) x \
+                               union all \
+                               select a.__k, x.* from {rows} a join {images} x on {on}) c \
+                         left join {m} mm on mm.{key_col} = ({key}) collate \"C\" \
+                             and not mm.{tomb}) p \
+                     order by {A}, {LSN} desc nulls last, {KEY} desc), ",
+                A = PICKED_FOR,
+                LSN = PICKED_LSN,
+                KEY = PICKED_KEY,
+                m = side.ledger.ident,
+                key_col = quote_ident(schema::KEY_COLUMN),
+                tomb = quote_ident(schema::TOMBSTONE_COLUMN),
+                applied_lsn = quote_ident(schema::APPLIED_LSN_COLUMN),
+            ));
+            joins.push(format!(
+                "{join} {pick} {alias} on {alias}.{PICKED_FOR} = a.__k",
+                join = if joined.left { "left join" } else { "join" },
+                alias = joined.alias(),
+            ));
+        }
         // A row the predicate excludes is absent from the expected target,
         // so a target row of it is an extra row. The fields are in the
         // select list of the level whose `WHERE` is the predicate: none is
@@ -447,11 +476,12 @@ impl Audit<'_> {
             .predicate
             .as_ref()
             .map_or_else(String::new, |p| format!(" where ({p}) is true"));
-        format!(
-            "(select {columns} from {rows} a {laterals}{filter}) e",
+        let table = format!(
+            "(select {columns} from {rows} a {joins}{filter}) e",
             columns = columns.join(", "),
-            laterals = laterals.join(" "),
-        )
+            joins = joins.join(" "),
+        );
+        (ctes, table)
     }
 
     /// The statement of a page of the target part. `$1` is the page's limit.
@@ -467,7 +497,8 @@ impl Audit<'_> {
         let carried = keyset.select_carried(&refs);
         let order = keyset.order_by(&refs);
         let key = ddl::pk_key_sql_expr(keyset.columns(), None);
-        let expected = self.expected_target("__win", keyset.columns(), on_collations);
+        let (expected_ctes, expected) =
+            self.expected_target("__win", keyset.columns(), on_collations);
         let recomputed_values: Vec<String> = (0..self.fields.len())
             .map(|i| format!("__f{i}::text"))
             .collect();
@@ -512,7 +543,7 @@ impl Audit<'_> {
             .collect();
         keyset.ranked_in_window(
             &format!(
-                "{a_ctes}{b_ctes}__win as materialized ({window}), \
+                "{a_ctes}{b_ctes}__win as materialized ({window}), {expected_ctes}\
                  recomputed as materialized ({recomputed}), \
                  persisted as materialized ({persisted}), ",
                 a_ctes = a_ring.one_to_one_ctes(&self.a.ledger),
