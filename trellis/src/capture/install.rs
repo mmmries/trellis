@@ -948,8 +948,15 @@ pub async fn uninstall(
     if installed(&*client, schema, table).await? == Installed::Absent {
         return Ok(Progress::Done(false));
     }
-    let mut nodes = descendants(&*client, table).await?;
-    for bearer in bearers(&*client, schema, table).await? {
+    let carrying = bearers(&*client, schema, table).await?;
+    // A node `attempt` can't name and that carries no trigger has none to
+    // drop (`PartitionRefusal::DottedNodeName`).
+    let mut nodes: Vec<String> = descendants(&*client, table)
+        .await?
+        .into_iter()
+        .filter(|node| sql::quoted_table(node).is_ok() || carrying.contains(node))
+        .collect();
+    for bearer in carrying {
         if !nodes.contains(&bearer) {
             nodes.push(bearer);
         }

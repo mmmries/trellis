@@ -397,3 +397,51 @@ async fn a_leaf_whose_name_holds_a_dot_pauses_its_readers_until_it_is_renamed() 
         );
     }
 }
+
+/// A tree of [`SINGLE_TRANSACTION_TABLES`] or more nodes uninstalls node by
+/// node: once a leaf whose name holds a `.` pauses the readers, that
+/// uninstall skips the leaf, which carries no trigger, and finishes.
+///
+/// [`SINGLE_TRANSACTION_TABLES`]: trellis::capture::install::SINGLE_TRANSACTION_TABLES
+#[tokio::test]
+async fn a_large_tree_uninstalls_past_a_leaf_whose_name_holds_a_dot() {
+    let leaves = trellis::capture::install::SINGLE_TRANSACTION_TABLES;
+    let mut ddl = String::from(
+        "create table public.items (id integer not null, g integer not null, \
+         v integer not null, primary key (g, id)) partition by range (g); ",
+    );
+    for i in 0..leaves {
+        ddl.push_str(&format!(
+            "create table public.items_q{i} partition of public.items \
+             for values from ({i}) to ({}); ",
+            i + 1
+        ));
+    }
+    ddl.push_str("insert into public.items select i, i % 16, i from generate_series(1, 160) i;");
+    let mut fx = Fx::start(&ddl).await;
+    fx.exec(&format!(
+        "create table public.\"items.p4\" partition of public.items \
+         for values from ({leaves}) to ({})",
+        leaves + 10
+    ))
+    .await;
+    fx.pass().await;
+    assert_eq!(
+        fx.d.rows("select status from transform_definitions").await,
+        ["(paused)"]
+    );
+    // The pass that finds every reader paused uninstalls the whole tree.
+    fx.pass().await;
+    let triggers: i64 =
+        fx.d.ctl
+            .query_one(
+                "select count(*) from pg_catalog.pg_trigger t \
+                 join pg_catalog.pg_class c on c.oid = t.tgrelid \
+                 where not t.tgisinternal and c.relname like 'items%'",
+                &[],
+            )
+            .await
+            .expect("triggers")
+            .get(0);
+    assert_eq!(triggers, 0);
+}
