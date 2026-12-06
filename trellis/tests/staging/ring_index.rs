@@ -531,11 +531,13 @@ async fn the_window_reads_a_large_slot_through_the_index() {
     seal_and_fence(&mut c).await; // 3, so batch 2's successor is fenced
 
     let (before, _) = seal::fenced_window_plan(&mut c, 2).await.expect("plan");
+    eprintln!("--- no index\n{before}");
     assert!(before.contains("Seq Scan on seg_0"), "{before}");
     assert!(!reads_by_index(&before, 0), "{before}");
 
     assert!(pass(&mut c).await.contains(&0));
     let (short, pinned) = seal::fenced_window_plan(&mut c, 2).await.expect("plan");
+    eprintln!("--- index, no in-progress list\n{short}");
     assert!(reads_by_index(&short, 0), "{short}");
     assert!(!pinned, "no in-progress list, no pin");
 
@@ -543,6 +545,7 @@ async fn the_window_reads_a_large_slot_through_the_index() {
     // sequential scan.
     fabricate_xip(&c, 1, 300).await;
     let (long, pinned) = seal::fenced_window_plan(&mut c, 2).await.expect("plan");
+    eprintln!("--- index, 300 in-progress literals, pinned\n{long}");
     assert!(pinned);
     assert!(reads_by_index(&long, 0), "{long}");
     assert!(long.contains("row_txid = ANY"), "the in list: {long}");
