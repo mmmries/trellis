@@ -583,7 +583,7 @@ async fn target_walk(d: &Driver, target: &str, limit: i64) -> (Vec<Divergence>, 
 
 /// A star's target page reads a window of `a` by a range scan of its
 /// primary key and runs each position's lateral over that window only, with
-/// sequential scans disabled (#2387).
+/// sequential scans disabled.
 #[tokio::test]
 async fn a_star_target_page_joins_only_its_window_of_a() {
     let stars = N3.stars();
@@ -608,10 +608,42 @@ async fn a_star_target_page_joins_only_its_window_of_a() {
     }
 }
 
+/// With changes to `a` not applied yet, a star's target page reads the
+/// pending keys once, not once per window row: a nested loop over them
+/// costs the window times the ring's backlog.
+#[tokio::test]
+async fn a_star_target_page_reads_the_pending_keys_once() {
+    let stars = N3.stars();
+    let d = star::start_seeded(&stars, &wide_seed(N3, 400)).await;
+    d.ctl
+        .batch_execute("analyze public.a; analyze public.b1; analyze public.b2")
+        .await
+        .expect("analyze");
+    d.user()
+        .await
+        .batch_execute("update public.a set x = x + 1 where id % 4 = 0")
+        .await
+        .expect("pending changes");
+    for star in stars {
+        for after in [None, Some("100")] {
+            let explained = trellis::staging::self_check::explain_page_executed(
+                d.pool(),
+                &star.target(),
+                after,
+                3,
+            )
+            .await
+            .expect("explain the page");
+            crate::support::plans::assert_read_once(&explained, "__a_pend");
+        }
+    }
+}
+
 /// A star with a `WHERE` that drops `a` rows 3 to 15, over rows that match
 /// nowhere every seventh key: its target part takes one page per `limit` of
 /// `a`'s forty rows and one that finds the end, and a row planted in the
-/// dropped run or past `a`'s last key is reported at every page size.
+/// dropped run or past `a`'s last key (more than a page of them) is reported
+/// at every page size.
 #[tokio::test]
 async fn a_sparse_star_target_pages_by_a_window_of_a() {
     let stars: Vec<Star> = N3
@@ -630,18 +662,23 @@ async fn a_sparse_star_target_pages_by_a_window_of_a() {
             assert_eq!(found, Vec::new(), "{} at {limit}", star.name());
             assert_eq!(pages, 40 / limit as usize + 1, "{} at {limit}", star.name());
         }
-        let plant = format!("insert into {t} (id) values (8), (41)");
+        // Past `a`'s last key, more rows than a page holds: the target's
+        // side alone bounds those pages.
+        let plant = format!(
+            "insert into {t} (id) values (8); \
+             insert into {t} (id) select i from generate_series(41, 48) i"
+        );
         d.ctl.batch_execute(&plant).await.expect("plant");
+        let mut planted: Vec<Divergence> = std::iter::once(8)
+            .chain(41..=48)
+            .map(|id| extra(&id.to_string()))
+            .collect();
+        planted.sort_by_key(|d| format!("{d:?}"));
         for limit in [1, 2, 3, 7, 1000] {
             let (found, _) = target_walk(&d, &t, limit).await;
-            assert_eq!(
-                found,
-                vec![extra("41"), extra("8")],
-                "{} at {limit}",
-                star.name()
-            );
+            assert_eq!(found, planted, "{} at {limit}", star.name());
         }
-        let undo = format!("delete from {t} where id in (8, 41)");
+        let undo = format!("delete from {t} where id = 8 or id > 40");
         d.ctl.batch_execute(&undo).await.expect("undo");
     }
 }

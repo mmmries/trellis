@@ -1391,7 +1391,8 @@ async fn the_target_part_pages_by_a_window_of_a_however_sparse_the_target() {
 /// A divergence planted in each region of a sparse target is reported
 /// exactly, at every page size: in an `INNER` miss's run, in the `WHERE`'s,
 /// between two `a` keys, on a page's first and last key, and past `a`'s last
-/// key, where the window is empty and the target alone has rows.
+/// key, where the window is empty and the target alone has rows, more than
+/// a page's.
 #[tokio::test]
 async fn a_divergence_in_each_region_of_a_sparse_target_is_reported() {
     let d = start_sparse().await;
@@ -1438,11 +1439,13 @@ async fn a_divergence_in_each_region_of_a_sparse_target_is_reported() {
              insert into public.jl values ('a40', 40 + 500, 'k5', 's40')",
             vec![extra("zz"), missing("a40")],
         ),
+        // More rows past `a`'s last key than a page holds: the target's side
+        // alone bounds those pages.
         (
             "public.jw",
-            "insert into public.jw values ('zz', 1, 'x', 'y')",
-            "delete from public.jw where id = 'zz'",
-            vec![extra("zz")],
+            "insert into public.jw select 'zz' || i, 1, 'x', 'y' from generate_series(1, 8) i",
+            "delete from public.jw where id like 'zz%'",
+            (1..=8).map(|i| extra(&format!("zz{i}"))).collect(),
         ),
     ];
     for (target, plant, undo, expected) in plants {
@@ -1512,7 +1515,7 @@ async fn pending_changes_on_a_windows_keys_are_subtracted() {
 /// primary key and joins only that window: no node reads `a` past the
 /// window or runs a lateral more than once per window row, with sequential
 /// scans disabled. Paging the join of every `a` row past the cursor and
-/// sorting it, as the target part did before #2387, fails this.
+/// sorting it fails this.
 #[tokio::test]
 async fn a_target_page_joins_only_its_window_of_a() {
     let mut d = start(true).await;

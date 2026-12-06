@@ -36,3 +36,19 @@ pub fn assert_page_bounded(explained: &str, limit: i64) {
         );
     }
 }
+
+/// Asserts every executed scan of `cte` ran once: its rows are read in one
+/// pass (a hash, say), not once per row of another input.
+pub fn assert_read_once(explained: &str, cte: &str) {
+    let scans: Vec<(f64, f64, &str)> = executed(explained)
+        .into_iter()
+        .filter(|(_, _, line)| line.contains(&format!("CTE Scan on {cte} ")))
+        .collect();
+    assert!(!scans.is_empty(), "no scan of {cte} in\n{explained}");
+    for (rows, loops, line) in scans {
+        assert!(
+            loops <= 1.0 || rows == 0.0,
+            "{cte} is read {loops} times: {line}\n{explained}"
+        );
+    }
+}

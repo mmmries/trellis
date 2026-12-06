@@ -237,12 +237,18 @@ impl Side {
     /// [`Self::applied`]'s two branches: the live rows of the keys with no
     /// unapplied change, and the row before the unapplied changes of the
     /// others.
+    ///
+    /// The live branch's test is a `not in`, which Postgres runs as one
+    /// hashed subplan. The ring's CTEs are estimated at a row or two, so a
+    /// `not exists` under a `limit` plans as a nested loop that scans every
+    /// pending key once per source row. Without a `NULL` in the list, the
+    /// `not in` is that `not exists`.
     fn applied_branches(&self, ring: &Ring<'_>) -> [String; 2] {
         let pend = ring.pend_cte();
         [
             format!(
                 "select {s} from {ident} s \
-                 where not exists (select 1 from {pend} p where p.__k = {skey})",
+                 where {skey} not in (select p.__k from {pend} p where p.__k is not null)",
                 s = ring.columns.select("s"),
                 ident = self.ident,
                 skey = ddl::pk_key_sql_expr(&self.pk, Some("s")),
