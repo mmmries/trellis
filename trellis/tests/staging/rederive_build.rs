@@ -472,11 +472,11 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
          where ring_slot = ((select ring_slot from segment_pointer) + 1) % {}",
         trellis::staging::append::RING_SIZE
     );
-    let read_next = async || -> (i64, String) {
-        let row = f.raw.query_one(&next_slot, &[]).await.expect("next slot");
+    let read_next = async |raw: &Client| -> (i64, String) {
+        let row = raw.query_one(&next_slot, &[]).await.expect("next slot");
         (row.get(0), row.get(1))
     };
-    let held = read_next().await;
+    let held = read_next(&f.raw).await;
     assert_eq!(held, (sealed[0], "drained".to_string()));
 
     assert_eq!(
@@ -484,6 +484,10 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
         Step::Backpressure,
         "the seal couldn't retire the next slot's segment yet"
     );
+    let retired = trellis::staging::retire_drained_segments(&mut f.raw)
+        .await
+        .expect("retirement pass");
+    assert_eq!(retired, Vec::<i64>::new(), "nor could a retirement pass");
 
     drain(sealed[1]).await;
     drain(sealed[2]).await;
@@ -492,7 +496,14 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
         Step::Chunk,
         "the seal could retire it now, so the chunk doesn't wait for housekeeping"
     );
-    assert_eq!(read_next().await, held, "no retirement pass ran");
+    assert_eq!(read_next(&f.raw).await, held, "no retirement pass ran");
+    let retired = trellis::staging::retire_drained_segments(&mut f.raw)
+        .await
+        .expect("retirement pass");
+    assert!(
+        retired.contains(&held.0),
+        "a retirement pass frees the slot"
+    );
 
     f.run("one").await;
     assert_eq!(f.status("one").await.as_deref(), Some("live"));
