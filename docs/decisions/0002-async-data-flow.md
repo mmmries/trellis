@@ -709,12 +709,18 @@ The steps are in [builds](../staging-and-claiming/builds.md).
 
 - **Must:** the definition is **applying from the commit that starts its
   build**; registration does no more than register. Nothing is skipped, so
-  there is no go-live re-read, no orphan sweep and no catch-up. A change
-  committed before the start that drains after it is in a batch at or below
-  the start's segment, whose keys a 1-1 page re-derives rather than applies.
+  there is no go-live re-read, no orphan sweep and no catch-up. The start
+  records its transaction, not a segment. A 1-1 page re-derives rather than
+  applies its keys when the fence below its oldest batch does not show the
+  start; every change committed before the start that drains after it is in
+  such a page. A start recorded by a release before 0.5.0 holds a segment,
+  and a page whose oldest batch is at or below it re-derives.
   *Evidence:* in four 10M-row runs of a chunked-build prototype under 2,000
   writes/s the oracle matched, with 196–361k changes correctly skipped by
-  chunk bases and 0 in-progress ids.
+  chunk bases and 0 in-progress ids. With fence-only seals, recording the
+  active segment let a start commit two seals after its read, and a dropped
+  delete stayed in the target in 7 of 20 scenarios of my model; the
+  transaction rule was exact in all 20 and in 8 soak runs.
 - **Must:** a chunk is one short transaction. It reads the range's keys and
   locks their entries in key order, inserting a placeholder for each key that
   has none. Then one statement takes the snapshot, reads the keys' source

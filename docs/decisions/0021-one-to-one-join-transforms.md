@@ -175,7 +175,7 @@ not in the entry's basis, its position is past the entry's applied position,
 and it is above its table's truncate floor. Each check alone was wrong in
 some interleaving (#1375). A Re-derive of any table is what every producer
 stages (a build chunk, a rebuild, `request_backfill`, a quarantine release,
-catch-up, and a page whose segment predates the build):
+catch-up, and a page that predates the build):
 
 - Before its `J` lock, the page reads the row's live join keys, unlocked, and
   adds them to its key set alongside the keys the entry holds: every
@@ -311,11 +311,10 @@ in the same batch applies to the emptied table:
   its floor. It changes every target
   row, so it starts a target rebuild rather than recomputing in the page. A
   rebuild's start takes the definition rows of everything it rebuilds, in id
-  order, then their lock rows, then the segment pointer. So the page takes
-  the definition rows of every target whose `b` it truncates `FOR UPDATE`, in
-  id order, before its first lock row, and starts the rebuilds after it has
-  marked its segments drained, since seal phase 1 takes a segment's row
-  before the pointer. From the commit the transform reads `backfilling` and
+  order, then their lock rows. So the page takes the definition rows of every
+  target whose `b` it truncates `FOR UPDATE`, in id order, before its first
+  lock row, and starts the rebuilds after it has marked its segments drained.
+  From the commit the transform reads `backfilling` and
   keeps applying. Until the build's chunk reaches it, a target row stays as it
   was, its `b` columns and its membership included (a row the emptied `M`
   admits, as an anti-join's does, appears only then), and a change of `a`
@@ -493,11 +492,13 @@ key like any other.
 
 A chunk waits at most a second for a lock a page holds, then gives up and
 retries, so a page is never queued behind a chunk that queues behind another
-page. Pages whose segment predates the build re-derive. A build start takes
-the lock row `FOR UPDATE` as it records that segment, so it waits for the
-pages in flight. A start of several takes their lock rows in the order a page
-does, by target name. A one-transaction build is not an option: at 100M `a`
-rows it took 834 s, and a concurrent page waited 807 s behind it. In 10k-row
+page. Pages that predate the build re-derive
+([ADR-0002](0002-async-data-flow.md#a-build-is-re-derive-over-chunks-and-applies-from-its-first-chunk)).
+A build start takes the lock row `FOR UPDATE` as it records its transaction,
+so it waits for the pages in flight. A start of several takes their lock rows
+in the order a page does, by target name. A one-transaction build is not an
+option: at 100M `a` rows it took 834 s, and a concurrent page waited 807 s
+behind it. In 10k-row
 chunks on 4 workers the build took 446 s, and no page waited longer than
 0.74 s (#1375 Y3).
 
