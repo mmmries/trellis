@@ -264,6 +264,13 @@ writer is the application, at whatever isolation level it chose.
   Reading by block ranges recorded at each fence lost rows in the model and
   in Trellis, because Postgres can place a row written after a fence below
   the fence's block count.
+- A batch sealed by a release before 0.5.0, and the batch that is active
+  when 0.5.0 claims the instance, keep the both-slots read they were written
+  under: every row of the batch's own slot that its fence shows, and none of
+  the slot the next batch owns. *Evidence:* a transaction that wrote on both
+  sides of an old seal's mirror set has one row in each of two batches, so
+  no fence window describes them; reading such batches as plain windows lost
+  and doubled rows in my model.
 - **Must:** the writer reads the active slot through the sequence mirror,
   and its xid is assigned in the same statement as that read. *Evidence:*
   `REPEATABLE READ` and `SERIALIZABLE` writers across flips read a pointer
