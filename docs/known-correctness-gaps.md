@@ -45,7 +45,6 @@ self-check` runs it from the CLI.
 | [A partitioned source renamed or re-parented and back within one pass](#a-partitioned-source-renamed-or-re-parented-and-back-within-one-pass) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
 | [A short-lived leaf beside a `DEFAULT` partition](#a-short-lived-leaf-beside-a-default-partition) | `self_check` | documented |
 | [A leaf detached and attached again around a `pg_upgrade`](#a-leaf-detached-and-attached-again-around-a-pg_upgrade) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
-| [A partition whose name holds a dot](#a-partition-whose-name-holds-a-dot) | `self_check` | [#2384](https://github.com/salesforce-misc/trellis/issues/2384) |
 | **Key values Trellis reserves** | | |
 | [A source key equal to the truncate marker](#a-source-key-equal-to-the-truncate-marker) | `self_check` | [#2383](https://github.com/salesforce-misc/trellis/issues/2383) |
 | **Changes made outside Trellis to what it owns** | | |
@@ -89,8 +88,6 @@ while every rule holds.
   `DEFAULT` partition and removing it, and between partition maintenance and
   a `pg_upgrade`
   ([below](#a-merge-that-moves-a-row-to-another-partition)).
-* **Give no partition of a source a name that holds a `.`**
-  ([below](#a-partition-whose-name-holds-a-dot)).
 * **Give no source row the key Trellis reserves for a `TRUNCATE`**
   ([below](#a-source-key-equal-to-the-truncate-marker)).
 * **Repair after DDL that rewrites a read column's values** in one of the
@@ -494,28 +491,6 @@ maintenance before an upgrade, and after the upgrade before detaching or
 attaching a partition.
 
 **Ends with:** [#1652](https://github.com/salesforce-misc/trellis/issues/1652).
-
-<a id="dotted-partition-name"></a>
-
-### A partition whose name holds a dot
-
-**When:** a partition of a partitioned source has a quoted name that holds a
-`.` (`"events.2026"`), and is created or attached after the source's capture
-was installed. A source that already has one when its first transform is
-defined doesn't build: the definition reports a `capture_failure`.
-
-**What goes wrong:** the reconcile pass installs no capture triggers on the
-partition and doesn't record it; it logs a warning each pass and pauses
-nothing. Writes through the parent are captured.
-A write or a `TRUNCATE` that names the partition itself is not, and the
-groups it touched stay as they were.
-
-**Detected by:** `self_check`.
-
-**Repair:** rename the partition to a name without a `.`. The next reconcile
-pass captures it and corrects its groups.
-
-**Ends with:** [#2384](https://github.com/salesforce-misc/trellis/issues/2384).
 
 ## Key values Trellis reserves
 

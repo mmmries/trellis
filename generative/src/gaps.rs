@@ -35,8 +35,6 @@ pub enum Gap {
     DefaultPartitionShortLeaf,
     /// `docs/known-correctness-gaps.md#leaf-reattach-around-upgrade`
     LeafReattachAroundUpgrade,
-    /// `docs/known-correctness-gaps.md#dotted-partition-name`
-    DottedPartitionName,
     /// `docs/known-correctness-gaps.md#truncate-marker-key`
     TruncateMarkerKey,
     /// `docs/known-correctness-gaps.md#owned-tables-written`
@@ -73,7 +71,7 @@ pub enum Repair {
 
 impl Gap {
     /// Every entry, in the register's order.
-    pub const ALL: [Gap; 18] = [
+    pub const ALL: [Gap; 17] = [
         Gap::AlterTypeRewrite,
         Gap::EnumLabelReadded,
         Gap::ColumnNameSwap,
@@ -85,7 +83,6 @@ impl Gap {
         Gap::SourceRenameRoundtrip,
         Gap::DefaultPartitionShortLeaf,
         Gap::LeafReattachAroundUpgrade,
-        Gap::DottedPartitionName,
         Gap::TruncateMarkerKey,
         Gap::OwnedTablesWritten,
         Gap::PartialRestore,
@@ -108,7 +105,6 @@ impl Gap {
             Gap::SourceRenameRoundtrip => "source-rename-roundtrip",
             Gap::DefaultPartitionShortLeaf => "default-partition-short-leaf",
             Gap::LeafReattachAroundUpgrade => "leaf-reattach-around-upgrade",
-            Gap::DottedPartitionName => "dotted-partition-name",
             Gap::TruncateMarkerKey => "truncate-marker-key",
             Gap::OwnedTablesWritten => "owned-tables-written",
             Gap::PartialRestore => "partial-restore",
@@ -130,7 +126,6 @@ impl Gap {
             | Gap::LeafReattachAroundUpgrade => Repair::PauseResume,
             Gap::NondeterministicCollation => Repair::UndoThenBackfill,
             Gap::DeferrableKeyReplicaDuplicate
-            | Gap::DottedPartitionName
             | Gap::OwnedTablesWritten
             | Gap::PartialRestore
             | Gap::TransactionPooler => Repair::None,
