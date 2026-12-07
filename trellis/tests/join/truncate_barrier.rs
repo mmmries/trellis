@@ -7,17 +7,19 @@
 //! cross-table orders the barrier allows (a batch of other tables before an
 //! earlier truncate, a truncate before an earlier batch of other tables) and
 //! check floor locality (rule 35). `property_truncate_barrier_reorders_converge`
-//! (`#[ignore]`d) draws random batches and drains them with several
-//! concurrent workers, each claiming from `apply::claimable_segments`.
+//! (`#[ignore]`d, run by the GitHub nightly) draws batches and drains them
+//! with several concurrent workers, each claiming from
+//! `apply::claimable_segments`. Every other case aims at one order of a
+//! truncate and a batch of a joined table (`AIMS`, in rotation); the rest
+//! rotate through the table groups. Stragglers, batches with no table lists
+//! and a peer stalled on a half-drained claim are drawn in both.
 //!
 //! Run the property with
 //! `TRUNCATE_BARRIER_CASES=<n> TRUNCATE_BARRIER_SEED=<s> cargo test -p trellis
 //! --test join truncate_barrier::property_ -- --ignored`. Its controls are the
 //! `drain_barrier_off`, `join1_truncate_keeps_later_joined` and
-//! `join_truncate_raises_from_floor` plants (`TRELLIS_TEST_PLANT`);
-//! `TRUNCATE_BARRIER_GROUP=<i>` holds every case to `GROUPS[i]`, which the
-//! two `JOIN` plants need to fire often (`1` for the first, `0` for the
-//! second).
+//! `join_truncate_raises_from_floor` plants (`TRELLIS_TEST_PLANT`).
+//! `TRUNCATE_BARRIER_GROUP=<i>` holds every case to `GROUPS[i]`.
 //!
 //! The ring has four slots, so at most three batches are undrained at once
 //! and most reorders are of two batches.
@@ -539,6 +541,12 @@ struct Tally {
     fuse_resumes: u64,
     max_undrained: u64,
     deep_picks: u64,
+    aimed: u64,
+    stragglers: u64,
+    null_lists: u64,
+    stalls: u64,
+    reclaims: u64,
+    definition_resumes: u64,
 }
 
 async fn start() -> Driver {
@@ -651,11 +659,29 @@ async fn check(d: &mut Driver, ctx: &str, walk: bool, dyns: &[String], t: &mut T
         "update public.a1 set x = 0 where x = 20; update public.b1 set w = 0 where w >= 49",
     )
     .await;
-    for _ in 0..3 {
+    for _ in 0..4 {
         trellis::staging::build::settle_builds_with(d.pool(), 3).await;
         soft_settle(d).await;
         correct(d).await;
         soft_settle(d).await;
+        // Enough held keys trip the definition's fuse (`jq`'s overflows);
+        // `RESUME` it now that the repair removed them.
+        let fused = d
+            .rows("select target_table from transform_definitions where status = 'quarantined'")
+            .await;
+        for target in &fused {
+            let target = target.trim_matches(['(', ')']);
+            trellis::staging::quarantine::resume_transform(d.pool(), target)
+                .await
+                .unwrap_or_else(|e| panic!("{ctx}: resume {target}: {e:?}"));
+            t.definition_resumes += 1;
+        }
+        if !fused.is_empty() {
+            trellis::intake::harness::start_registered_builds(d.pool())
+                .await
+                .expect("start the re-derive builds");
+            continue;
+        }
         let held = d
             .ctl
             .query(
@@ -689,13 +715,33 @@ async fn check(d: &mut Driver, ctx: &str, walk: bool, dyns: &[String], t: &mut T
     for row in fused {
         let (target, column): (String, String) = (row.get(0), row.get(1));
         let bare = target.trim_start_matches("public.").to_string();
-        if trellis::staging::quarantine::resume_column(d.pool(), &target, &column)
-            .await
-            .is_err()
-        {
-            trellis::staging::quarantine::resume_column(d.pool(), &bare, &column)
-                .await
-                .expect("resume column");
+        // A column resumes only while its definition is live or
+        // re-deriving; the rebuild a drained `TRUNCATE` of a joined table
+        // starts must end first.
+        let mut tries = 0;
+        loop {
+            let resumed =
+                match trellis::staging::quarantine::resume_column(d.pool(), &target, &column).await
+                {
+                    Ok(_) => Ok(()),
+                    Err(_) => trellis::staging::quarantine::resume_column(d.pool(), &bare, &column)
+                        .await
+                        .map(|_| ()),
+                };
+            match resumed {
+                Ok(()) => break,
+                Err(trellis::staging::ApplyError::DefinitionNotLive { .. }) if tries < 3 => {
+                    tries += 1;
+                    trellis::staging::build::settle_builds_with(d.pool(), 3).await;
+                    soft_settle(d).await;
+                }
+                Err(e) => {
+                    let status = d
+                        .rows("select target_table, status, build from transform_definitions")
+                        .await;
+                    panic!("{ctx}: resume column {target}.{column}: {e:?}; {status:?}");
+                }
+            }
         }
         t.fuse_resumes += 1;
     }
@@ -745,6 +791,51 @@ const GROUPS: [&[&str]; 5] = [
     &["pa", "b"],
 ];
 
+/// How a worker picks from the claimable set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// `next_claimable_segments`, as a drain worker does.
+    Production,
+    /// One truncate-bearing batch, or any plain ones, at random.
+    Random,
+    /// Plain batches first: a batch drained above an undrained truncate.
+    Forward,
+    /// A truncate-bearing batch first: a truncate drained above an
+    /// undrained batch.
+    Reverse,
+}
+
+/// An aimed case in `GROUPS[.0]`: a `TRUNCATE .1` batch and a batch of `.2`
+/// only, sealed in the order `.3` then reverses (`Forward`: the truncate
+/// sealed first, `Reverse`: second), with every table refilled first so
+/// the two tables' rows join. Some workers claim in that direction.
+/// `[a1][b1]` forward and `[b][a]` reverse come round twice.
+#[derive(Debug)]
+struct Aim(usize, &'static str, &'static str, Mode);
+
+const AIMS: [Aim; 20] = [
+    Aim(1, "a1", "b1", Mode::Forward),
+    Aim(0, "b", "a", Mode::Reverse),
+    Aim(0, "a", "b", Mode::Forward),
+    Aim(1, "b1", "a1", Mode::Reverse),
+    Aim(4, "b", "pa", Mode::Reverse),
+    Aim(1, "b1", "b1", Mode::Forward),
+    Aim(3, "a1", "b3", Mode::Forward),
+    Aim(1, "b2", "a1", Mode::Reverse),
+    Aim(0, "b", "a", Mode::Forward),
+    Aim(2, "b", "a1", Mode::Reverse),
+    Aim(1, "a1", "b1", Mode::Forward),
+    Aim(0, "b", "b", Mode::Forward),
+    Aim(4, "pa", "b", Mode::Forward),
+    Aim(0, "a", "b", Mode::Reverse),
+    Aim(1, "b1", "a1", Mode::Forward),
+    Aim(0, "b", "a", Mode::Reverse),
+    Aim(3, "b4", "a1", Mode::Reverse),
+    Aim(2, "a1", "b", Mode::Forward),
+    Aim(4, "pa", "pa", Mode::Forward),
+    Aim(1, "a1", "b2", Mode::Forward),
+];
+
 /// What one worker claimed, measured against the undrained batches it read
 /// just before.
 #[derive(Default, Debug)]
@@ -759,49 +850,59 @@ struct Claim {
     deep: u64,
 }
 
-/// One drain worker: reads `apply::claimable_segments`, takes either the
-/// production list (`next_claimable_segments`) or a random claim from the
-/// claimable set (one truncate-bearing batch, or any plain ones), and drains
-/// it with `drain_many`. Never decides claimability itself.
-async fn worker(pool: trellis::pool::Pool, name: String, seed: u64, production: bool) -> Claim {
+/// One drain worker: reads `apply::claimable_segments`, takes a claim from
+/// the claimable set as `mode` says (the production list, one
+/// truncate-bearing batch alone, or plain ones), and drains it with
+/// `drain_many`. Never decides claimability itself.
+async fn worker(pool: trellis::pool::Pool, name: String, seed: u64, mode: Mode) -> Claim {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let client = pool.get().await.expect("pool");
     let und = undrained(&client).await;
     let ok = apply::claimable_segments(&**client)
         .await
         .expect("claimable segments");
-    let segs: Vec<i64> = if production {
-        apply::next_claimable_segments(&**client, 1_000)
+    let plain: Vec<i64> = ok
+        .iter()
+        .filter(|s| !s.has_truncate)
+        .map(|s| s.seg_seq)
+        .collect();
+    let trunc: Vec<i64> = ok
+        .iter()
+        .filter(|s| s.has_truncate)
+        .map(|s| s.seg_seq)
+        .collect();
+    let one = |r: &mut Rng, v: &[i64]| vec![v[r.below(v.len() as u64) as usize]];
+    let segs: Vec<i64> = match mode {
+        Mode::Production => apply::next_claimable_segments(&**client, 1_000)
             .await
-            .expect("the claim list")
-    } else {
-        let plain: Vec<i64> = ok
-            .iter()
-            .filter(|s| !s.has_truncate)
-            .map(|s| s.seg_seq)
-            .collect();
-        let trunc: Vec<i64> = ok
-            .iter()
-            .filter(|s| s.has_truncate)
-            .map(|s| s.seg_seq)
-            .collect();
-        if !trunc.is_empty() && (plain.is_empty() || r.chance(0.4)) {
-            vec![trunc[r.below(trunc.len() as u64) as usize]]
-        } else if plain.len() >= 2 && r.chance(0.4) {
-            let sub: Vec<i64> = plain.iter().copied().filter(|_| r.chance(0.6)).collect();
-            if sub.is_empty() { plain } else { sub }
-        } else if plain.is_empty() {
-            Vec::new()
-        } else if r.chance(0.5) {
-            vec![plain[plain.len() - 1]]
-        } else {
-            vec![plain[r.below(plain.len() as u64) as usize]]
+            .expect("the claim list"),
+        Mode::Forward if !plain.is_empty() => {
+            if r.chance(0.5) {
+                plain.clone()
+            } else {
+                vec![plain[plain.len() - 1]]
+            }
+        }
+        Mode::Reverse if !trunc.is_empty() => one(&mut r, &trunc),
+        Mode::Forward | Mode::Reverse | Mode::Random => {
+            if !trunc.is_empty() && (plain.is_empty() || r.chance(0.4)) {
+                one(&mut r, &trunc)
+            } else if plain.len() >= 2 && r.chance(0.4) {
+                let sub: Vec<i64> = plain.iter().copied().filter(|_| r.chance(0.6)).collect();
+                if sub.is_empty() { plain } else { sub }
+            } else if plain.is_empty() {
+                Vec::new()
+            } else if r.chance(0.5) {
+                vec![plain[plain.len() - 1]]
+            } else {
+                one(&mut r, &plain)
+            }
         }
     };
     drop(client);
     let mut claim = Claim {
         segs: segs.clone(),
-        production,
+        production: mode == Mode::Production,
         undrained: und.len() as u64,
         ..Claim::default()
     };
@@ -882,6 +983,8 @@ async fn write_batch(
             }
             txn.push_str("commit");
             sql.push(txn);
+        } else if forced.is_some() {
+            sql.push(touch(r, tb));
         }
         for _ in 0..1 + r.below(4) {
             sql.push(stmt(r, tb));
@@ -898,7 +1001,57 @@ async fn write_batch(
     for s in &sql {
         exec(d, s).await;
     }
-    (d.seal().await, sql)
+    // A straggler: a write the seal's fence doesn't see, committed after it,
+    // which the next batch claims through its predecessor half. After a
+    // truncate it writes the truncated table, so the next batch holds it.
+    let late = if r.chance(0.2) {
+        let s = stmt(r, tables[0]);
+        let c = d.user().await;
+        c.batch_execute(&format!("begin; {s}"))
+            .await
+            .ok()
+            .map(|()| (c, s))
+    } else {
+        None
+    };
+    let seq = d.seal().await;
+    if let Some((c, s)) = late {
+        let _ = c.batch_execute("commit").await;
+        sql.push(format!("late: {s}"));
+        t.stragglers += 1;
+    }
+    // A batch as an older release seals it: no table lists, so it holds and
+    // truncates every table.
+    if r.chance(0.06) {
+        d.ctl
+            .execute(
+                "update segments set src_tables = null, truncated_tables = null \
+                 where seg_seq = $1",
+                &[&seq],
+            )
+            .await
+            .expect("forget the tables");
+        sql.push("no table lists".into());
+        t.null_lists += 1;
+    }
+    (seq, sql)
+}
+
+/// A write that changes a subset of `table`'s rows whatever its state, so a
+/// batch of it reaches the rows joined to another table's.
+fn touch(r: &mut Rng, table: &str) -> String {
+    let (col, modulo) = match table {
+        "a" | "pa" => ("x", 20),
+        "b" => ("y", 20),
+        "a1" => ("x", 19),
+        _ => ("w", 45),
+    };
+    let m = 1 + r.below(3);
+    format!(
+        "update public.{table} set {col} = coalesce({col}, 0) % {modulo} + 1 \
+         where id % {m} = {}",
+        r.below(m)
+    )
 }
 
 async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
@@ -908,20 +1061,31 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
     let mut zcol = 0;
     seed(&mut d, &mut r).await;
     check(&mut d, "seeded", true, &dyns, t).await;
+    let held_group = std::env::var("TRUNCATE_BARRIER_GROUP")
+        .ok()
+        .and_then(|g| g.parse::<usize>().ok());
+    let aims: Vec<&Aim> = AIMS
+        .iter()
+        .filter(|a| held_group.is_none_or(|g| a.0 == g))
+        .collect();
+    let offset = r.below(1_000);
     for case in 0..cases {
         t.cases += 1;
-        let ctx = format!("seed {seed0} case {case}");
-        let group = match std::env::var("TRUNCATE_BARRIER_GROUP")
-            .ok()
-            .and_then(|g| g.parse::<usize>().ok())
-        {
-            Some(g) => GROUPS[g],
-            None => GROUPS[r.below(GROUPS.len() as u64) as usize],
+        // Even cases aim at one cross-table (or same-table) order, odd ones
+        // draw freely; both rotate so every aim and group comes round.
+        let turn = (case / 2 + offset) as usize;
+        let aim = (case % 2 == 0 && !aims.is_empty()).then(|| aims[turn % aims.len()]);
+        let ctx = format!("seed {seed0} case {case} aim {aim:?}");
+        let group = match (aim, held_group) {
+            (Some(a), _) => GROUPS[a.0],
+            (None, Some(g)) => GROUPS[g],
+            (None, None) => GROUPS[turn % GROUPS.len()],
         };
-        if r.chance(0.12) {
+        if aim.is_some() || r.chance(0.12) {
             seed(&mut d, &mut r).await;
             soft_settle(&mut d).await;
         }
+        t.aimed += u64::from(aim.is_some());
         // Held keys of `jq` (a1.x = 20 joined to b1.w = 50), so the case's
         // reorders run with keys held.
         if group.contains(&"b1") && r.chance(0.5) {
@@ -941,14 +1105,23 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
         let total = 2 + r.below(3);
         let mut to_write = total;
         // 0: random; 1: [truncate X][Y only]; 2: [Y only][truncate X].
-        let pattern = [0, 1, 1, 1, 1, 2, 2, 2, 0, 1][r.below(10) as usize];
-        let x_t = group[r.below(group.len() as u64) as usize];
-        let y_t = loop {
+        let mut pattern = [0, 1, 1, 1, 1, 2, 2, 2, 0, 1][r.below(10) as usize];
+        let mut x_t = group[r.below(group.len() as u64) as usize];
+        let mut y_t = loop {
             let y = group[r.below(group.len() as u64) as usize];
             if y != x_t {
                 break y;
             }
         };
+        if let Some(&Aim(_, x, y, dir)) = aim {
+            (x_t, y_t) = (x, y);
+            pattern = if dir == Mode::Reverse { 2 } else { 1 };
+        }
+        // The aimed order for some workers' claims (the rest claim as in a
+        // free case).
+        let aimed_mode = aim.map(|a| a.3);
+        let mut stalled = false;
+        let mut first_drain = true;
         // An aggregate-JOIN build started mid-case.
         let mut dyn_at = if group.contains(&"b") && dyns.len() < 4 && r.chance(0.3) {
             Some(1 + r.below(3))
@@ -963,6 +1136,27 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
             let und = undrained(&d.ctl).await;
             if und.is_empty() && to_write == 0 {
                 break;
+            }
+            // The stalled peer's claim goes stale and is reclaimed, so
+            // another worker resumes its batch where its cursor stands.
+            if stalled && r.chance(0.3) {
+                d.ctl
+                    .execute(
+                        "update seg_claims set claimed_at = now() - interval '1 hour' \
+                         where claimed_by = 'stall'",
+                        &[],
+                    )
+                    .await
+                    .expect("age the stalled claim");
+                trellis::staging::liveness::reclaim_stale(
+                    &d.ctl,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+                .expect("reclaim the stalled claim");
+                log.push("reclaim".into());
+                t.reclaims += 1;
+                stalled = false;
             }
             if let Some(at) = dyn_at
                 && steps as u64 >= at
@@ -985,7 +1179,9 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
             }
             d.retire().await;
             let held = count(&d, "select count(*) from segments").await;
-            if to_write > 0 && held < 4 && (und.is_empty() || r.chance(0.8)) {
+            // An aimed case seals its two batches before any drain.
+            let aimed_pair = aim.is_some() && total - to_write < 2;
+            if to_write > 0 && held < 4 && (und.is_empty() || aimed_pair || r.chance(0.8)) {
                 let index = total - to_write;
                 to_write -= 1;
                 let forced = match (pattern, index) {
@@ -1029,17 +1225,56 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
                 }
                 continue;
             }
+            // A peer claims a batch, commits one page and stops with its
+            // claim held: the batch stays undrained, claimed, half applied.
+            if !stalled && r.chance(0.12) {
+                let ok = apply::claimable_segments(&d.ctl)
+                    .await
+                    .expect("claimable segments");
+                if !ok.is_empty() {
+                    let seg = ok[r.below(ok.len() as u64) as usize].seg_seq;
+                    let mut hooks = apply::DrainHooks {
+                        stop_after_pages: Some(1),
+                        ..apply::DrainHooks::default()
+                    };
+                    let pool = d.pool().counting_as_background();
+                    let cap = 1 + r.below(3) as usize;
+                    let out = trellis::pool::count_background_connections_in(
+                        apply::drain_many_with_hooks(
+                            &pool,
+                            &[seg],
+                            "stall",
+                            1,
+                            drain_driver::WAKE,
+                            cap,
+                            &mut hooks,
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("stall: drain {seg}: {e:?}"));
+                    let left = out.is_some_and(|o| o.segments_drained.iter().any(|&(_, d)| !d));
+                    log.push(format!("stall on {seg} (cap {cap}): held {left}"));
+                    t.stalls += u64::from(left);
+                    stalled = left;
+                }
+            }
             // Several workers claim and drain at once.
             let held_now = count(&d, "select count(*) from poison").await > 0;
-            let workers = 1 + r.below(3);
+            // An aimed case's first drain is often one worker claiming in
+            // the aimed direction alone, so no concurrent claim of the other
+            // batch decides the order instead.
+            let alone = aimed_mode.is_some() && first_drain && r.chance(0.6);
+            first_drain = false;
+            let workers = if alone { 1 } else { 1 + r.below(3) };
             let tasks: Vec<_> = (0..workers)
                 .map(|w| {
-                    tokio::spawn(worker(
-                        d.pool().clone(),
-                        format!("tb{w}"),
-                        r.next(),
-                        r.chance(0.5),
-                    ))
+                    let mode = match (aimed_mode, r.below(4)) {
+                        (Some(m), _) if alone => m,
+                        (Some(m), 0 | 1) => m,
+                        (_, 0 | 2) => Mode::Production,
+                        _ => Mode::Random,
+                    };
+                    tokio::spawn(worker(d.pool().clone(), format!("tb{w}"), r.next(), mode))
                 })
                 .collect();
             let mut claims = Vec::new();
@@ -1092,10 +1327,11 @@ fn env(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// Random batches over one table group, drained by 1–3 concurrent workers
-/// claiming through the real claim query, with build steps, fan-outs,
-/// tombstone GC, hop-row seals, held keys, `ADD COLUMN` and aggregate-`JOIN`
-/// builds started mid-case interleaved. After each case every target equals
+/// Batches over one table group, drained by 1–3 concurrent workers claiming
+/// through the real claim query, with build steps, fan-outs, tombstone GC,
+/// hop-row seals, held keys, stragglers, batches with no table lists, a
+/// stalled peer, `ADD COLUMN` and aggregate-`JOIN` builds started mid-case
+/// interleaved. After each case every target equals
 /// its query, and every tenth case `self_check`s each.
 #[tokio::test]
 #[ignore = "generative: run with TRUNCATE_BARRIER_CASES"]
