@@ -24,7 +24,8 @@
 //! ([`Lands`]): above its hidden table's truncate floor, and not seen by the
 //! basis of the group or cell it lands in.
 //!
-//! A ring slot whose rows are all applied is not read ([`ring_slot_applied_sql`]),
+//! A slot is read only from `xmin(S_P)` up
+//! ([`super::page::ring_pending_range_sql`]), through its `row_txid` index,
 //! unless the definition holds keys of the source: their parked rows count
 //! wherever they sit.
 //!
@@ -38,7 +39,7 @@ use crate::pool::{quote_ident, quote_literal};
 
 use super::ImageColumns;
 use super::converge::per_ring_table;
-use super::page::{ring_row_pending_sql, ring_slot_applied_sql};
+use super::page::{pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
 
 /// The weight column of [`Ring::weighted_sql`]'s rows.
 pub(super) const WEIGHT: &str = "__trellis_w";
@@ -150,7 +151,7 @@ impl Ring<'_> {
             "exists (select 1 from poison_held hk \
                      where hk.transform_id = {id} and hk.src_table = {src})"
         );
-        per_ring_table(" union all ", |slot, table| {
+        let arms = per_ring_table(" union all ", |slot, table| {
             format!(
                 "select r.row_txid as __txid, r.lsn as __lsn, r.key as __key, r.op as __op, \
                         r.old_image as __o, r.new_image as __n, r.transition_images as __x, \
@@ -162,7 +163,7 @@ impl Ring<'_> {
                               and (r.op = 'delete' or jsonb_typeof(r.new_image) = 'object') \
                                   then 'side' \
                              else 'uncertain' end as __kind \
-                 from {table} r \
+                 from {table} r cross join pfx \
                  left join lateral ( \
                      select ph.origin_lsn is null as unknown, \
                             ph.origin_lsn is not null and r.origin_lsn >= ph.origin_lsn as parked \
@@ -170,12 +171,14 @@ impl Ring<'_> {
                      where ph.transform_id = {id} and ph.src_table = r.src_table \
                        and ph.key = r.key) h on true \
                  where r.src_table = {src} \
-                   and (not {applied} or {held_keys}) \
+                   and {range} \
                    and (coalesce(h.unknown or h.parked, false) or {pending})",
-                applied = ring_slot_applied_sql(slot),
+                range = ring_pending_range_sql(slot, Some(&held_keys)),
                 pending = ring_row_pending_sql(slot, None),
             )
-        })
+        });
+        let prefix = pending_prefix_sql();
+        format!("with pfx as materialized ({prefix}) {arms}")
     }
 
     /// The CTEs a 1-1 page needs of this source (ending `, `): the unapplied
@@ -505,4 +508,54 @@ fn basis_probe(basis: &Basis<'_>, alias: &str) -> String {
         has_null.join(" or "),
         same.join(" and "),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_SCHEMA;
+    use crate::staging::ImageColumns;
+
+    /// A key the audited definition holds has its parked rows read wherever
+    /// they sit, below `xmin(S_P)` included, where the pending range would
+    /// otherwise cut them; another key's applied row there is not read.
+    #[tokio::test]
+    async fn a_held_keys_parked_rows_are_read_below_the_drained_prefix() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let conn = db.pool.get().await.expect("connection");
+        conn.batch_execute(&format!(
+            "set search_path to {DEFAULT_SCHEMA}, public; \
+             set session_replication_role = replica; \
+             delete from segments; \
+             insert into segments (seg_seq, ring_slot, state, fence_snapshot) values \
+                 (1, 0, 'drained', '1010:1010:'), (2, 1, 'active', null); \
+             insert into seg_0 (src_table, key, op, hop_gen, row_txid, origin_lsn) values \
+                 ('orders', 'held', 'recompute', 0, '1005', '0/10'), \
+                 ('orders', 'other', 'recompute', 0, '1006', '0/10'); \
+             insert into poison_held (transform_id, src_table, key, seg_seq, origin_lsn) \
+                 values (7, 'orders', 'held', 1, '0/5')"
+        ))
+        .await
+        .expect("a held key's parked row in a drained batch");
+        let ring = Ring {
+            src_table: "orders",
+            source_row: String::new(),
+            source_pk: &[],
+            transform_id: 7,
+            tag: "t",
+            columns: ImageColumns(Vec::new()),
+        };
+        let keys: Vec<String> = conn
+            .query(
+                &format!("select __key from ({}) x order by 1", ring.rows_sql()),
+                &[],
+            )
+            .await
+            .expect("the unapplied rows")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(keys, ["held"]);
+    }
 }

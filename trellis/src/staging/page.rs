@@ -188,89 +188,132 @@ impl ClaimScope<'_> {
     }
 }
 
-/// A condition over no row, true when every row ring slot `slot` holds is
-/// applied ([`ring_row_pending_sql`] is false for each), so a read of the
-/// slot that wants only pending rows can skip it whole. Postgres evaluates
-/// it once per statement.
+/// The drained prefix a pending read is judged against, as the one-row
+/// relation `pfx (base, sp, p1_slot)`. A statement that asks
+/// [`ring_row_pending_sql`] reads it once (`with pfx as materialized (…)`),
+/// so `P` and its fence come from the statement's own snapshot.
 ///
-/// The slot's segment is `drained`, and no row of the slot can belong to its
-/// successor's window: a late writer's row, one not visible in the
-/// segment's fence, is by the fence's invariant
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-xmax-trap) a
-/// transaction in the fence's in-progress list. So the segment's fence has
-/// an empty list, or
-/// the retire pass counted no late row in the slot (`late_rows`, counted
-/// once those transactions finished), or the successor is drained too (it
-/// took the late rows) or gone (retired, which needs it drained). A slot
-/// with no segment holds no pending row.
-pub(crate) fn ring_slot_applied_sql(slot: i16) -> String {
+/// - `base` is `P`, the contiguous drained prefix (`retire`'s drained
+///   prefix), and `sp` its fence `S_P`. Retire keeps `P`'s registry row
+///   while `P + 1` is undrained. Were it gone, `base` falls back to the
+///   newest row below it: every batch through `P` is drained, so that row's
+///   fence still proves a row applied, and the owner search from it can
+///   only name a later batch (over-report, never a false "applied"). With no
+///   row at or below `P` (genesis, a restore) both are null: `S_P` is the
+///   empty snapshot.
+/// - `p1_slot` is the slot batch `P + 1` owns: its `ring_slot` tag.
+pub(crate) fn pending_prefix_sql() -> String {
     format!(
-        "not exists (select 1 from segments s where s.ring_slot = {slot} \
-             and not (s.state = 'drained' \
-                      and (not exists (select 1 from pg_snapshot_xip(s.fence_snapshot)) \
-                           or coalesce(s.late_rows = 0, false) \
-                           or not exists (select 1 from segments n \
-                                          where n.seg_seq = s.seg_seq + 1 \
-                                            and n.state <> 'drained'))))"
+        "select b.seg_seq as base, b.fence_snapshot as sp, n.ring_slot as p1_slot \
+         from ({prefix}) d (p, highest_drained) \
+         left join lateral (select s.seg_seq, s.fence_snapshot from segments s \
+                            where s.seg_seq <= d.p order by s.seg_seq desc limit 1) b on true \
+         left join segments n on n.seg_seq = d.p + 1",
+        prefix = super::retire::DRAINED_PREFIX_SQL,
     )
 }
 
-/// SQL, over ring row `r` of ring slot `slot`: true while `r`'s
-/// change is still pending, that is, no committed drain has applied it, and
-/// `claim`, when given, is not applying it now.
+/// SQL, over ring row `r` of ring slot `slot`: false for every row
+/// [`ring_row_pending_sql`] could call pending is true, so a reader that
+/// wants pending rows filters on it and reads a shared slot through its
+/// `row_txid` index rather than whole. Needs `pfx`
+/// ([`pending_prefix_sql`]) in scope as a relation.
+///
+/// A row below `xmin(S_P)` committed before `S_P` was taken, so `S_P` shows
+/// it: applied, unless batch `P + 1` owns `slot`, whose rows `S_P` may show
+/// and `P + 1` still has to apply. That slot, and every slot while there is
+/// no `S_P`, has no lower bound. So has every slot while `whole_when`, an
+/// SQL condition over no row, holds (a reader that counts rows other than
+/// pending ones there).
+///
+/// The upper bound is no bound (the largest `xid8`): it makes the filter a
+/// range, which the planner estimates as narrow without statistics (ring
+/// slots have none on `row_txid`), where a lone `>=` would read as a third
+/// of the slot and plan a sequential scan.
+pub(crate) fn ring_pending_range_sql(slot: i16, whole_when: Option<&str>) -> String {
+    let whole_when = whole_when.map_or(String::new(), |w| format!(" or {w}"));
+    format!(
+        "r.row_txid >= (select case when pfx.sp is null \
+                                         or pfx.p1_slot is not distinct from {slot}{whole_when} \
+                                    then '0'::xid8 \
+                                    else pg_snapshot_xmin(pfx.sp) end from pfx) \
+         and r.row_txid <= '{max}'::xid8",
+        max = u64::MAX,
+    )
+}
+
+/// SQL, over ring row `r` of ring slot `slot` and the prefix `pfx`
+/// ([`pending_prefix_sql`]): true while `r`'s change is still pending, that
+/// is, no committed drain has applied it, and `claim`, when given, is not
+/// applying it now. The definition is ADR-0002's
+/// (docs/decisions/0002-async-data-flow.md#convergence-and-status);
+/// every reader of a single row's state asks it here.
+///
+/// A row `S_P` shows is applied: its batch is at or below `P`. The
+/// exception is a row of the slot batch `P + 1` owns (its `ring_slot` tag):
+/// a two-phase seal's phase-gap rows are visible in the predecessor's fence
+/// and belong to the batch that owns the slot
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about).
+///
+/// Any other row's owner is the first fence after `P` that sees it, found
+/// through `segments_fence_xmax_idx`: fences are taken in `seg_seq` order,
+/// so `xmax` never decreases along `seg_seq` and a fence that sees the row
+/// has `xmax` above its `row_txid`. When that fence's successor owns `slot`,
+/// the row is a phase-gap row of the successor, which owns it instead. A
+/// row with no such fence yet (the active batch's, or one a seal's crash
+/// window left unfenced) is pending, and so is one whose owner has not
+/// applied it.
 ///
 /// A change is applied once its bucket has, which drain state alone says:
-/// its owning segment has drained (`state = 'drained'`), its bucket's bit is
-/// in that segment's `drained_mask`, or its bucket's `drain_cursor` is at or
-/// past its page key (`staging::fold::PageKey`, `(route, src_table, key)`
-/// byte-wise: every ring row of a key has the same one, and a committed
-/// cursor means every key through it applied). Each is written in the
-/// transaction that applied the row, so it is monotonic: once a reader sees
-/// a change applied, every later reader does, whatever has been written to
-/// a projection since. A change parked as a poisoned key's
+/// its owner has drained (`state = 'drained'`), its bucket's bit is in the
+/// owner's `drained_mask`, or its bucket's `drain_cursor` is at or past its
+/// page key (`staging::fold::PageKey`, `(route, src_table, key)` byte-wise:
+/// every ring row of a key has the same one, and a committed cursor means
+/// every key through it applied). Each is written in the transaction that
+/// applied the row, so it is monotonic: once a reader sees a change
+/// applied, every later reader does, whatever has been written to a
+/// projection since. A change parked as a poisoned key's
 /// (`quarantine::park_batch_contribution`) is applied in this sense: its
 /// page committed without it, and it never writes anything again.
-///
-/// The owning segment is the fenced window's (`seal::fenced_window`): the
-/// segment in `slot` (a ring slot holds one live segment) when the row is in
-/// its fence, or the next segment when it isn't (a late writer's row,
-/// which that segment's window takes). A row whose owner has no fence yet
-/// (the active segment, or a seal's crash window) is pending. A late row
-/// whose next segment is gone is applied. `seal::seal_phase1` inserts the
-/// next segment in the transaction that seals this one, so a fenced
-/// segment's successor is missing only once `retire::retire_drained_segments`
-/// has retired it, which needs it drained. That can happen while this slot's
-/// own retirement keeps being skipped (any reader of the slot fails its
-/// `nowait` lock), and counting such a row pending would keep its key out of
-/// a build's insert, or make a live write delete it, for a change that has
-/// already applied.
 pub(crate) fn ring_row_pending_sql(slot: i16, claim: Option<&ClaimScope<'_>>) -> String {
-    let applied = |owner: &str| {
-        let bucket = format!("(r.route % {owner}.bucket_count)::int");
-        let in_claim = claim.map_or(String::new(), |claim| {
-            format!(" or {}", claim.sql(owner, &bucket))
-        });
-        format!(
-            "({owner}.state = 'drained' \
-              or {owner}.drained_mask & (1::bigint << {bucket}) <> 0 \
-              or exists (select 1 from drain_cursor c \
-                         where c.seg_seq = {owner}.seg_seq and c.bucket = {bucket} \
-                           and (r.route, r.src_table collate \"C\", r.key collate \"C\") \
-                               <= (c.after_route, c.after_src_table collate \"C\", \
-                                   c.after_key collate \"C\")){in_claim})"
-        )
-    };
+    let bucket = "(r.route % o.bucket_count)::int";
+    let in_claim = claim.map_or(String::new(), |claim| {
+        format!(" or {}", claim.sql("o", bucket))
+    });
     format!(
-        "exists (select 1 from segments s where s.ring_slot = {slot} and \
-             case when s.fence_snapshot is null then true \
-                  when pg_visible_in_snapshot(r.row_txid, s.fence_snapshot) then not {own} \
-                  else exists (select 1 from segments n \
-                               where n.seg_seq = s.seg_seq + 1 \
-                                 and not (n.fence_snapshot is not null \
-                                          and pg_visible_in_snapshot(r.row_txid, n.fence_snapshot) \
-                                          and {successor})) end)",
-        own = applied("s"),
-        successor = applied("n"),
+        "(case when {shown} then false \
+               else coalesce(( \
+                   select not (o.state = 'drained' \
+                               or o.drained_mask & (1::bigint << {bucket}) <> 0 \
+                               or exists (select 1 from drain_cursor c \
+                                          where c.seg_seq = o.seg_seq and c.bucket = {bucket} \
+                                            and (r.route, r.src_table collate \"C\", \
+                                                 r.key collate \"C\") \
+                                                <= (c.after_route, \
+                                                    c.after_src_table collate \"C\", \
+                                                    c.after_key collate \"C\")){in_claim}) \
+                   from (select k.seg_seq from segments k \
+                         where pg_snapshot_xmax(k.fence_snapshot) > r.row_txid \
+                           and k.seg_seq > coalesce(pfx.base, 0) \
+                           and pg_visible_in_snapshot(r.row_txid, k.fence_snapshot) \
+                         order by pg_snapshot_xmax(k.fence_snapshot), k.seg_seq \
+                         limit 1) first \
+                   left join segments n \
+                     on n.seg_seq = first.seg_seq + 1 and n.ring_slot = {slot} \
+                   join segments o on o.seg_seq = coalesce(n.seg_seq, first.seg_seq)), \
+                   true) end)",
+        shown = shown_by_prefix_sql(slot, "r"),
+    )
+}
+
+/// SQL, over ring row `alias` of ring slot `slot` and the prefix `pfx`
+/// ([`pending_prefix_sql`]): true when `S_P` proves the row applied
+/// ([`ring_row_pending_sql`]'s first test). A reader that only sizes the
+/// backlog (`super::ring_gauges`) counts every other row as undrained.
+pub(crate) fn shown_by_prefix_sql(slot: i16, alias: &str) -> String {
+    format!(
+        "(pfx.sp is not null and pfx.p1_slot is distinct from {slot} \
+          and pg_visible_in_snapshot({alias}.row_txid, pfx.sp))"
     )
 }
 
@@ -305,21 +348,39 @@ mod tests {
     ) -> Vec<bool> {
         let mut out = Vec::new();
         for key in keys {
-            out.push(
-                client
-                    .query_one(
-                        &format!(
-                            "select {} from seg_0 r where r.key = $1",
-                            ring_row_pending_sql(0, claim)
-                        ),
-                        &[key],
-                    )
-                    .await
-                    .expect("evaluate pending")
-                    .get(0),
-            );
+            out.push(judge(client, 0, key, claim).await.0);
         }
         out
+    }
+
+    /// Ring row `key` of `slot`: whether it is pending, under `claim`, and
+    /// whether [`ring_pending_range_sql`] keeps it. Asserts the range keeps
+    /// every pending row.
+    async fn judge(
+        client: &tokio_postgres::Client,
+        slot: i16,
+        key: &str,
+        claim: Option<&ClaimScope<'_>>,
+    ) -> (bool, bool) {
+        let row = client
+            .query_one(
+                &format!(
+                    "with pfx as materialized ({prefix}) \
+                     select {pending}, {range} from seg_{slot} r, pfx where r.key = $1",
+                    prefix = pending_prefix_sql(),
+                    pending = ring_row_pending_sql(slot, claim),
+                    range = ring_pending_range_sql(slot, None),
+                ),
+                &[&key],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("judge {key} in slot {slot}: {e}"));
+        let (pending, in_range): (bool, bool) = (row.get(0), row.get(1));
+        assert!(
+            in_range || !pending,
+            "the range drops pending row {key} of slot {slot}"
+        );
+        (pending, in_range)
     }
 
     /// `key`'s page key in slot 0.
@@ -501,7 +562,19 @@ mod tests {
         assert_eq!(pending(&client, &["late"], None).await, [false]);
 
         // The next segment is retired before this slot is (its `nowait`
-        // lock was busy): the late row stays applied.
+        // lock was busy), which needs the batch above it drained too: the
+        // late row stays applied.
+        let third = seal::seal_phase1_waiting(&mut client).await;
+        seal::seal_phase2(&client, third.sealed_seg_seq, WAKE)
+            .await
+            .expect("seal phase 2");
+        client
+            .execute(
+                "update segments set state = 'drained' where seg_seq = $1",
+                &[&third.sealed_seg_seq],
+            )
+            .await
+            .expect("drain the third segment");
         client
             .execute(
                 "delete from segments where seg_seq = $1",
@@ -509,6 +582,386 @@ mod tests {
             )
             .await
             .expect("retire the next segment");
-        assert_eq!(pending(&client, &["late"], None).await, [false]);
+        assert_eq!(pending(&client, &["a", "late"], None).await, [false, false]);
+    }
+
+    /// A registry row of a hand-built ring: its `ring_slot` tag (`None` for a
+    /// fence-only seal's), state, fence and drained buckets.
+    struct Batch {
+        seg_seq: i64,
+        tag: Option<i16>,
+        state: &'static str,
+        fence: Option<&'static str>,
+        mask: i64,
+    }
+
+    const fn batch(
+        seg_seq: i64,
+        tag: Option<i16>,
+        state: &'static str,
+        fence: Option<&'static str>,
+    ) -> Batch {
+        Batch {
+            seg_seq,
+            tag,
+            state,
+            fence,
+            mask: 0,
+        }
+    }
+
+    /// A database whose ring is `batches` and `rows` (`(slot, key,
+    /// row_txid)`), each row one bucket's. Fences are literal snapshots and
+    /// row ids literal `xid8`s: the predicate only compares them. `ring_slot`
+    /// accepts NULL, as fence-only seals will write it.
+    async fn hand_built(
+        batches: &[Batch],
+        rows: &[(i16, &str, u64)],
+    ) -> (
+        testkit::TestCluster,
+        testkit::TestDatabase,
+        tokio_postgres::Client,
+    ) {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(&format!(
+                "set search_path to {DEFAULT_SCHEMA}, public; \
+                 alter table segments alter column ring_slot drop not null; \
+                 delete from segments"
+            ))
+            .await
+            .expect("empty the registry");
+        for b in batches {
+            client
+                .execute(
+                    "insert into segments (seg_seq, ring_slot, state, fence_snapshot, drained_mask) \
+                     values ($1, $2, $3, $4::text::pg_snapshot, $5)",
+                    &[&b.seg_seq, &b.tag, &b.state, &b.fence, &b.mask],
+                )
+                .await
+                .expect("insert a registry row");
+        }
+        for (slot, key, txid) in rows {
+            client
+                .execute(
+                    &format!(
+                        "insert into seg_{slot} (src_table, key, op, hop_gen, row_txid) \
+                         values ('orders', $1, 'recompute', 0, $2::text::xid8)"
+                    ),
+                    &[key, &txid.to_string()],
+                )
+                .await
+                .expect("insert a ring row");
+        }
+        (cluster, db, client)
+    }
+
+    /// Each of `expected`'s `(slot, key, pending)` judged as expected.
+    async fn assert_pending(client: &tokio_postgres::Client, expected: &[(i16, &str, bool)]) {
+        for &(slot, key, want) in expected {
+            assert_eq!(
+                judge(client, slot, key, None).await.0,
+                want,
+                "row {key} of slot {slot}"
+            );
+        }
+    }
+
+    async fn set_state(client: &tokio_postgres::Client, seg_seq: i64, state: &str) {
+        client
+            .execute(
+                "update segments set state = $2 where seg_seq = $1",
+                &[&seg_seq, &state],
+            )
+            .await
+            .expect("set a batch's state");
+    }
+
+    /// Fence-only batches share a slot: a row is its first fence's, and is
+    /// pending until that batch applies it. Below `xmin(S_P)` it is out of
+    /// the range, and applied.
+    #[tokio::test]
+    async fn untagged_batches_sharing_a_slot_each_own_their_window() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, None, "drained", Some("1010:1010:")),
+                batch(2, None, "draining", Some("1020:1020:")),
+                batch(3, None, "sealed", Some("1030:1030:")),
+                batch(4, None, "active", None),
+            ],
+            &[
+                (0, "b1", 1005),
+                (0, "b2", 1015),
+                (0, "b3", 1025),
+                (0, "b4", 1035),
+            ],
+        )
+        .await;
+        assert_pending(
+            &client,
+            &[
+                (0, "b1", false),
+                (0, "b2", true),
+                (0, "b3", true),
+                (0, "b4", true),
+            ],
+        )
+        .await;
+        assert_eq!(judge(&client, 0, "b1", None).await, (false, false));
+
+        client
+            .execute(
+                "update segments set drained_mask = 1 where seg_seq = 3",
+                &[],
+            )
+            .await
+            .expect("drain batch 3's bucket");
+        assert_pending(&client, &[(0, "b2", true), (0, "b3", false)]).await;
+        set_state(&client, 2, "drained").await;
+        assert_pending(&client, &[(0, "b2", false), (0, "b4", true)]).await;
+    }
+
+    /// A batch drained above a stuck `P + 1` has applied its rows, wherever
+    /// they sit; the stuck batch's rows, in the same slot, are pending.
+    #[tokio::test]
+    async fn a_batch_drained_out_of_order_above_a_stuck_one_has_applied_its_rows() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, None, "drained", Some("1010:1010:")),
+                batch(2, None, "sealed", Some("1020:1020:")),
+                batch(3, None, "drained", Some("1030:1030:")),
+                batch(4, None, "sealed", Some("1040:1040:")),
+                batch(5, None, "active", None),
+            ],
+            &[
+                (0, "stuck", 1015),
+                (0, "out-of-order", 1025),
+                (1, "out-of-order-1", 1026),
+                (0, "next", 1035),
+            ],
+        )
+        .await;
+        assert_pending(
+            &client,
+            &[
+                (0, "stuck", true),
+                (0, "out-of-order", false),
+                (1, "out-of-order-1", false),
+                (0, "next", true),
+            ],
+        )
+        .await;
+    }
+
+    /// A row no fence sees yet, at or past the newest fence's `xmax` or in
+    /// its in-progress list, has no owner: pending, even with every fenced
+    /// batch drained. The next fence that sees it owns it.
+    #[tokio::test]
+    async fn a_row_no_fence_sees_yet_is_pending() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, None, "drained", Some("1010:1010:")),
+                batch(2, None, "drained", Some("1015:1020:1015")),
+                batch(3, None, "active", None),
+            ],
+            &[(0, "past", 1025), (0, "in-flight", 1015)],
+        )
+        .await;
+        assert_pending(&client, &[(0, "past", true), (0, "in-flight", true)]).await;
+
+        client
+            .execute(
+                "update segments set state = 'drained', \
+                     fence_snapshot = '1030:1030:'::pg_snapshot where seg_seq = 3",
+                &[],
+            )
+            .await
+            .expect("fence and drain batch 3");
+        assert_pending(&client, &[(0, "past", false), (0, "in-flight", false)]).await;
+    }
+
+    /// A transaction in `S_N`'s in-progress list that then commits is the
+    /// next fence's, not `N`'s: drained `N` doesn't apply it. It is above
+    /// `xmin(S_P)`, so the range keeps it.
+    #[tokio::test]
+    async fn a_row_in_flight_at_a_fence_is_the_next_fences() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, None, "drained", Some("1010:1010:")),
+                batch(2, None, "drained", Some("1012:1020:1012,1013")),
+                batch(3, None, "sealed", Some("1030:1030:")),
+                batch(4, None, "active", None),
+            ],
+            &[(0, "in-flight", 1013), (0, "seen", 1014)],
+        )
+        .await;
+        assert_eq!(judge(&client, 0, "in-flight", None).await, (true, true));
+        assert_pending(&client, &[(0, "seen", false)]).await;
+        set_state(&client, 3, "drained").await;
+        assert_pending(&client, &[(0, "in-flight", false)]).await;
+        // Batch 2 undrained below batch 3: the row's owner is still 3, the
+        // first fence that shows it, not 2, the first whose `xmax` passes it.
+        set_state(&client, 2, "sealed").await;
+        assert_pending(&client, &[(0, "in-flight", false), (0, "seen", true)]).await;
+    }
+
+    /// A two-phase seal's phase-gap row: in the slot batch `P + 1` owns and
+    /// visible in `S_P`. `P + 1` owns it, so `S_P` proves nothing and the
+    /// range doesn't cut that slot; another slot's row `S_P` shows is
+    /// applied.
+    #[tokio::test]
+    async fn a_row_in_the_slot_tagged_p_plus_1_owns_is_its_until_applied() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, Some(0), "drained", Some("1010:1010:")),
+                batch(2, Some(1), "draining", Some("1020:1020:")),
+                batch(3, Some(2), "active", None),
+            ],
+            &[(1, "gap", 1005), (0, "own", 1005), (1, "own-2", 1015)],
+        )
+        .await;
+        assert_eq!(judge(&client, 1, "gap", None).await, (true, true));
+        assert_pending(&client, &[(0, "own", false), (1, "own-2", true)]).await;
+
+        client
+            .execute(
+                "update segments set drained_mask = 1 where seg_seq = 2",
+                &[],
+            )
+            .await
+            .expect("drain batch 2's bucket");
+        assert_pending(&client, &[(1, "gap", false), (1, "own-2", false)]).await;
+    }
+
+    /// The owner shifts onto a tagged successor: a row first seen by `S_k`
+    /// in the slot batch `k + 1` owns is `k + 1`'s phase-gap row, so `k`
+    /// draining doesn't apply it. A row first seen by `S_k` elsewhere is
+    /// `k`'s.
+    #[tokio::test]
+    async fn the_owner_shifts_onto_a_tagged_successor_that_owns_the_rows_slot() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, Some(0), "drained", Some("1010:1010:")),
+                batch(2, Some(1), "sealed", Some("1020:1020:")),
+                batch(3, Some(2), "drained", Some("1030:1030:")),
+                batch(4, Some(3), "active", None),
+            ],
+            &[
+                (3, "gap-of-4", 1025),
+                (2, "own-3", 1025),
+                (2, "gap-of-3", 1015),
+                (1, "own-2", 1015),
+            ],
+        )
+        .await;
+        assert_pending(
+            &client,
+            &[
+                (3, "gap-of-4", true),
+                (2, "own-3", false),
+                (2, "gap-of-3", false),
+                (1, "own-2", true),
+            ],
+        )
+        .await;
+        // Batch 3 sealed but not drained: its phase-gap row is pending.
+        set_state(&client, 3, "sealed").await;
+        assert_pending(&client, &[(2, "gap-of-3", true)]).await;
+    }
+
+    /// No row at or below `P` (genesis, a restore): `S_P` is empty, every
+    /// slot is read whole, and each row waits for its first fence's batch.
+    #[tokio::test]
+    async fn with_no_drained_prefix_every_row_waits_for_its_owner() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, Some(0), "sealed", Some("1010:1010:")),
+                batch(2, Some(1), "active", None),
+            ],
+            &[(0, "own-1", 1005), (1, "gap-of-2", 1006)],
+        )
+        .await;
+        assert_eq!(judge(&client, 0, "own-1", None).await, (true, true));
+        assert_pending(&client, &[(1, "gap-of-2", true)]).await;
+        set_state(&client, 1, "drained").await;
+        assert_pending(&client, &[(0, "own-1", false), (1, "gap-of-2", true)]).await;
+    }
+
+    /// On a large shared slot behind a long stall, a pending read reaches the
+    /// slot's rows through its `row_txid` index and each row's owner through
+    /// `segments_fence_xmax_idx`, with no plan pinned: neither scans the slot
+    /// or the registry. Asserts the plan's shape, never its timing.
+    #[tokio::test]
+    async fn a_pending_read_plans_index_scans_on_a_large_slot_and_registry() {
+        let (_c, _db, client) = hand_built(&[], &[]).await;
+        client
+            .batch_execute(
+                "insert into segments (seg_seq, ring_slot, state, fence_snapshot) \
+                 select i, null, case when i = 1 then 'drained' else 'sealed' end, \
+                        format('%s:%s:', 1000 + 10 * i, 1000 + 10 * i)::pg_snapshot \
+                 from generate_series(1, 5000) i; \
+                 insert into segments (seg_seq, ring_slot, state) values (5001, null, 'active'); \
+                 insert into seg_0 (src_table, key, op, hop_gen, row_txid) \
+                 select 'orders', i::text, 'recompute', 0, (1000 + i / 4)::text::xid8 \
+                 from generate_series(1, 200000) i; \
+                 create index seg_0_row_txid_idx on seg_0 (row_txid); \
+                 analyze segments",
+            )
+            .await
+            .expect("a stalled ring");
+        let plan: Vec<String> = client
+            .query(
+                &format!(
+                    "explain (costs off) with pfx as materialized ({prefix}) \
+                     select r.key from seg_0 r cross join pfx \
+                     where {range} and {pending}",
+                    prefix = pending_prefix_sql(),
+                    range = ring_pending_range_sql(0, None),
+                    pending = ring_row_pending_sql(0, None),
+                ),
+                &[],
+            )
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("seg_0_row_txid_idx") && !plan.contains("Seq Scan on seg_0"),
+            "the slot is read through its row_txid index:\n{plan}"
+        );
+        assert!(
+            plan.contains("segments_fence_xmax_idx"),
+            "the owner is found through the fence xmax index:\n{plan}"
+        );
+    }
+
+    /// `P`'s registry row gone while an older one is live (retire never
+    /// leaves this): the older fence still proves its rows applied, and a row
+    /// `P` applied reads pending rather than applied. Over-report only.
+    #[tokio::test]
+    async fn a_missing_prefix_row_only_over_reports() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, None, "drained", Some("1010:1010:")),
+                batch(3, None, "sealed", Some("1030:1030:")),
+                batch(4, None, "active", None),
+            ],
+            &[(0, "b1", 1005), (0, "b2", 1015), (0, "b3", 1025)],
+        )
+        .await;
+        assert_pending(
+            &client,
+            &[(0, "b1", false), (0, "b2", true), (0, "b3", true)],
+        )
+        .await;
     }
 }

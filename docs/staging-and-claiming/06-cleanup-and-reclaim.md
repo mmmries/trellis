@@ -84,9 +84,8 @@ the reclaim TTL), whether or not the drain is busy. The pass:
 2. reclaims claims older than the reclaim window (default 30 s);
 3. counts each drained batch's late rows, once every transaction in its fence
    has finished (`segments.late_rows`: the rows of its slot its fence doesn't
-   show, which its successor takes, [03](03-sealing-and-the-fence.md)), so a
-   `self_check` page can skip a drained slot that holds none, then retires
-   eligible drained batches;
+   show, which its successor takes, [03](03-sealing-and-the-fence.md)), then
+   retires eligible drained batches;
 4. collects the tombstones no change can still need, and the zero groups of
    group-basis aggregates and the zero `P` and `M` cells of `JOIN`s: those
    with no basis, or whose stamp the drained prefix has passed

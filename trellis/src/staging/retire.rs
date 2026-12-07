@@ -196,7 +196,7 @@ async fn retire_one(
 /// segment was drained, so the prefix is the segment below the oldest live
 /// one that isn't, or the newest segment when none lags (in practice the
 /// active one always does).
-const DRAINED_PREFIX_SQL: &str = "\
+pub(crate) const DRAINED_PREFIX_SQL: &str = "\
     select coalesce(min(seg_seq) filter (where state <> 'drained') - 1, max(seg_seq)), \
            max(seg_seq) filter (where state = 'drained') \
     from segments";

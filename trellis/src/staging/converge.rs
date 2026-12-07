@@ -24,6 +24,7 @@ use tokio_postgres::{Client, GenericClient, SimpleQueryMessage, SimpleQueryRow};
 
 use super::append::{RING_SIZE, ring_table_name};
 use super::error::StagingError;
+use super::page::{pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
 
 /// Builds one fragment per ring slot (`seg_0..seg_3`) via `f(ring_slot,
 /// table_name)`, then joins them with `sep`: the one unroll of `RING_SIZE`
@@ -254,55 +255,82 @@ fn converged_sql(token: &str, held: HeldScope) -> String {
 
 /// "Is anything pending at all?" — the cheap gate
 /// (docs/staging-and-claiming/07-convergence-and-await.md#ask-for-the-sign-not-the-number):
-/// `exists(...)` over every slot (active tail included) whose owning segment
-/// isn't `drained`, short-circuiting on the first pending row. No token.
-///
-/// Unlike [`converged_through`]'s condition 2/3 split, this needs no special
-/// case for the active slot's statistics: with no `origin_lsn` bound there is
-/// no inequality selectivity for the planner to guess at.
+/// `exists(...)` over every slot's pending rows
+/// ([`super::page::ring_row_pending_sql`]), short-circuiting on the first.
+/// No token.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn has_pending(client: &impl GenericClient) -> Result<bool, StagingError> {
-    let arms = per_ring_table(" union all ", |slot, table| {
-        format!(
-            "select 1 from {table} \
-             where exists ( \
-                 select 1 from segments s \
-                 where s.ring_slot = {slot} and s.state <> 'drained' \
-             )"
-        )
-    });
     // A parked `poison_held` row is pending too (excluded from the active
     // batch until release replays it). So is a 1-1 `JOIN`'s pending fan-out.
+    let prefix = pending_prefix_sql();
     let sql = format!(
-        "select exists ({arms} union all select 1 from poison_held \
-         union all select 1 from join1_fan_out)"
+        "with pfx as materialized ({prefix}) \
+         select exists ({rows} union all select 1 from poison_held \
+         union all select 1 from join1_fan_out)",
+        rows = pending_rows_sql("1", ""),
     );
     let row = client.query_one(&sql, &[]).await?;
     Ok(row.get(0))
 }
 
-/// "How much is pending?" — observability only. **Never poll this**: it is
-/// a full `count(*)` across every ring slot, linear in the number of pending
-/// rows with no index to serve it. Every polled consumer wants
-/// [`has_pending`] or [`converged_through`]'s sign, not this number.
+/// "How much is pending?" — observability only. **Never poll this**: it
+/// counts every pending ring row, linear in their number. Every polled
+/// consumer wants [`has_pending`] or [`converged_through`]'s sign, not this
+/// number.
 #[cfg(any(test, feature = "internals"))]
 pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingError> {
-    let arms = per_ring_table(" union all ", |slot, table| {
-        format!(
-            "select count(*) as c from {table} \
-             where exists ( \
-                 select 1 from segments s \
-                 where s.ring_slot = {slot} and s.state <> 'drained' \
-             )"
-        )
-    });
+    let prefix = pending_prefix_sql();
     let sql = format!(
-        "select coalesce(sum(c), 0)::bigint from \
-         ({arms} union all select count(*) as c from poison_held \
-          union all select count(*) as c from join1_fan_out) counts"
+        "with pfx as materialized ({prefix}) \
+         select (select count(*) from ({rows}) p) \
+              + (select count(*) from poison_held) \
+              + (select count(*) from join1_fan_out)",
+        rows = pending_rows_sql("1", ""),
     );
     let row = client.query_one(&sql, &[]).await?;
     Ok(row.get(0))
+}
+
+/// Every ring row's physical identity (`tableoid:ctid`), whether it is
+/// pending ([`super::page::ring_row_pending_sql`]), and whether the pending
+/// range ([`super::page::ring_pending_range_sql`]) keeps it: the predicate
+/// row by row, for tests that compare it against another reading of the
+/// ring.
+#[cfg(any(test, feature = "internals"))]
+pub async fn ring_rows_pending(
+    client: &impl GenericClient,
+) -> Result<Vec<(String, bool, bool)>, StagingError> {
+    let arms = per_ring_table(" union all ", |slot, table| {
+        format!(
+            "select r.tableoid::text || ':' || r.ctid::text, {pending}, {range} \
+             from {table} r cross join pfx",
+            pending = ring_row_pending_sql(slot, None),
+            range = ring_pending_range_sql(slot, None),
+        )
+    });
+    let prefix = pending_prefix_sql();
+    let sql = format!("with pfx as materialized ({prefix}) {arms}");
+    Ok(client
+        .query(&sql, &[])
+        .await?
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
+}
+
+/// Every slot's pending ring rows `r` ([`super::page::ring_row_pending_sql`],
+/// over `pfx`), as `select {columns}`, `filter` (` and …`, or nothing)
+/// restricting them: one `union all` arm per slot, each read from
+/// `xmin(S_P)` up ([`super::page::ring_pending_range_sql`]).
+fn pending_rows_sql(columns: &str, filter: &str) -> String {
+    per_ring_table(" union all ", |slot, table| {
+        format!(
+            "select {columns} from {table} r cross join pfx \
+             where {range}{filter} and {pending}",
+            range = ring_pending_range_sql(slot, None),
+            pending = ring_row_pending_sql(slot, None),
+        )
+    })
 }
 
 /// Whether some change to `table` that carries an image and whose origin is
@@ -312,11 +340,8 @@ pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingEr
 /// definition's build while this is true, so no row staged by the replaced
 /// capture function reaches a definition that starts applying with it.
 ///
-/// "Pending" is `converged_through`'s: a row is pending while its slot's
-/// segment isn't `drained`, or while it is a phase-gap straggler its
-/// segment's fence can't see. Condition 2's active-slot arm is subsumed here,
-/// since the active segment is never `drained`. A row of unknown origin
-/// (`NULL`) is conservatively old. `recompute`, `truncate`, `node_truncate`
+/// "Pending" is [`super::page::ring_row_pending_sql`]'s. A row of unknown
+/// origin (`NULL`) is conservatively old. `recompute`, `truncate`, `node_truncate`
 /// and `schema_changed` rows carry no image a reader could miss a column of,
 /// so they don't hold the gate.
 ///
@@ -327,8 +352,8 @@ pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingEr
 /// deletes the resumed definition's held keys. A gate that waited on
 /// one would hold a definition on another definition's quarantine.
 ///
-/// Scans each slot for `table`'s rows: no index serves `src_table`. It runs
-/// once per reconcile pass, and only for a gated table.
+/// Reads each slot from `xmin(S_P)` up for `table`'s rows: no index serves
+/// `src_table`. It runs once per reconcile pass, and only for a gated table.
 pub async fn table_changes_pending_through(
     client: &impl GenericClient,
     table: &str,
@@ -364,21 +389,12 @@ async fn pending_through(
     gate: PgLsn,
     ops: &str,
 ) -> Result<bool, StagingError> {
-    let arms = per_ring_table(" union all ", |slot, ring| {
-        format!(
-            "select 1 from {ring} r \
-             where r.src_table = $1{ops} \
-               and (r.origin_lsn is null or r.origin_lsn <= $2) \
-               and exists ( \
-                   select 1 from segments s \
-                   where s.ring_slot = {slot} \
-                     and (s.state <> 'drained' \
-                          or (s.fence_snapshot is not null \
-                              and not pg_visible_in_snapshot(r.row_txid, s.fence_snapshot))) \
-               )"
-        )
-    });
-    let sql = format!("select exists ({arms})");
+    let rows = pending_rows_sql(
+        "1",
+        &format!(" and r.src_table = $1{ops} and (r.origin_lsn is null or r.origin_lsn <= $2)"),
+    );
+    let prefix = pending_prefix_sql();
+    let sql = format!("with pfx as materialized ({prefix}) select exists ({rows})");
     let row = client.query_one(&sql, &[&table, &gate]).await?;
     Ok(row.get(0))
 }
