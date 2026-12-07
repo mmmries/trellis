@@ -51,6 +51,13 @@ pub struct SlotState {
     pub buildable: bool,
 }
 
+impl SlotState {
+    /// Whether `status` and the gauge name the slot: it has no valid index.
+    pub fn unindexed(&self) -> bool {
+        self.index != SlotIndex::Valid
+    }
+}
+
 /// Whether every writer that could reach slot `slot` (an SQL expression)
 /// has finished, so a lock on it can queue no writer.
 ///
@@ -114,12 +121,12 @@ pub async fn slot_states(client: &impl GenericClient) -> Result<Vec<SlotState>, 
 }
 
 /// The slots without a valid `row_txid` index, which `status` and the
-/// `ring_slots_unindexed` gauge name.
+/// `ring_slot_unindexed` gauge name.
 pub async fn unindexed_ring_slots(client: &impl GenericClient) -> Result<Vec<i16>, StagingError> {
     Ok(slot_states(client)
         .await?
         .into_iter()
-        .filter(|state| state.index != SlotIndex::Valid)
+        .filter(SlotState::unindexed)
         .map(|state| state.slot)
         .collect())
 }

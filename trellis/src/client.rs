@@ -1867,12 +1867,7 @@ impl Leader {
                     crate::metrics::set_ring_slots_unindexed(
                         states
                             .iter()
-                            .map(|state| {
-                                (
-                                    state.slot,
-                                    state.index != staging::ring_index::SlotIndex::Valid,
-                                )
-                            })
+                            .map(|state| (state.slot, state.unindexed()))
                             .collect(),
                     );
                     self.ring_index.poll(&states, &self.config.pool).await;
