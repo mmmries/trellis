@@ -300,9 +300,9 @@ visible in its own fence. Once it is drained, the straggler is a row in its slot
 so the idle seal fires; its successor read folds the straggler exactly as the
 straggler seal's does. Either way, once the straggler is folded in, the next
 predecessor no longer qualifies.
-[07](07-convergence-and-await.md)'s condition 3 is the matching half: a
-`'drained'` slot owner does not, on its own, stop gating a row that was never
-visible in its own fence.
+[07](07-convergence-and-await.md)'s pending predicate is the matching half: a
+row's owner is the first fence that shows it, so a drained batch does not clear a
+row its own fence never showed.
 
 **A batch is not a transaction** — it is everything appended since the last
 seal, so a trickle seals on the next tick and a bulk workload accumulates

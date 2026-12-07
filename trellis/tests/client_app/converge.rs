@@ -5,7 +5,7 @@
 //! See docs/staging-and-claiming/07-convergence-and-await.md for the design
 //! these tests hold the implementation to. The focus throughout is
 //! SOUNDNESS: every test here is meant to fail on a predicate that narrows
-//! condition 3 (drained-only, band-only, buckets-not-drained), that consults
+//! the pending question (drained-only, band-only, buckets-not-drained), that consults
 //! the summary band, or that treats a missing progress row or a NULL
 //! `origin_lsn` as "not pending".
 //!
@@ -57,7 +57,7 @@ async fn never_false_converged_until_active_and_sealed_all_clear() {
 
     let token = PgLsn::from(50);
 
-    // A row in the active segment: condition 2 (the active tail) blocks.
+    // A row in the active segment: the tail blocks.
     insert_with_origin(&client, "seg_0", "k1", Some(20)).await;
     assert!(
         !converge::converged_through(&client, token)
@@ -67,14 +67,14 @@ async fn never_false_converged_until_active_and_sealed_all_clear() {
     );
 
     // Seal the active segment: the row now lives in a sealed, non-active
-    // slot. Condition 3 must pick up exactly where condition 2 left off —
+    // slot. The batch's window must pick up exactly where the tail left off —
     // still not converged.
     let sealed_seg_seq = pipeline::seal(&mut client).await;
     assert!(
         !converge::converged_through(&client, token)
             .await
             .expect("converged_through"),
-        "the sealed slot still holds the pending row; condition 3 must catch it"
+        "the sealed slot still holds the pending row; the batch's window must catch it"
     );
 
     // Only once the segment is marked drained does the row stop gating.
@@ -107,7 +107,7 @@ async fn an_empty_ring_converges_with_no_progress_row() {
 /// writer docs/staging-and-claiming/03-sealing-and-the-fence.md describes;
 /// stage 03 owns actually producing that race, so this test reaches past it
 /// and inserts directly). A per-batch summary band computed once at seal
-/// time could not see this row; condition 3 asks the slot itself, so it
+/// time could not see this row; the await asks the ring rows themselves, so it
 /// must still catch it.
 #[tokio::test]
 async fn the_band_would_lie_the_slot_does_not() {
@@ -136,7 +136,7 @@ async fn the_band_would_lie_the_slot_does_not() {
         !converge::converged_through(&client, token)
             .await
             .expect("converged_through"),
-        "condition 3 asks the slot directly, so the straggler must still gate"
+        "the await asks the ring rows directly, so the straggler must still gate"
     );
 }
 
@@ -226,7 +226,7 @@ async fn a_part_drained_batch_reports_its_whole_slot_pending() {
     let token = PgLsn::from(50);
 
     // Draining (not drained) is over-reporting's home: some of the batch
-    // may already be applied, but condition 3 is deliberately not narrowed
+    // may already be applied, but the await is deliberately not narrowed
     // to "buckets not yet drained" — the whole slot still counts as
     // pending.
     set_segment_state(&client, sealed_seg_seq, "draining").await;

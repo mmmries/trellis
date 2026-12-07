@@ -1193,7 +1193,7 @@ async fn wait_polling<T>(d: &Driver, since: &str, checking: &tokio::task::JoinHa
             .query_one(
                 "select exists (select 1 from pg_stat_activity \
                  where datname = current_database() \
-                   and query like '%select not (((select ring_slot from segment_pointer)%' \
+                   and query like '%set_config(''enable_seqscan'', ''off'', true); select%' \
                    and query_start > $1::text::timestamptz \
                    and pid <> pg_backend_pid())",
                 &[&since],

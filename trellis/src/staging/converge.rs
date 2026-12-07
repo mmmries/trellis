@@ -1,7 +1,8 @@
 //! Convergence and the read-your-writes predicate (stage 07,
-//! docs/staging-and-claiming/07-convergence-and-await.md): the four-condition
-//! predicate, the cheap gate, the (never polled) observability count, and the
-//! caller-side await poll, in that order below.
+//! docs/staging-and-claiming/07-convergence-and-await.md): the await poll
+//! ([`AwaitPlan`], [`check_once`], [`await_converged`]), the cheap gate, the
+//! (never polled) observability count and the capture gate's pending read,
+//! all over the one pending definition in [`super::page`].
 //!
 //! **Condition 4, the quarantine/poison band**
 //! (docs/staging-and-claiming/07-convergence-and-await.md#what-the-await-waits-for)
@@ -13,7 +14,7 @@
 //! [`quarantine::release_key`] replays it onto the active batch.
 //!
 //! **No per-batch summary band:** `segments` carries no
-//! `min_origin_lsn`/`max_lsn`, and condition 3 asks the slot directly; see
+//! `min_origin_lsn`/`max_lsn`; each batch statement asks the batch's rows; see
 //! docs/staging-and-claiming/07-convergence-and-await.md#the-trap-no-per-batch-summary-band.
 
 use std::time::{Duration, Instant};
@@ -40,72 +41,27 @@ pub(crate) fn per_ring_table(sep: &str, f: impl Fn(i16, &str) -> String) -> Stri
 }
 
 /// `converged_through(token)`: true iff every un-reflected effect of a
-/// commit at or below `token` is already reflected. **One SQL statement**,
-/// so all conditions are evaluated against one committed snapshot
-/// (docs/staging-and-claiming/07-convergence-and-await.md#the-predicate).
+/// commit at or below `token` is already reflected
+/// (docs/staging-and-claiming/07-convergence-and-await.md#the-predicate). One
+/// check of [`await_converged`]'s poll, with no deadline: a registry read,
+/// one statement per undrained batch, then the tail and conditions 4 and 5
+/// ([`AwaitPlan`]).
 ///
-/// - **No condition 1**. Trigger capture writes a change's
-///   ring rows in the writer's own transaction, so every commit at or below
-///   `token` already has its rows in the ring, with an `origin_lsn` below its
-///   commit, and conditions 2–4 see them.
-/// - **Condition 2** — the active batch's ring table holds no row with
-///   `origin_lsn <= token`. The active `ring_slot` is resolved from
-///   `segment_pointer` in this same statement (so a concurrent seal can't
-///   slip between the resolve and the scan), and each candidate slot's term
-///   is written as `(select min(origin_lsn) from seg_N) <= token` — a
-///   `Limit 1` plan over the `origin_lsn` index regardless of statistics —
-///   never `exists(...)`, because the active slot grows continuously and no
-///   `ANALYZE` cadence keeps a growing table's histogram current
-///   (docs/staging-and-claiming/07-convergence-and-await.md#making-the-honest-question-cheap).
-/// - **Condition 3** — no *non-active* slot holds a still-pending row with
-///   `origin_lsn <= token`, under one definition of "pending": the row's
-///   owning `segments` row has `state <> 'drained'`. This is `exists(...)`
-///   (short-circuits on the first hit), because sealed/draining slots *do*
-///   get a single-column `ANALYZE (origin_lsn)` on seal (see
-///   `super::seal::seal_phase2`), so the planner has real statistics to seek
-///   with. Deliberately **not** narrowed to "buckets not drained" or
-///   "band-only" — a part-drained batch's whole slot counts as pending, the
-///   safe over-report.
-/// - **Condition 4** — the quarantine/poison band: no `poison_held` row with
-///   `origin_lsn is null or origin_lsn <= $1` (a parked recompute-shaped row
-///   carries no `origin_lsn` either).
-/// - **Condition 5** — no 1-1 `JOIN` pending fan-out (`join1_fan_out`) with
-///   `origin_lsn is null or origin_lsn <= $1`: its marker carries the
-///   earliest origin of the `b` changes some of its rows don't reflect yet.
-///
-/// `origin_lsn = '0/0'` means "unknown, conservatively old" and is `<=` any
-/// token, so plain `<=` gates a zero-origin row. A `NULL` `origin_lsn` means
-/// the same and is tested explicitly (`origin_lsn is null or origin_lsn <=
-/// token`): `NULL <= token` is `NULL`, which a `WHERE` filter or an
-/// aggregate would drop instead of gating the row.
-///
-/// A capture trigger stamps every row it writes with
-/// `pg_current_wal_insert_lsn()`, and a row a drain derives for a downstream
-/// transform inherits the earliest origin of the changes that produced it
-/// (unknown if any was). Rows of unknown origin stay `NULL`: a 1-1 build's
-/// `NULL`-key `Recompute`s (ADR-0002's "What `live` promises" relies on them
-/// gating every token) and the propagation of a write made outside a drain.
-/// A missing origin can only make a wait longer, never let it return early.
-///
-/// The engine itself only polls through [`await_converged`], which inlines
-/// [`converged_sql`] into its bounded poll; this typed, unbounded form is
-/// for tests and harnesses that re-check once.
+/// Runs each statement as its own Read Committed transaction, so `client`
+/// must not be inside one.
 #[cfg(any(test, feature = "test-util", feature = "internals"))]
 pub async fn converged_through(
     client: &impl GenericClient,
     token: PgLsn,
 ) -> Result<bool, StagingError> {
-    let row = client
-        .query_one(&converged_sql("$1", HeldScope::All), &[&token])
-        .await?;
-    Ok(row.get(0))
+    check_once(client, token, HeldScope::All, None).await
 }
 
 /// [`converged_through`] without condition 4: a key any definition holds in
 /// quarantine, with its parked changes, doesn't gate the token. The ring's
-/// pending rows (conditions 2 and 3) and every 1-1 `JOIN`'s pending fan-out
-/// (condition 5) still do, so a key whose change is still failing, and not
-/// yet held, keeps the token open until the key fuse holds it.
+/// pending rows and every 1-1 `JOIN`'s pending fan-out (condition 5) still
+/// do, so a key whose change is still failing, and not yet held, keeps the
+/// token open until the key fuse holds it.
 ///
 /// Test-only, for a harness that models held keys and so must settle
 /// "converged except the held keys" rather than wait for a release that never
@@ -116,10 +72,7 @@ pub async fn converged_through_except_held(
     client: &impl GenericClient,
     token: PgLsn,
 ) -> Result<bool, StagingError> {
-    let row = client
-        .query_one(&converged_sql("$1", HeldScope::Ignored), &[&token])
-        .await?;
-    Ok(row.get(0))
+    check_once(client, token, HeldScope::Ignored, None).await
 }
 
 /// [`await_converged`] without condition 4, as [`converged_through_except_held`]
@@ -150,107 +103,236 @@ enum HeldScope {
     Ignored,
 }
 
-/// [`converged_through`]'s query, one boolean column, with the token spelled
-/// as the SQL expression `token`: `$1` for the typed query above, or an
-/// inlined `pg_lsn` literal for [`await_converged`]'s simple-protocol poll.
-///
-/// `held` scopes conditions 4 and 5 ([`HeldScope`]).
-fn converged_sql(token: &str, held: HeldScope) -> String {
-    // A NULL `origin_lsn` (a build's `NULL`-key `Recompute`, say) must gate
-    // like `'0/0'`. Left implicit, `min(origin_lsn)` ignores NULL rows and a
-    // bare `origin_lsn <= $1` in a `WHERE` clause excludes them: a false
-    // `converged` the day a batch is recompute-only. `... or origin_lsn is
-    // null` covers it in a form the `origin_lsn` btree index still serves (an
-    // existence probe on the same index; a `coalesce(...)` wrapper would
-    // rewrite the indexed expression). The outer `coalesce(..., false)` on
-    // condition 2 is for the *empty*-table case: `min()` over zero rows is
-    // NULL too, and that must mean "nothing to gate on", not "unknown, so
-    // block everything".
-    //
-    // Conditions 2 and 3 read `segment_pointer`, not the `ring_slot_mirror`
-    // sequence ring writers resolve their slot from. Between a
-    // seal's phase 1 commit and its phase 2 mirror set, writers still land in
-    // the slot the table already calls sealed; condition 3 gates those rows
-    // like any other row in a sealed slot, so the table read is the right one
-    // here. Don't switch this to the mirror.
-    let condition2 = per_ring_table(" or ", |slot, table| {
-        format!(
-            "((select ring_slot from segment_pointer) = {slot} \
-              and coalesce( \
-                  (select min(origin_lsn) from {table}) <= {token} \
-                  or exists (select 1 from {table} where origin_lsn is null), \
-                  false \
-              ))"
-        )
-    });
+/// The registry read that opens a check (rule R of
+/// docs/staging-and-claiming/07-convergence-and-await.md#the-predicate), one
+/// statement: the drained prefix `P`, and every registry row from `P` up,
+/// oldest first, with its tag, state and fence, and the newest row below
+/// it (from the primary key, so a missing predecessor is told from
+/// genesis). With no row at all, one row of NULLs.
+fn await_registry_sql() -> String {
+    format!(
+        "select d.p, s.seg_seq, s.ring_slot, s.state, s.fence_snapshot::text, \
+                (select b.seg_seq from segments b where b.seg_seq < s.seg_seq \
+                 order by b.seg_seq desc limit 1) \
+         from ({prefix}) d (p, highest_drained) \
+         left join segments s on s.seg_seq >= d.p \
+         order by s.seg_seq",
+        prefix = super::retire::DRAINED_PREFIX_SQL,
+    )
+}
 
+/// One registry row as [`await_registry_sql`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegistryRow {
+    seg_seq: i64,
+    tag: Option<i16>,
+    drained: bool,
+    fence: Option<String>,
+    below: Option<i64>,
+}
+
+/// One check's statements, built from one registry read's literals: one per
+/// undrained fenced batch above `P`, oldest first, each true when the batch
+/// holds a row that gates the token; then `last`, true when the tail and
+/// conditions 4 and 5 hold nothing that gates it. A check stops at the first
+/// batch that gates; `last` runs only after every batch statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AwaitPlan {
+    batches: Vec<(i64, String)>,
+    last: String,
+}
+
+/// A ring row, condition-4 row or fan-out marker gates the token when its
+/// origin is unknown (`NULL`, conservatively old) or at or below it.
+/// `origin_lsn = '0/0'` gates through the `<=`.
+fn gates(token: &str) -> String {
+    format!("(origin_lsn is null or origin_lsn <= {token})")
+}
+
+impl AwaitPlan {
+    /// The statements for registry read `rows` (`p` the drained prefix),
+    /// with the token spelled `token` and conditions 4 and 5 scoped by
+    /// `held`.
+    ///
+    /// Fails loud as the window does: a listed batch whose predecessor row
+    /// is gone while an older row is live (`MissingPredecessor`), or whose
+    /// predecessor has no fence (`UnfencedSealedSegment`).
+    fn new(
+        p: Option<i64>,
+        rows: &[RegistryRow],
+        token: &str,
+        held: HeldScope,
+    ) -> Result<AwaitPlan, StagingError> {
+        let at = |seg_seq: i64| rows.iter().find(|r| r.seg_seq == seg_seq);
+        let p = p.unwrap_or(0);
+        let mut batches = Vec::new();
+        for k in rows
+            .iter()
+            .filter(|r| r.seg_seq > p && !r.drained && r.fence.is_some())
+        {
+            let fence = k.fence.as_deref().expect("listed batches are fenced");
+            let pred = match (at(k.seg_seq - 1), k.below) {
+                (Some(pred), _) => Some(pred.fence.as_deref().ok_or(
+                    StagingError::UnfencedSealedSegment {
+                        seg_seq: pred.seg_seq,
+                    },
+                )?),
+                (None, None) => None,
+                (None, Some(below)) => {
+                    return Err(StagingError::MissingPredecessor {
+                        seg_seq: k.seg_seq,
+                        below,
+                    });
+                }
+            };
+            let next = at(k.seg_seq + 1).and_then(|n| n.tag);
+            let window = super::seal::literal_window_sql(k.tag, fence, pred, next, "origin_lsn");
+            batches.push((
+                k.seg_seq,
+                format!(
+                    "select exists (select 1 from ({window}) w where {gates})",
+                    gates = gates(token),
+                ),
+            ));
+        }
+        Ok(AwaitPlan {
+            batches,
+            last: last_statement(rows, token, held),
+        })
+    }
+}
+/// The check's last statement: no row of the tail, the rows the newest
+/// fence `S_N` doesn't show, gates the token, and neither does a condition-4
+/// or condition-5 row. One statement, so a handoff between the tail and
+/// `poison_held` or `join1_fan_out` (a park, a release, a fan-out chunk) is
+/// seen on one side or the other. A slot a tagged batch after `N` owns is in
+/// the tail whole: `S_N` can show its rows, which that batch still has to
+/// apply. With no fence yet, every slot is.
+fn last_statement(rows: &[RegistryRow], token: &str, held: HeldScope) -> String {
+    let newest = rows.iter().rev().find(|r| r.fence.is_some());
+    let whole: Vec<i16> = rows
+        .iter()
+        .filter(|r| newest.is_none_or(|n| r.seg_seq > n.seg_seq))
+        .filter_map(|r| r.tag)
+        .collect();
+    let tail = per_ring_table(" union all ", |slot, table| match newest {
+        Some(n) if !whole.contains(&slot) => format!(
+            "select origin_lsn from {table} where {}",
+            super::seal::unseen_by_fence_sql(n.fence.as_deref().expect("fenced"))
+        ),
+        _ => format!("select origin_lsn from {table}"),
+    });
     let held_by = match held {
         HeldScope::Of(transform_id) => format!("transform_id = {transform_id} and "),
         HeldScope::All | HeldScope::Ignored => String::new(),
     };
+    // Condition 4: a parked row gates until its release replays it.
     let condition4 = match held {
         HeldScope::Ignored => "select 1 where false".to_string(),
-        HeldScope::All | HeldScope::Of(_) => format!(
-            "select 1 from poison_held \
-             where {held_by}(origin_lsn is null or origin_lsn <= {token})"
-        ),
+        HeldScope::All | HeldScope::Of(_) => {
+            format!("select 1 from poison_held where {held_by}{}", gates(token))
+        }
     };
     // Condition 5: a 1-1 `JOIN`'s pending fan-out, whose marker carries the
     // earliest origin of the `b` changes its remaining rows don't reflect
     // yet (`super::join_one_to_one::fan_out`), gates like a parked row.
     let condition5 = format!(
-        "select 1 from join1_fan_out \
-         where {held_by}(origin_lsn is null or origin_lsn <= {token})"
+        "select 1 from join1_fan_out where {held_by}{}",
+        gates(token)
     );
-
-    // Invariant this leans on: a physical `seg_N` only holds rows while it has
-    // a `segments` row (the `exists (... segments ...)` term). A slot's rows
-    // are appended only by writers that resolved it from `ring_slot_mirror`,
-    // which names a slot with a registry row. Such a writer took its xid
-    // before the read (`append::active_ring_slot`), so it holds the
-    // successor's seal gate and retirement waits for it to settle. Retirement
-    // (`retire::retire_drained_segments`) always deletes the `segments` row
-    // and truncates the table atomically, in one transaction — so a populated
-    // slot with no registry row is unreachable.
-    // If that ever changed, such orphaned rows would silently *not* gate (the
-    // `exists` is false) — a false `converged`.
-    //
-    // **A `'drained'` owner does not, on its own, clear a row.** A phase-gap
-    // straggler
-    // (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-phase-gap-straggler)
-    // can land in `r`'s slot *after* its owning segment's fence
-    // (`s.fence_snapshot`) was captured. It can never become visible in that
-    // immutable fence, so `s` can reach `'drained'` while the straggler sits
-    // there, folded by nobody. Only a later batch's window
-    // (`seal::fenced_window`) can claim it, and
-    // that only runs once the successor itself seals
-    // (`seal::seal_if_active_nonempty`'s empty-segment seals). So a
-    // `'drained'` owner clears `r` only when `r` was visible in that owner's
-    // own fence. Without this, a straggler landing right as the ring goes
-    // quiet reports `converged` while its target never gets written.
-    let condition3 = per_ring_table(" union all ", |slot, table| {
-        format!(
-            "select 1 from {table} r \
-             where (select ring_slot from segment_pointer) <> {slot} \
-               and (r.origin_lsn is null or r.origin_lsn <= {token}) \
-               and exists ( \
-                   select 1 from segments s \
-                   where s.ring_slot = {slot} \
-                     and (s.state <> 'drained' \
-                          or (s.fence_snapshot is not null \
-                              and not pg_visible_in_snapshot( \
-                                  r.row_txid, s.fence_snapshot))) \
-               )"
-        )
-    });
-
     format!(
-        "select \
-             not ({condition2}) \
-             and not exists ({condition3}) \
+        "select not exists (select 1 from ({tail}) t where {gates}) \
              and not exists ({condition4}) \
-             and not exists ({condition5})"
+             and not exists ({condition5})",
+        gates = gates(token),
     )
+}
+
+/// Reads the registry and builds the check's statements ([`AwaitPlan`]).
+async fn read_plan(
+    client: &impl GenericClient,
+    token: &str,
+    held: HeldScope,
+    wait: Option<&Deadline>,
+) -> Result<AwaitPlan, StagingError> {
+    let rows = run_statement(client, wait, &await_registry_sql(), false).await?;
+    let mut p = None;
+    let mut registry = Vec::new();
+    for row in &rows {
+        let int = |i: usize| {
+            row.get(i)
+                .map(|v: &str| v.parse::<i64>().expect("an integer"))
+        };
+        p = int(0);
+        let Some(seg_seq) = int(1) else { continue };
+        registry.push(RegistryRow {
+            seg_seq,
+            tag: int(2).map(|t| i16::try_from(t).expect("a ring slot")),
+            drained: row.get(3) == Some("drained"),
+            fence: row.get(4).map(str::to_string),
+            below: int(5),
+        });
+    }
+    AwaitPlan::new(p, &registry, token, held)
+}
+
+/// One check: the registry read, then each batch statement oldest first,
+/// stopping at the first batch that gates, then the last statement. Each a
+/// separate Read Committed statement with its plan pinned (`enable_seqscan`
+/// off, so each window and the tail read their slots by `row_txid`), under
+/// `wait`'s budget when given. Never one snapshot across them: `TRUNCATE` is
+/// not MVCC-safe, so a snapshot older than a retire would read the retired
+/// slot empty.
+async fn check_once(
+    client: &impl GenericClient,
+    token: PgLsn,
+    held: HeldScope,
+    wait: Option<&Deadline>,
+) -> Result<bool, StagingError> {
+    let plan = read_plan(client, &token_literal(token), held, wait).await?;
+    run_plan(client, &plan, wait, &mut async |_| ()).await
+}
+
+/// `token` as a `pg_lsn` literal. `PgLsn`'s `Display` is Postgres's own
+/// `X/Y` hex form: nothing to escape.
+fn token_literal(token: PgLsn) -> String {
+    format!("'{token}'::pg_lsn")
+}
+
+/// Where [`run_plan`] is about to run a statement: batch `seg_seq`'s, or the
+/// last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Batch(i64),
+    Last,
+}
+
+/// [`check_once`]'s statements after the registry read, in order, with
+/// `before` awaited ahead of each (a test's interleaved event; nothing in
+/// production).
+async fn run_plan(
+    client: &impl GenericClient,
+    plan: &AwaitPlan,
+    wait: Option<&Deadline>,
+    before: &mut impl AsyncFnMut(Step),
+) -> Result<bool, StagingError> {
+    for (seg_seq, statement) in &plan.batches {
+        before(Step::Batch(*seg_seq)).await;
+        // Anything but a `false` reads as "gates": fails closed, never early.
+        if !is(&run_statement(client, wait, statement, true).await?, "f") {
+            return Ok(false);
+        }
+    }
+    before(Step::Last).await;
+    Ok(is(
+        &run_statement(client, wait, &plan.last, true).await?,
+        "t",
+    ))
+}
+
+/// Whether `rows` is one row whose first column reads `value`.
+fn is(rows: &[SimpleQueryRow], value: &str) -> bool {
+    rows.len() == 1 && rows[0].get(0) == Some(value)
 }
 
 /// "Is anything pending at all?" — the cheap gate
@@ -424,18 +506,18 @@ pub async fn watermark_token(client: &impl GenericClient) -> Result<PgLsn, Stagi
 /// exhausted. Backoff starts at 5ms and doubles to a 250ms ceiling
 /// (monotonic — never resets within one call).
 ///
-/// `timeout` bounds the whole call, including a poll that blocks (on a lock,
-/// say) rather than returning: each poll runs under a
+/// `timeout` bounds the whole call, including a statement that blocks (on a
+/// lock, say) rather than returning: each statement of a poll runs under a
 /// server-side `statement_timeout` of the remaining budget, but never less
-/// than [`MIN_POLL_BUDGET`]; see [`poll_within_deadline`]. So a call always
-/// makes at least one real check, even with a zero or spent `timeout`, and
-/// a blocked poll overruns the deadline by at most that floor.
+/// than [`MIN_POLL_BUDGET`]; see [`run_statement`]. So a call always makes
+/// at least one real check, even with a zero or spent `timeout`, and a
+/// blocked statement overruns the deadline by at most that floor.
 ///
 /// The engine's own workers do the actual draining; this only waits for
 /// them. On timeout, returns [`StagingError::ConvergenceTimeout`].
 ///
-/// Takes a plain [`Client`], not a transaction: each poll is its own
-/// implicit transaction, and the timeout it sets must not outlive it.
+/// Takes a plain [`Client`], not a transaction: each statement is its own
+/// implicit transaction, and the settings it makes must not outlive it.
 ///
 /// Cluster-wide: a key any definition holds in quarantine keeps blocking a
 /// token at or above its band (condition 4), as does any 1-1 `JOIN`'s
@@ -455,7 +537,7 @@ pub async fn await_converged(
 /// per transform, so a key another definition holds is applied by this one
 /// as usual and gives it nothing to wait for. Its own held keys still
 /// block, as they block every cluster-wide wait. The ring's pending rows
-/// (conditions 2 and 3) count in full, as for [`await_converged`]. The
+/// count in full, as for [`await_converged`]. The
 /// self-check auditor waits with it on the definition it audits.
 pub async fn await_converged_for(
     client: &Client,
@@ -467,7 +549,7 @@ pub async fn await_converged_for(
 }
 
 /// [`await_converged`]'s poll loop, with conditions 4 and 5 scoped by `held`
-/// ([`converged_sql`]).
+/// ([`check_once`]).
 async fn poll_converged(
     client: &Client,
     token: PgLsn,
@@ -483,14 +565,9 @@ async fn poll_converged(
         started,
         timeout,
     };
-    // `PgLsn`'s `Display` is Postgres's own `X/Y` hex form: nothing to escape.
-    let token_literal = format!("'{token}'::pg_lsn");
-    let converged = converged_sql(&token_literal, held);
     let mut backoff = INITIAL_BACKOFF;
     loop {
-        let rows = poll_within_deadline(client, &wait, &converged).await?;
-        // Anything but a `true` reads as "not yet": fails closed, never early.
-        if rows.last().and_then(|row| row.get(0)) == Some("t") {
+        if check_once(client, token, held, Some(&wait)).await? {
             return Ok(());
         }
         let waited = crate::clock::elapsed(started);
@@ -537,7 +614,7 @@ impl Deadline {
 /// blocked for longer can run past the deadline.
 const MIN_POLL_BUDGET: Duration = Duration::from_millis(250);
 
-/// How far past the server's own `statement_timeout` [`poll_within_deadline`]
+/// How far past the server's own `statement_timeout` [`run_statement`]
 /// waits for the server to report it before giving up client-side. Only a
 /// connection that has stopped delivering anything at all (a network stall)
 /// ever reaches it.
@@ -545,7 +622,8 @@ const SERVER_REPORT_GRACE: Duration = Duration::from_secs(1);
 
 /// Runs `statement` (one SQL statement, no parameters) under `wait`'s
 /// remaining budget, or [`MIN_POLL_BUDGET`] if that's longer, returning its
-/// rows.
+/// rows; with `pin`, with `enable_seqscan` off for it. With no `wait`, it
+/// runs without a budget.
 ///
 /// The budget is enforced by the server, not by dropping the future: the
 /// statement runs in the same simple-protocol message as a
@@ -573,41 +651,53 @@ const SERVER_REPORT_GRACE: Duration = Duration::from_secs(1);
 /// [`SERVER_REPORT_GRACE`] past its budget, the poll gives up client-side
 /// too, as a backstop for a connection that has stopped responding. That
 /// abandoned request is still bounded server-side by the budget.
-async fn poll_within_deadline(
-    client: &Client,
-    wait: &Deadline,
+async fn run_statement(
+    client: &impl GenericClient,
+    wait: Option<&Deadline>,
     statement: &str,
+    pin: bool,
 ) -> Result<Vec<SimpleQueryRow>, StagingError> {
-    let budget = wait.remaining().max(MIN_POLL_BUDGET);
-    // Round up so the server can't fire before the deadline (and the floor
-    // keeps it off 0, which would disable the timeout). The GUC's ceiling is
-    // `i32::MAX` ms.
-    let budget_ms = budget.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
-    let message = format!(
-        "{}; {statement}",
-        crate::locks::cap_timeout_sql("statement_timeout", budget_ms, true)
-    );
-    let messages = match tokio::time::timeout(
-        budget.saturating_add(SERVER_REPORT_GRACE),
-        client.simple_query(&message),
-    )
-    .await
-    {
-        Ok(Ok(messages)) => messages,
-        Ok(Err(err)) if err.code() == Some(&SqlState::QUERY_CANCELED) && wait.passed() => {
-            return Err(wait.expired());
+    let mut prelude = Vec::new();
+    let budget = wait.map(|wait| wait.remaining().max(MIN_POLL_BUDGET));
+    if let Some(budget) = budget {
+        // Round up so the server can't fire before the deadline (and the
+        // floor keeps it off 0, which would disable the timeout). The GUC's
+        // ceiling is `i32::MAX` ms.
+        let budget_ms = budget.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+        prelude.push(crate::locks::cap_timeout_sql(
+            "statement_timeout",
+            budget_ms,
+            true,
+        ));
+    }
+    if pin {
+        prelude.push("select set_config('enable_seqscan', 'off', true)".to_string());
+    }
+    let skip = prelude.len();
+    prelude.push(statement.to_string());
+    let message = prelude.join("; ");
+    let sent = client.simple_query(&message);
+    let messages = match (wait, budget) {
+        (Some(wait), Some(budget)) => {
+            match tokio::time::timeout(budget.saturating_add(SERVER_REPORT_GRACE), sent).await {
+                Ok(Ok(messages)) => messages,
+                Ok(Err(err)) if err.code() == Some(&SqlState::QUERY_CANCELED) && wait.passed() => {
+                    return Err(wait.expired());
+                }
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => return Err(wait.expired()),
+            }
         }
-        Ok(Err(err)) => return Err(err.into()),
-        Err(_) => return Err(wait.expired()),
+        _ => sent.await?,
     };
-    // The first row is `set_config`'s; the caller's statement's rows follow.
+    // The prelude's `set_config` rows come first; the statement's follow.
     Ok(messages
         .into_iter()
         .filter_map(|message| match message {
             SimpleQueryMessage::Row(row) => Some(row),
             _ => None,
         })
-        .skip(1)
+        .skip(skip)
         .collect())
 }
 
@@ -617,3 +707,435 @@ async fn poll_within_deadline(
 // view, not a fenced one, and must never be wired into [`converged_through`]
 // or any other fenced/strict read above
 // (docs/staging-and-claiming/07-convergence-and-await.md#no-loose-view-feeds-the-predicate).
+
+#[cfg(test)]
+mod tests {
+    //! The await check over hand-built registries: literal fences and
+    //! `row_txid`s, as the predicate only compares them. An interleaved event
+    //! runs through [`run_plan`]'s `before` hook, between two of the check's
+    //! statements, so each case is deterministic.
+    use super::*;
+    use crate::config::DEFAULT_SCHEMA;
+
+    /// The token every case asks about; origins are spelled against it.
+    const TOKEN: &str = "0/100";
+    const BELOW: Option<&str> = Some("0/50");
+    const ABOVE: Option<&str> = Some("0/200");
+
+    /// A registry row: `(seg_seq, tag, state, fence)`.
+    type Batch = (i64, Option<i16>, &'static str, Option<&'static str>);
+
+    /// A ring row: `(slot, key, row_txid, origin_lsn)`.
+    type Row = (i16, &'static str, u64, Option<&'static str>);
+
+    async fn hand_built(
+        batches: &[Batch],
+        rows: &[Row],
+    ) -> (
+        testkit::TestCluster,
+        testkit::TestDatabase,
+        tokio_postgres::Client,
+    ) {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        // `replica` skips the foreign keys, so a parked row or fan-out marker
+        // needs no definition.
+        client
+            .batch_execute(&format!(
+                "set search_path to {DEFAULT_SCHEMA}, public; \
+                 set session_replication_role = replica; \
+                 alter table segments alter column ring_slot drop not null; \
+                 delete from segments"
+            ))
+            .await
+            .expect("empty the registry");
+        for &(seg_seq, tag, state, fence) in batches {
+            client
+                .execute(
+                    "insert into segments (seg_seq, ring_slot, state, fence_snapshot) \
+                     values ($1, $2, $3, $4::text::pg_snapshot)",
+                    &[&seg_seq, &tag, &state, &fence],
+                )
+                .await
+                .expect("insert a registry row");
+        }
+        for row in rows {
+            insert(&client, *row).await;
+        }
+        (cluster, db, client)
+    }
+
+    async fn insert(client: &tokio_postgres::Client, (slot, key, txid, origin): Row) {
+        client
+            .execute(
+                &format!(
+                    "insert into seg_{slot} (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                     values ('orders', $1, 'recompute', 0, $2::text::xid8, $3::text::pg_lsn)"
+                ),
+                &[&key, &txid.to_string(), &origin],
+            )
+            .await
+            .expect("insert a ring row");
+    }
+
+    fn token() -> PgLsn {
+        TOKEN.parse().expect("a pg_lsn")
+    }
+
+    /// One check under `held`, with `event` run just before step `at`.
+    async fn check_with(
+        client: &tokio_postgres::Client,
+        held: HeldScope,
+        at: Step,
+        event: &str,
+    ) -> Result<bool, StagingError> {
+        let plan = read_plan(client, &token_literal(token()), held, None).await?;
+        run_plan(client, &plan, None, &mut async |step| {
+            if step == at {
+                client.batch_execute(event).await.expect("the event");
+            }
+        })
+        .await
+    }
+
+    async fn check(client: &tokio_postgres::Client) -> bool {
+        check_once(client, token(), HeldScope::All, None)
+            .await
+            .expect("a check")
+    }
+
+    /// Batch 1 (slot 0, fenced at txid 20, 12 in progress) drained, so
+    /// `P = 1`; batch 2 (slot 1) active.
+    const DRAINED_THEN_ACTIVE: &[Batch] = &[
+        (1, Some(0), "drained", Some("10:20:12")),
+        (2, Some(1), "active", None),
+    ];
+
+    /// Batch 1 (slot 0, fenced at 20) sealed and undrained; batch 2 (slot 1)
+    /// active.
+    const SEALED_THEN_ACTIVE: &[Batch] = &[
+        (1, Some(0), "sealed", Some("20:20:")),
+        (2, Some(1), "active", None),
+    ];
+
+    #[tokio::test]
+    async fn an_empty_ring_converges_at_genesis_and_with_no_registry_row() {
+        let (_cluster, _db, client) = hand_built(&[(1, Some(0), "active", None)], &[]).await;
+        assert!(check(&client).await, "genesis");
+        client
+            .batch_execute("delete from segments")
+            .await
+            .expect("empty the registry");
+        assert!(check(&client).await, "no registry row");
+    }
+
+    #[tokio::test]
+    async fn an_undrained_batchs_row_gates_by_origin_and_a_null_origin_always_gates() {
+        for (origin, want) in [(BELOW, false), (None, false), (ABOVE, true)] {
+            let (_cluster, _db, client) =
+                hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 15, origin)]).await;
+            assert_eq!(check(&client).await, want, "origin {origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tail_row_gates_by_origin_and_a_null_origin_always_gates() {
+        for (origin, want) in [(BELOW, false), (None, false), (ABOVE, true)] {
+            let (_cluster, _db, client) =
+                hand_built(SEALED_THEN_ACTIVE, &[(1, "a", 25, origin)]).await;
+            assert_eq!(check(&client).await, want, "origin {origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_below_the_drained_prefix_has_applied() {
+        let (_cluster, _db, client) = hand_built(DRAINED_THEN_ACTIVE, &[(0, "a", 15, BELOW)]).await;
+        assert!(check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn a_row_in_progress_at_the_newest_fence_is_in_the_tail() {
+        // Txid 12 was in flight at batch 1's fence: batch 1 never applied it,
+        // though it sits in batch 1's slot below the fence's `xmax`.
+        let (_cluster, _db, client) = hand_built(DRAINED_THEN_ACTIVE, &[(0, "a", 12, BELOW)]).await;
+        assert!(!check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn a_row_at_the_newest_fences_xmax_is_in_the_tail() {
+        // Txid 20 is `xmax` of batch 1's fence, the first id it doesn't show:
+        // a late row in batch 1's own slot that only the tail reads.
+        let (_cluster, _db, client) = hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 20, BELOW)]).await;
+        assert!(!check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn a_tagged_batchs_own_slot_is_read_below_its_predecessors_fence() {
+        // Txid 15 is visible in batch 1's fence, but it sits in slot 1, which
+        // sealed, undrained batch 2 owns: a phase-gap row of batch 2, which
+        // only its window's tagged term reads (rule 15).
+        let (_cluster, _db, client) = hand_built(
+            &[
+                (1, Some(0), "drained", Some("20:20:")),
+                (2, Some(1), "sealed", Some("30:30:")),
+                (3, Some(2), "active", None),
+            ],
+            &[(1, "a", 15, BELOW)],
+        )
+        .await;
+        assert!(!check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn a_tagged_successors_slot_is_in_the_tail_whole() {
+        // Txid 15 is visible in batch 1's fence, but it sits in slot 1, which
+        // active batch 2 owns: a phase-gap row batch 2 still has to apply.
+        let (_cluster, _db, client) = hand_built(DRAINED_THEN_ACTIVE, &[(1, "a", 15, BELOW)]).await;
+        assert!(!check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn a_row_applied_by_a_batch_drained_above_an_undrained_one_does_not_gate() {
+        // Batch 3 drained before batch 2: its row (txid 35) is applied, and
+        // only the newest fence's tail and batch 2's window are asked.
+        let (_cluster, _db, client) = hand_built(
+            &[
+                (1, Some(0), "drained", Some("20:20:")),
+                (2, Some(1), "sealed", Some("30:30:")),
+                (3, Some(2), "drained", Some("40:40:")),
+                (4, Some(3), "active", None),
+            ],
+            &[(2, "a", 35, BELOW)],
+        )
+        .await;
+        assert!(check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn a_parked_row_or_fan_out_marker_gates_by_origin() {
+        for (origin, want) in [(BELOW, false), (None, false), (ABOVE, true)] {
+            let (_cluster, _db, client) = hand_built(DRAINED_THEN_ACTIVE, &[]).await;
+            client
+                .execute(
+                    "insert into poison_held (transform_id, src_table, key, seg_seq, origin_lsn) \
+                     values (7, 'orders', 'a', 1, $1::text::pg_lsn)",
+                    &[&origin],
+                )
+                .await
+                .expect("park a row");
+            assert_eq!(check(&client).await, want, "parked, origin {origin:?}");
+            assert!(
+                check_once(&client, token(), HeldScope::Ignored, None)
+                    .await
+                    .expect("a check"),
+                "a held key is ignored"
+            );
+            assert!(
+                check_once(&client, token(), HeldScope::Of(8), None)
+                    .await
+                    .expect("a check"),
+                "another definition's held key"
+            );
+            client
+                .batch_execute("delete from poison_held")
+                .await
+                .expect("release the park");
+            client
+                .execute(
+                    "insert into join1_fan_out (transform_id, join_key, seg_seq, origin_lsn) \
+                     values (7, '{a}', 1, $1::text::pg_lsn)",
+                    &[&origin],
+                )
+                .await
+                .expect("a fan-out marker");
+            assert_eq!(check(&client).await, want, "fan-out, origin {origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_predecessor_fails_loud() {
+        let (_cluster, _db, client) = hand_built(
+            &[
+                (1, Some(0), "drained", Some("10:20:")),
+                (2, Some(1), "drained", Some("20:30:")),
+                (4, Some(3), "sealed", Some("40:40:")),
+                (5, Some(0), "active", None),
+            ],
+            &[],
+        )
+        .await;
+        // `P = 3`: row 3 is gone, so the newest drained row is 2 and the
+        // window of batch 4 has no `S_3` to start from.
+        let err = check_once(&client, token(), HeldScope::All, None)
+            .await
+            .expect_err("no predecessor");
+        assert!(
+            matches!(
+                err,
+                StagingError::MissingPredecessor {
+                    seg_seq: 4,
+                    below: 2
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_drained_and_retired_before_its_statement_has_applied_its_rows() {
+        let (_cluster, _db, client) = hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 15, BELOW)]).await;
+        let drained = "update segments set state = 'drained' where seg_seq = 1; \
+                       truncate seg_0";
+        assert!(
+            check_with(&client, HeldScope::All, Step::Batch(1), drained)
+                .await
+                .expect("a check")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_park_by_a_drain_that_retires_before_the_batch_statement_is_seen() {
+        // Batch 1's drain parks the row's key and the slot retires, all
+        // between the registry read and batch 1's statement: the last
+        // statement, run after every batch's, sees the parked row.
+        let (_cluster, _db, client) = hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 15, BELOW)]).await;
+        let parked = "update segments set state = 'drained' where seg_seq = 1; \
+                      insert into poison_held (transform_id, src_table, key, seg_seq, origin_lsn) \
+                      values (7, 'orders', 'a', 1, '0/50'); \
+                      truncate seg_0";
+        assert!(
+            !check_with(&client, HeldScope::All, Step::Batch(1), parked)
+                .await
+                .expect("a check")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_onto_the_active_batch_before_the_last_statement_is_seen() {
+        let (_cluster, _db, client) = hand_built(DRAINED_THEN_ACTIVE, &[]).await;
+        client
+            .batch_execute(
+                "insert into poison_held (transform_id, src_table, key, seg_seq, origin_lsn) \
+                 values (7, 'orders', 'a', 1, '0/50')",
+            )
+            .await
+            .expect("park a row");
+        let released = "delete from poison_held; \
+                        insert into seg_1 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                        values ('orders', 'a', 'recompute', 0, '25', '0/50')";
+        assert!(
+            !check_with(&client, HeldScope::All, Step::Last, released)
+                .await
+                .expect("a check")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seal_after_the_registry_read_leaves_the_tail_row_seen() {
+        // Batch 2 seals and batch 3 opens after the registry read: the check
+        // still reads slot 1 as the tail of batch 1's fence.
+        let (_cluster, _db, client) = hand_built(SEALED_THEN_ACTIVE, &[(1, "a", 25, BELOW)]).await;
+        let sealed = "update segments set state = 'sealed', \
+                                          fence_snapshot = '30:30:' where seg_seq = 2; \
+                      insert into segments (seg_seq, ring_slot, state) values (3, 2, 'active')";
+        assert!(
+            !check_with(&client, HeldScope::All, Step::Batch(1), sealed)
+                .await
+                .expect("a check")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gating_batch_stops_the_check_before_later_statements() {
+        let (_cluster, _db, client) = hand_built(
+            &[
+                (1, Some(0), "sealed", Some("20:20:")),
+                (2, Some(1), "sealed", Some("30:30:")),
+                (3, Some(2), "active", None),
+            ],
+            &[(0, "a", 15, BELOW)],
+        )
+        .await;
+        let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
+            .await
+            .expect("a plan");
+        assert_eq!(
+            plan.batches.iter().map(|b| b.0).collect::<Vec<_>>(),
+            [1, 2],
+            "undrained fenced batches above P, oldest first"
+        );
+        let mut steps = Vec::new();
+        let converged = run_plan(&client, &plan, None, &mut async |step| steps.push(step))
+            .await
+            .expect("a check");
+        assert!(!converged);
+        assert_eq!(steps, [Step::Batch(1)]);
+    }
+
+    /// Every statement of a check reads its slots by `row_txid`, never by a
+    /// scan of a slot that holds a drained batch's rows: slot 0 keeps 50,000
+    /// rows of the 998 drained batches below `P` that share it.
+    #[tokio::test]
+    async fn the_checks_statements_read_a_slot_below_the_prefix_by_index() {
+        let (_cluster, _db, client) = hand_built(&[], &[]).await;
+        client
+            .batch_execute(
+                "insert into segments (seg_seq, ring_slot, state, fence_snapshot) \
+                 select g, 0::int2, 'drained', \
+                        format('%s:%s:', g * 10, g * 10)::pg_snapshot \
+                 from generate_series(1, 998) g; \
+                 insert into segments (seg_seq, ring_slot, state, fence_snapshot) \
+                 values (999, 2, 'sealed', '9990:9995:9991'), \
+                        (1000, 3, 'sealed', '10000:10000:'); \
+                 insert into segments (seg_seq, ring_slot, state) values (1001, 1, 'active'); \
+                 insert into seg_0 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                 select 'orders', g::text, 'recompute', 0, (g % 9000)::text::xid8, '0/50' \
+                 from generate_series(1, 50000) g; \
+                 analyze segments",
+            )
+            .await
+            .expect("a large ring");
+        for slot in 0..RING_SIZE {
+            client
+                .batch_execute(&format!(
+                    "create index if not exists seg_{slot}_row_txid_idx on seg_{slot} (row_txid)"
+                ))
+                .await
+                .expect("the row_txid index");
+        }
+        let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
+            .await
+            .expect("a plan");
+        assert_eq!(
+            plan.batches.iter().map(|b| b.0).collect::<Vec<_>>(),
+            [999, 1000]
+        );
+        assert!(
+            plan.batches.iter().all(|b| b.1.contains("from seg_0 ")),
+            "both batches read slot 0"
+        );
+        let statements = plan
+            .batches
+            .iter()
+            .map(|b| b.1.clone())
+            .chain([plan.last.clone()]);
+        for statement in statements {
+            let explain = run_statement(&client, None, &format!("explain {statement}"), true)
+                .await
+                .expect("explain");
+            let text: Vec<&str> = explain.iter().filter_map(|r| r.get(0)).collect();
+            let text = text.join("\n");
+            assert!(!text.contains("Seq Scan on seg_0"), "{statement}\n{text}");
+            assert!(
+                !statement.contains("from seg_0 ") || text.contains("seg_0_row_txid_idx"),
+                "{statement}\n{text}"
+            );
+        }
+    }
+}

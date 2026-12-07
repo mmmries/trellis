@@ -288,7 +288,7 @@ pub(crate) fn ring_table_name(ring_slot: i16) -> Result<&'static str, StagingErr
 ///
 /// `segment_pointer` stays the registry's authority for `active_seq` and for
 /// Trellis's own `READ COMMITTED` readers (the seal's `active_pointer` and
-/// `Raced` check, convergence's conditions 2 and 3). Between phase 1's commit
+/// `Raced` check). Between phase 1's commit
 /// and phase 2's mirror set the two disagree by one slot; that gap is part of
 /// the argument above, so don't "unify" the two reads.
 pub async fn active_ring_slot(client: &impl GenericClient) -> Result<i16, StagingError> {

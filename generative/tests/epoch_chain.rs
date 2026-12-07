@@ -616,8 +616,13 @@ mod residue {
                         "catalog",
                     ),
                     (
-                        // A row a drained ring slot kept.
-                        "insert into trellis.seg_1 (src_table, key, op) values ('public.t0', '1', 'recompute')"
+                        // A row a drained ring slot kept. Its xid is one every
+                        // fence shows, so it reads as applied: a row stamped
+                        // with the planting transaction's own xid would sit
+                        // past the newest fence, in a slot no writer can
+                        // reach, and the await would wait on it forever.
+                        "insert into trellis.seg_1 (src_table, key, op, row_txid) \
+                         values ('public.t0', '1', 'recompute', '3')"
                             .into(),
                         "seg_1",
                         "truncate trellis.seg_1".into(),

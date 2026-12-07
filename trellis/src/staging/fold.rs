@@ -1059,8 +1059,7 @@ mod plan_tests {
                 .await
                 .expect("set search_path");
 
-            // Statistics on `op` from a whole-table `analyze` (trellis's own
-            // seal-time analyze covers `origin_lsn` alone; an operator's
+            // Statistics on `op` from a whole-table `analyze` (an operator's
             // database-wide `analyze` covers every column). They say every
             // row is an update, as nearly every real batch's do, so the
             // planner expects no truncate rows at all. A retire's `truncate`
