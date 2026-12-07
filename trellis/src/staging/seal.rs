@@ -372,8 +372,26 @@ pub async fn seal_phase2(
         &window_inputs(seg_seq, &row, fence)?,
         "op, src_table, new_image",
     );
-    let seg_seq_param = params.len() + 1;
-    let channel_param = params.len() + 2;
+    let sql = publish_sql(&window, params.len() + 1, params.len() + 2);
+    let mut param_refs: Vec<&(dyn ToSql + Sync)> =
+        params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+    param_refs.push(&seg_seq);
+    param_refs.push(&wake_channel);
+    // The statement is its transaction's only one, so a pinned plan
+    // (`with_window_plan`) needs no reset.
+    let pin = pin_plan.then_some(PIN_PLAN_SQL);
+    crate::fence::execute_after(client, pin, &sql, &param_refs).await?;
+    Ok(())
+}
+
+/// [`seal_phase2`]'s publishing statement over `window`, the batch's fenced
+/// read, with the batch's `seg_seq` and the wake channel as parameters
+/// `seg_seq_param` and `channel_param`.
+///
+/// The window is grouped by `src_table` first and the batch's sizing is
+/// decided over those few groups: an aggregate with `distinct` over the
+/// window's rows sorts them all, which spills to disk on a large batch.
+fn publish_sql(window: &str, seg_seq_param: usize, channel_param: usize) -> String {
     let (marker, new_leaf, truncated, truncated_cause) = (
         crate::capture::sql::NODE_TRUNCATE_OP,
         partitions::Kind::NewLeaf.as_str(),
@@ -381,18 +399,24 @@ pub async fn seal_phase2(
         partitions::Cause::Truncated.as_str(),
     );
     let min_rows = super::claim::min_rows_to_split();
-    let sql = format!(
+    format!(
         "with batch as ({window}), \
+         per_table as ( \
+             select src_table, count(*) as row_count, \
+                    bool_or(op = 'truncate') as truncated, \
+                    bool_or(op = 'schema_changed') as schema_changed, \
+                    jsonb_agg(jsonb_build_object('src', src_table) || new_image) \
+                        filter (where op = '{marker}') as node_truncates \
+             from batch group by src_table \
+         ), \
          decided as ( \
-             select count(*) as row_count, \
-                    coalesce(bool_or(op = 'truncate'), false) as has_truncate, \
-                    coalesce(bool_or(op = 'schema_changed'), false) as has_schema_change, \
-                    coalesce(array_agg(distinct src_table), '{{}}') as src_tables, \
-                    coalesce(array_agg(distinct src_table) filter (where op = 'truncate'), \
-                        '{{}}') as truncated_tables, \
-                    coalesce(jsonb_agg(jsonb_build_object('src', src_table) || new_image) \
-                        filter (where op = '{marker}'), '[]') as node_truncates \
-             from batch \
+             select coalesce(sum(row_count), 0)::bigint as row_count, \
+                    coalesce(bool_or(truncated), false) as has_truncate, \
+                    coalesce(bool_or(schema_changed), false) as has_schema_change, \
+                    coalesce(array_agg(src_table order by src_table), '{{}}') as src_tables, \
+                    coalesce(array_agg(src_table order by src_table) filter (where truncated), \
+                        '{{}}') as truncated_tables \
+             from per_table \
          ), \
          published as ( \
              update segments s \
@@ -415,8 +439,8 @@ pub async fn seal_phase2(
              insert into partition_corrections (table_name, kind, node_oid, node_name, cause) \
              select distinct on (t.src, t.oid) t.src, '{truncated}', t.oid, t.node, \
                     '{truncated_cause}' \
-             from published, decided d, \
-                  jsonb_to_recordset(d.node_truncates) as t(src text, node text, oid bigint) \
+             from published, per_table g, \
+                  jsonb_to_recordset(g.node_truncates) as t(src text, node text, oid bigint) \
              where not exists ( \
                  select 1 from partition_corrections c \
                  where c.table_name = t.src and c.node_oid = t.oid \
@@ -426,16 +450,7 @@ pub async fn seal_phase2(
              order by t.src, t.oid \
          ) \
          select pg_notify(${channel_param}, '') from published"
-    );
-    let mut param_refs: Vec<&(dyn ToSql + Sync)> =
-        params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-    param_refs.push(&seg_seq);
-    param_refs.push(&wake_channel);
-    // The statement is its transaction's only one, so a pinned plan
-    // (`with_window_plan`) needs no reset.
-    let pin = pin_plan.then_some(PIN_PLAN_SQL);
-    crate::fence::execute_after(client, pin, &sql, &param_refs).await?;
-    Ok(())
+    )
 }
 
 /// Whether an **empty** active segment must seal anyway, because of what its
@@ -1567,5 +1582,83 @@ mod window_tests {
                 below: 3
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod publish_plan_tests {
+    use super::{Fence, WindowInputs, publish_sql, window_sql};
+
+    /// A plan line's node name, for a node line.
+    fn node(line: &str) -> Option<&str> {
+        let (head, _) = line.split_once("  (cost=")?;
+        Some(head.trim().trim_start_matches("->").trim())
+    }
+
+    fn indent(line: &str) -> usize {
+        line.len() - line.trim_start().len()
+    }
+
+    /// Whether the node at `plan[at]` has a scan of a ring slot below it.
+    fn reads_the_ring(plan: &[String], at: usize) -> bool {
+        plan[at + 1..]
+            .iter()
+            .take_while(|line| indent(line) > indent(&plan[at]))
+            .any(|line| line.contains(" on seg_"))
+    }
+
+    /// The publishing statement hashes the window's rows into one group per
+    /// table and sorts only those groups: an aggregate with `distinct` over
+    /// the window sorts every row, which spills to disk on a large batch.
+    /// Shape only: 300k rows so the planner's choice is the one a large
+    /// batch gets.
+    #[tokio::test]
+    async fn the_publishing_statement_groups_the_window_without_sorting_it() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let conn = db.pool.get().await.expect("connection");
+        // Analyzed as the seal analyzes a slot: `origin_lsn` only.
+        conn.batch_execute(
+            "insert into seg_0 (src_table, key, op, new_image) \
+             select 'public.t' || (i % 4), lpad(i::text, 12, '0'), \
+                    case when i % 100000 = 0 then 'truncate' else 'insert' end, \
+                    case when i % 100000 = 0 then null else jsonb_build_object('id', i) end \
+             from generate_series(1, 300000) i; \
+             analyze seg_0 (origin_lsn)",
+        )
+        .await
+        .expect("seed");
+        let fence: String = conn
+            .query_one("select pg_current_snapshot()::text", &[])
+            .await
+            .expect("fence")
+            .get(0);
+        let inputs = WindowInputs {
+            own_slot: Some(0),
+            fence: Fence::new(fence),
+            pred: None,
+            next_owner_slot: None,
+        };
+        let (window, params) = window_sql(&inputs, "op, src_table, new_image");
+        let sql = publish_sql(&window, params.len() + 1, params.len() + 2);
+        let plan: Vec<String> = conn
+            .query(&format!("explain {sql}"), &[&params[0], &0_i64, &"wake"])
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        let shown = plan.join("\n");
+        assert!(
+            plan.windows(2)
+                .any(|pair| node(&pair[0]) == Some("HashAggregate")
+                    && pair[1].contains("Group Key:")
+                    && pair[1].contains("src_table")),
+            "no hash aggregate grouped by src_table:\n{shown}"
+        );
+        assert!(
+            !(0..plan.len()).any(|at| node(&plan[at]) == Some("Sort") && reads_the_ring(&plan, at)),
+            "a sort over the window's rows:\n{shown}"
+        );
     }
 }
