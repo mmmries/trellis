@@ -868,6 +868,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_row_at_the_newest_fences_xmax_is_in_the_tail() {
+        // Txid 20 is `xmax` of batch 1's fence, the first id it doesn't show:
+        // a late row in batch 1's own slot that only the tail reads.
+        let (_cluster, _db, client) = hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 20, BELOW)]).await;
+        assert!(!check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn a_tagged_batchs_own_slot_is_read_below_its_predecessors_fence() {
+        // Txid 15 is visible in batch 1's fence, but it sits in slot 1, which
+        // sealed, undrained batch 2 owns: a phase-gap row of batch 2, which
+        // only its window's tagged term reads (rule 15).
+        let (_cluster, _db, client) = hand_built(
+            &[
+                (1, Some(0), "drained", Some("20:20:")),
+                (2, Some(1), "sealed", Some("30:30:")),
+                (3, Some(2), "active", None),
+            ],
+            &[(1, "a", 15, BELOW)],
+        )
+        .await;
+        assert!(!check(&client).await);
+    }
+
+    #[tokio::test]
     async fn a_tagged_successors_slot_is_in_the_tail_whole() {
         // Txid 15 is visible in batch 1's fence, but it sits in slot 1, which
         // active batch 2 owns: a phase-gap row batch 2 still has to apply.
@@ -911,11 +936,10 @@ mod tests {
                     .expect("a check"),
                 "a held key is ignored"
             );
-            assert_eq!(
+            assert!(
                 check_once(&client, token(), HeldScope::Of(8), None)
                     .await
                     .expect("a check"),
-                true,
                 "another definition's held key"
             );
             client
