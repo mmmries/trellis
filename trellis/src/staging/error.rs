@@ -47,6 +47,12 @@ pub enum StagingError {
     /// double-apply or data loss; see
     /// docs/staging-and-claiming/03-sealing-and-the-fence.md#a-deliberately-skipped-case.
     UnfencedSealedSegment { seg_seq: i64 },
+    /// A batch's window read found its predecessor's registry row gone while
+    /// an older row (`below`) is still live, so `S_{k-1}` can't be read.
+    /// Guessing the empty snapshot would apply rows a lower batch already
+    /// applied; failing loud stalls the batch instead. See
+    /// docs/staging-and-claiming/03-sealing-and-the-fence.md#the-fence.
+    MissingPredecessor { seg_seq: i64, below: i64 },
     /// `super::converge::await_converged` exhausted its timeout budget
     /// without `converged_through(token)` ever returning true. Named rather
     /// than a generic "values not stabilizing" message
@@ -83,7 +89,8 @@ impl StagingError {
             | StagingError::RingFull { .. }
             | StagingError::SealGateBlocked
             | StagingError::Raced
-            | StagingError::UnfencedSealedSegment { .. } => ErrorCode::Internal,
+            | StagingError::UnfencedSealedSegment { .. }
+            | StagingError::MissingPredecessor { .. } => ErrorCode::Internal,
             StagingError::ConvergenceTimeout { .. } => ErrorCode::Timeout,
             StagingError::Config(err) => err.code(),
             StagingError::Db(err) => error_code::classify_pg_error(err),
@@ -104,6 +111,7 @@ impl StagingError {
             StagingError::ConvergenceTimeout { .. } => ErrorId(189),
             StagingError::Config(err) => err.error_id(),
             StagingError::Db(..) => ErrorId(190),
+            StagingError::MissingPredecessor { .. } => ErrorId(258),
         }
     }
 }
@@ -138,6 +146,11 @@ impl crate::error_code::Message for StagingError {
                 f,
                 "segment {seg_seq} is sealed but has no fence_snapshot; refusing to claim it \
                  rather than guess"
+            ),
+            StagingError::MissingPredecessor { seg_seq, below } => write!(
+                f,
+                "segment {seg_seq}'s predecessor is gone while segment {below} is still live; \
+                 refusing to read its window rather than guess"
             ),
             StagingError::ConvergenceTimeout { token, waited } => write!(
                 f,

@@ -1579,6 +1579,11 @@ A staged truncate has no WAL position.
 
 The ring pointer names a slot outside the ring.
 
+### T0258 MissingPredecessor
+
+A batch's predecessor registry row is gone while an older row is still live,
+so its window can't be read. The drain stalls on that batch.
+
 ## Database errors
 
 A query or connection failed in the layer the heading names; the message

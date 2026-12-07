@@ -242,15 +242,14 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 ///
 /// **The publishing statement also sizes the batch**
 /// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-batch-is-sized-when-its-fence-is-published).
-/// It counts the fenced window, both halves ([`fenced_window`]'s own-slot
-/// rows visible in `S_k` plus the predecessor-slot rows visible in `S_k` and
-/// not in `S_{k-1}`), and writes `row_count`, `has_truncate` and
-/// `bucket_count` alongside `fence_snapshot`:
+/// It counts the fenced window ([`fenced_window`], over the fence it just
+/// captured), and writes `row_count`, `has_truncate` and `bucket_count`
+/// alongside `fence_snapshot`:
 ///
 /// - Every row in that window committed before `S_k` was taken, so the count
 ///   is final. Counting the slot at the flip would miss a straddler that
 ///   resolved the slot before the flip and committed after it, including one
-///   committing a truncate, and would never look at the predecessor half,
+///   committing a truncate, and would never look at the predecessor's slot,
 ///   where a straddler still open at `S_{k-1}` lands.
 /// - The truncate barrier (`truncate-propagation-spec.md`) needs
 ///   `has_truncate` on every batch whose window holds a truncate row, and
@@ -258,6 +257,11 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 ///   same-batch post-truncate writes. A batch over the drain cap pages, but
 ///   the sentinel sorts first and the bucket's cursor orders the pages, so
 ///   the clear still lands first.
+/// - The barrier is per table: `src_tables` is every `src_table` in the
+///   window and `truncated_tables` those with a `truncate` row, so a
+///   `node_truncate` marker is no barrier. An empty window records empty
+///   sets, never `NULL`, which means every table (a batch an older release
+///   sealed).
 /// - `bucket_count` comes from the row count and configuration alone, never
 ///   from the live-worker registry, which would make an immutable,
 ///   safety-critical partition swing with whoever happened to be registered.
@@ -277,7 +281,7 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 /// hence before the bump below assigned its xid, hence with an xid below
 /// `xmax(S_k)`. It is either visible in `S_k` (batch *k* claims it) or in
 /// `S_k`'s in-progress list (the seal gate blocks `S_{k+1}` until it
-/// settles, and batch *k+1*'s predecessor half claims it).
+/// settles, and batch *k+1*'s window claims it).
 ///
 /// The same placement covers crash recovery: a sealer that died between
 /// phase 1's commit and this set leaves the mirror on the sealed slot, and
@@ -347,24 +351,13 @@ pub async fn seal_phase2(
         .query_one("select pg_current_snapshot()::text", &[])
         .await?
         .get(0);
-    let Some(row) = client
-        .query_opt(
-            "select ring_slot from segments where seg_seq = $1",
-            &[&seg_seq],
-        )
-        .await?
-    else {
+    let Some(row) = client.query_opt(WINDOW_REGISTRY_SQL, &[&seg_seq]).await? else {
         return Ok(());
     };
-    let ring_slot: i16 = row.get(0);
-    let (window, params) = window_over_fence(
-        client,
-        seg_seq,
-        ring_slot,
-        fence,
+    let (window, params) = window_sql(
+        &window_inputs(seg_seq, &row, fence)?,
         "op, src_table, new_image",
-    )
-    .await?;
+    );
     let seg_seq_param = params.len() + 1;
     let channel_param = params.len() + 2;
     let (marker, new_leaf, truncated, truncated_cause) = (
@@ -380,6 +373,9 @@ pub async fn seal_phase2(
              select count(*) as row_count, \
                     coalesce(bool_or(op = 'truncate'), false) as has_truncate, \
                     coalesce(bool_or(op = 'schema_changed'), false) as has_schema_change, \
+                    coalesce(array_agg(distinct src_table), '{{}}') as src_tables, \
+                    coalesce(array_agg(distinct src_table) filter (where op = 'truncate'), \
+                        '{{}}') as truncated_tables, \
                     coalesce(jsonb_agg(jsonb_build_object('src', src_table) || new_image) \
                         filter (where op = '{marker}'), '[]') as node_truncates \
              from batch \
@@ -390,6 +386,8 @@ pub async fn seal_phase2(
                     row_count = d.row_count, \
                     has_truncate = d.has_truncate, \
                     has_schema_change = d.has_schema_change, \
+                    src_tables = d.src_tables, \
+                    truncated_tables = d.truncated_tables, \
                     bucket_count = (case \
                         when d.has_truncate then 1 \
                         when d.row_count >= {min_rows} then {SEG_BUCKETS} \
@@ -435,7 +433,7 @@ pub async fn seal_phase2(
 ///   ([`super::retire`]'s conditions 1 and 3), so without this seal an idle
 ///   ring keeps its last batch resident and every reader that asks the slot
 ///   reads it whole. A straggler in the slot needs no separate scan here: the
-///   seal's successor read ([`fenced_window`]'s predecessor half) folds it
+///   seal's successor read ([`fenced_window`] of the next batch) folds it
 ///   exactly as the straggler seal does. Self-limiting: the next active
 ///   segment's predecessor is the empty segment just sealed, whose slot holds
 ///   a row only if a write landed in it.
@@ -483,7 +481,7 @@ async fn empty_active_segment_needs_seal(
 /// a writer that resolved the pointer as the predecessor but committed into
 /// its slot only *after* that segment's fence (`S_k`) was captured. `S_k` is
 /// immutable once published, so only the immediate successor's fenced read
-/// ([`fenced_window`]'s predecessor half) can fold the row in, and that read
+/// ([`fenced_window`] of the next batch) can fold the row in, and that read
 /// runs only once the successor itself is sealed. Returns `false` for a
 /// predecessor with no fence published yet (a stall `recover_stuck_seals`
 /// owns).
@@ -612,13 +610,12 @@ pub async fn recover_stuck_seals(
     Ok(stuck.into_iter().map(|(seg_seq, _)| seg_seq).collect())
 }
 
-/// The both-slots fence window, the **one** place this predicate lives
+/// The fence window, the **one** definition of a batch
 /// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-fence): batch
-/// `seg_seq` = rows of its own slot visible in its fence, `UNION ALL` rows of
-/// the predecessor's slot visible in this fence and **not** visible in the
-/// predecessor's own fence. The `NOT visible` clause is scoped to the
-/// predecessor half only: applied uniformly it silently loses phase-gap
-/// writers
+/// `seg_seq` is every ring row, in any slot, visible in its fence `S_k` and
+/// not in its predecessor's `S_{k-1}`. A batch whose registry row names a
+/// slot (`ring_slot`, the tag of a two-phase seal) reads that slot with no
+/// lower filter and skips the slot its successor names
 /// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about).
 ///
 /// `columns` is the caller's projection: `fenced_rows` below projects a
@@ -631,76 +628,190 @@ pub async fn recover_stuck_seals(
 /// binds the returned params first, continuing its own placeholders from
 /// `params.len() + 1`.
 ///
-/// A `sealed` segment with no `fence_snapshot` is the crash window; this
-/// fails loud (`UnfencedSealedSegment`) rather than guessing admit-all or
-/// admit-none.
+/// Fails loud rather than guess admit-all or admit-none: a `sealed` segment
+/// with no fence is the crash window (`UnfencedSealedSegment`), and so is a
+/// predecessor with none; a predecessor row that is gone while an older row
+/// is still live is `MissingPredecessor`. With no older row at all (genesis,
+/// a restore) `S_{k-1}` is empty.
 pub(crate) async fn fenced_window(
     client: &impl GenericClient,
     seg_seq: i64,
     columns: &str,
 ) -> Result<(String, Vec<String>), StagingError> {
-    let row = client
-        .query_one(
-            "select ring_slot, fence_snapshot::text from segments where seg_seq = $1",
-            &[&seg_seq],
-        )
-        .await?;
-    let ring_slot: i16 = row.get(0);
+    let row = client.query_one(WINDOW_REGISTRY_SQL, &[&seg_seq]).await?;
     let fence: Option<String> = row.get(1);
     let fence = fence.ok_or(StagingError::UnfencedSealedSegment { seg_seq })?;
-    window_over_fence(client, seg_seq, ring_slot, fence, columns).await
+    let inputs = window_inputs(seg_seq, &row, fence)?;
+    Ok(window_sql(&inputs, columns))
 }
 
-/// [`fenced_window`] over a fence the caller already holds: `fence` is
-/// batch `seg_seq`'s `S_k`, whether read back from `segments` or, in
-/// [`seal_phase2`], just captured and not yet published. `ring_slot` is the
-/// batch's own slot.
-async fn window_over_fence(
-    client: &impl GenericClient,
+/// The registry rows a window reads, in one statement: batch `$1`'s tag and
+/// fence, the newest `seg_seq` below it, its predecessor's fence, and its
+/// successor's tag. The newest lower row comes from the primary key, so it
+/// tells a missing predecessor from genesis without a scan.
+const WINDOW_REGISTRY_SQL: &str = "\
+    select k.ring_slot, k.fence_snapshot::text, \
+           (select b.seg_seq from segments b where b.seg_seq < k.seg_seq \
+            order by b.seg_seq desc limit 1), \
+           p.fence_snapshot::text, n.ring_slot \
+    from segments k \
+    left join segments p on p.seg_seq = k.seg_seq - 1 \
+    left join segments n on n.seg_seq = k.seg_seq + 1 \
+    where k.seg_seq = $1";
+
+/// [`window_sql`]'s inputs from a [`WINDOW_REGISTRY_SQL`] row, with `fence`
+/// as batch `seg_seq`'s `S_k`: read back from `segments` or, in
+/// [`seal_phase2`], just captured and not yet published.
+fn window_inputs(
     seg_seq: i64,
-    ring_slot: i16,
+    row: &tokio_postgres::Row,
     fence: String,
-    columns: &str,
-) -> Result<(String, Vec<String>), StagingError> {
-    let table = ring_table_name(ring_slot)?;
-    // Planted bug: the fences compared as 32-bit ids. See `crate::plant`.
-    #[cfg(any(test, feature = "test-util"))]
-    let fence = planted_fence(fence);
-
-    let mut sql = format!(
-        "select {columns} from {table} \
-         where pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot)"
-    );
-    let mut params = vec![fence];
-
-    // Batch 0 has no predecessor row at all — S_{-1} is the empty snapshot,
-    // so there is no predecessor half to add.
-    if let Some(predecessor) = client
-        .query_opt(
-            "select ring_slot, fence_snapshot::text from segments where seg_seq = $1",
-            &[&(seg_seq - 1)],
-        )
-        .await?
-    {
-        let predecessor_ring_slot: i16 = predecessor.get(0);
-        let predecessor_fence: Option<String> = predecessor.get(1);
-        if let Some(predecessor_fence) = predecessor_fence {
-            let predecessor_table = ring_table_name(predecessor_ring_slot)?;
-            sql.push_str(&format!(
-                " union all select {columns} from {predecessor_table} \
-                 where pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot) \
-                   and not pg_visible_in_snapshot(row_txid, $2::text::pg_snapshot)"
-            ));
-            #[cfg(any(test, feature = "test-util"))]
-            let predecessor_fence = planted_fence(predecessor_fence);
-            params.push(predecessor_fence);
-        }
-        // A predecessor that exists but has no fence yet is itself mid-crash-
-        // window; that's `UnfencedSealedSegment` on *its own* fenced window
-        // call, not something this batch's read can paper over.
+) -> Result<WindowInputs, StagingError> {
+    let own_slot: Option<i16> = row.get(0);
+    let next_owner_slot: Option<i16> = row.get(4);
+    for slot in own_slot.into_iter().chain(next_owner_slot) {
+        ring_table_name(slot)?;
     }
+    let pred = predecessor_fence(seg_seq, row.get(2), row.get(3))?;
+    Ok(WindowInputs {
+        own_slot,
+        fence: Fence::new(fence),
+        pred: pred.map(Fence::new),
+        next_owner_slot,
+    })
+}
 
-    Ok((sql, params))
+/// `S_{k-1}` for batch `seg_seq`, given the newest `seg_seq` below it
+/// (`below`) and that row's fence when it is the predecessor. `None` means
+/// the empty snapshot: no row below at all.
+fn predecessor_fence(
+    seg_seq: i64,
+    below: Option<i64>,
+    fence: Option<String>,
+) -> Result<Option<String>, StagingError> {
+    match below {
+        None => Ok(None),
+        Some(below) if below == seg_seq - 1 => fence
+            .map(Some)
+            .ok_or(StagingError::UnfencedSealedSegment { seg_seq: below }),
+        Some(below) => Err(StagingError::MissingPredecessor { seg_seq, below }),
+    }
+}
+
+/// A fence's `pg_snapshot` text, bound as a parameter, and the bounds
+/// parsed from it, inlined as `xid8` literals. Both come from the same text,
+/// after the `fence_xid32` plant's rewrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fence {
+    text: String,
+    bounds: FenceBounds,
+}
+
+impl Fence {
+    fn new(text: String) -> Self {
+        // Planted bug: the fences compared as 32-bit ids. See `crate::plant`.
+        #[cfg(any(test, feature = "test-util"))]
+        let text = planted_fence(text);
+        let bounds = FenceBounds::parse(&text);
+        Fence { text, bounds }
+    }
+}
+
+/// A `pg_snapshot`'s `xmax` and in-progress list, from its text form
+/// `xmin:xmax:xip,…`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FenceBounds {
+    xmax: u64,
+    xip: Vec<u64>,
+}
+
+impl FenceBounds {
+    /// # Panics
+    ///
+    /// On text that isn't a `pg_snapshot`'s. Fences are only ever written as
+    /// `pg_current_snapshot()`, and Postgres's text form is fixed.
+    fn parse(snapshot: &str) -> FenceBounds {
+        let id = |id: &str| -> u64 {
+            id.parse()
+                .unwrap_or_else(|_| panic!("fence {snapshot:?} is not a pg_snapshot"))
+        };
+        let mut parts = snapshot.splitn(3, ':');
+        let (Some(_xmin), Some(xmax), Some(xip)) = (parts.next(), parts.next(), parts.next())
+        else {
+            panic!("fence {snapshot:?} is not a pg_snapshot");
+        };
+        FenceBounds {
+            xmax: id(xmax),
+            xip: xip.split(',').filter(|x| !x.is_empty()).map(id).collect(),
+        }
+    }
+}
+
+/// Everything [`window_sql`] renders from: the batch's tag (`own_slot`), its
+/// fence, its predecessor's (`None`: no row below, the empty snapshot), and
+/// its successor's tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowInputs {
+    own_slot: Option<i16>,
+    fence: Fence,
+    pred: Option<Fence>,
+    next_owner_slot: Option<i16>,
+}
+
+/// The window's SQL and its parameters (see [`fenced_window`]). Pure, so the
+/// generated text is unit-tested.
+///
+/// Every slot but a tagged batch's own and its successor's is read by
+/// `row_txid`: `[xmax(S_{k-1}), xmax(S_k))` or `in xip(S_{k-1})`, as `xid8`
+/// literals, then "visible in `S_k`, not in `S_{k-1}`". The literals locate
+/// the rows; the visibility tests alone decide membership. One `or`, not two
+/// arms, so a slot is read once whether or not it has an index on
+/// `row_txid`.
+fn window_sql(w: &WindowInputs, columns: &str) -> (String, Vec<String>) {
+    let visible = "pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot)";
+    let xmax = xid8_literal(w.fence.bounds.xmax);
+    let mut arms = Vec::new();
+    for slot in 0..RING_SIZE {
+        let table = format!("seg_{slot}");
+        if w.own_slot.is_some() && w.next_owner_slot == Some(slot) {
+            continue;
+        }
+        if w.own_slot == Some(slot) {
+            arms.push(format!("select {columns} from {table} where {visible}"));
+            continue;
+        }
+        let located = match &w.pred {
+            None => format!("row_txid < {xmax}"),
+            Some(pred) => {
+                let range = format!(
+                    "row_txid >= {} and row_txid < {xmax}",
+                    xid8_literal(pred.bounds.xmax)
+                );
+                if pred.bounds.xip.is_empty() {
+                    range
+                } else {
+                    let xip: Vec<String> =
+                        pred.bounds.xip.iter().map(|&x| xid8_literal(x)).collect();
+                    format!("({range} or row_txid in ({}))", xip.join(", "))
+                }
+            }
+        };
+        let unseen = if w.pred.is_some() {
+            " and not pg_visible_in_snapshot(row_txid, $2::text::pg_snapshot)"
+        } else {
+            ""
+        };
+        arms.push(format!(
+            "select {columns} from {table} where {located} and {visible}{unseen}"
+        ));
+    }
+    let mut params = vec![w.fence.text.clone()];
+    params.extend(w.pred.as_ref().map(|pred| pred.text.clone()));
+    (arms.join(" union all "), params)
+}
+
+fn xid8_literal(xid: u64) -> String {
+    format!("'{xid}'::xid8")
 }
 
 /// `fence`, or its ids cut to 32 bits when the `fence_xid32` plant is armed
@@ -715,7 +826,7 @@ fn planted_fence(fence: String) -> String {
     }
 }
 
-/// The both-slots fence read: [`fenced_window`] projected down to a physical
+/// The fence read: [`fenced_window`] projected down to a physical
 /// row identity (`tableoid:ctid`) per matching row — stable enough to check
 /// "exactly once" across batches in tests, without requiring test data to
 /// use globally-unique keys.
@@ -987,5 +1098,310 @@ mod stamp_tests {
             found, expected,
             "read an absolute write's stamp through staging::seal::STAMP_SQL"
         );
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{Fence, FenceBounds, StagingError, WindowInputs, predecessor_fence, window_sql};
+
+    fn fence(text: &str) -> Fence {
+        Fence::new(text.to_string())
+    }
+
+    /// The arm `window_sql` renders for `seg_{slot}`, or `None` if it skips
+    /// the slot.
+    fn arm(sql: &str, slot: i16) -> Option<&str> {
+        sql.split(" union all ")
+            .find(|arm| arm.contains(&format!(" from seg_{slot} ")))
+    }
+
+    const SEEN_NOT_PRIOR: &str = "pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot) \
+        and not pg_visible_in_snapshot(row_txid, $2::text::pg_snapshot)";
+
+    #[test]
+    fn a_fence_parses_its_xmax_and_in_progress_ids() {
+        assert_eq!(
+            FenceBounds::parse("10:15:"),
+            FenceBounds {
+                xmax: 15,
+                xip: vec![]
+            }
+        );
+        assert_eq!(
+            FenceBounds::parse("10:15:10,12,14"),
+            FenceBounds {
+                xmax: 15,
+                xip: vec![10, 12, 14]
+            }
+        );
+        let epoch = 1u64 << 32;
+        assert_eq!(
+            FenceBounds::parse(&format!("{}:{}:{}", epoch + 3, epoch + 9, epoch + 3)),
+            FenceBounds {
+                xmax: epoch + 9,
+                xip: vec![epoch + 3]
+            }
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a pg_snapshot")]
+    fn text_that_isnt_a_snapshot_panics() {
+        FenceBounds::parse("10:15");
+    }
+
+    /// A batch tagged with slot 1 whose successor owns slot 2: its own slot
+    /// unfiltered, the successor's skipped, every other slot by `row_txid`
+    /// range or the predecessor's in-progress ids, then visibility.
+    #[test]
+    fn a_tagged_batch_reads_its_own_slot_whole_and_skips_its_successors() {
+        let (sql, params) = window_sql(
+            &WindowInputs {
+                own_slot: Some(1),
+                fence: fence("20:30:22"),
+                pred: Some(fence("10:20:12,15")),
+                next_owner_slot: Some(2),
+            },
+            "key",
+        );
+        assert_eq!(
+            params,
+            vec!["20:30:22".to_string(), "10:20:12,15".to_string()]
+        );
+        assert_eq!(
+            arm(&sql, 1),
+            Some(
+                "select key from seg_1 where pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot)"
+            )
+        );
+        assert_eq!(arm(&sql, 2), None);
+        for slot in [0, 3] {
+            assert_eq!(
+                arm(&sql, slot),
+                Some(
+                    format!(
+                        "select key from seg_{slot} where (row_txid >= '20'::xid8 \
+                         and row_txid < '30'::xid8 or row_txid in ('12'::xid8, '15'::xid8)) \
+                         and {SEEN_NOT_PRIOR}"
+                    )
+                    .as_str()
+                )
+            );
+        }
+        assert_eq!(sql.matches(" union all ").count(), 2);
+    }
+
+    /// An untagged batch (a fence-only seal's) reads every slot the same
+    /// way, its successor's included. With no in-progress ids at its
+    /// predecessor's fence the `in` list is left out.
+    #[test]
+    fn an_untagged_batch_reads_every_slot_by_range() {
+        let (sql, params) = window_sql(
+            &WindowInputs {
+                own_slot: None,
+                fence: fence("25:30:"),
+                pred: Some(fence("20:20:")),
+                next_owner_slot: Some(2),
+            },
+            "key",
+        );
+        assert_eq!(params.len(), 2);
+        for slot in 0..super::RING_SIZE {
+            assert_eq!(
+                arm(&sql, slot),
+                Some(
+                    format!(
+                        "select key from seg_{slot} where row_txid >= '20'::xid8 \
+                         and row_txid < '30'::xid8 and {SEEN_NOT_PRIOR}"
+                    )
+                    .as_str()
+                )
+            );
+        }
+    }
+
+    /// The batch active when a fence-only release claims the ring: tagged,
+    /// with an untagged successor, so it skips no slot.
+    #[test]
+    fn a_tagged_batch_before_an_untagged_one_skips_no_slot() {
+        let (sql, _) = window_sql(
+            &WindowInputs {
+                own_slot: Some(3),
+                fence: fence("25:30:"),
+                pred: Some(fence("20:21:")),
+                next_owner_slot: None,
+            },
+            "key",
+        );
+        assert!(arm(&sql, 3).is_some_and(|a| !a.contains("$2")));
+        for slot in 0..3 {
+            assert!(arm(&sql, slot).is_some_and(|a| a.contains("row_txid >= '21'::xid8")));
+        }
+    }
+
+    /// With no row below (genesis, a restore), `S_{k-1}` is empty: no lower
+    /// bound and no `$2`, so the caller binds one parameter.
+    #[test]
+    fn a_batch_with_no_row_below_has_no_lower_bound() {
+        let (sql, params) = window_sql(
+            &WindowInputs {
+                own_slot: Some(0),
+                fence: fence("5:9:7"),
+                pred: None,
+                next_owner_slot: Some(1),
+            },
+            "key",
+        );
+        assert_eq!(params, vec!["5:9:7".to_string()]);
+        assert!(!sql.contains("$2"));
+        assert_eq!(arm(&sql, 1), None);
+        for slot in [2, 3] {
+            assert_eq!(
+                arm(&sql, slot),
+                Some(
+                    format!(
+                        "select key from seg_{slot} where row_txid < '9'::xid8 \
+                         and pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot)"
+                    )
+                    .as_str()
+                )
+            );
+        }
+    }
+
+    /// Every `row_txid` boundary a window must place, around a predecessor
+    /// fence `100:110:100,103,107` and a fence `105:120:105,112`: ids in
+    /// flight at the predecessor's fence and finished by this one, its
+    /// `xmax`, ids in flight at both, and ids at and past this fence's
+    /// `xmax`.
+    const IDS: [u64; 14] = [
+        95, 100, 103, 104, 105, 107, 109, 110, 111, 112, 115, 119, 120, 125,
+    ];
+
+    /// The rendered window against the definition, run on Postgres: rows
+    /// with fabricated `row_txid`s in every slot, read once through
+    /// [`window_sql`] and once by the visibility tests alone (no `row_txid`
+    /// literals), for each kind of batch, below and past the first 32-bit
+    /// epoch.
+    #[tokio::test]
+    async fn the_rendered_window_reads_exactly_the_fence_window() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(&format!(
+                "set search_path to {}, public",
+                crate::config::DEFAULT_SCHEMA
+            ))
+            .await
+            .expect("set search_path");
+
+        for base in [0u64, 1 << 32] {
+            for slot in 0..super::RING_SIZE {
+                for id in IDS {
+                    let id = base + id;
+                    client
+                        .execute(
+                            &format!(
+                                "insert into seg_{slot} (src_table, key, op, row_txid) \
+                                 values ('t', '{slot}:{id}', 'recompute', '{id}'::xid8)"
+                            ),
+                            &[],
+                        )
+                        .await
+                        .expect("insert a ring row");
+                }
+            }
+            let snap = |xmin: u64, xmax: u64, xip: &[u64]| {
+                let xip: Vec<String> = xip.iter().map(|x| (base + x).to_string()).collect();
+                format!("{}:{}:{}", base + xmin, base + xmax, xip.join(","))
+            };
+            let fence = snap(105, 120, &[105, 112]);
+            let pred = snap(100, 110, &[100, 103, 107]);
+            for (own_slot, pred, next_owner_slot) in [
+                (Some(1), Some(pred.clone()), Some(2)),
+                (Some(3), Some(pred.clone()), Some(0)),
+                (Some(3), Some(pred.clone()), None),
+                (None, Some(pred.clone()), Some(2)),
+                (None, Some(pred.clone()), None),
+                (Some(0), None, Some(1)),
+                (None, None, None),
+            ] {
+                let inputs = WindowInputs {
+                    own_slot,
+                    fence: super::Fence::new(fence.clone()),
+                    pred: pred.clone().map(super::Fence::new),
+                    next_owner_slot,
+                };
+                let (sql, params) = window_sql(&inputs, "key");
+                let got = keys(&client, &sql, &params).await;
+
+                let mut want = Vec::new();
+                for slot in 0..super::RING_SIZE {
+                    let filter = if own_slot.is_some() && next_owner_slot == Some(slot) {
+                        continue;
+                    } else if own_slot == Some(slot) || pred.is_none() {
+                        "pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot)"
+                    } else {
+                        SEEN_NOT_PRIOR
+                    };
+                    let sql = format!("select key from seg_{slot} where {filter}");
+                    let bound = if filter.contains("$2") { 2 } else { 1 };
+                    want.extend(keys(&client, &sql, &params[..bound]).await);
+                }
+                want.sort();
+                assert_eq!(
+                    got, want,
+                    "own {own_slot:?}, predecessor {pred:?}, successor {next_owner_slot:?}"
+                );
+            }
+            client
+                .batch_execute("truncate seg_0, seg_1, seg_2, seg_3")
+                .await
+                .expect("empty the ring");
+        }
+    }
+
+    async fn keys(client: &tokio_postgres::Client, sql: &str, params: &[String]) -> Vec<String> {
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+            .iter()
+            .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let mut keys: Vec<String> = client
+            .query(sql, &refs)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// The predecessor is the row right below; no row below is genesis; a
+    /// gap with an older row live, or a predecessor with no fence, fails
+    /// loud.
+    #[test]
+    fn the_predecessor_fence_is_read_or_the_window_fails_loud() {
+        let f = || Some("1:2:".to_string());
+        assert_eq!(predecessor_fence(5, None, None).unwrap(), None);
+        assert_eq!(predecessor_fence(5, Some(4), f()).unwrap(), f());
+        assert!(matches!(
+            predecessor_fence(5, Some(4), None),
+            Err(StagingError::UnfencedSealedSegment { seg_seq: 4 })
+        ));
+        assert!(matches!(
+            predecessor_fence(5, Some(3), f()),
+            Err(StagingError::MissingPredecessor {
+                seg_seq: 5,
+                below: 3
+            })
+        ));
     }
 }

@@ -50,37 +50,33 @@ the writer's real top-level transaction id. The seal captures a **transaction
 snapshot** `S_k` onto the registry row (the `fence_snapshot` column; this page
 calls it `seal_snapshot`). The batch is then:
 
-> **Batch *k*** = the rows of `slot_k` **visible in `S_k`**, **plus** the rows of
-> `slot_{k-1}` visible in `S_k` and **not** visible in `S_{k-1}`.
+> **Batch *k*** = every ring row, in any slot, **visible in `S_k`** and **not**
+> visible in `S_{k-1}`.
 
-That is the **both-slots read**. The predecessor half picks up the straddlers
-that batch *k−1* could not see.
+Apart from the two-phase terms below, a row belongs to the first fence that
+shows it. Fences are taken in order and only grow, so no two batches claim a
+row, and every committed row is claimed by the first fence taken after its
+commit.
 
-Two properties fall out — the whole correctness argument:
-
-- **Disjoint.** A row in `slot_j` is claimed by batch *j* iff visible in `S_j`,
-  and by batch *j+1* iff visible in `S_{j+1}` and not in `S_j`. Both cannot hold.
-- **Complete.** Their union is "visible in `S_{j+1}`", and the seal gate (below)
-  guarantees every writer targeting `slot_j` is visible by the time `S_{j+1}` is
-  captured.
-
-Batch 0 has no predecessor: `S_{-1}` is empty, so every row of the first slot
-qualifies.
+A slot is read by `row_txid`: from `xmax(S_{k-1})` up to `xmax(S_k)`, plus the
+ids in progress at `S_{k-1}`, inlined as `xid8` literals. The two visibility
+tests then decide. With no batch below *k* (genesis, a restore) `S_{k-1}` is
+empty. A predecessor row that is gone while an older one is live fails loud
+([T0258](../errors.md#t0258-missingpredecessor)).
 
 ### The scoping bug worth knowing about
 
-The `NOT visible in S_{k-1}` clause must apply **only to the predecessor half**.
-Applying it across both slots is the natural-looking simplification, and it loses
-work: a writer that resolved the pointer between the flip's `COMMIT` and the
-capture of `S_k` writes into the *new* slot and can commit before `S_k` is taken.
-It is visible in `S_k` and belongs to batch *k* — but a uniform `NOT visible in
-S_{k-1}` filter on the new slot does nothing, while batch *k+1*'s `NOT visible in
-S_k` correctly discards it. Neither batch claims it; the slot truncates; the work
-is gone.
+A two-phase seal records its slot on the registry row (`ring_slot`). Such a
+batch keeps the read it was sealed under: its own slot **without** the `NOT
+visible in S_{k-1}` filter, and nothing from the slot its successor owns. Every
+other slot is read as above.
 
-Structurally: `slot_k` was scanned by no earlier batch, so it needs no
-de-duplication; `slot_{k-1}` was scanned by batch *k−1* and needs exactly that.
-Different slots, different clauses.
+The two terms go together. A writer that resolves the pointer between the
+flip's `COMMIT` and the capture of `S_k` writes into the *new* slot and can
+commit before `S_k` is taken. Batch *k* skips that slot, and batch *k+1* reads
+it with no lower filter, so the row is *k+1*'s. Filter the new slot uniformly
+and *k+1* discards the row as visible in `S_k`, while *k* never reads it: the
+work is gone. Drop the skip instead and both batches claim it.
 
 ## The two-phase seal
 
@@ -191,16 +187,16 @@ loss. A raced phase 2 matches zero rows — a **benign no-op**.
 A batch's sizing is three registry columns: `row_count`, `has_truncate` (the
 truncate barrier, [truncate-propagation-spec.md](truncate-propagation-spec.md))
 and `bucket_count` (the partition, [04](04-claiming-and-the-fold.md)). All three
-describe the batch's **contents**, and those are fixed by `S_k` plus the
-predecessor half of the both-slots read, not by what the slot held at the flip.
+describe the batch's **contents**, and those are fixed by its fenced window, not
+by what the slot held at the flip.
 The flip does not stop appends: a straddler that resolved slot *k* before the
-flip commits into it afterwards If it commits before `S_k` its rows are
-batch *k*'s; if it is still open at `S_k` they are batch *k+1*'s, through the
-predecessor half. Sizing at the flip would miss both, so a truncate could
-escape `has_truncate` and a truncate-bearing batch could seal multi-bucket.
+flip commits into it afterwards. If it commits before `S_k` its rows are batch
+*k*'s; if it is still open at `S_k` they are batch *k+1*'s. Sizing at the flip
+would miss both, so a truncate could escape `has_truncate` and a
+truncate-bearing batch could seal multi-bucket.
 
 So the statement that publishes `S_k` also sizes the batch, over the fenced
-window, both halves:
+window:
 
 ```sql
 WITH batch AS (<fenced window of batch k, under the S_k being published>),
@@ -281,12 +277,11 @@ that one seal, with its xid bump, each time the ring goes idle.
 
 ### The phase-gap straggler
 
-The scoping bug above handles a phase-gap writer that lands in `slot_k` *before*
-`S_k` is captured: batch *k* folds it in. A writer can also land in `slot_k`
-**after** `S_k` is captured — it read the pointer as *k* under the plain unlocked
+A writer that lands in `slot_k` *before* `S_k` is captured is batch *k*'s. A
+writer can also land in `slot_k` **after** `S_k` is captured — it read the pointer as *k* under the plain unlocked
 read, and a concurrent seal flipped the pointer away before its row committed.
 Such a row can never be visible in the now-immutable `S_k`, so the only read that
-folds it in is the successor's both-slots read — which runs only once `slot_{k+1}`
+folds it in is the successor's window — which runs only once `slot_{k+1}`
 itself gets sealed.
 
 If the ring goes quiet right after the straggler lands, the plain "non-empty"
@@ -327,9 +322,9 @@ instead of a data-loss event.
 ## What is load-bearing here
 
 - **A per-row writer identity the store assigns**, not one the client supplies —
-  `pg_current_xact_id()` in a column default. The both-slots read depends on it.
+  `pg_current_xact_id()` in a column default. The fence window depends on it.
 - **Snapshot isolation with an inspectable snapshot.** Under "read committed" the
-  both-slots read has no meaning; Trellis relies on `pg_snapshot`.
+  fence window has no meaning; Trellis relies on `pg_snapshot`.
 - **The two-phase split is not optional.** Capturing the boundary snapshot inside
   the transaction that moves the boundary is the `xmax` trap.
 - **A snapshot-independent pointer read, after the writer's xid exists.** A

@@ -156,6 +156,10 @@ ordinary end-to-end tests pass against every one of these bugs.
 - **The high-xid writer.** A writer that is the highest live transaction id
       when the snapshot is captured — the `xmax` case in
       [03](03-sealing-and-the-fence.md).
+- **Two-phase batches keep their read.** On a ring of two-phase seals, each
+      batch's window over every slot holds exactly the rows of the both-slots
+      read, through all three writers above, Repeatable Read writers and slot
+      reuse (`the_window_over_every_slot_is_the_both_slots_read_on_a_wrapping_ring`).
 - **Buckets partition the batch exactly once** — assert the union of
       per-bucket folds equals the whole-batch fold, as a set identity.
 - **Claim lost mid-drain.** Reclaim a worker's claim while it computes; assert

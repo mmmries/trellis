@@ -71,17 +71,15 @@ async fn row_identity(client: &Client, key: &str) -> String {
     row.get(0)
 }
 
-/// Asserts the row `key` appears in exactly one of `batches`' both-slots
-/// fence reads — the partition-of-all-rows check the design doc's
-/// "disjoint and complete" argument promises, asserted directly since the
-/// fold (stage 04) isn't built yet.
+/// Asserts the row `key` appears in exactly one of `batches`' fence reads —
+/// the partition-of-all-rows check the design doc's "disjoint and complete"
+/// argument promises — and that each batch's read is the both-slots read
+/// ([`assert_window_is_the_both_slots_read`]).
 async fn assert_claimed_exactly_once(client: &Client, batches: &[i64], key: &str) {
     let identity = row_identity(client, key).await;
     let mut hits = Vec::new();
     for &seg_seq in batches {
-        let rows = seal::fenced_rows(client, seg_seq)
-            .await
-            .unwrap_or_else(|e| panic!("fenced_rows({seg_seq}) failed: {e}"));
+        let rows = assert_window_is_the_both_slots_read(client, seg_seq).await;
         if rows.contains(&identity) {
             hits.push(seg_seq);
         }
@@ -91,6 +89,72 @@ async fn assert_claimed_exactly_once(client: &Client, batches: &[i64], key: &str
         1,
         "row {key:?} should be claimed by exactly one of {batches:?}, but was claimed by {hits:?}"
     );
+}
+
+/// A test-only copy of the both-slots read every release before 0.5.0
+/// claims a batch by: the rows of the batch's own slot visible in `S_k`, plus
+/// the rows of its predecessor's slot visible in `S_k` and not in `S_{k-1}`.
+/// No predecessor row, or one with no fence, adds no predecessor half.
+async fn two_slot_oracle(client: &Client, seg_seq: i64) -> Vec<String> {
+    let own = client
+        .query_one(
+            "select ring_slot, fence_snapshot::text from segments where seg_seq = $1",
+            &[&seg_seq],
+        )
+        .await
+        .expect("read the batch's registry row");
+    let (slot, fence): (i16, String) = (own.get(0), own.get(1));
+    let mut sql = format!(
+        "select tableoid::text || ':' || ctid::text from seg_{slot} \
+         where pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot)"
+    );
+    let mut params = vec![fence];
+    let pred = client
+        .query_opt(
+            "select ring_slot, fence_snapshot::text from segments where seg_seq = $1",
+            &[&(seg_seq - 1)],
+        )
+        .await
+        .expect("read the predecessor's registry row");
+    if let Some((pred_slot, Some(pred_fence))) =
+        pred.map(|row| (row.get::<_, i16>(0), row.get::<_, Option<String>>(1)))
+    {
+        sql.push_str(&format!(
+            " union all select tableoid::text || ':' || ctid::text from seg_{pred_slot} \
+             where pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot) \
+               and not pg_visible_in_snapshot(row_txid, $2::text::pg_snapshot)"
+        ));
+        params.push(pred_fence);
+    }
+    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+        .iter()
+        .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    let mut rows: Vec<String> = client
+        .query(&sql, &refs)
+        .await
+        .expect("the both-slots read")
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Batch `seg_seq`'s window ([`seal::fenced_rows`]) holds exactly the rows of
+/// [`two_slot_oracle`]: on a ring of two-phase seals, the window over every
+/// slot assigns each row to the batch the both-slots read did. Returns them.
+async fn assert_window_is_the_both_slots_read(client: &Client, seg_seq: i64) -> Vec<String> {
+    let mut rows = seal::fenced_rows(client, seg_seq)
+        .await
+        .unwrap_or_else(|e| panic!("fenced_rows({seg_seq}) failed: {e}"));
+    rows.sort();
+    assert_eq!(
+        rows,
+        two_slot_oracle(client, seg_seq).await,
+        "batch {seg_seq}'s window differs from the both-slots read"
+    );
+    rows
 }
 
 /// The fenced read across the 32-bit xid epoch boundary. The cluster is
@@ -675,6 +739,150 @@ async fn a_repeatable_read_writer_that_took_its_snapshot_before_a_seal_is_claime
 #[tokio::test]
 async fn a_serializable_writer_that_took_its_snapshot_before_a_seal_is_claimed_exactly_once() {
     a_snapshot_isolation_writer_is_claimed_exactly_once(IsolationLevel::Serializable).await;
+}
+
+/// The window over every slot against the both-slots read, over a ring that
+/// wraps twice. Each seal has an ordinary row, a phase-gap writer (commits
+/// into the new slot before the fence), a straddler open
+/// across the fence, and a Repeatable Read writer whose snapshot predates
+/// the flip and which commits before the fence on even seals, after it on
+/// odd ones. After each seal, every live batch's window equals the
+/// both-slots read and each of the seal's rows is claimed exactly once;
+/// then the batch below drains and the ring retires behind it, so later
+/// windows run over slots that hold older batches' rows and reused slots.
+#[tokio::test]
+async fn the_window_over_every_slot_is_the_both_slots_read_on_a_wrapping_ring() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+    let mut app = connect_raw(db.dsn()).await;
+    let mut straddler = connect_raw(db.dsn()).await;
+    let mut rr = connect_raw(db.dsn()).await;
+
+    for seg_seq in 1..=10i64 {
+        append_committed(&mut app, &format!("plain-{seg_seq}")).await;
+        let straddle = straddler.transaction().await.expect("begin straddler");
+        trellis::staging::append(&straddle, &[recompute(&format!("straddler-{seg_seq}"))])
+            .await
+            .expect("append straddler");
+        let rr_txn = rr
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()
+            .await
+            .expect("begin rr writer");
+        rr_txn
+            .query_one("select 1", &[])
+            .await
+            .expect("take the rr writer's snapshot");
+
+        let outcome = seal::seal_phase1(&mut sealer).await.expect("seal phase 1");
+        assert_eq!(outcome.sealed_seg_seq, seg_seq);
+        // As a writer that read the mirror after phase 2 set it, before the
+        // fence: into the new slot, committed before `S_k`.
+        let (_, new_slot) = active_pointer(&sealer).await;
+        insert_recompute(&app, &format!("seg_{new_slot}"), &format!("gap-{seg_seq}")).await;
+        trellis::staging::append(&rr_txn, &[recompute(&format!("rr-{seg_seq}"))])
+            .await
+            .expect("append rr writer");
+        let rr_after_fence = seg_seq % 2 == 1;
+        if !rr_after_fence {
+            rr_txn.commit().await.expect("commit rr writer");
+            seal::seal_phase2(&sealer, seg_seq, "wake")
+                .await
+                .expect("seal phase 2");
+        } else {
+            seal::seal_phase2(&sealer, seg_seq, "wake")
+                .await
+                .expect("seal phase 2");
+            rr_txn.commit().await.expect("commit rr writer");
+        }
+        straddle.commit().await.expect("commit straddler");
+
+        // Batch `seg_seq - 1` is now final: the straddler, Repeatable Read
+        // and phase-gap rows of its seal all landed in it or in
+        // `seg_seq`.
+        let live: Vec<i64> = sealer
+            .query(
+                "select seg_seq from segments where fence_snapshot is not null order by seg_seq",
+                &[],
+            )
+            .await
+            .expect("live fenced batches")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        for &batch in &live {
+            assert_window_is_the_both_slots_read(&sealer, batch).await;
+        }
+        if seg_seq > 1 {
+            let prior = seg_seq - 1;
+            for kind in ["plain", "gap", "straddler", "rr"] {
+                assert_claimed_exactly_once(&sealer, &live, &format!("{kind}-{prior}")).await;
+            }
+            mark_drained(&sealer, prior).await;
+            trellis::staging::retire_drained_segments(&mut sealer)
+                .await
+                .expect("retire pass");
+        }
+    }
+    let retired: i64 = sealer
+        .query_one(
+            "select 10 - count(*) from segments where seg_seq <= 10",
+            &[],
+        )
+        .await
+        .expect("count live batches")
+        .get(0);
+    assert!(retired >= 7, "the ring wrapped: {retired} batches retired");
+}
+
+/// A batch whose predecessor's registry row is gone while an older row is
+/// still live can't read `S_{k-1}`: the window fails loud rather than read
+/// the predecessor's rows again. With no row below at all (genesis, a
+/// restore, every lower batch retired) the window reads with no lower
+/// bound.
+#[tokio::test]
+async fn a_missing_predecessor_with_an_older_row_live_fails_loud() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+    let mut app = connect_raw(db.dsn()).await;
+    for seg_seq in 1..=3 {
+        append_committed(&mut app, &format!("row-{seg_seq}")).await;
+        assert_eq!(seal_both_phases(&mut sealer).await, seg_seq);
+    }
+    sealer
+        .execute("delete from segments where seg_seq = 2", &[])
+        .await
+        .expect("drop batch 2's registry row");
+    match seal::fenced_rows(&sealer, 3).await {
+        Err(err @ StagingError::MissingPredecessor { .. }) => {
+            assert!(
+                matches!(
+                    err,
+                    StagingError::MissingPredecessor {
+                        seg_seq: 3,
+                        below: 1
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(err.to_string().starts_with("T0258"), "{err}");
+        }
+        other => panic!("expected MissingPredecessor, got {other:?}"),
+    }
+
+    // As a retire leaves them: registry rows gone, their slots empty.
+    sealer
+        .batch_execute("delete from segments where seg_seq = 1; truncate seg_0, seg_1")
+        .await
+        .expect("retire batches 1 and 2 by hand");
+    let rows = seal::fenced_rows(&sealer, 3)
+        .await
+        .expect("no row below reads from the empty snapshot");
+    let ids = [row_identity(&sealer, "row-3").await];
+    assert_eq!(rows, ids, "batch 3 reads its own row, and no older slot's");
 }
 
 /// Which ring table (`seg_0`..`seg_3`) holds the one row keyed `key`.
@@ -1278,11 +1486,27 @@ async fn a_truncate_bearing_batch_seals_single_bucket_with_has_truncate_set() {
         insert_recompute(&sealer, "seg_0", &format!("row-{i}")).await;
     }
     insert_truncate(&sealer, "seg_0").await;
+    sealer
+        .execute(
+            "insert into seg_0 (src_table, key, op, hop_gen) \
+             values ('customers', 'c-1', 'recompute', 0)",
+            &[],
+        )
+        .await
+        .expect("insert a row of another table");
 
     let outcome = seal::seal_phase1(&mut sealer).await.expect("seal phase 1");
     seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
         .await
         .expect("seal phase 2");
+    assert_eq!(
+        seal_tables(&sealer, outcome.sealed_seg_seq).await,
+        (
+            Some(vec!["customers".to_string(), "orders".to_string()]),
+            Some(vec!["orders".to_string()])
+        ),
+        "the seal records every table the batch holds, and the one it truncates"
+    );
 
     let row = sealer
         .query_one(
@@ -1328,6 +1552,48 @@ async fn a_truncate_bearing_batch_seals_single_bucket_with_has_truncate_set() {
         !has_truncate2,
         "has_truncate must not spill over from an earlier segment"
     );
+    assert_eq!(
+        seal_tables(&sealer, outcome2.sealed_seg_seq).await,
+        (Some(vec!["orders".to_string()]), Some(vec![])),
+        "a batch with no truncate truncates no table"
+    );
+
+    // An empty batch holds no table: `NULL` would mean every table.
+    let outcome3 = seal::seal_phase1(&mut sealer)
+        .await
+        .expect("seal phase 1 (segment 3)");
+    seal::seal_phase2(&sealer, outcome3.sealed_seg_seq, "wake")
+        .await
+        .expect("seal phase 2 (segment 3)");
+    assert_eq!(
+        seal_tables(&sealer, outcome3.sealed_seg_seq).await,
+        (Some(vec![]), Some(vec![])),
+        "an empty batch records empty sets"
+    );
+}
+
+/// `(src_tables, truncated_tables)` for `seg_seq`, each sorted.
+async fn seal_tables(client: &Client, seg_seq: i64) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let row = client
+        .query_one(
+            "select (select array_agg(t order by t) filter (where t is not null) \
+                     from unnest(src_tables) t), \
+                    (select array_agg(t order by t) filter (where t is not null) \
+                     from unnest(truncated_tables) t), \
+                    src_tables is null, truncated_tables is null \
+             from segments where seg_seq = $1",
+            &[&seg_seq],
+        )
+        .await
+        .expect("read segment tables");
+    let sorted = |i: usize, null: usize| -> Option<Vec<String>> {
+        if row.get::<_, bool>(null) {
+            None
+        } else {
+            Some(row.get::<_, Option<Vec<String>>>(i).unwrap_or_default())
+        }
+    };
+    (sorted(0, 2), sorted(1, 3))
 }
 
 /// A truncate row, as capture would stage one.
@@ -1407,6 +1673,11 @@ async fn a_truncate_committed_between_the_flip_and_the_fence_reaches_the_barrier
     let (bucket_count, has_truncate, row_count) = seal_decisions(&sealer, 1).await;
     assert!(has_truncate, "batch 1 holds the truncate, so has_truncate");
     assert_eq!(
+        seal_tables(&sealer, 1).await.1,
+        Some(vec!["orders".to_string()]),
+        "batch 1 records the table it truncates"
+    );
+    assert_eq!(
         bucket_count, 1,
         "a truncate-bearing batch seals single-bucket"
     );
@@ -1455,6 +1726,12 @@ async fn a_truncate_claimed_through_the_predecessor_half_reaches_the_barrier() {
 
     let (bucket_count_1, has_truncate_1, row_count_1) = seal_decisions(&sealer, 1).await;
     assert!(!has_truncate_1, "batch 1 never sees the truncate");
+    assert_eq!(seal_tables(&sealer, 1).await.1, Some(vec![]));
+    assert_eq!(
+        seal_tables(&sealer, 2).await.1,
+        Some(vec!["orders".to_string()]),
+        "batch 2 records the truncate it holds through its predecessor half"
+    );
     assert_eq!((bucket_count_1, row_count_1), (1, 1));
 
     let (bucket_count_2, has_truncate_2, row_count_2) = seal_decisions(&sealer, 2).await;
