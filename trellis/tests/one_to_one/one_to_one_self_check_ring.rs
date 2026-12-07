@@ -163,10 +163,11 @@ async fn a_pending_truncate_leaves_every_key_uncertain() {
 }
 
 /// A 1-1 page reads the ring through the helper the group and `JOIN` pages
-/// share, so it skips a drained slot: a slot whose segment is drained
-/// is never scanned, the one holding the active segment is.
+/// share: every slot through its `row_txid` index, from the drained
+/// prefix's fence up, never by a sequential scan; the slot the active
+/// segment owns is read whole.
 #[tokio::test]
-async fn a_one_to_one_page_never_scans_a_drained_ring_slot() {
+async fn a_one_to_one_page_reads_the_ring_by_its_row_txid_index() {
     let mut d = start().await;
     d.step("insert into public.src values (1, 10, 1)").await;
     d.step("insert into public.src values (2, 20, 2)").await;
@@ -182,20 +183,25 @@ async fn a_one_to_one_page_never_scans_a_drained_ring_slot() {
     let plan = trellis::staging::self_check::explain_page_executed(d.pool(), "t", None, 10)
         .await
         .expect("explain the page as run");
-    let scan = |slot: &String| {
+    let scans = |slot: &String| {
         plan.lines()
-            .filter(|l| l.contains(&format!("Scan on {slot} ")))
-            .map(|l| !l.contains("(never executed)"))
-            .collect::<Vec<bool>>()
+            .filter(|l| l.contains(&format!(" on {slot} ")))
+            .collect::<Vec<&str>>()
     };
-    let oldest = scan(&slots[0]);
+    for slot in &slots {
+        let read = scans(slot);
+        assert!(!read.is_empty(), "{slot}:\n{plan}");
+        assert!(
+            read.iter()
+                .all(|l| l.contains(&format!("using {slot}_row_txid_idx on {slot} "))),
+            "{slot} is not read through its row_txid index:\n{plan}"
+        );
+    }
+    let active = scans(slots.last().unwrap());
     assert!(
-        !oldest.is_empty() && oldest.iter().all(|ran| !ran),
-        "the drained slot {} ran:\n{plan}",
-        slots[0]
+        active.iter().all(|l| !l.contains("(never executed)")),
+        "the active slot:\n{plan}"
     );
-    let active = scan(slots.last().unwrap());
-    assert!(active.iter().any(|ran| *ran), "the active slot:\n{plan}");
 }
 
 /// A change its page will refuse (ADR-0002's I2) never reaches the target,

@@ -1257,12 +1257,12 @@ async fn one_sided_cells_where_a_group_column_is_the_join_key_are_found_at_every
     .await;
 }
 
-/// Every `JOIN` part's page skips the drained ring slots: with
-/// the pipeline drained, no ring slot holding a drained segment is scanned,
-/// whichever source's ring rows the part subtracts, and a comparison still
+/// Every `JOIN` part's page reads the ring slots through their `row_txid`
+/// index, from the drained prefix's fence up, whichever source's ring rows
+/// the part subtracts, never by a sequential scan; and a comparison still
 /// finds nothing.
 #[tokio::test]
-async fn a_join_page_never_scans_a_drained_ring_slot() {
+async fn a_join_page_reads_the_ring_by_its_row_txid_index() {
     let mut d = start(&[LEFT_PAIR]).await;
     seed(&mut d).await;
     step(&mut d, "insert into public.a values (20, 1, 1, 1, 1)").await;
@@ -1277,23 +1277,19 @@ async fn a_join_page_never_scans_a_drained_ring_slot() {
         )
         .await
         .expect("explain the page as run");
-        let scans: Vec<&str> = plan
-            .lines()
-            .filter(|l| l.contains("Scan on seg_"))
-            .collect();
+        let scans: Vec<&str> = plan.lines().filter(|l| l.contains(" on seg_")).collect();
         assert!(!scans.is_empty(), "{part}: {plan}");
-        // The segment before the active one may be read (its successor's
-        // fence can have had a writer in flight); every older slot and every
-        // unused slot is skipped.
-        let skipped = scans
-            .iter()
-            .filter(|l| l.contains("(never executed)"))
-            .count();
-        assert!(
-            skipped * 2 >= scans.len(),
-            "{part}: {skipped} of {} ring scans skipped:\n{plan}",
-            scans.len()
-        );
+        for scan in scans {
+            let table = scan
+                .split(" on ")
+                .nth(1)
+                .and_then(|t| t.split_whitespace().next())
+                .expect("a table");
+            assert!(
+                scan.contains(&format!("using {table}_row_txid_idx on {table}")),
+                "{part}: {scan}\n{plan}"
+            );
+        }
     }
     assert_eq!(walk(&d, "public.l", 3).await.0, []);
 }

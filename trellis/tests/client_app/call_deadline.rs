@@ -216,6 +216,7 @@ async fn a_call_stuck_on_a_lock_ends_at_its_deadline_and_the_server_drops_it() {
     stuck!(f, "release_key", t => t.release_key("widget_totals", "public.widgets", "1"));
     stuck!(f, "has_live_drain_workers", t => t.has_live_drain_workers());
     stuck!(f, "has_live_staging_worker", t => t.has_live_staging_worker());
+    stuck!(f, "unindexed_ring_slots", t => t.unindexed_ring_slots());
     // Capped to the deadline: an hour's wait is one call's 700 ms.
     stuck!(f, "await_converged", t => t.await_converged(token, Duration::from_secs(3600)));
     // A start and a poll read the catalog and nothing else: the comparison is
@@ -407,6 +408,7 @@ fn every_public_method_is_tested_or_exempt() {
         "release_key",
         "has_live_drain_workers",
         "has_live_staging_worker",
+        "unindexed_ring_slots",
         "watermark_token",
         "await_converged",
         "self_check",
