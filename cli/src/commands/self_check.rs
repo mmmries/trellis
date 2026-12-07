@@ -40,6 +40,10 @@ Options:
                       How long each page of the job waits for the target to
                       catch up (default 30, at most 3600). A target still
                       behind reports `not_caught_up`, not a divergence.
+  --ring-warn-bytes <BYTES>
+                      Warn when the staging ring is larger than this many
+                      bytes (default 1 GiB; 0 checks no size), as `trellis
+                      status` does.
   -d, --database-url <URL>  Postgres connection string. May be given before
                              or after the subcommand name. Falls back to
                              TRELLIS_DATABASE_URL, then PGHOST/PGPORT/PGUSER/
@@ -47,7 +51,7 @@ Options:
   -h, --help                 Print this help and exit.
 
 Output: one `<target>: <outcome>` line per target, then its divergences,
-held keys and drain failures. Outcomes: converged, diverged, not_caught_up,
+held keys, drain failures and the staging ring's warning, if any. Outcomes: converged, diverged, not_caught_up,
 not_live, failed.
 
 Exit status: 0 every target converged; 1 an error or a failed job; 2 a
@@ -62,6 +66,8 @@ pub struct Args {
     pub timeout: Duration,
     /// Empty: every live definition.
     pub targets: Vec<String>,
+    /// `--ring-warn-bytes`; `None` keeps the library default.
+    pub ring_warn_bytes: Option<u64>,
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,10 +75,12 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Parses the remaining args.
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let usage = |what: String| format!("{USAGE}\nerror: {what}");
+    let (ring_warn_bytes, args) = super::status::take_ring_warn_bytes(args, USAGE)?;
     let mut parsed = Args {
         mode: SelfCheckMode::Standard,
         timeout: DEFAULT_TIMEOUT,
         targets: Vec::new(),
+        ring_warn_bytes,
     };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -137,7 +145,11 @@ impl Verdict {
 /// before or around the jobs.
 pub async fn run(args: Args, database_url: Option<String>) -> Result<(String, Verdict), String> {
     let config = Config::resolve(database_url).map_err(|err| err.to_string())?;
-    let trellis = Trellis::connect(config, TrellisOptions::default())
+    let mut options = TrellisOptions::default();
+    if let Some(bound) = args.ring_warn_bytes {
+        options.ring_warn_bytes = bound;
+    }
+    let trellis = Trellis::connect(config, options)
         .await
         .map_err(|err| err.to_string())?;
     let outcome = check_all(&trellis, &args).await;
@@ -270,6 +282,9 @@ fn held_and_drain_lines(report: &SelfCheckReport, out: &mut String) {
             failure.attempts,
             failure.error
         ));
+    }
+    if let Some(warning) = report.ring.as_ref().and_then(super::status::ring_warning) {
+        out.push_str(&format!("  warning: {warning}\n"));
     }
 }
 

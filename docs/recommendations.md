@@ -90,18 +90,19 @@ Size `max_wal_size` and archive volume from the write rate, not from these.
 Captured changes wait in the staging ring, which lives in your application's
 database, until the drain applies them. The ring grows whenever capture
 outruns the drain, which it can by about 20 times, and whenever
-no Trellis process is running. Each undrained change takes about 188 B for a
-narrow row;
-a ring row carries the primary key and the columns definitions read, so wider
-rows take more, and an update carries both its old and new image.
+no Trellis process is running. A ring row carries the primary key and the
+columns definitions read, and an update carries both its old and new image:
+measured, a change takes 170 B for a narrow row and up to about 490 B for a
+wide one.
 
 Size the free disk for the longest Trellis outage you want to ride out:
 
 ```
-ring bytes ≈ 188 B × captured changes per second × outage seconds
+ring bytes ≈ bytes per change × captured changes per second × outage seconds
 ```
 
-At 10,000 changes per second, a one-hour outage needs about 6.8 GB.
+At 10,000 changes per second of 300 B each, a one-hour outage needs about
+10 GB.
 
 * Take the change rate from your own database: sum `n_tup_ins`, `n_tup_upd`
   and `n_tup_del` in `pg_stat_user_tables` over the tables Trellis captures
@@ -114,6 +115,11 @@ At 10,000 changes per second, a one-hour outage needs about 6.8 GB.
 * Trellis puts no bound on the ring: it grows for as long as capture outruns
   the drain, and while every Trellis process is down nothing drains it. The
   database's own disk alerts are the only guard. Alert on free disk.
+* `ring_warn_bytes` (1 GiB by default) only reports: past it, `status()`
+  and `self_check` warn, naming the likely cause
+  ([status reference — `ring`](status-reference.md#ring)). A long `pg_dump`
+  or a large load at a high write rate passes it in routine operation. Lower
+  it when free disk is short, to well under what is free at your disk alert.
 * To see the ring's size on disk, read the `ring_bytes` gauge
   ([observability](observability.md#metrics)), or sum
   `pg_total_relation_size` over the ring tables `seg_0` to `seg_3` in

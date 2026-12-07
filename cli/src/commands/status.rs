@@ -19,7 +19,8 @@
 //! source index it lacks (`source_index_gaps`), and one per node of its partitioned
 //! source it is being corrected for (`correcting`, ADR-0017), and one per
 //! column of its own that is paused ([`Trellis::quarantined`]): a paused
-//! column leaves the definition `live`, so only that line shows it.
+//! column leaves the definition `live`, so only that line shows it. Then the
+//! ring line ([`Trellis::ring_status`]), with its warning under it.
 //!
 //! [`Trellis::poisoned_since`] is called with `UNIX_EPOCH` as the
 //! watermark. The `poison` table (`trellis::staging::quarantine`) is a live
@@ -32,8 +33,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use trellis::{
     CaptureFailure, CaptureFailureKind, Config, CorrectingNode, DefinitionSummary, DrainFailure,
     ExtremeIndexGap, IndexRole, JoinBuildStep, JoinSide, JoinSidePart, JoinStatus,
-    OneToOneBuildStep, QuarantineEntry, QuarantineState, QuarantineTarget, SourceIndexGap, Trellis,
-    TrellisError, TrellisOptions,
+    OneToOneBuildStep, QuarantineEntry, QuarantineState, QuarantineTarget, RingStatus, RingWarning,
+    SourceIndexGap, Trellis, TrellisError, TrellisOptions,
 };
 
 use super::release::shell_quote;
@@ -41,14 +42,20 @@ use super::release::shell_quote;
 /// Help text for `trellis status -h`/`--help`, and prefixed to any
 /// argument-parsing error so a mistake also shows correct usage.
 pub const USAGE: &str = "\
-Usage: trellis status [--database-url <URL>]
+Usage: trellis status [--database-url <URL>] [--ring-warn-bytes <BYTES>]
 
 Prints every registered TRANSFORM definition with its lifecycle status and
-any warnings, then the source rows held in quarantine. Read-only:
+any warnings, then the staging ring's size and the age of its oldest
+undrained change, then the source rows held in quarantine. Read-only:
 unlike `apply`/`run`, this does not apply pending migrations, so it fails
-plainly against a database with no Trellis schema yet.
+plainly against a database with no Trellis schema yet. Needs no Trellis
+process running.
 
 Options:
+  --ring-warn-bytes <BYTES>  Warn when the ring is larger than this many
+                             bytes (default 1073741824, 1 GiB; 0 checks no
+                             size). It also warns when its oldest undrained
+                             change is more than 5 minutes old.
   -d, --database-url <URL>  Postgres connection string. May be given before
                              or after the subcommand name. Falls back to
                              TRELLIS_DATABASE_URL, then PGHOST/PGPORT/PGUSER/
@@ -56,27 +63,59 @@ Options:
   -h, --help                 Print this help and exit.
 ";
 
-/// A parsed `status` invocation. Empty on purpose: once
-/// `--database-url`/`-d` has been pulled out of argv by the caller (see
-/// `connection::extract_database_url`), `status` takes no other flags and no
-/// positional arguments at all.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Args {}
+/// A parsed `status` invocation, once `--database-url`/`-d` has been pulled
+/// out of argv by the caller (see `connection::extract_database_url`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Args {
+    /// `--ring-warn-bytes`; `None` keeps the library default.
+    pub ring_warn_bytes: Option<u64>,
+}
 
 /// Parses the remaining args after `--database-url`/`-d` (and the `status`
-/// subcommand name itself) have been stripped. `status` takes nothing else,
-/// so any leftover argument is a usage error rather than something silently
-/// ignored.
+/// subcommand name itself) have been stripped. Any other argument is a usage
+/// error rather than something silently ignored.
 pub fn parse(args: &[String]) -> Result<Args, String> {
-    if args.is_empty() {
-        Ok(Args {})
+    let (ring_warn_bytes, rest) = take_ring_warn_bytes(args, USAGE)?;
+    if rest.is_empty() {
+        Ok(Args { ring_warn_bytes })
     } else {
         Err(format!(
             "{USAGE}\nerror: trellis status takes no arguments, got {}: {:?}",
-            args.len(),
-            args
+            rest.len(),
+            rest
         ))
     }
+}
+
+/// Pulls `--ring-warn-bytes <BYTES>` (at most once) out of `args`, returning
+/// its value and the arguments left; `usage` prefixes an error.
+pub fn take_ring_warn_bytes(
+    args: &[String],
+    usage: &str,
+) -> Result<(Option<u64>, Vec<String>), String> {
+    let mut bound = None;
+    let mut rest = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg != "--ring-warn-bytes" {
+            rest.push(arg.clone());
+            continue;
+        }
+        if bound.is_some() {
+            return Err(format!(
+                "{usage}\nerror: --ring-warn-bytes may only be specified once"
+            ));
+        }
+        let value = iter.next().ok_or_else(|| {
+            format!("{usage}\nerror: --ring-warn-bytes requires a value, e.g. --ring-warn-bytes 0")
+        })?;
+        bound = Some(value.parse::<u64>().map_err(|_| {
+            format!(
+                "{usage}\nerror: --ring-warn-bytes expects a whole number of bytes, got {value:?}"
+            )
+        })?);
+    }
+    Ok((bound, rest))
 }
 
 /// Connects (without migrating), prints the definition listing and the
@@ -84,9 +123,13 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
 ///
 /// `shutdown` is called even if the listing failed; the earlier error
 /// takes priority over a shutdown failure when both occur.
-pub async fn run(_args: Args, database_url: Option<String>) -> Result<String, String> {
+pub async fn run(args: Args, database_url: Option<String>) -> Result<String, String> {
     let config = Config::resolve(database_url).map_err(|err| err.to_string())?;
-    let trellis = Trellis::connect(config, TrellisOptions::default())
+    let mut options = TrellisOptions::default();
+    if let Some(bound) = args.ring_warn_bytes {
+        options.ring_warn_bytes = bound;
+    }
+    let trellis = Trellis::connect(config, options)
         .await
         .map_err(|err| err.to_string())?;
 
@@ -169,6 +212,8 @@ async fn report(trellis: &Trellis) -> Result<String, String> {
         .unindexed_ring_slots()
         .await
         .map_err(|err| err.to_string())?;
+    // Read apart from any definition's status, so it is printed with none.
+    let ring = trellis.ring_status().await.map_err(|err| err.to_string());
 
     let mut out = String::new();
     if let Some(seen) = below_floor {
@@ -183,6 +228,8 @@ async fn report(trellis: &Trellis) -> Result<String, String> {
     out.push_str(&format_unindexed_ring_slots(&unindexed));
     out.push_str("Transform definitions:\n");
     out.push_str(&format_definitions(&listed));
+    out.push('\n');
+    out.push_str(&format_ring(&ring));
     out.push('\n');
     out.push_str(&format_poisoned(&poisoned));
 
@@ -201,6 +248,94 @@ fn format_unindexed_ring_slots(slots: &[i16]) -> String {
          staging worker builds it)\n\n",
         tables.join(", ")
     )
+}
+
+/// The ring line, and under it the ring's warning if it has one.
+fn format_ring(ring: &Result<RingStatus, String>) -> String {
+    let ring = match ring {
+        Ok(ring) => ring,
+        Err(err) => return format!("Ring: unreadable: {err}\n"),
+    };
+    let oldest = match ring.oldest_undrained_age {
+        Some(age) => format!("oldest undrained change {}", format_age(age)),
+        None => "nothing undrained".to_string(),
+    };
+    let mut out = format!("Ring: {}; {oldest}\n", format_bytes(ring.bytes));
+    if let Some(warning) = ring_warning(ring) {
+        out.push_str(&format!("  warning: {warning}\n"));
+    }
+    out
+}
+
+/// What the ring's warning says, `None` without one: its size against the
+/// bound, then the cause and where to look.
+pub fn ring_warning(ring: &RingStatus) -> Option<String> {
+    let warning = ring.warning.as_ref()?;
+    let over = ring.warn_bytes > 0 && ring.bytes > ring.warn_bytes;
+    let size = if over {
+        format!(
+            "ring is {} (ring_warn_bytes {})",
+            format_bytes(ring.bytes),
+            format_bytes(ring.warn_bytes)
+        )
+    } else {
+        format!("ring is {}", format_bytes(ring.bytes))
+    };
+    let age = ring
+        .oldest_undrained_age
+        .map(format_age)
+        .unwrap_or_default();
+    let cause = match warning {
+        RingWarning::DrainBehind { tables } => format!(
+            "oldest undrained change is {age} old ({}): the drain is behind, no worker \
+             runs, or a page is stuck; see drain_failure",
+            tables.join(", ")
+        ),
+        RingWarning::ReclaimWaiting => format!(
+            "oldest undrained change is {age} old, and the next seal waits on reclaim: a \
+             dump, or a transaction older than the last batch, holds it; see \
+             pg_stat_activity"
+        ),
+        RingWarning::OverBound => {
+            "no change has waited 5 minutes: capture is outrunning the drain, a large \
+             write just landed, or a stall began less than 5 minutes ago"
+                .to_string()
+        }
+        other => format!("{other:?}"),
+    };
+    Some(format!("{size}: {cause}"))
+}
+
+/// `bytes` in 1024-based units, labelled as `pg_size_pretty` labels them:
+/// one decimal under 10 of a unit, whole units from there.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["kB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
+/// An age in seconds under two minutes, minutes under two hours, else hours.
+fn format_age(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    if secs < 120 {
+        format!("{secs} s")
+    } else if secs < 120 * 60 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{} h", secs / 3600)
+    }
 }
 
 fn format_poisoned(poisoned: &[trellis::PoisonEntry]) -> String {
@@ -560,7 +695,8 @@ fn format_drain_failure(failure: &DrainFailure) -> String {
         .as_deref()
         .map_or(String::new(), |code| format!(" sqlstate={code}"));
     format!(
-        "    drain failing on segment {} ({}): attempts={} since={} last_seen={}{} error={:?}\n",
+        "    drain failing on segment {} ({}): attempts={} since={} last_seen={}{} error={:?}; \
+         the ring grows behind it\n",
         failure.seg_seq,
         failure.tables.join(", "),
         failure.attempts,
@@ -615,7 +751,109 @@ mod tests {
 
     #[test]
     fn no_args_parses_to_empty() {
-        assert_eq!(parse(&[]).unwrap(), Args {});
+        assert_eq!(parse(&[]).unwrap(), Args::default());
+    }
+
+    fn args(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn ring_warn_bytes_parses_whole_bytes_zero_included() {
+        for (value, bound) in [("0", 0), ("1048576", 1 << 20)] {
+            assert_eq!(
+                parse(&args(&["--ring-warn-bytes", value])).unwrap(),
+                Args {
+                    ring_warn_bytes: Some(bound)
+                }
+            );
+        }
+        for bad in [
+            &["--ring-warn-bytes"][..],
+            &["--ring-warn-bytes", "1GB"],
+            &["--ring-warn-bytes", "-1"],
+        ] {
+            let err = parse(&args(bad)).unwrap_err();
+            assert!(err.contains("--ring-warn-bytes"), "{err}");
+        }
+        let err = parse(&args(&["--ring-warn-bytes", "1", "--ring-warn-bytes", "2"])).unwrap_err();
+        assert!(err.contains("only be specified once"), "{err}");
+        let err = parse(&args(&["--ring-warn-bytes", "1", "stray"])).unwrap_err();
+        assert!(err.contains("takes no arguments"), "{err}");
+    }
+
+    fn ring(bytes: u64, age: Option<u64>, warning: Option<RingWarning>) -> RingStatus {
+        trellis::fixture!(RingStatus {
+            bytes,
+            oldest_undrained_age: age.map(Duration::from_secs),
+            warn_bytes: 1 << 30,
+            warning,
+        })
+    }
+
+    #[test]
+    fn the_ring_line_shows_its_size_and_oldest_change() {
+        assert_eq!(
+            format_ring(&Ok(ring(65536, None, None))),
+            "Ring: 64 kB; nothing undrained\n"
+        );
+        assert_eq!(
+            format_ring(&Ok(ring(3 << 20, Some(4), None))),
+            "Ring: 3.0 MB; oldest undrained change 4 s\n"
+        );
+        assert_eq!(
+            format_ring(&Err("permission denied".to_string())),
+            "Ring: unreadable: permission denied\n"
+        );
+    }
+
+    #[test]
+    fn each_ring_warning_names_its_cause_and_the_bound_only_when_past_it() {
+        let gb = 2254857830; // 2.1 GiB
+        let behind = RingWarning::DrainBehind {
+            tables: vec!["public.orders".to_string(), "public.lines".to_string()],
+        };
+        assert_eq!(
+            format_ring(&Ok(ring(gb, Some(540), Some(behind.clone())))),
+            "Ring: 2.1 GB; oldest undrained change 9 min\n  warning: ring is 2.1 GB \
+             (ring_warn_bytes 1.0 GB): oldest undrained change is 9 min old (public.orders, \
+             public.lines): the drain is behind, no worker runs, or a page is stuck; see \
+             drain_failure\n"
+        );
+        // Under the bound, warned for its age: no bound named.
+        let line = ring_warning(&ring(40 << 20, Some(540), Some(behind))).unwrap();
+        assert!(line.starts_with("ring is 40 MB: oldest"), "{line}");
+        let line = ring_warning(&ring(
+            40 << 20,
+            Some(3 * 3600),
+            Some(RingWarning::ReclaimWaiting),
+        ))
+        .unwrap();
+        assert_eq!(
+            line,
+            "ring is 40 MB: oldest undrained change is 3 h old, and the next seal waits on \
+             reclaim: a dump, or a transaction older than the last batch, holds it; see \
+             pg_stat_activity"
+        );
+        let line = ring_warning(&ring(gb, Some(2), Some(RingWarning::OverBound))).unwrap();
+        assert_eq!(
+            line,
+            "ring is 2.1 GB (ring_warn_bytes 1.0 GB): no change has waited 5 minutes: \
+             capture is outrunning the drain, a large write just landed, or a stall began \
+             less than 5 minutes ago"
+        );
+        assert_eq!(ring_warning(&ring(gb, Some(2), None)), None);
+    }
+
+    #[test]
+    fn bytes_and_ages_read_at_a_glance() {
+        assert_eq!(format_bytes(512), "512 bytes");
+        assert_eq!(format_bytes(10 * 1024), "10 kB");
+        assert_eq!(format_bytes(75 << 20), "75 MB");
+        assert_eq!(format_bytes(5 << 40), "5.0 TB");
+        assert_eq!(format_age(Duration::from_secs(119)), "119 s");
+        assert_eq!(format_age(Duration::from_secs(120)), "2 min");
+        assert_eq!(format_age(Duration::from_secs(7200)), "2 h");
     }
 
     #[test]
@@ -922,7 +1160,8 @@ mod tests {
              status=live created_at=1970-01-01 00:00:00 UTC\n    \
              drain failing on segment 17 (public.lines, public.orders): attempts=5 \
              since=2024-01-01 00:00:00 UTC last_seen=2024-01-01 00:01:30 UTC \
-             sqlstate=42501 error=\"permission denied for function audit_hook\"\n"
+             sqlstate=42501 error=\"permission denied for function audit_hook\"; \
+             the ring grows behind it\n"
         );
     }
 

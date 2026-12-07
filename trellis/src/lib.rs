@@ -210,8 +210,8 @@ pub use staging::quarantine::HeldKeyRetry;
 pub use staging::{
     CaptureFault, CorrectingNode, Divergence, DrainFailure, FanOutWarning, HeldKeys,
     HiddenTableSize, JoinBuildStep, JoinSide, JoinSidePart, JoinStatus, OneToOneBuildStep,
-    PartialsWarning, SelfCheckJob, SelfCheckJobState, SelfCheckMode, SelfCheckOutcome,
-    SelfCheckReport,
+    PartialsWarning, RingStatus, RingWarning, SelfCheckJob, SelfCheckJobState, SelfCheckMode,
+    SelfCheckOutcome, SelfCheckReport,
 };
 
 // --- Tier 2: the error types the public errors wrap -----------------------

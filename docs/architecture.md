@@ -64,6 +64,7 @@ module mainly writes. Hidden per-definition tables are in the
 | `staging::state`, `staging::seal` | The segment state graph; sealing and the seal fence. | `segment_pointer`, `segments` |
 | `staging::ring_gauges` | The ring's size and age gauges. | |
 | `staging::ring_index` | Where each ring slot's `row_txid` index is built. | `seg_0` … `seg_3` |
+| `staging::ring_status` | The ring line `status()` reads from the database, and its backlog warning. | |
 
 [Stage 04](staging-and-claiming/04-claiming-and-the-fold.md): claims and the fold.
 

@@ -99,6 +99,7 @@ use crate::staging::holdup::DrainFailure;
 use crate::staging::join_status::JoinStatus;
 use crate::staging::partition_correction::CorrectingNode;
 use crate::staging::quarantine::{self, HeldKeyRetry, HeldKeys};
+use crate::staging::ring_status::RingStatus;
 use crate::staging::self_check::{SelfCheckError, SelfCheckMode};
 use crate::staging::self_check_job::{self, SelfCheckJob};
 use crate::staging::{DEFAULT_RECLAIM_TTL, StagingError, converge, worker_registry};
@@ -209,6 +210,14 @@ pub struct TrellisOptions {
     /// (ADR-0023, rule 6). Default 10 minutes
     /// ([`ClientOptions::claim_grace_period`]).
     pub claim_grace_period: Duration,
+    /// The ring size, in bytes, above which [`Trellis::status`],
+    /// [`Trellis::ring_status`] and a `self_check` report warn of a backlog
+    /// ([`RingStatus::warning`]). Default 1 GiB. `0` checks no size; a ring
+    /// whose oldest undrained change is more than 5 minutes old warns
+    /// whatever its size. Report-only: nothing is paused, dropped or slowed.
+    /// Only the handle that reads the status uses it, so set it on the handle
+    /// your health check or `trellis status` runs with.
+    pub ring_warn_bytes: u64,
 }
 
 impl Default for TrellisOptions {
@@ -222,6 +231,7 @@ impl Default for TrellisOptions {
             max_call_pool_size: DEFAULT_CALL_POOL_MAX_SIZE,
             call_pool_wait_timeout: DEFAULT_CALL_POOL_WAIT_TIMEOUT,
             claim_grace_period: crate::client::DEFAULT_CLAIM_GRACE_PERIOD,
+            ring_warn_bytes: crate::staging::ring_status::DEFAULT_RING_WARN_BYTES,
         }
     }
 }
@@ -248,6 +258,9 @@ pub struct Trellis {
     /// [`TrellisOptions::claim_grace_period`], which a refusal and `status`
     /// say when this version claims by under ([`crate::NotOwner::claims_at`]).
     claim_grace_period: Duration,
+    /// [`TrellisOptions::ring_warn_bytes`], which `status`, `ring_status` and
+    /// a `self_check` report check the ring against.
+    ring_warn_bytes: u64,
     /// Keeps `trellis_instance_up` at 1 for this instance until the handle
     /// is dropped or shut down.
     _running: crate::metrics::RunningInstance,
@@ -283,6 +296,7 @@ impl Trellis {
                 .unwrap_or(crate::deadline::DEFAULT_CALL_BUDGET),
             held_key_retry: options.held_key_retry,
             claim_grace_period: options.claim_grace_period,
+            ring_warn_bytes: options.ring_warn_bytes,
             config,
             pool,
             client,
@@ -1217,15 +1231,25 @@ impl Trellis {
             // status.
             let pending = self.migrations_pending_now(&client).await.ok().flatten();
             match (self.read_status(&mut client, target_table).await, pending) {
-                (Ok(status), pending) => Ok(status.map(|mut status| {
+                (Ok(Some(mut status)), pending) => {
                     status.migrations_pending = pending;
                     status.maintenance_refusals = self
                         .client
                         .as_ref()
                         .map(Client::refused_steps)
                         .unwrap_or_default();
-                    status
-                })),
+                    // Instance-level too; a ring this release can't read
+                    // leaves the rest of the status readable.
+                    status.ring = crate::staging::ring_status::read(
+                        &mut client,
+                        self.config.schema(),
+                        self.ring_warn_bytes,
+                    )
+                    .await
+                    .ok();
+                    Ok(Some(status))
+                }
+                (Ok(None), _) => Ok(None),
                 // Only pending migrations explain a catalog it can't read:
                 // with none, it is current, and the error is the read's own.
                 (Err(error), Some(pending)) if !pending.migrations.is_empty() => {
@@ -1474,6 +1498,7 @@ impl Trellis {
                 migrations_pending: None,
                 below_catalog_floor,
                 maintenance_refusals: Vec::new(),
+                ring: None,
                 floor: row.get("floor_version"),
                 filter,
             }))
@@ -2033,6 +2058,28 @@ impl Trellis {
         .await
     }
 
+    /// The staging ring as it is now: its bytes, the age of its oldest
+    /// undrained change, and, when the ring is over
+    /// [`TrellisOptions::ring_warn_bytes`] or that change is more than 5
+    /// minutes old, a backlog warning that names the likely cause
+    /// ([`RingWarning`](crate::RingWarning)). One cheap statement over the
+    /// catalog and the ring slots' sizes, read from the database, so it is
+    /// right while no Trellis process runs; [`DefinitionStatus::ring`]
+    /// carries the same reading.
+    /// Report-only: nothing is paused, dropped or slowed.
+    pub async fn ring_status(&self) -> Result<RingStatus, TrellisError> {
+        self.call(async {
+            let mut client = self.pool.get().await?;
+            Ok(crate::staging::ring_status::read(
+                &mut client,
+                self.config.schema(),
+                self.ring_warn_bytes,
+            )
+            .await?)
+        })
+        .await
+    }
+
     /// Whether this instance's staging worker (a connection running with
     /// `staging: true`) is running anywhere in the fleet right now —
     /// [`Trellis::has_live_drain_workers`]'s counterpart, and meant
@@ -2242,9 +2289,15 @@ impl Trellis {
         timeout: Duration,
     ) -> Result<SelfCheckJob, TrellisError> {
         self.call(self.state_changing(async {
-            self_check_job::start(&self.pool, target_table, mode, timeout)
-                .await
-                .map_err(TrellisError::SelfCheck)
+            self_check_job::start(
+                &self.pool,
+                target_table,
+                mode,
+                timeout,
+                self.ring_warn_bytes,
+            )
+            .await
+            .map_err(TrellisError::SelfCheck)
         }))
         .await
     }
@@ -2256,7 +2309,7 @@ impl Trellis {
     /// it, or its transform was dropped.
     pub async fn self_check_job(&self, id: i64) -> Result<Option<SelfCheckJob>, TrellisError> {
         self.call(async {
-            self_check_job::get(&self.pool, id)
+            self_check_job::get(&self.pool, id, self.ring_warn_bytes)
                 .await
                 .map_err(TrellisError::SelfCheck)
         })
@@ -2729,6 +2782,14 @@ pub struct DefinitionStatus {
     /// succeeds. Empty on a handle that doesn't lead the staging worker: it
     /// is this process's knowledge, not the catalog's.
     pub maintenance_refusals: Vec<crate::refused_steps::RefusedStep>,
+    /// The staging ring: its bytes, the age of its oldest undrained change,
+    /// and a backlog warning that names the likely cause, checked against
+    /// this handle's [`TrellisOptions::ring_warn_bytes`]. Instance-level, so
+    /// every definition reports the same reading, the one
+    /// [`Trellis::ring_status`] returns. Read from the database on each
+    /// call, so it is right while no Trellis process runs. `None` when the
+    /// ring can't be read.
+    pub ring: Option<RingStatus>,
     /// The oldest Trellis release that can run the definition, as
     /// `major.minor.patch` (ADR-0024): the latest release any grammar
     /// construct, key space, option or hidden-table layout it uses arrived

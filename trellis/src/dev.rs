@@ -237,7 +237,7 @@ pub mod fixtures {
         CorrectingNode, DefinitionStatus, DefinitionSummary, DrainFailure, ExtremeIndexGap,
         FanOutWarning, HeldKeys, HiddenTableSize, IndexRole, JoinStatus, NotOwner, OtherProcess,
         PartialsWarning, PoisonEntry, PoisonSample, QuarantineEntry, QuarantineState,
-        QuarantineTarget, RefusedStep, SelfCheckJob, SelfCheckJobState, SelfCheckMode,
+        QuarantineTarget, RefusedStep, RingStatus, SelfCheckJob, SelfCheckJobState, SelfCheckMode,
         SelfCheckOutcome, SelfCheckReport, SourceIndexGap, TransformStatus,
     };
 
@@ -304,8 +304,19 @@ pub mod fixtures {
             migrations_pending: None,
             below_catalog_floor: None,
             maintenance_refusals: Vec::new(),
+            ring: None,
             floor: "0.2.0".to_string(),
             filter: None,
+        }
+    }
+
+    #[allow(non_snake_case)]
+    pub fn RingStatus() -> RingStatus {
+        RingStatus {
+            bytes: 0,
+            oldest_undrained_age: None,
+            warn_bytes: 0,
+            warning: None,
         }
     }
 
@@ -475,6 +486,7 @@ pub mod fixtures {
             outcome: SelfCheckOutcome::Converged,
             held_keys: None,
             drain_failures: Vec::new(),
+            ring: None,
         }
     }
 

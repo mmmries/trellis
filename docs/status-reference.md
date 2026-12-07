@@ -348,7 +348,8 @@ that fails only in two separate combinations of definitions
 isolation stopping at its probe limit, or a failure that kept reproducing
 until the page's retries ran out. The drain records such a page as a *drain
 holdup*, and every pass retries it, so the definition's target stops short of
-it and every watermark token taken since waits on it. The field carries the
+it and every watermark token taken since waits on it, while the ring grows
+behind it. The field carries the
 segment (`seg_seq`), the source tables on the page (`tables`), the latest
 `error` and its `sqlstate` (`None` for a failure that didn't come from
 Postgres), when the drain first (`since`) and last (`last_seen`) failed on
@@ -613,6 +614,34 @@ worker knows it, so every other handle reports it empty
 The Elixir and Ruby bindings report it as `maintenance_refusals`, each a
 `RefusedStep`.
 
+### `ring`
+
+The staging ring, the same on every definition: `bytes` (`pg_total_relation_size`
+of the ring slots, drained segments awaiting retirement included),
+`oldest_undrained_age` (the oldest change still to drain, by its writer's
+transaction start; unset when none is), `warn_bytes` (the bound checked, the
+handle's `ring_warn_bytes`) and `warning`. `Trellis::ring_status` returns the
+same reading without a definition. Each call reads it from the database, so it
+is right with no Trellis process running; it is unset when the ring can't be
+read, or a ring slot stays locked `ACCESS EXCLUSIVE` for a second.
+
+`warning` is set when `bytes` is over `warn_bytes` or the oldest undrained
+change is more than 5 minutes old, and names the likely cause:
+
+- `DrainBehind { tables }`: a sealed batch is still to drain, or nothing seals
+  (no staging worker leads). `tables` are the source tables of the oldest
+  changes still pending.
+- `ReclaimWaiting`: a staging worker leads, every sealed batch has drained, and
+  the next seal waits for a drained slot to be reclaimed or for a transaction
+  older than the last batch to end.
+- `OverBound`: the ring is over its bound, and its oldest change is young.
+
+It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)
+says what to do. `self_check` reports it with every audit, as `ring`.
+`trellis status` prints a `Ring:` line after the definitions, with the warning
+under it, and takes `--ring-warn-bytes <BYTES>`. The Elixir and Ruby bindings
+don't report it.
+
 ### `floor`
 
 The oldest Trellis release that can run the definition, as
@@ -647,4 +676,6 @@ says so.
 | 1-1 `JOIN` fan-out warning | 250,000 rows per key | Set by `TRELLIS_ONE_TO_ONE_JOIN_FAN_OUT_WARNING` ([`join`](#join)). |
 | Reclaim TTL | 30 seconds | How long a process killed without a clean shutdown counts as live, holding off the claim grace period ([`version_handover`](#version_handover)). |
 | Standby poll | 5 seconds | How often a background process standing by checks again ([`version_handover`](#version_handover), [`migrations_pending`](#migrations_pending), [`below_catalog_floor`](#below_catalog_floor)). |
+| Ring warning bound | 1 GiB | The ring size past which [`ring`](#ring) warns. Set by `ring_warn_bytes`; `0` checks no size. |
+| Ring age hint | 5 minutes | The age of the oldest undrained change past which [`ring`](#ring) warns, whatever the ring's size. |
 | Claim grace period | 10 minutes | How long the owner's version has to be silent (no live process, no claim) before a standing-by process of another version claims the instance. Set by `claim_grace_period` ([`version_handover`](#version_handover)). |

@@ -241,8 +241,13 @@ the new leader's series side by side for up to 60 s.
 | A column's fuse tripped | `max by (trellis_instance) (trellis_quarantined_columns) > 0` |
 | A definition reads a paused column | `max by (trellis_instance) (trellis_definitions_reading_paused_columns) > 0` |
 | The pipeline is behind | `max by (trellis_instance) (trellis_ring_oldest_undrained_age_seconds) > 60` |
+| The ring is large | `max by (trellis_instance) (trellis_ring_bytes) > 1073741824` |
+| Reclaim is waiting (a dump or an old transaction) | `max by (trellis_instance) (trellis_ring_oldest_undrained_age_seconds) > 300 unless on (trellis_instance) max by (trellis_instance) (trellis_staging_segments{state=~"sealed\|draining"}) > 0` |
 | No staging worker | `sum by (trellis_instance) (trellis_staging_leader) < 1 or absent(trellis_staging_leader)` |
 | No drain worker | `max by (trellis_instance) (trellis_drain_workers) < 1` |
+
+`status()` reads the same ring from the database, with no process running,
+and names the cause ([status reference — `ring`](status-reference.md#ring)).
 
 A stopped definition is invisible to the ring gauges: its writes are still
 captured and drained, or not read at all, so `ring_*` and `changes_applied_total`

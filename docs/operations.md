@@ -82,6 +82,7 @@ Two more messages describe a paused definition's state rather than a reason:
 | A column `paused`, with a `last_error`, in `Trellis::quarantined()` (`quarantine_status("<target>.<column>")`, the `trellis.column_status` table) on a `live` definition | One field failed for too many rows (Postgres couldn't compute it: an overflow, a division by zero, a constant Postgres fails while planning), so its column fuse tripped. Rows already written keep their last value of it, new rows get `NULL` for it, and its other fields keep updating | Fix the cause `sample_quarantined("<target>.<column>")` shows, then `RESUME TRANSFORM <target>.<column>`, which rebuilds that column |
 | `held_keys` | Keys that keep failing to apply are held, with their target rows frozen | Fix the cause, then [release them](#releasing-held-keys) |
 | `drain_failure` | A page that fails in a way no key can be charged for is held back, and every watermark token taken since waits on it | Fix what the error names; the next pass commits the page ([A page that fails only for several definitions together](#a-page-that-fails-only-for-several-definitions-together)) |
+| A [`ring`](status-reference.md#ring) `warning` (`warning: ring is ...` under `trellis status`'s `Ring:` line) | The ring is over `ring_warn_bytes` or its oldest change has waited more than 5 minutes. Nothing is paused; the ring keeps growing on the database's disk until the cause ends | `DrainBehind`: check `drain_failure`, and that a staging worker and drain workers run (`has_live_staging_worker`, `has_live_drain_workers`). `ReclaimWaiting`: find the dump or the old transaction in `pg_stat_activity` and let it finish or end it. `OverBound`: let a load drain; if capture keeps outrunning the drain, add drain threads, and [size the disk](recommendations.md#ring-sizing) |
 | `backfill_failure` on a definition that isn't paused | A build or correction chunk keeps failing | Fix what the error names; it retries |
 | `capture_wait` | Installing or widening capture is waiting for a table lock | Wait for the lock holder it names |
 | A `self_check` report with divergences | The target differs from a recompute of it | Find the gap in [known correctness gaps](known-correctness-gaps.md) and use its repair |
@@ -316,7 +317,8 @@ three), leaving any one out still leaves a failing combination, so it's
 charged to nobody. The page is a drain holdup: the drain fails on it every
 pass, and every target reading the page's tables stops short of it. Once the
 ring's other slots drain, the ring fills, so every target in the instance
-stops, along with every watermark token taken since. `drain_failure` and
+stops, along with every watermark token taken since, and the ring grows
+behind it. `drain_failure` and
 `self_check` report it ([ADR-0003](decisions/0003-quarantine-storage-and-api.md#retry-policy)).
 A page that fails for one definition's share alone pauses that definition
 instead ([T0247](errors.md#t0247-definitionfailsalone)).
@@ -574,9 +576,10 @@ so it doesn't fail an application transaction.
 * **A logical dump (`pg_dump`) that includes Trellis's schema** holds `ACCESS
   SHARE` on the ring slots for its whole run, so no slot can be recycled.
   Once the other slots drain, draining stops (`seal_refused_total` climbs,
-  and a [T0185](errors.md#t0185-ringfull) `WARN` follows once the ring has
-  stayed full for a minute), and every target lags by
-  up to the dump's duration. It catches up by itself once the dump ends, with
+  a [T0185](errors.md#t0185-ringfull) `WARN` follows once the ring has
+  stayed full for a minute, and after 5 minutes the
+  [`ring`](status-reference.md#ring) warning reads `ReclaimWaiting`), and
+  every target lags by up to the dump's duration. It catches up by itself once the dump ends, with
   no wrong data. Schedule logical dumps for when that lag is acceptable, or
   take a physical backup, which takes no table locks.
 * **Moving an instance's definitions to another database** (a staging copy, a
