@@ -837,6 +837,181 @@ async fn the_window_over_every_slot_is_the_both_slots_read_on_a_wrapping_ring() 
     assert!(retired >= 7, "the ring wrapped: {retired} batches retired");
 }
 
+/// A test-only copy of the pending predicate every release before 0.5.0
+/// asks, over ring row `r` of `slot`: the row's batch is the slot's segment
+/// when its fence shows the row, else the segment after it; a missing
+/// successor is retired, so drained.
+fn one_segment_per_slot_pending_sql(slot: i16) -> String {
+    let applied = |owner: &str| {
+        let bucket = format!("(r.route % {owner}.bucket_count)::int");
+        format!(
+            "({owner}.state = 'drained' \
+              or {owner}.drained_mask & (1::bigint << {bucket}) <> 0 \
+              or exists (select 1 from drain_cursor c \
+                         where c.seg_seq = {owner}.seg_seq and c.bucket = {bucket} \
+                           and (r.route, r.src_table collate \"C\", r.key collate \"C\") \
+                               <= (c.after_route, c.after_src_table collate \"C\", \
+                                   c.after_key collate \"C\")))"
+        )
+    };
+    format!(
+        "exists (select 1 from segments s where s.ring_slot = {slot} and \
+             case when s.fence_snapshot is null then true \
+                  when pg_visible_in_snapshot(r.row_txid, s.fence_snapshot) then not {own} \
+                  else exists (select 1 from segments n \
+                               where n.seg_seq = s.seg_seq + 1 \
+                                 and not (n.fence_snapshot is not null \
+                                          and pg_visible_in_snapshot(r.row_txid, n.fence_snapshot) \
+                                          and {successor})) end)",
+        own = applied("s"),
+        successor = applied("n"),
+    )
+}
+
+/// Every ring row judged by the owner-batch predicate
+/// ([`trellis::staging::converge::ring_rows_pending`]) as by
+/// [`one_segment_per_slot_pending_sql`], and kept by the pending range when
+/// pending. Returns how many rows are pending.
+async fn assert_pending_is_the_one_segment_read(client: &Client, when: &str) -> usize {
+    let mut old = std::collections::BTreeMap::new();
+    for slot in 0..4i16 {
+        for row in client
+            .query(
+                &format!(
+                    "select tableoid::text || ':' || ctid::text, key, {} from seg_{slot} r",
+                    one_segment_per_slot_pending_sql(slot)
+                ),
+                &[],
+            )
+            .await
+            .expect("the one-segment-per-slot predicate")
+        {
+            old.insert(
+                row.get::<_, String>(0),
+                (row.get::<_, String>(1), row.get::<_, bool>(2)),
+            );
+        }
+    }
+    let new = trellis::staging::converge::ring_rows_pending(client)
+        .await
+        .expect("the owner-batch predicate");
+    assert_eq!(new.len(), old.len(), "{when}: every row is judged once");
+    let mut pending = 0;
+    for (id, now, in_range) in new {
+        let (key, before) = &old[&id];
+        assert_eq!(now, *before, "{when}: row {key} ({id})");
+        assert!(
+            in_range || !now,
+            "{when}: the range drops pending row {key}"
+        );
+        pending += usize::from(now);
+    }
+    pending
+}
+
+/// The owner-batch pending predicate agrees with the one-segment-per-slot
+/// predicate it replaces on every row of a ring today's two-phase sealer
+/// builds, while that holds one batch per slot: the ring of
+/// [`the_window_over_every_slot_is_the_both_slots_read_on_a_wrapping_ring`]
+/// (phase-gap, straddler and Repeatable Read writers), with batches drained
+/// out of order, part-drained by a bucket bit and a cursor, and retired
+/// behind the drained prefix.
+#[tokio::test]
+async fn pending_by_owner_batch_is_the_one_segment_per_slot_read_on_a_two_phase_ring() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+    let mut app = connect_raw(db.dsn()).await;
+    let mut straddler = connect_raw(db.dsn()).await;
+    let mut rr = connect_raw(db.dsn()).await;
+    let mut seen_pending = 0;
+
+    for seg_seq in 1..=12i64 {
+        append_committed(&mut app, &format!("plain-{seg_seq}")).await;
+        append_committed(&mut app, &format!("plain-b-{seg_seq}")).await;
+        let straddle = straddler.transaction().await.expect("begin straddler");
+        trellis::staging::append(&straddle, &[recompute(&format!("straddler-{seg_seq}"))])
+            .await
+            .expect("append straddler");
+        let rr_txn = rr
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()
+            .await
+            .expect("begin rr writer");
+        rr_txn
+            .query_one("select 1", &[])
+            .await
+            .expect("take the rr writer's snapshot");
+
+        let outcome = seal::seal_phase1(&mut sealer).await.expect("seal phase 1");
+        let (_, new_slot) = active_pointer(&sealer).await;
+        insert_recompute(&app, &format!("seg_{new_slot}"), &format!("gap-{seg_seq}")).await;
+        assert_pending_is_the_one_segment_read(&sealer, &format!("{seg_seq}: between the phases"))
+            .await;
+        trellis::staging::append(&rr_txn, &[recompute(&format!("rr-{seg_seq}"))])
+            .await
+            .expect("append rr writer");
+        if seg_seq % 2 == 0 {
+            rr_txn.commit().await.expect("commit rr writer");
+            seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
+                .await
+                .expect("seal phase 2");
+        } else {
+            seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
+                .await
+                .expect("seal phase 2");
+            rr_txn.commit().await.expect("commit rr writer");
+        }
+        straddle.commit().await.expect("commit straddler");
+        seen_pending +=
+            assert_pending_is_the_one_segment_read(&sealer, &format!("{seg_seq}: sealed")).await;
+
+        // Every third batch drains before the one below it.
+        if seg_seq % 3 == 0 {
+            mark_drained(&sealer, seg_seq).await;
+            assert_pending_is_the_one_segment_read(
+                &sealer,
+                &format!("{seg_seq}: drained above an undrained one"),
+            )
+            .await;
+        }
+        let prior = seg_seq - 1;
+        if prior == 0 || prior % 3 == 0 {
+            continue;
+        }
+        // Part-drained: the bucket split in two, one bucket's bit set, the
+        // other's cursor past one key.
+        sealer
+            .execute(
+                "update segments set state = 'draining', bucket_count = 2, drained_mask = 1 \
+                 where seg_seq = $1",
+                &[&prior],
+            )
+            .await
+            .expect("drain one bucket");
+        sealer
+            .execute(
+                "insert into drain_cursor (seg_seq, bucket, after_route, after_src_table, after_key) \
+                 values ($1, 1, 0, 'orders', $2)",
+                &[&prior, &format!("plain-{prior}")],
+            )
+            .await
+            .expect("a cursor part way");
+        assert_pending_is_the_one_segment_read(&sealer, &format!("{prior}: part-drained")).await;
+        mark_drained(&sealer, prior).await;
+        assert_pending_is_the_one_segment_read(&sealer, &format!("{prior}: drained")).await;
+        trellis::staging::retire_drained_segments(&mut sealer)
+            .await
+            .expect("retire pass");
+        assert_pending_is_the_one_segment_read(&sealer, &format!("{prior}: retired behind")).await;
+    }
+    assert!(
+        seen_pending > 20,
+        "the ring held pending rows: {seen_pending}"
+    );
+}
+
 /// A batch whose predecessor's registry row is gone while an older row is
 /// still live can't read `S_{k-1}`: the window fails loud rather than read
 /// the predecessor's rows again. With no row below at all (genesis, a

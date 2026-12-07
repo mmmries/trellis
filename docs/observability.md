@@ -166,17 +166,16 @@ below, and the histograms above, also carries the `trellis_instance` label
     is their rows. Each slot is read whole while it is small; a slot of more
     than about 22,000 captured rows (512 pages) is estimated from a sample of
     its pages, so its rows are approximate.
-  * `ring_oldest_undrained_age_seconds` is the age of the oldest row (by its
-    `appended_at`, its writer's transaction start) in a segment that has not
-    fully drained, as of the read, and 0 while none is waiting. It is read from
-    the first rows of each such segment, so it also counts a bucket of the
-    segment that has drained already, and is exact only to the skew
-    of concurrent writers. Between two reads the gauge holds its last value.
-  * `ring_undrained_bytes{source_table}` is the bytes of the segments that have
-    not fully drained, split by the table each row belongs to in proportion to
-    the sizes of the sampled rows. A segment counts whole until its last bucket
-    drains. A table whose rows have all drained reads 0 for one read, then its
-    series expires. The split shows which tables hold the backlog.
+  * `ring_oldest_undrained_age_seconds` is how long the oldest batch not yet
+    fully drained has waited since its seal, as of the read. When that batch
+    is the active one, it is the active batch's age once it holds a row, and
+    0 while it holds none. Between two reads the gauge holds its last value.
+  * `ring_undrained_bytes{source_table}` is the bytes of the ring rows not
+    yet applied, split by the table each row belongs to. A sampled row counts
+    unless the fence of the drained prefix shows it, so a batch counts until
+    the batches below it have drained too, and the active batch always
+    counts. A table whose rows have all drained reads 0 for one read, then
+    its series expires. The split shows which tables hold the backlog.
 
 * `ring_slot_unindexed{slot}` — 1 for a ring slot without a valid
   [`row_txid` index](staging-and-claiming/02-the-staging-ring.md#the-objects),

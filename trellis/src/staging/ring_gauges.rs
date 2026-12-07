@@ -1,5 +1,5 @@
 //! The staging ring's gauges: its rows and bytes, how long its oldest
-//! undrained row has waited, and the undrained bytes of each source table
+//! undrained batch has waited, and the undrained bytes of each source table
 //! (`docs/observability.md`). One statement reads them, together with the
 //! segment counts of `trellis_staging_segments`, on the staging worker's
 //! housekeeping pass.
@@ -17,24 +17,15 @@
 //!   sampled pages hold. A row's size is [`ROW_SIZE`], its columns' stored
 //!   sizes: a TOASTed image counts what it holds in the TOAST table without
 //!   the read fetching it, so the read stays within the sampled pages.
-//! - **Undrained** is decided per slot, by the drain's own condition
-//!   ([`ring_slot_applied_sql`]): the slot's segment has not drained, or a
-//!   late row of it has not. A slot is counted whole while any of its rows
-//!   is still to drain, so a segment draining its last buckets still counts
-//!   all its bytes.
-//! - **The oldest undrained row's age** is read from the first
-//!   [`AGE_PAGES`] pages of each undrained slot, not from every row: the
-//!   ring is append-only and truncated whole, so the heap runs in append
-//!   order, and `appended_at` is a writer's transaction start, which
-//!   concurrent transactions only reorder slightly. The pages are named by
-//!   a TID range, not a `LIMIT` on a plain scan: a large slot's sequential
-//!   scan starts wherever another scan of it reported reaching
-//!   (`synchronize_seqscans`), so its first rows would be a later stretch of
-//!   the slot. Only when those pages hold no visible row (a long writer's
-//!   uncommitted rows, or rows deleted from the slot) is the age read from
-//!   the first [`AGE_ROWS`] rows a plain scan returns. The age is that of the
-//!   oldest row of the oldest segment not fully drained, which can include a
-//!   bucket of it that has drained already.
+//! - **Undrained** is decided per sampled row: a row is undrained unless the
+//!   drained prefix's fence `S_P` proves it applied
+//!   ([`super::page::shown_by_prefix_sql`]). A slot's bytes are split by the
+//!   undrained share of its sampled bytes.
+//! - **The oldest undrained batch's age** is `now() - sealed_at` of batch
+//!   `P + 1`, the oldest batch not drained, read from the registry. While
+//!   `P + 1` is the active batch it is the active batch's age once the slot
+//!   it owns holds a row, so a seal held back by an open transaction still
+//!   shows, and 0 while that slot is empty.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -43,7 +34,7 @@ use tokio_postgres::Client;
 
 use super::converge::per_ring_table;
 use super::error::StagingError;
-use super::page::ring_slot_applied_sql;
+use super::page::{pending_prefix_sql, shown_by_prefix_sql};
 use super::state::SegmentState;
 use crate::metrics::RingGauges;
 
@@ -61,14 +52,6 @@ const ROW_SIZE: &str = "(96 + pg_column_size(t.src_table) + pg_column_size(t.key
      + pg_column_size(t.op) + coalesce(pg_column_size(t.old_image), 0) \
      + coalesce(pg_column_size(t.new_image), 0) \
      + coalesce(pg_column_size(t.transition_images), 0))";
-
-/// The pages at the start of an undrained slot that its age is read from,
-/// 256 KiB at the default page size.
-const AGE_PAGES: u32 = 32;
-
-/// The rows the age is read from when the first [`AGE_PAGES`] pages hold no
-/// visible row.
-const AGE_ROWS: u32 = 1000;
 
 /// What one read of the ring found: the segment counts and the ring's gauges.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,27 +78,31 @@ fn sql(sample_pages: u32) -> String {
         format!(
             "select {slot}::int as slot, \
                     pg_total_relation_size('{table}'::regclass)::bigint as bytes, \
-                    u.undrained, \
                     (100.0 / {pct})::float8 as scale, \
-                    case when u.undrained then \
-                        extract(epoch from now() - coalesce( \
-                            (select min(appended_at) from {table} \
-                             where ctid < '({AGE_PAGES},0)'::tid), \
-                            (select min(a.appended_at) \
-                             from (select appended_at from {table} limit {AGE_ROWS}) a)))::float8 \
-                    end as age, \
-                    g.src_table, g.n, g.b \
-             from (select not {applied} as undrained) u \
-             left join (select src_table, count(*) as n, \
-                               sum({ROW_SIZE})::float8 as b \
-                        from {table} t tablesample system ({pct}) \
-                        group by src_table) g on true",
-            applied = ring_slot_applied_sql(slot),
+                    g.src_table, g.n, g.b, g.ub \
+             from (select 1) one \
+             left join (select t.src_table, count(*) as n, \
+                               sum({ROW_SIZE})::float8 as b, \
+                               coalesce(sum({ROW_SIZE}) filter (where not {shown}), 0)::float8 as ub \
+                        from {table} t tablesample system ({pct}) cross join pfx \
+                        group by t.src_table) g on true",
+            shown = shown_by_prefix_sql(slot, "t"),
         )
     });
+    // Batch `s` (`P + 1`) is the active one: whether the slot it owns holds
+    // a row.
+    let active_holds_rows = per_ring_table(" or ", |slot, table| {
+        format!("(s.ring_slot = {slot} and exists (select 1 from {table}))")
+    });
+    let prefix = pending_prefix_sql();
     format!(
-        "select r.*, \
-                c.states, c.counts \
+        "with pfx as materialized ({prefix}) \
+         select r.*, \
+                c.states, c.counts, \
+                (select extract(epoch from now() - coalesce(s.sealed_at, \
+                            case when {active_holds_rows} then s.created_at end))::float8 \
+                 from segments s \
+                 where s.state <> 'drained' order by s.seg_seq limit 1) as age \
          from ({slots}) r \
          cross join (select coalesce(array_agg(state), '{{}}') as states, \
                             coalesce(array_agg(n), '{{}}') as counts \
@@ -141,18 +128,17 @@ pub(crate) async fn read_sampling(
         (SegmentState::Draining, 0i64),
         (SegmentState::Drained, 0i64),
     ];
-    // Per slot: its bytes, whether it is undrained, and its sample.
+    // Per slot: its bytes and its sample.
     #[derive(Default)]
     struct Slot {
         bytes: i64,
-        undrained: bool,
-        age: Option<f64>,
-        /// (source table, scaled rows, sampled bytes)
-        tables: Vec<(String, f64, f64)>,
+        /// (source table, scaled rows, sampled bytes, sampled undrained bytes)
+        tables: Vec<(String, f64, f64, f64)>,
     }
     let mut slots: BTreeMap<i32, Slot> = BTreeMap::new();
+    let mut age: Option<f64> = None;
     for row in &rows {
-        let (states, counts): (Vec<String>, Vec<i64>) = (row.get(8), row.get(9));
+        let (states, counts): (Vec<String>, Vec<i64>) = (row.get(7), row.get(8));
         for (state, count) in states.iter().zip(counts) {
             if let Some(state) = SegmentState::from_sql(state)
                 && let Some(slot) = segments.iter_mut().find(|(s, _)| *s == state)
@@ -160,42 +146,38 @@ pub(crate) async fn read_sampling(
                 slot.1 = count;
             }
         }
+        age = row.get(9);
         let slot = slots.entry(row.get(0)).or_default();
         slot.bytes = row.get(1);
-        slot.undrained = row.get(2);
-        slot.age = row.get(4);
-        if let Some(table) = row.get::<_, Option<String>>(5) {
-            let scale: f64 = row.get(3);
-            let rows: i64 = row.get(6);
-            let bytes: f64 = row.get(7);
-            slot.tables.push((table, rows as f64 * scale, bytes));
+        if let Some(table) = row.get::<_, Option<String>>(3) {
+            let scale: f64 = row.get(2);
+            let rows: i64 = row.get(4);
+            slot.tables
+                .push((table, rows as f64 * scale, row.get(5), row.get(6)));
         }
     }
 
     let mut ring = RingGauges::default();
-    let mut oldest = 0f64;
     for slot in slots.values() {
         ring.bytes += slot.bytes.max(0) as u64;
         ring.rows += slot
             .tables
             .iter()
-            .map(|(_, rows, _)| rows)
+            .map(|(_, rows, _, _)| rows)
             .sum::<f64>()
             .round() as u64;
-        if !slot.undrained {
-            continue;
-        }
-        oldest = oldest.max(slot.age.unwrap_or(0.0));
-        let sampled: f64 = slot.tables.iter().map(|(_, _, bytes)| bytes).sum();
+        let sampled: f64 = slot.tables.iter().map(|(_, _, bytes, _)| bytes).sum();
         if sampled <= 0.0 {
             continue;
         }
-        for (table, _, bytes) in &slot.tables {
-            *ring.undrained_bytes.entry(table.clone()).or_default() +=
-                (slot.bytes.max(0) as f64 * bytes / sampled).round() as u64;
+        for (table, _, _, undrained) in &slot.tables {
+            if *undrained > 0.0 {
+                *ring.undrained_bytes.entry(table.clone()).or_default() +=
+                    (slot.bytes.max(0) as f64 * undrained / sampled).round() as u64;
+            }
         }
     }
-    ring.oldest_undrained_age = Duration::from_secs_f64(oldest.max(0.0));
+    ring.oldest_undrained_age = Duration::from_secs_f64(age.unwrap_or(0.0).max(0.0));
     Ok(RingReading { segments, ring })
 }
 
@@ -263,27 +245,47 @@ mod tests {
         );
     }
 
-    /// Rows and bytes cover every slot; the undrained bytes cover only the
-    /// slots whose segment has not drained, split by table in proportion to
-    /// what each table's rows weigh; and the age is that of the oldest row
-    /// of those slots, a drained slot's older rows not counting.
+    /// The undrained bytes are the slots' rows the drained prefix's fence
+    /// doesn't show, plus every row of the slot batch `P + 1` owns, split by
+    /// table in proportion to what each table's rows weigh. The age is batch
+    /// `P + 1`'s since its seal, a drained batch's older rows not counting.
     #[tokio::test]
     async fn a_ring_reads_its_rows_bytes_age_and_undrained_bytes_per_table() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
         let conn = db.pool.get().await.expect("connection");
-        // Slot 0 is active (the migration's segment), slot 1 sealed, slot 2
-        // drained, slot 3 holds no segment.
-        conn.batch_execute(
-            "insert into segments (seg_seq, ring_slot, state) values (2, 1, 'sealed'), \
-                                                                      (3, 2, 'drained')",
-        )
-        .await
-        .expect("segments");
+        let snapshot = async || -> String {
+            conn.query_one("select pg_current_snapshot()::text", &[])
+                .await
+                .expect("snapshot")
+                .get(0)
+        };
+        // Batch 1 (slot 2) drained; batch 2 (slot 1) sealed two hours ago;
+        // batch 3 (slot 0) active, holding rows `S_1` doesn't show.
+        seed(&db, 2, "public.small", 50, 10, "10 hours").await;
+        let s1 = snapshot().await;
         seed(&db, 0, "public.small", 100, 10, "5 minutes").await;
         seed(&db, 1, "public.small", 200, 10, "2 hours").await;
         seed(&db, 1, "public.big", 200, 300, "1 hour").await;
-        seed(&db, 2, "public.small", 50, 10, "10 hours").await;
+        let s2 = snapshot().await;
+        conn.batch_execute("delete from segments")
+            .await
+            .expect("empty the registry");
+        conn.execute(
+            "insert into segments (seg_seq, ring_slot, state, fence_snapshot, sealed_at) values \
+                 (1, 2, 'drained', $1::text::pg_snapshot, now() - interval '3 hours'), \
+                 (2, 1, 'sealed', $2::text::pg_snapshot, now() - interval '2 hours'), \
+                 (3, 0, 'active', null, null)",
+            &[&s1, &s2],
+        )
+        .await
+        .expect("segments");
+        conn.execute(
+            "update segments set created_at = now() - interval '5 minutes' where seg_seq = 3",
+            &[],
+        )
+        .await
+        .expect("batch 3 active for 5 minutes");
 
         let reading = read(&conn).await.expect("read");
 
@@ -294,7 +296,7 @@ mod tests {
         }
         assert_eq!(reading.ring.bytes, sizes.iter().sum::<u64>());
 
-        // Slots 0 and 1 are undrained, whole; slot 2 (drained) is not.
+        // Slots 0 and 1 are undrained, whole; slot 2's rows `S_1` shows.
         let undrained = &reading.ring.undrained_bytes;
         assert_eq!(undrained.len(), 2, "{undrained:?}");
         let (small, big) = (undrained["public.small"], undrained["public.big"]);
@@ -311,74 +313,35 @@ mod tests {
             sizes[1]
         );
 
-        // The oldest undrained row is slot 1's 2 hours; the drained slot's
-        // 10 hours do not count.
+        // Batch 2 sealed 2 hours ago; batch 1's 3 hours do not count.
         let age = reading.ring.oldest_undrained_age;
         assert!(
             age >= Duration::from_secs(2 * 3600) && age < Duration::from_secs(2 * 3600 + 120),
             "{age:?}"
         );
         assert_eq!(reading.segments.map(|(_, n)| n), [1, 1, 0, 1]);
-    }
 
-    /// The age is the slot's first rows', even while another scan of a slot
-    /// large enough for synchronized scans has stopped midway through it: a
-    /// plain scan of the slot would start where that one stopped, and read
-    /// rows half the slot younger.
-    #[tokio::test]
-    async fn the_age_reads_the_start_of_a_slot_another_scan_stopped_midway() {
-        let cluster = testkit::TestCluster::start();
-        let db = cluster.create_isolated_database().await;
-        let conn = db.pool.get().await.expect("connection");
-        // Synchronized scans start on a table of more than a quarter of
-        // `shared_buffers`; outgrow that by a fifth.
-        let buffers: i64 = conn
-            .query_one(
-                "select setting::bigint from pg_settings where name = 'shared_buffers'",
-                &[],
-            )
-            .await
-            .expect("shared_buffers")
-            .get(0);
-        // About 25 rows of this size to a page; a row a second, the first the
-        // oldest.
-        let rows = buffers / 4 * 25 * 6 / 5;
-        conn.batch_execute(&format!(
-            "insert into seg_0 (src_table, key, op, new_image, appended_at) \
-             select 'public.t', lpad(i::text, 12, '0'), 'insert', \
-                    jsonb_build_object('id', i, 'pad', repeat('x', 200)), \
-                    now() - ({rows} - i) * interval '1 second' \
-             from generate_series(1, {rows}) i"
-        ))
+        // Batch 2 drains. `S_2` shows slot 0's rows, but batch 3 owns that
+        // slot, so they stay undrained, and the age is the active batch's.
+        conn.execute(
+            "update segments set state = 'drained' where seg_seq = 2",
+            &[],
+        )
         .await
-        .expect("seed");
-        let pages = total_size(&db, 0).await as i64 / 8192;
-        assert!(
-            pages > buffers / 4,
-            "{pages} pages should exceed {buffers} / 4"
-        );
-
-        // Another scan stops halfway, its cursor open.
-        let scanner = db.pool.get().await.expect("connection");
-        scanner
-            .batch_execute(&format!(
-                "begin; declare c cursor for select * from seg_0; \
-                 move forward {} in c",
-                rows / 2
-            ))
-            .await
-            .expect("scan halfway");
-
+        .expect("drain batch 2");
         let reading = read(&conn).await.expect("read");
-        let age = reading.ring.oldest_undrained_age.as_secs() as i64;
+        let undrained = &reading.ring.undrained_bytes;
+        assert_eq!(undrained.len(), 1, "{undrained:?}");
         assert!(
-            age >= rows - 60,
-            "the oldest row is {rows} s old, read as {age} s"
+            undrained["public.small"].abs_diff(sizes[0]) <= 1,
+            "{undrained:?} is slot 0's {}",
+            sizes[0]
         );
-        scanner
-            .batch_execute("rollback")
-            .await
-            .expect("end the scan");
+        let age = reading.ring.oldest_undrained_age;
+        assert!(
+            age >= Duration::from_secs(300) && age < Duration::from_secs(420),
+            "{age:?}"
+        );
     }
 
     /// A slot of rows whose images are TOASTed is read without fetching the

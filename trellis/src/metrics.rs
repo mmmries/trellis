@@ -107,7 +107,7 @@ const RING_ROWS_METRIC: &str = "trellis_ring_rows";
 /// ([`RingGauges::bytes`]).
 const RING_BYTES_METRIC: &str = "trellis_ring_bytes";
 
-/// How long the oldest undrained ring row has waited
+/// How long the oldest undrained batch has waited
 /// ([`RingGauges::oldest_undrained_age`]).
 const RING_OLDEST_UNDRAINED_AGE_METRIC: &str = "trellis_ring_oldest_undrained_age_seconds";
 
@@ -508,9 +508,9 @@ fn describe_metrics() {
     metrics::describe_gauge!(
         RING_OLDEST_UNDRAINED_AGE_METRIC,
         metrics::Unit::Seconds,
-        "Age of the oldest row (by appended_at) in the staging ring's undrained segments, or 0 \
-         while none is waiting. Read from the start of each such segment, so it is exact for a \
-         segment appended in order and within the skew of concurrent transactions otherwise."
+        "How long the staging ring's oldest batch not fully drained has waited since its seal; \
+         for the active batch, since it became active once it holds a row, and 0 while it \
+         holds none."
     );
     metrics::describe_gauge!(
         RING_SLOT_UNINDEXED_METRIC,
@@ -566,8 +566,8 @@ fn describe_metrics() {
     metrics::describe_gauge!(
         RING_UNDRAINED_BYTES_METRIC,
         metrics::Unit::Bytes,
-        "Ring bytes of the segments still to drain, by source_table. Each undrained slot's size \
-         is split by the sizes of the rows a sample of its pages holds for each table."
+        "Ring bytes of the rows still to drain, by source_table: each slot's size split by the \
+         sizes of the not yet drained rows a sample of its pages holds for each table."
     );
 }
 
@@ -634,11 +634,10 @@ pub(crate) struct RingGauges {
     pub(crate) rows: u64,
     /// Bytes on disk of all four slots, heap and index.
     pub(crate) bytes: u64,
-    /// The age of the oldest row of a segment that has not fully drained, as
-    /// of the read. `ZERO` when no such segment holds a row.
+    /// How long the oldest batch that has not fully drained has waited, as
+    /// of the read (`staging::ring_gauges`). `ZERO` when none waits.
     pub(crate) oldest_undrained_age: Duration,
-    /// Bytes of the segments that have not fully drained, split by source
-    /// table.
+    /// Bytes of the ring rows not yet drained, split by source table.
     pub(crate) undrained_bytes: BTreeMap<String, u64>,
 }
 
