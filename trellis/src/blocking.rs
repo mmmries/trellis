@@ -138,8 +138,9 @@ type Submitted = (Instant, Job);
 /// blocking such a thread would deadlock/panic inside `tokio` itself. Use
 /// the async [`Trellis`] directly in that context instead.
 ///
-/// Every public [`Trellis`] method has a twin here. A caller that needs its
-/// own queries against the target tables opens its own connection. The
+/// Every public [`Trellis`] method has a twin here; a `#[doc(hidden)]` one,
+/// which is not public API, may have none. A caller that needs its own
+/// queries against the target tables opens its own connection. The
 /// `surface_tests` module below checks that no method is missing.
 pub struct BlockingTrellis {
     job_tx: mpsc::UnboundedSender<Submitted>,
@@ -990,8 +991,9 @@ mod surface_tests {
 
     /// `pub` `Trellis` methods that need no twin: `pool` is `pub` only under
     /// the `internals` feature, as this crate's own integration tests'
-    /// accessor, and is not public API.
-    const ASYNC_ONLY: &[&str] = &["pool"];
+    /// accessor, and `unindexed_ring_slots` is `#[doc(hidden)]`, read only
+    /// by `trellis status`; neither is public API.
+    const ASYNC_ONLY: &[&str] = &["pool", "unindexed_ring_slots"];
 
     /// Every `.rs` file under `dir`, recursively, as its text.
     fn sources(dir: &Path, out: &mut Vec<String>) {
