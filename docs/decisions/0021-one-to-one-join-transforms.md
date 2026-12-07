@@ -292,9 +292,9 @@ A truncate page holds the lock row `FOR UPDATE`, empties its table's hidden
 table and raises its floor. It empties the table with a `DELETE`: a build
 step reads `R` or `M` before it takes the lock row, so a `TRUNCATE`, whose
 lock waits for that read, would deadlock with it. ADR-0019's barrier orders
-the page against other pages, over every table of the transform: a page
-waits for every earlier truncate page of any of its tables, and a truncate
-page for every earlier page of its own table. Without the barrier, four of
+the page against other pages, per table: a page waits for every earlier
+truncate page that shares a table with it, and a truncate page for every
+earlier page that holds a table it truncates. Without the barrier, four of
 eight truncate families were wrong. With both rules, 60 families × 2 join
 kinds (102,312 schedules per version on PG 16.8, 17.10 and 18.2) and 48
 soak runs, with builds starting mid-run, were exact (#1375). The star's

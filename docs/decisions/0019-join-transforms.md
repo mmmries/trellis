@@ -272,9 +272,15 @@ truncate of either table rewrites structures the other side's writers use.
 `INNER`. Each table keeps its own truncate floor, as ADR-0002's truncate rule
 gives a single source.
 
-The barrier is two-sided: a page waits for every earlier truncate page of either
-table, and a truncate page waits for every earlier page of its own table. Without
-it, 79 of 80 soak runs ended wrong; with it, none of 80 did. The barrier assumes
+The barrier is two-sided and per table: a page waits for every earlier truncate
+page that shares a table with it, and a truncate page waits for every earlier
+page that holds a table it truncates. A page that holds only the other table
+passes an undrained truncate: a truncate resets the other side's structures to
+values that don't depend on that side's history, or rebuilds `T` linearly from
+`P`, so the two orders end the same. Without the barrier, 79 of 80 soak runs
+ended wrong; with the per-table barrier, none of 80 did. A Trellis property that
+drained batches, up to eight deep, in random orders the per-table barrier
+allows found no wrong target in 13,110 cases. The barrier assumes
 sealed segments are planned in order. A planner that planned segment s+1 before
 s lost rows across a `TRUNCATE` in 7 of 220 runs with the race widened, so
 sealed segments are planned strictly in order, or the barrier is evaluated when
