@@ -27,6 +27,7 @@ Then:
 LOCK TABLE seg_<n> IN ACCESS EXCLUSIVE MODE NOWAIT;   -- NOWAIT: skip, never block
 DELETE FROM segments WHERE seg_seq = :s AND ring_slot = :n AND state = 'drained';
 TRUNCATE seg_<n>;
+CREATE INDEX IF NOT EXISTS seg_<n>_row_txid_idx ON seg_<n> (row_txid);
 ```
 
 Each line fixes a real bug:
@@ -43,6 +44,10 @@ Each line fixes a real bug:
   [02](02-the-staging-ring.md)'s `RingFull` check reads the registry, not the
   table. `TRUNCATE` retires the storage in one shot; per-row deletes would
   reintroduce the vacuum problem [02](02-the-staging-ring.md) exists to avoid.
+- **The index after the truncate.** The slot is empty and the lock is already
+  held, so the [`row_txid` index](02-the-staging-ring.md#the-objects) costs an
+  empty build once per slot; later truncates keep it. `TRUNCATE` also makes an
+  `INVALID` one valid, which `IF NOT EXISTS` alone would skip.
 
 Condition 3 is phrased as *"no successor that is NOT drained"*, so an **absent**
 successor qualifies: a registry row is removed only by a completed reclaim, which

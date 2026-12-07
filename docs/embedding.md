@@ -153,6 +153,7 @@ a session's temporary tables hold back its database's `datfrozenxid`, and no
 | The call pool | up to `max_call_pool_size` (20) | opened as calls need them, closed after 60 s idle |
 | The background pool, when `staging` or `drain_threads` starts a client | `2N + 6` with both, `2N + 5` with drain threads only, `2` with staging only (`N` = `drain_threads`) | opened as the workers need them, closed after 60 s idle |
 | The staging worker's session (`staging: true`, while leading) | 1 | as long as it leads |
+| The staging worker's [`row_txid` index](staging-and-claiming/02-the-staging-ring.md#the-objects) build | up to 1 | while it builds a slot that holds rows |
 | The `LISTEN` connection (`drain_threads` at least 1) | 1, shared by the drain threads and `self_check` | as long as the client runs |
 | The claim keep-alive (`drain_threads` at least 1) | up to 1, shared by the drain threads | while a claim outlives one heartbeat interval |
 | A paged drain's session per drain thread | up to `drain_threads` | while it pages through a share larger than its batch |
@@ -169,10 +170,10 @@ background pool of up to 10, and two connections that stay open for as long as
 it runs: the staging session and the `LISTEN`. When the work stops, the
 background pool shrinks to the one or two connections the idle drain threads'
 polls keep in use. On top of those come a heartbeat connection while a claim
-runs long, a session for each paged drain, and a call pool that empties when
-idle. Its worst case is 36 connections (20 + 10 + 1 + 1 + 1 + 2 + 1: call pool,
-background pool, session, `LISTEN`, keep-alive, two paged drains, attach); idle,
-it holds three or four.
+runs long, a session for each paged drain, one for an index build, and a call
+pool that empties when idle. Its worst case is 37 connections (20 + 10 + 1 + 1 +
+1 + 1 + 2 + 1: call pool, background pool, session, index build, `LISTEN`,
+keep-alive, two paged drains, attach); idle, it holds three or four.
 A handle at the defaults uses at most `max_call_pool_size`, plus one while it
 connects. A call pool of one connection still runs, but a few calls hold two or
 three connections while they run and would wait on themselves until

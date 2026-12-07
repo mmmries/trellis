@@ -134,7 +134,9 @@ async fn count_late_rows(client: &mut Client) -> Result<(), StagingError> {
 }
 
 /// One candidate's retire attempt: lock the slot, delete the registry row,
-/// truncate (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch).
+/// truncate (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch),
+/// then build the slot's `row_txid` index if it has none
+/// ([`super::ring_index`]'s first arm), under the same lock.
 ///
 /// **`NOWAIT`.** A held lock (an in-flight claim reader, or another
 /// reclaimer) means skip and retry next tick — a blocking retirement pass
@@ -183,6 +185,7 @@ async fn retire_one(
     }
 
     txn.batch_execute(&format!("truncate {table}")).await?;
+    super::ring_index::create_after_truncate(&*txn, ring_slot).await?;
     txn.commit().await?;
     Ok(true)
 }

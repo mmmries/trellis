@@ -49,6 +49,21 @@ async fn dml_worker(dsn: &str, raw: &Client) -> Worker {
     }
 }
 
+/// The ring slots without a valid `row_txid` index.
+async fn unindexed(raw: &Client) -> Vec<i16> {
+    trellis::staging::ring_index::unindexed_ring_slots(raw)
+        .await
+        .expect("unindexed ring slots")
+}
+
+/// The slot the ring's pointer names.
+async fn active_slot(raw: &Client) -> i16 {
+    raw.query_one("select ring_slot from segment_pointer", &[])
+        .await
+        .expect("read the pointer")
+        .get(0)
+}
+
 async fn status_of(trellis: &Trellis, target: &str) -> trellis::DefinitionStatus {
     trellis.status(target).await.expect("status").expect(target)
 }
@@ -74,7 +89,10 @@ async fn setup(dsn: &str, raw: &mut Client, pool: &trellis::pool::Pool) -> Trell
 /// A ring segment the role may not retire: it is refused `TRUNCATE` on the
 /// segment, which names the step, the role, the table and the privilege,
 /// pauses nothing, doesn't end the tick, and is gone once the privilege is
-/// granted and a pass of the step succeeds.
+/// granted and a pass of the step succeeds. The ring slot's `row_txid`
+/// index, which only the ring's owner may build, is no refusal at all: the
+/// seal flips onto a slot without it, retire truncates without it, and a
+/// worker running as the owner builds it later.
 #[tokio::test]
 async fn a_refused_ring_step_is_reported_pauses_nothing_and_recovers() {
     let cluster = TestCluster::start();
@@ -89,9 +107,14 @@ async fn a_refused_ring_step_is_reported_pauses_nothing_and_recovers() {
         .expect("a write");
     let batch = pipeline::seal(&mut raw).await;
     pipeline::drain(&db.pool, batch, "setup").await;
+    // The worker's seal flips onto a slot it may not index.
+    let next = (active_slot(&raw).await + 1) % 4;
+    assert!(unindexed(&raw).await.contains(&next), "slot {next}");
 
     let failed = worker.tick.tick(&mut worker.client).await;
     assert!(!failed, "a refusal doesn't drop the session");
+    assert_eq!(active_slot(&raw).await, next, "the worker's seal flipped");
+    assert!(unindexed(&raw).await.contains(&next), "slot {next}");
     let refused = worker.tick.refused();
     assert_eq!(refused.len(), 1, "{refused:?}");
     let step = &refused[0];
@@ -146,6 +169,28 @@ async fn a_refused_ring_step_is_reported_pauses_nothing_and_recovers() {
         "{:?}",
         worker.tick.refused()
     );
+
+    // The ring's owner builds what the worker couldn't: once the batches the
+    // worker sealed are drained, its flips onto every slot (one more than
+    // the ring's 4) leave none unindexed.
+    let sealed = raw
+        .query(
+            "select seg_seq from segments where state = 'sealed' order by seg_seq",
+            &[],
+        )
+        .await
+        .expect("the sealed batches");
+    for row in sealed {
+        pipeline::drain(&db.pool, row.get(0), "worker-sealed").await;
+    }
+    for round in 0..5 {
+        raw.execute("update public.u set a = a + 1", &[])
+            .await
+            .expect("a write");
+        let batch = pipeline::seal(&mut raw).await;
+        pipeline::drain(&db.pool, batch, &format!("owner-{round}")).await;
+    }
+    assert_eq!(unindexed(&raw).await, Vec::<i16>::new());
 }
 
 /// A definition created after the worker's grants, whose ledger and hidden

@@ -178,6 +178,13 @@ below, and the histograms above, also carries the `trellis_instance` label
     drains. A table whose rows have all drained reads 0 for one read, then its
     series expires. The split shows which tables hold the backlog.
 
+* `ring_slot_unindexed{slot}` — 1 for a ring slot without a valid
+  [`row_txid` index](staging-and-claiming/02-the-staging-ring.md#the-objects),
+  0 once it has one, read on the same 5 s pass. A slot at 1 is read by
+  sequential scan: slower batch reads, the same rows. It stays at 1 only while
+  a writer can still reach the slot, which a stalled ring prolongs
+  ([operations](operations.md#other-stops-and-waits)).
+
 * `definitions{status}`, `paused_definitions{cause}`,
   `definitions_reading_paused_columns`, `held_keys`, `quarantined_columns`,
   `drain_failures` and `capture_holdups{kind}` — what a

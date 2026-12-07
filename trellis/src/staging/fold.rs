@@ -22,7 +22,7 @@ use tokio_postgres::Transaction;
 use tokio_postgres::types::{PgLsn, ToSql};
 
 use super::error::StagingError;
-use super::seal::fenced_window;
+use super::seal::{fenced_window, with_window_plan};
 
 /// Sorts the fold's ordered aggregates in memory rather than spilling to
 /// disk on a large batch
@@ -323,9 +323,10 @@ pub(crate) async fn materialize_share(
     after: Option<&PageKey>,
 ) -> Result<u64, StagingError> {
     txn.batch_execute(FOLD_WORK_MEM).await?;
-    let (window_sql, fence_params) = fenced_window(txn, seg_seq, FOLD_COLUMNS).await?;
+    let window = fenced_window(txn, seg_seq, FOLD_COLUMNS).await?;
 
-    let mut params: Vec<&(dyn ToSql + Sync)> = fence_params
+    let mut params: Vec<&(dyn ToSql + Sync)> = window
+        .params
         .iter()
         .map(|p| p as &(dyn ToSql + Sync))
         .collect();
@@ -338,13 +339,16 @@ pub(crate) async fn materialize_share(
         ", case when filtered.key = ${sentinel_idx}::text then -1::bigint \
                else min(route) end as page_route"
     );
-    let sql = fold_sql(&window_sql, fence_params.len(), &range, &page_route, "");
+    let sql = fold_sql(&window.sql, window.params.len(), &range, &page_route, "");
 
     txn.batch_execute(&format!("drop table if exists pg_temp.{PAGE_TABLE}"))
         .await?;
-    let records = txn
-        .execute(&format!("create temp table {PAGE_TABLE} as {sql}"), &params)
-        .await?;
+    let records = with_window_plan(txn, &window, async || {
+        Ok(txn
+            .execute(&format!("create temp table {PAGE_TABLE} as {sql}"), &params)
+            .await?)
+    })
+    .await?;
     txn.batch_execute(&format!(
         "create index on pg_temp.{PAGE_TABLE} \
              (page_route, src_table collate \"C\", key collate \"C\")"
@@ -410,10 +414,11 @@ async fn fold_scoped(
 ) -> Result<Vec<FoldedChange>, StagingError> {
     txn.batch_execute(FOLD_WORK_MEM).await?;
 
-    let (window_sql, fence_params) = fenced_window(txn, seg_seq, FOLD_COLUMNS).await?;
+    let window = fenced_window(txn, seg_seq, FOLD_COLUMNS).await?;
     let limit = limit.map(|l| l as i64);
 
-    let mut params: Vec<&(dyn ToSql + Sync)> = fence_params
+    let mut params: Vec<&(dyn ToSql + Sync)> = window
+        .params
         .iter()
         .map(|p| p as &(dyn ToSql + Sync))
         .collect();
@@ -426,9 +431,9 @@ async fn fold_scoped(
         }
         None => String::new(),
     };
-    let sql = fold_sql(&window_sql, fence_params.len(), "", "", &tail);
+    let sql = fold_sql(&window.sql, window.params.len(), "", "", &tail);
 
-    let rows = txn.query(&sql, &params).await?;
+    let rows = with_window_plan(txn, &window, async || Ok(txn.query(&sql, &params).await?)).await?;
     Ok(rows.iter().map(folded_from_row).collect())
 }
 
@@ -1106,10 +1111,13 @@ mod plan_tests {
 
             let txn = crate::fence::begin(&mut client).await.expect("begin");
             txn.batch_execute(FOLD_WORK_MEM).await.expect("work_mem");
-            let (window_sql, fence_params) =
-                fenced_window(&*txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
-                    .await
-                    .expect("fenced window");
+            let crate::staging::seal::Window {
+                sql: window_sql,
+                params: fence_params,
+                ..
+            } = fenced_window(&*txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
+                .await
+                .expect("fenced window");
             let sql = fold_sql(&window_sql, fence_params.len(), "", "", "");
             let bucket = BucketFilter::all();
             let mut params: Vec<&(dyn ToSql + Sync)> = fence_params
@@ -1461,7 +1469,11 @@ mod plan_tests {
 
         let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(FOLD_WORK_MEM).await.expect("work_mem");
-        let (window_sql, fence_params) = fenced_window(&*txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
+        let crate::staging::seal::Window {
+            sql: window_sql,
+            params: fence_params,
+            ..
+        } = fenced_window(&*txn, outcome.sealed_seg_seq, FOLD_COLUMNS)
             .await
             .expect("fenced window");
         let sql = fold_sql(&window_sql, fence_params.len(), "", "", "");
