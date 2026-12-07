@@ -667,13 +667,15 @@ async fn ring_reads(d: &Driver) -> std::collections::BTreeMap<String, u64> {
             line.contains(&format!("using {table}_row_txid_idx on {table}")),
             "{table} is not read through its row_txid index: {line}\n{plan}"
         );
+        // Postgres 18 prints `rows=` with two decimals, earlier versions as
+        // an integer.
         let rows = line
             .split("rows=")
             .nth(1)
-            .and_then(|r| r.split_whitespace().next())
-            .and_then(|r| r.parse::<u64>().ok())
+            .and_then(|r| r.split([' ', ')']).next())
+            .and_then(|r| r.parse::<f64>().ok())
             .expect("the rows the read returned");
-        *reads.entry(table).or_default() += rows;
+        *reads.entry(table).or_default() += rows.round() as u64;
     }
     assert_eq!(reads.len(), 4, "every ring slot is read: {plan}");
     reads
