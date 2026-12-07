@@ -141,13 +141,14 @@ pub enum PlantPath {
     /// R9) and the truncate faults only a cross-table reorder exposes. Only
     /// `trellis`'s `truncate_barrier` property reorders drains across a
     /// truncate, and it is no planted-bug sweep tier, so no tier gates these:
-    /// every tier lists them in its `not_gated` with [`NO_DRAIN_ORDER`].
+    /// every tier lists them in its `not_gated` with [`NO_DRAIN_ORDER`]. The
+    /// GitHub nightly runs that property at a case count that catches each.
     DrainOrder,
 }
 
 /// Why no sweep tier gates a [`PlantPath::DrainOrder`] plant.
 pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncate; trellis's \
-     join truncate_barrier property does, and its pins gate it";
+     join truncate_barrier property does (the GitHub nightly runs it), and its pins gate it";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
 pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \
