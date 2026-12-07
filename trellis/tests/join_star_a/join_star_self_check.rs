@@ -639,6 +639,132 @@ async fn a_star_target_page_reads_the_pending_keys_once() {
     }
 }
 
+/// With changes to every joined table not applied yet, a star's target page
+/// decodes each position's pending images once and matches them to its
+/// window in one pass: a lateral that read them once per window row costs
+/// the window times each position's backlog.
+#[tokio::test]
+async fn a_star_target_page_decodes_each_positions_pending_images_once() {
+    let stars = N3.stars();
+    let d = star::start_seeded(&stars, &wide_seed(N3, 400)).await;
+    d.ctl
+        .batch_execute("analyze public.a; analyze public.b1; analyze public.b2")
+        .await
+        .expect("analyze");
+    let mut busy = Vec::new();
+    for p in N3.all() {
+        busy.push(format!(
+            "update public.b{p} set w = w + 1; \
+             insert into public.b{p} select k, k, k, 'n' from generate_series(6, 60) k"
+        ));
+    }
+    d.user()
+        .await
+        .batch_execute(&busy.join("; "))
+        .await
+        .expect("pending changes");
+    for star in stars {
+        for after in [None, Some("100")] {
+            let explained = trellis::staging::self_check::explain_page_executed(
+                d.pool(),
+                &star.target(),
+                after,
+                3,
+            )
+            .await
+            .expect("explain the page");
+            for tag in ["b", "b2"] {
+                crate::support::plans::assert_read_once(&explained, &format!("__{tag}_pend"));
+                crate::support::plans::assert_read_once(&explained, &format!("__{tag}_img"));
+            }
+        }
+    }
+}
+
+/// Changes at every position of a four-table star, not applied yet: two
+/// images of one key, a delete and an insert at position 1; a join-key
+/// change, a key handed to a new row and a key set `NULL` at 2; an update, a
+/// delete and a `NULL`-keyed insert at 3; and a move of `a`. The target part
+/// subtracts them at every page size, and a planted error on a row joined to
+/// a pending image is still reported, as the row before the change.
+#[tokio::test]
+async fn a_planted_error_on_a_row_joined_to_pending_images_is_reported() {
+    let stars = N4.stars();
+    let d = star::start_seeded(&stars, &seed(N4)).await;
+    d.user()
+        .await
+        .batch_execute(
+            "update public.b1 set w = w + 1 where k = 2; \
+             update public.b1 set w = w + 1 where k = 2; \
+             delete from public.b1 where k = 3; \
+             insert into public.b1 values (6, 6, 106, 'p1_6'); \
+             update public.b2 set k = 7 where k = 4; \
+             insert into public.b2 values (8, 4, 208, 'p2_8'); \
+             update public.b2 set k = null where k = 5; \
+             update public.b3 set w = w + 1 where k = 1; \
+             delete from public.b3 where k = 2; \
+             insert into public.b3 values (9, null, 309, 'p3_9'); \
+             update public.a set k3 = 2 where id = 5",
+        )
+        .await
+        .expect("pending changes");
+    for star in &stars {
+        for limit in [1, 2, 1000] {
+            let (found, _) = target_walk(&d, &star.target(), limit).await;
+            assert_eq!(found, Vec::new(), "{} at {limit}", star.name());
+        }
+    }
+    let cell = |key: &str, column: &str, persisted: &str, recomputed: &str| Divergence::Cell {
+        key: key.to_string(),
+        column: column.to_string(),
+        persisted: Some(persisted.to_string()),
+        recomputed: Some(recomputed.to_string()),
+    };
+    for star in &stars {
+        let t = star.target();
+        let user = d.user().await;
+        let total = |id: i32| {
+            let (user, t) = (&user, &t);
+            async move {
+                let row = user
+                    .query_one(
+                        &format!("select total::text from {t} where id = $1"),
+                        &[&id],
+                    )
+                    .await
+                    .expect("a target row");
+                row.get::<_, String>(0)
+            }
+        };
+        // Rows 2 (two images at position 1), 4 (a key changed and handed
+        // on at 2) and 5 (a key set `NULL` at 2, `a` moved at 3).
+        let mut expected = Vec::new();
+        for id in [2, 4, 5] {
+            let v = total(id).await;
+            let planted = (v.parse::<i64>().expect("an integer") + 1).to_string();
+            expected.push(cell(&id.to_string(), "total", &planted, &v));
+        }
+        // Row 3's row at position 1 is deleted, pending: it still reads it.
+        expected.push(cell("3", "tag1", "zz", "p1_3"));
+        // Row 1's row at position 3 has a pending update: gone, it is missing.
+        expected.push(Divergence::MissingRow {
+            key: "1".to_string(),
+        });
+        user.batch_execute(&format!(
+            "update {t} set total = total + 1 where id in (2, 4, 5); \
+             update {t} set tag1 = 'zz' where id = 3; \
+             delete from {t} where id = 1"
+        ))
+        .await
+        .expect("plant");
+        expected.sort_by_key(|d| format!("{d:?}"));
+        for limit in [1, 2, 1000] {
+            let (found, _) = target_walk(&d, &t, limit).await;
+            assert_eq!(found, expected, "{} at {limit}", star.name());
+        }
+    }
+}
+
 /// A star with a `WHERE` that drops `a` rows 3 to 15, over rows that match
 /// nowhere every seventh key: its target part takes one page per `limit` of
 /// `a`'s forty rows and one that finds the end, and a row planted in the
