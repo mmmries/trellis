@@ -665,8 +665,8 @@ pub fn merge_folded_changes(per_segment: Vec<Vec<FoldedChange>>) -> Vec<FoldedCh
 /// - `first_seen`: the earlier of the two — first append into either
 ///   segment.
 /// - `is_truncate`: OR. Always `false` here in practice: a truncate-bearing
-///   segment is never coalesced with another (a truncate is its own drain
-///   barrier — see `apply::next_claimable_segments`). Kept as a real OR so a
+///   segment is never coalesced with another
+///   (`apply::next_claimable_segments`). Kept as a real OR so a
 ///   caller that breaks that invariant fails toward "still marked as a
 ///   truncate" rather than silently dropping one.
 /// - `row_count`: the sum — [`fold`]'s `count(*)` over both segments' rows.

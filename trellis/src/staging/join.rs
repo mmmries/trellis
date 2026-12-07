@@ -618,8 +618,10 @@ impl JoinTargetPlan {
     /// Adds a `TRUNCATE` of `side`'s table, `change`, whose `lsn` is `lsn`:
     /// the page clears what it empties before its other changes (`clear`).
     /// The drain barrier gives a `TRUNCATE` a page of its own segment, after
-    /// every page of earlier segments and before every page of later ones,
-    /// of either table (`super::apply::next_claimable_segments`).
+    /// every earlier page and before every later page that holds its table
+    /// (`super::apply::claimable_segments`). A page of the other table may
+    /// drain on either side: the clear raises only the truncated side's
+    /// floor, and the joined side's refill of `T` reads only `P`.
     pub(crate) fn truncate(&mut self, side: Side, lsn: PgLsn, change: &FoldedChange) {
         Truncate::add(&mut self.truncate, side, lsn, change);
         self.t.note(change);
@@ -1448,6 +1450,15 @@ async fn clear(
             let hidden = side.plan.hidden();
             txn.batch_execute(&format!("delete from {hidden}")).await?;
             super::ledger::raise_truncate_floor(txn, hidden, lsn).await?;
+            // Planted bug: a joined-side truncate raises `P`'s floor too. See
+            // `crate::plant`.
+            #[cfg(any(test, feature = "test-util"))]
+            if crate::plant::fires(
+                crate::plant::Plant::JoinTruncateRaisesFromFloor,
+                std::ptr::eq(side, &plan.joined),
+            ) {
+                super::ledger::raise_truncate_floor(txn, plan.from.plan.hidden(), lsn).await?;
+            }
         }
     }
     if truncate.truncates_joined() {

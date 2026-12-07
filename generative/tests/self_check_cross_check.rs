@@ -1397,6 +1397,10 @@ fn extremes_tamper_sweep_tier() -> SweepTier {
         &[PlantPath::SourceDdl],
         generative::plant_sweep::NO_SOURCE_DDL,
     ));
+    not_gated.extend(not_on_path(
+        &[PlantPath::DrainOrder],
+        generative::plant_sweep::NO_DRAIN_ORDER,
+    ));
     SweepTier {
         name: baseline_quarantine::EXTREMES_TAMPER_TIER,
         known_misses: &[],

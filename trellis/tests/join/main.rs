@@ -17,3 +17,4 @@ mod join_self_check;
 mod join_status;
 mod join_swapped_table;
 mod join_where;
+mod truncate_barrier;

@@ -5784,11 +5784,11 @@ pub(crate) async fn apply_group_target(
 /// and stamp, zero groups included, and raises the target's truncate floor
 /// to `lsn`, so a change from before the truncate that still reaches a page
 /// is refused. The caller clears the visible target. It runs on the
-/// truncate's own page, which the drain barrier orders after every page
-/// of earlier segments and before every page of later ones
-/// (`super::apply::next_claimable_segments`), so no page of the source
-/// holds a group meanwhile, and which passes the same claim check as any
-/// page.
+/// truncate's own page, which the drain barrier orders after every page of
+/// the source in earlier segments and before every one in later segments
+/// (`super::apply::claimable_segments`), so no page of the source holds a
+/// group meanwhile, and which passes the same claim check as any page. The
+/// floor is this target's alone: the barrier is per table.
 pub(crate) async fn truncate_groups(
     txn: &Transaction<'_>,
     hidden: &str,

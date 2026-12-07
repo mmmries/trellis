@@ -137,7 +137,17 @@ pub enum PlantPath {
     /// planted-bug sweep tier, so no tier gates these: every tier lists them
     /// in its `not_gated` with [`NO_SOURCE_DDL`].
     SourceDdl,
+    /// The drain's claim order around a `TRUNCATE` (the per-table barrier,
+    /// R9) and the truncate faults only a cross-table reorder exposes. Only
+    /// `trellis`'s `truncate_barrier` property reorders drains across a
+    /// truncate, and it is no planted-bug sweep tier, so no tier gates these:
+    /// every tier lists them in its `not_gated` with [`NO_DRAIN_ORDER`].
+    DrainOrder,
 }
+
+/// Why no sweep tier gates a [`PlantPath::DrainOrder`] plant.
+pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncate; trellis's \
+     join truncate_barrier property does, and its pins gate it";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
 pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \
@@ -252,6 +262,9 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         Plant::FenceXid32 | Plant::HeartbeatOnEngineClock => PlantPath::DbAdmin,
         Plant::NullKeyAsEmpty => PlantPath::SourceKey,
         Plant::CaptureSkipTriggerState => PlantPath::SourceDdl,
+        Plant::DrainBarrierOff
+        | Plant::Join1TruncateKeepsLaterJoined
+        | Plant::JoinTruncateRaisesFromFloor => PlantPath::DrainOrder,
     }
 }
 
@@ -274,7 +287,7 @@ pub fn plant_reaches(plant: &str, key_space: &KeySpace) -> bool {
         // of any kind.
         PlantPath::Chain | PlantPath::Capture | PlantPath::Isolation | PlantPath::SourceKey => true,
         // Every target drains through the fenced read and holds claims.
-        PlantPath::DbAdmin | PlantPath::SourceDdl => true,
+        PlantPath::DbAdmin | PlantPath::SourceDdl | PlantPath::DrainOrder => true,
     }
 }
 
@@ -1060,6 +1073,7 @@ mod tests {
                 | PlantPath::Isolation
                 | PlantPath::DbAdmin
                 | PlantPath::SourceDdl
+                | PlantPath::DrainOrder
                 | PlantPath::SourceKey => {
                     assert!(plant_reaches(name, &one_to_one), "{name}");
                     assert!(plant_reaches(name, &group_by), "{name}");

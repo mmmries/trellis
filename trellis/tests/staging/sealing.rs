@@ -1925,6 +1925,49 @@ async fn a_truncate_claimed_through_the_predecessor_half_reaches_the_barrier() {
     );
 }
 
+/// A late row of another table, claimed through batch 2's predecessor half,
+/// is in batch 2's `src_tables`: batch 2 applies it, so a truncate of that
+/// table must order against batch 2.
+#[tokio::test]
+async fn a_late_row_claimed_through_the_predecessor_half_records_its_table() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    append_committed(&mut sealer, "batch-1").await;
+    let mut writer = connect_raw(db.dsn()).await;
+    let writer_txn = writer.transaction().await.expect("begin writer");
+    let late = StagedChange::Recompute {
+        src_table: "customers".to_string(),
+        key: "late".to_string(),
+        hop_gen: 0,
+        src_changed: None,
+        prior_image: None,
+        origin_lsn: None,
+    };
+    trellis::staging::append(&writer_txn, &[late])
+        .await
+        .expect("append the late row before the seal");
+    assert_eq!(seal_both_phases(&mut sealer).await, 1);
+    writer_txn.commit().await.expect("commit writer");
+
+    append_committed(&mut sealer, "batch-2").await;
+    assert_eq!(seal_both_phases(&mut sealer).await, 2);
+
+    assert_eq!(
+        seal_tables(&sealer, 1).await,
+        (Some(vec!["orders".to_string()]), Some(vec![]))
+    );
+    assert_eq!(
+        seal_tables(&sealer, 2).await,
+        (
+            Some(vec!["customers".to_string(), "orders".to_string()]),
+            Some(vec![])
+        ),
+        "batch 2 records the table of the row it holds through its predecessor half"
+    );
+}
+
 /// A seal actually completing is the one transition that makes
 /// a segment claimable, so `seal_phase2` now `pg_notify`s `wake_channel` the
 /// instant it publishes the fence. The property is "notify must not precede

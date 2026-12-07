@@ -2859,8 +2859,8 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
         }
 
         // Back off before re-looping unless we actually drained something.
-        // `next_claimable_segments` picks the lowest sealed/undrained
-        // segments by state alone, so any iteration that made no progress on
+        // `next_claimable_segments` picks the lowest claimable segments by
+        // state alone, so any iteration that made no progress on
         // them would otherwise be re-selected and spun on hot across every
         // worker with no sleep. Two no-progress cases:
         //   - `Err(_)`: a batch that fails deterministically (a poison
