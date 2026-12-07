@@ -11,10 +11,10 @@
 //!   `agg_<id>` exist for each current definition and no other, and each
 //!   holds as many rows as the oracle says the target has: a ledger entry
 //!   per key the target holds, a group row per group it holds. A tombstone
-//!   or a zero group is collected once the drained prefix passes it, so the
-//!   quiet point forces one seal first (what the next write would do,
-//!   #2240) and a count is checked after the engine has settled, not at the
-//!   first look.
+//!   or a zero group is collected once the drained prefix passes its stamp,
+//!   one past the newest segment, so the quiet point forces two seals first
+//!   (what the next two writes would do, #2240) and a count is checked after
+//!   the engine has settled, not at the first look.
 //! - **Catalog and registry.** `transform_definitions` names exactly the
 //!   current definitions, the schema graph and the key and capture
 //!   registries name exactly the tables a current definition reads or

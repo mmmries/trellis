@@ -37,7 +37,7 @@ changed.
    per group the change it applied.
 4. **Probe (Rx4, Rx5).** For each group whose retraction reached an extreme
    (or whose `NULL` extreme met a non-`NULL` retraction), one statement takes
-   the snapshot and newest segment, reads each extreme as one index endpoint
+   the snapshot and the stamp, reads each extreme as one index endpoint
    (`arg is not null`; a `NULL` group key matched as `NULL`, as the identity
    does), and stores them with `__xbasis` and `__xstamp`. It takes the
    source's `ACCESS SHARE` under `lock_timeout`; a timeout retries the page
@@ -62,8 +62,10 @@ visible row.
 ## Absolute writes
 
 One sorted lock statement, then one statement that takes the snapshot and
-newest segment, runs the source's `GROUP BY` over the groups and replaces their
-partials, extremes, bases, stamps and visible rows (R1, R5, R6, Rx6). A build
+the stamp, runs the source's `GROUP BY` over the groups and replaces their
+partials, extremes, bases, stamps and visible rows (R1, R5, R6, Rx6). The
+stamp is one past the newest segment, read in that statement
+(`staging::seal::STAMP_SQL`). A build
 updates the hidden rows in the order they are stored
 ([W2](../decisions/0028-locking-and-writing.md#w2-a-bulk-write-writes-in-the-destinations-order)).
 Pages keep applying, against the new bases once it commits.
@@ -140,7 +142,7 @@ locked`, so it never waits on a page; a page that meets one being deleted waits
 and inserts it afresh. It skips an aggregate under a fresh build or a resume,
 from the build's start to its commit
 ([ADR-0002](../decisions/0002-async-data-flow.md#an-aggregates-build-is-one-absolute-write-per-structure)).
-While the ring is idle, a zero group stamped at the empty active segment lives
-until the next seal.
+While the ring is idle, a zero group stamped one past the empty active
+segment lives until the next two seals.
 A source `TRUNCATE` empties the hidden table, extremes included (Rx8;
 [05](05-apply-and-exactly-once-deltas.md#aggregate-groups-the-group-basis)).

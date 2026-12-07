@@ -236,13 +236,17 @@ pub async fn run_epochs_lapping(
     Ok((Outcome::Ran, report))
 }
 
-/// Forces one seal and lets it drain: what the next write would do (#2240).
-/// A zero group or a 1-1 tombstone stamped at the empty active segment waits
-/// for the drained prefix to pass it, and while the ring is idle nothing
-/// seals that segment, so the hidden-table counts are checked after this.
+/// Forces two seals and lets each drain: what the next two writes would do
+/// (#2240). A zero group or a 1-1 tombstone is stamped one past the newest
+/// segment (R5), at most one past the empty active segment, and waits for
+/// the drained prefix to pass it. While the ring is idle nothing seals those
+/// segments, so the hidden-table counts are checked after this.
 pub async fn seal_at_quiet_point(backend: &mut ManualBackend) -> Result<(), ManualBackendError> {
-    backend.force_seal_active_segment().await?;
-    backend.quiesce().await
+    for _ in 0..2 {
+        backend.force_seal_active_segment().await?;
+        backend.quiesce().await?;
+    }
+    Ok(())
 }
 
 /// The other sessions that could hold the vacuum horizon back, for a

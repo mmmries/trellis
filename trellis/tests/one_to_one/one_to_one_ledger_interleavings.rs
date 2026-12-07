@@ -933,13 +933,14 @@ async fn a_live_rederive_then_a_delete_stamps_the_deletes_batch_one_to_one() {
     a_live_rederive_then_a_delete_stamps_the_deletes_batch(Flavour::OneToOne).await;
 }
 
-/// A Re-derive that leaves a tombstone stamps the newest segment its read
-/// sees, not its page's, also on an entry that was live and
+/// A Re-derive that leaves a tombstone stamps one past the newest segment
+/// its read sees (R5), not its page's, also on an entry that was live and
 /// unstamped. Key 1's Re-derive (batch 1) drains after the key's
 /// update (2) and delete (3, still the active segment) commit: it reads no
-/// row, so it writes a tombstone whose `basis` sees both. The delete is then refused. While
-/// batch 2 lags, the GC, whose prefix is batch 1, must keep the tombstone,
-/// or the update applies to a fresh entry and brings key 1 back.
+/// row, so it writes a tombstone whose `basis` sees both, stamped 4. The
+/// delete is then refused. While batch 2 lags, the GC, whose prefix is
+/// batch 1, must keep the tombstone, or the update applies to a fresh entry
+/// and brings key 1 back. It goes once batch 4 drains, not before.
 async fn a_rederives_tombstone_outlives_the_changes_its_read_saw(flavour: Flavour) {
     let mut d = start(flavour, &[(1, 1, 10), (2, 1, 20)]).await;
     d.stage_recomputes(SRC, &["1"]).await;
@@ -949,22 +950,111 @@ async fn a_rederives_tombstone_outlives_the_changes_its_read_saw(flavour: Flavou
     d.write("delete from public.src where id = 1").await;
     d.drain(b1, "r").await;
     let b3 = d.seal().await;
-    let (tombstone, stamp) = entry_stamp(&d, flavour, 1).await;
-    assert!(tombstone);
-    assert!(
-        stamp >= Some(b3),
-        "stamped {stamp:?}, below the delete's batch {b3}"
+    assert_eq!(
+        entry_stamp(&d, flavour, 1).await,
+        (true, Some(b3 + 1)),
+        "one past the segment active at the read"
     );
     d.drain(b3, "a").await;
     assert_eq!(d.collect_tombstones().await, 0, "the update's batch lags");
     d.drain(b2, "b").await;
-    assert_eq!(d.collect_tombstones().await, 1, "nothing lags any more");
+    assert_eq!(
+        d.collect_tombstones().await,
+        0,
+        "the drained prefix is batch 3, below the stamp"
+    );
+    let b4 = d.seal().await;
+    assert_eq!(b4, b3 + 1);
+    d.drain(b4, "a").await;
+    assert_eq!(d.collect_tombstones().await, 1, "the prefix reaches it");
     assert_oracle(&mut d, flavour).await;
 }
 
 #[tokio::test]
 async fn a_rederives_tombstone_outlives_the_changes_its_read_saw_one_to_one() {
     a_rederives_tombstone_outlives_the_changes_its_read_saw(Flavour::OneToOne).await;
+}
+
+/// The scenario above with the tombstone's stamp put back to the newest
+/// segment the read saw, as a release before R5's `+ 1` wrote it (an
+/// upgrade keeps such rows). The GC still keeps it while batch 2 lags and
+/// collects it once the prefix reaches that stamp. With `rederive_again`, a
+/// second Re-derive of the key first raises the old stamp to its own
+/// (`greatest`), and the GC then waits for that.
+async fn an_older_releases_rederive_stamp(flavour: Flavour, rederive_again: bool) {
+    let mut d = start(flavour, &[(1, 1, 10), (2, 1, 20)]).await;
+    d.stage_recomputes(SRC, &["1"]).await;
+    let b1 = d.seal().await;
+    d.write("update public.src set v = 15 where id = 1").await;
+    let b2 = d.seal().await;
+    d.write("delete from public.src where id = 1").await;
+    d.drain(b1, "r").await;
+    let b3 = d.seal().await;
+    d.ctl
+        .execute(
+            &format!(
+                "update {} set __applied_seg = $1 where __from_key = '1'",
+                flavour.ledger()
+            ),
+            &[&b3],
+        )
+        .await
+        .expect("stamp key 1 as an older release did");
+    let mut through = b3;
+    if rederive_again {
+        // Batch 2 drains first, so batch 1's slot retires for batch 4, and
+        // the delete's batch 3 keeps the prefix below the old stamp.
+        d.drain(b2, "b").await;
+        assert_eq!(d.collect_tombstones().await, 0, "the delete's batch lags");
+        d.stage_recomputes(SRC, &["1"]).await;
+        let b4 = d.seal().await;
+        d.drain(b4, "r").await;
+        through = b4 + 2;
+        assert_eq!(
+            entry_stamp(&d, flavour, 1).await,
+            (true, Some(through)),
+            "the new Re-derive raises the old stamp to one past the active segment"
+        );
+        d.drain(b3, "a").await;
+    } else {
+        d.drain(b3, "a").await;
+        assert_eq!(d.collect_tombstones().await, 0, "the update's batch lags");
+        d.drain(b2, "b").await;
+    }
+    loop {
+        let active: i64 = d
+            .ctl
+            .query_one(
+                &format!("select active_seq from {DEFAULT_SCHEMA}.segment_pointer"),
+                &[],
+            )
+            .await
+            .expect("active")
+            .get(0);
+        if active > through {
+            break;
+        }
+        assert_eq!(
+            d.collect_tombstones().await,
+            0,
+            "the drained prefix {} is below the stamp {through}",
+            active - 1
+        );
+        let b = d.seal().await;
+        d.drain(b, "a").await;
+    }
+    assert_eq!(d.collect_tombstones().await, 1, "the prefix reaches it");
+    assert_oracle(&mut d, flavour).await;
+}
+
+#[tokio::test]
+async fn an_older_releases_rederive_stamp_is_kept_until_the_prefix_reaches_it() {
+    an_older_releases_rederive_stamp(Flavour::OneToOne, false).await;
+}
+
+#[tokio::test]
+async fn an_older_releases_rederive_stamp_is_raised_by_a_new_rederive() {
+    an_older_releases_rederive_stamp(Flavour::OneToOne, true).await;
 }
 
 /// A batch drained out of order holds GC back at the batch below it: the

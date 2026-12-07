@@ -948,7 +948,7 @@ fn rederive_statement(
     format!(
         "with snap as ( \
              select pg_catalog.pg_current_snapshot() as __snap, \
-                    (select max(seg_seq) from segments) as __seg \
+                    {seg_stamp} as __seg \
          ), \
          src as ( \
              select {k_src} as __k, {src_cols} from {source} s {src_from} \
@@ -994,6 +994,7 @@ fn rederive_statement(
         tombstone = q(crate::defs::ledger::TOMBSTONE_COLUMN),
         key = q(crate::defs::ledger::KEY_COLUMN),
         insert_cols = insert_cols.join(", "),
+        seg_stamp = crate::staging::seal::STAMP_SQL,
     )
 }
 

@@ -3290,10 +3290,10 @@ impl GroupTargetPlan {
 
     /// The probe's statement ([`probe_locked_groups`], Rx5): over the groups
     /// of [`Self::probed`], locked by the page's lock statement, takes the
-    /// snapshot and reads the newest segment's `seg_seq` in this one
+    /// snapshot and reads the stamp ([`super::seal::STAMP_SQL`]) in this one
     /// statement, re-reads every extreme of each group from the source
     /// ([`Self::extreme_probe_sql`]), and writes them with the snapshot as
-    /// the extremes' basis and the segment as their stamp. It reads and
+    /// the extremes' basis and that stamp. It reads and
     /// writes no partial: the partials keep their own basis. `up` returns
     /// each partial's value with a change of zero, and each extreme's prior
     /// and new value, for [`Self::visible_tail_sql`].
@@ -3359,10 +3359,10 @@ impl GroupTargetPlan {
 
     /// The recompute's statement ([`recompute_locked_groups`], R1, R5): over
     /// the groups of [`Self::recomputed`], already locked, takes the
-    /// snapshot and reads the newest segment's `seg_seq` in this one
+    /// snapshot and reads the stamp ([`super::seal::STAMP_SQL`]) in this one
     /// statement, `GROUP BY`s each group's source rows into its partials,
-    /// and writes them with the snapshot as the group's basis and the
-    /// segment as its stamp. A group with no source row keeps its hidden
+    /// and writes them with the snapshot as the group's basis and that
+    /// stamp. A group with no source row keeps its hidden
     /// row at zero with the basis (R4). `image_columns` as
     /// [`Self::apply_sql`]'s.
     ///
@@ -3441,7 +3441,7 @@ impl GroupTargetPlan {
     }
 
     /// An absolute write (R1, R5): over the groups of `groups`, already
-    /// locked, takes the snapshot and reads the newest segment's `seg_seq`
+    /// locked, takes the snapshot and reads the stamp
     /// (`snap`, [`SNAPSHOT_AND_STAMP`]) in this one statement; reads each
     /// group's hidden row and new values into `r` (a CTE over `rg`, the
     /// groups); writes `sets` to each hidden row `by` finds (`r`'s `__hc`);
@@ -3528,7 +3528,7 @@ impl GroupTargetPlan {
     /// BY` of `node` (the side's table or leaf, quoted and qualified) into
     /// `grouped` (a session temp table, quoted and `pg_temp.`-qualified,
     /// dropped at commit), with one more row (`__meta`) holding the
-    /// statement's snapshot and the newest segment's `seg_seq`. A `create …
+    /// statement's snapshot and the stamp ([`super::seal::STAMP_SQL`]). A `create …
     /// as select` reads in parallel where Postgres can; the data-modifying
     /// write that follows can't.
     fn join_group_sql(&self, node: &str, grouped: &str, strict: bool) -> String {
@@ -3543,9 +3543,9 @@ impl GroupTargetPlan {
              select false as __meta, null::pg_snapshot as __snap, null::bigint as __seg, f.* \
              from ({fresh}) as f \
              union all \
-             select true, pg_catalog.pg_current_snapshot(), \
-                    coalesce((select max(seg_seq) from segments), 0), {nulls}",
+             select true, pg_catalog.pg_current_snapshot(), {stamp}, {nulls}",
             table = grouped.trim_start_matches("pg_temp."),
+            stamp = super::seal::STAMP_SQL,
             fresh = self.fresh_select(&self.group_values(), node, strict),
             nulls = nulls.join(", "),
         )
@@ -3813,10 +3813,10 @@ impl GroupTargetPlan {
 
     /// A rebuild's write ([`rebuild`], R1, R5): over the groups of
     /// [`Self::recomputed`], already locked, takes the snapshot and reads
-    /// the newest segment's `seg_seq` in this one statement, runs the
+    /// the stamp ([`super::seal::STAMP_SQL`]) in this one statement, runs the
     /// `GROUP BY` of the whole source, and replaces each group's partials
     /// with its own (zero for a group the `GROUP BY` doesn't have, R4), with
-    /// the snapshot as its basis and the segment as its stamp. A group the
+    /// the snapshot as its basis and that stamp. A group the
     /// snapshot sees in the source but that wasn't locked (one whose first
     /// change committed after the enumeration) is left to its pages.
     ///
@@ -5326,10 +5326,13 @@ pub(crate) struct RebuildScope {
     pub read_node: bool,
 }
 
-/// An absolute write's snapshot, its basis, and the newest segment there is,
-/// its stamp (R5), read in one statement.
-const SNAPSHOT_AND_STAMP: &str = "select pg_catalog.pg_current_snapshot() as __snap, \
-     coalesce((select max(seg_seq) from segments), 0) as __seg";
+/// An absolute write's snapshot, its basis, and its stamp
+/// ([`super::seal::STAMP_SQL`]), read in one statement.
+const SNAPSHOT_AND_STAMP: &str = concat!(
+    "select pg_catalog.pg_current_snapshot() as __snap, ",
+    super::seal::stamp_sql!(),
+    " as __seg"
+);
 
 /// How an absolute write's `up` finds each group's hidden row: by `r`'s
 /// `__hc`, which the recompute and the probe also give as an array of
@@ -5370,7 +5373,7 @@ enum RebuildRead {
 /// 3. **Replace** ([`GroupTargetPlan::rebuild_sql`]): one statement takes the
 ///    snapshot, runs the source's `GROUP BY`, and replaces each locked
 ///    group's partials and visible row, with the snapshot as its basis and
-///    the newest segment as its stamp (R5). A group with no source row goes
+///    one past the newest segment as its stamp (R5). A group with no source row goes
 ///    to zero, and its visible row is removed (R4).
 ///
 /// Pages keep applying. One that touches a locked group waits for the

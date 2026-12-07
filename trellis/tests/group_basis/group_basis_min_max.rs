@@ -666,6 +666,15 @@ async fn f6_a_zero_group_a_probe_stamped_stays_until_the_prefix_passes_it() {
     let t2 = d.seal().await;
     d.drain(t2, "a").await;
     let probed = extremes(&d, 1).await;
+    assert_eq!(
+        d.rows(&format!(
+            "select __xstamp from {} where g = 1",
+            hidden(&d).await
+        ))
+        .await,
+        [format!("({})", t2 + 2)],
+        "the probe stamps one past the segment active when it ran (R5)"
+    );
     let collected = d.collect_tombstones().await;
     d.drain(t1, "b").await;
     assert_now(&d, ACTUAL, EXPECTED, "T2, the GC, then T1").await;
@@ -797,6 +806,9 @@ async fn self_check_compares_each_extreme_with_the_sources() {
     // other. Group 3 empties to a zero group.
     d.step("delete from public.src where id in (1, 9)").await;
     assert_oracle(&mut d).await;
+    // The zero group's probe stamped one past the segment active then (R5):
+    // a second settle drains that one too, and the GC collects the group.
+    d.settle().await;
     assert_walk(&d, &[], "converged").await;
 
     let hidden = hidden(&d).await;

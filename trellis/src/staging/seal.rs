@@ -23,6 +23,27 @@ use super::error::StagingError;
 use super::state::SegmentState;
 use crate::capture::partitions;
 
+/// [`STAMP_SQL`]'s text, for `concat!` into a constant statement.
+macro_rules! stamp_sql {
+    () => {
+        "(coalesce((select max(seg_seq) from segments), 0) + 1)"
+    };
+}
+pub(crate) use stamp_sql;
+
+/// An absolute write's stamp (ADR-0002 R5): one past the newest segment, as
+/// a SQL expression. It must run in the statement that takes the write's
+/// snapshot, so that the segment is the one that snapshot saw. Every
+/// absolute write reads its stamp through it: the 1-1 Re-derive read, the 1-1
+/// build chunk, and the group basis's recompute, build and extremes.
+///
+/// The `+ 1` covers a change committed between a fence's capture and its
+/// seal's commit: it is in the next batch, while a snapshot taken in that
+/// gap sees the fenced segment as the newest. The GC tests a stamp with `<=`
+/// against the contiguous drained prefix, so a larger stamp only keeps a
+/// tombstone or zero group one batch longer.
+pub(crate) const STAMP_SQL: &str = stamp_sql!();
+
 /// The age gate on crash recovery
 /// (docs/staging-and-claiming/03-sealing-and-the-fence.md#crash-recovery-the-one-window-that-wedges):
 /// a `sealed` segment with `seal_step1` set and no `fence_snapshot` is only
@@ -911,5 +932,60 @@ mod seal_gate_retry_tests {
         .await;
         assert!(matches!(got, Err(StagingError::RingFull { ring_slot: 2 })));
         assert_eq!(tries, 1);
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    /// Every absolute write reads its stamp through [`super::STAMP_SQL`], so
+    /// a new stamp site can't drop R5's `+ 1`. The only other readers of the
+    /// newest segment number are the drained prefix and its watermark
+    /// (`staging::retire`) and a restore's registry reset
+    /// (`capture::restore`), which number segments, not stamps. A count
+    /// that changes in any file fails this until the new read is checked
+    /// and listed.
+    #[test]
+    fn every_stamp_read_is_the_stamp_constant() {
+        const EXPECTED: [(&str, usize); 3] = [
+            ("staging/seal.rs", 1),
+            ("staging/retire.rs", 2),
+            ("capture/restore.rs", 1),
+        ];
+        // Built so this test's own text doesn't match.
+        let needle = ["max(", "seg_seq)"].concat();
+        fn visit(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    visit(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        visit(&src, &mut files);
+        assert!(files.len() > 50, "the walk found the sources");
+        let mut found: Vec<(String, usize)> = files
+            .iter()
+            .filter_map(|path| {
+                let rel = path.strip_prefix(&src).expect("under src");
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                let text = std::fs::read_to_string(path).expect("read a source");
+                let count = text.matches(&needle).count();
+                (count > 0).then_some((rel, count))
+            })
+            .collect();
+        found.sort();
+        let mut expected: Vec<(String, usize)> = EXPECTED
+            .iter()
+            .map(|(file, count)| (file.to_string(), *count))
+            .collect();
+        expected.sort();
+        assert_eq!(
+            found, expected,
+            "read an absolute write's stamp through staging::seal::STAMP_SQL"
+        );
     }
 }

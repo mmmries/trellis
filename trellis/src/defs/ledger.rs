@@ -79,8 +79,8 @@ pub(crate) const TOMBSTONE_COLUMN: &str = "__tombstone";
 ///   fence sees D, so it sees C too: C is in D's batch or an earlier one. So
 ///   D's batch covers everything, including a `basis` an earlier Re-derive
 ///   wrote while the entry was live, unstamped.
-/// - **A Re-derive** stamps at least the newest segment its read's snapshot
-///   sees, which holds every change that snapshot saw: everything its
+/// - **A Re-derive** stamps at least one past the newest segment its read's
+///   snapshot sees (R5), which covers every change that snapshot saw: everything its
 ///   `basis` refuses, and the change behind the entry's `applied_lsn`, which
 ///   an earlier page applied and committed before this one took the entry
 ///   lock and read.

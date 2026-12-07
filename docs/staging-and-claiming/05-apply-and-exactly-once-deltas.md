@@ -273,7 +273,7 @@ ordering state apply will judge a change against:
 - `__applied_lsn` and `__applied_seg`: the `lsn` and ring segment of the last
   change applied to the entry. A Re-derive leaves `__applied_lsn` alone.
   `__applied_seg` is the tombstone GC watermark. A Re-derive's read is live,
-  so it stamps at least the newest segment its snapshot sees, not only the
+  so it stamps one past the newest segment its snapshot sees (R5), not the
   page's own: a tombstone must outlast every change its `__basis` saw.
 - `__basis`: the `pg_current_snapshot()` of the read that last wrote the entry,
   taken in the same statement as that read (I1). A change whose transaction is
@@ -304,8 +304,9 @@ segment (`staging::retire::collect_tombstones`): segments drain out of order,
 and a fence is a snapshot, not a position. An earlier change to the same
 key committed before the delete's trigger ran, so it is in the delete's batch
 or an earlier one, and at or below the prefix it has been applied or refused.
-A Re-derive stamps at least the newest segment its snapshot sees, so a
-tombstone it wrote outlives every change its `__basis` would refuse. A later
+A Re-derive, a page's or a build chunk's, stamps one past the newest segment
+its snapshot sees, read in the snapshot's statement (R5), so a tombstone it
+wrote outlives every change its `__basis` would refuse. A later
 change to a collected key finds no entry and gets a fresh one, where I2
 reduces to the truncate floor.
 
@@ -339,7 +340,7 @@ stamp never has to protect anything: a delete's Apply applies only a change
 its entry's `basis` doesn't see, so every change the `basis` does see
 completed before the delete and is in the delete's batch or an earlier one,
 which the Apply's stamp covers, and a Re-derive that deletes the key stamps
-its own read's segment (`defs::ledger::tombstone_seg_sql`).
+its own read's (`defs::ledger::tombstone_seg_sql`).
 
 ### Aggregate groups: the group basis
 

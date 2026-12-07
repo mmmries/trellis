@@ -14,8 +14,8 @@
 //!    truncate floor; a Re-derive's is a placeholder. A key whose tombstone
 //!    the GC collects between the two fails the page transiently.
 //! 2. **Re-derive read** ([`read_rows`], I1): the Re-derived keys' source
-//!    rows, `pg_current_snapshot()` and the newest segment in one statement,
-//!    after the lock.
+//!    rows, `pg_current_snapshot()` and the stamp (one past the newest
+//!    segment, R5) in one statement, after the lock.
 //! 3. **The entries** ([`update_entries`], I2): a Re-derive sets `basis` to
 //!    the read's snapshot; an Apply sets `applied_lsn` if I2 holds. Only a
 //!    tombstone has its `applied_seg` raised, so an Apply to a live entry can
@@ -273,7 +273,7 @@ pub(crate) async fn lock_entries(
 }
 
 /// What [`read_rows`] read: the rows, by key text, the snapshot, and the
-/// newest segment the snapshot sees.
+/// stamp: one past the newest segment the snapshot sees.
 pub(crate) struct ReadRows {
     pub rows: HashMap<String, String>,
     pub snapshot: String,
@@ -282,11 +282,11 @@ pub(crate) struct ReadRows {
 
 /// The Re-derive read: the current source rows of `keys` (each a jsonb
 /// object of its `columns` as text, the shape of an Apply's image, keyed by
-/// the row's key text), `pg_current_snapshot()` and the newest segment
-/// (`max(seg_seq)`), in one statement. A key with no row is absent from the
-/// map. `keys` must not be empty.
+/// the row's key text), `pg_current_snapshot()` and the stamp
+/// ([`super::seal::STAMP_SQL`]), in one statement. A key with no row is
+/// absent from the map. `keys` must not be empty.
 ///
-/// **The segment.** The read is live, so its snapshot sees changes
+/// **The stamp.** The read is live, so its snapshot sees changes
 /// in batches newer than the page's own, and the entries it writes must be
 /// stamped with a segment at least as new as every batch holding a change
 /// the snapshot saw. Otherwise the tombstone GC
@@ -294,8 +294,8 @@ pub(crate) struct ReadRows {
 /// while such a batch is still pending: the key's later delete was refused
 /// (the snapshot saw it), and the pending batch's older change then applies
 /// to a fresh entry and brings the key back. Every change the snapshot sees
-/// is in the newest segment it sees or an earlier one, as for a build
-/// chunk's stamp (`super::build::one_to_one`).
+/// is in the segment after the newest it sees or an earlier one, as for a
+/// build chunk's stamp (`super::build::one_to_one`).
 pub(crate) async fn read_rows(
     txn: &Transaction<'_>,
     // Only the pause point below reads it.
@@ -307,10 +307,10 @@ pub(crate) async fn read_rows(
 ) -> Result<ReadRows, ApplyError> {
     let query = super::apply::live_rows_query(source_table, pk, columns, keys)?;
     let sql = format!(
-        "select null::text, (select coalesce(max(seg_seq), 0) from segments)::text, \
-                pg_catalog.pg_current_snapshot()::text \
-         union all select m.k, m.doc::text, null from ({}) m",
-        query.docs
+        "select null::text, {stamp}::text, pg_catalog.pg_current_snapshot()::text \
+         union all select m.k, m.doc::text, null from ({docs}) m",
+        stamp = super::seal::STAMP_SQL,
+        docs = query.docs
     );
     let mut rows: HashMap<String, String> = HashMap::new();
     let mut snapshot = String::new();

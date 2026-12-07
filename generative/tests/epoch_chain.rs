@@ -693,9 +693,10 @@ mod residue {
         let report = run_lapping_case(&last_reader_dropped());
         assert!(report.is_ok(), "{report:?}");
     }
-    /// At idle, a 1-1 tombstone and an aggregate's zero group stamped at the
-    /// active segment are still counted (#2240: no allowance), and the quiet
-    /// point's forced seal is what clears them. Both are planted once the
+    /// At idle, a 1-1 tombstone and an aggregate's zero group stamped one
+    /// past the active segment, as an absolute write there stamps (R5), are
+    /// still counted (#2240: no allowance), and the quiet point's two forced
+    /// seals are what clear them. Both are planted once the
     /// ring is idle, with a basis: a real one (a delete's tombstones) is
     /// stamped before the idle seal, which collects it on its own a tick
     /// later, so it would race the look; no write sequence leaves the idle
@@ -778,12 +779,13 @@ mod residue {
                 operator
                     .batch_execute(&format!(
                         "insert into trellis.{agg} ({group}, __n, __stamp, __basis) \
-                         values (777, 0, {active}, '1:2:'); \
+                         values (777, 0, {stamp}, '1:2:'); \
                          insert into \"{ts}\".\"{ledger}\" (__from_key, __tombstone, __applied_seg) \
-                         values ('k1', true, {active})"
+                         values ('k1', true, {stamp})",
+                        stamp = active + 1
                     ))
                     .await
-                    .expect("plant a zero group and a tombstone at the active segment");
+                    .expect("plant a zero group and a tombstone one past the active segment");
                 match kept.hidden(std::time::Duration::ZERO).await {
                     Err(RunError::Residue { failures }) => {
                         assert!(
