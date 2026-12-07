@@ -610,7 +610,7 @@ async fn correct(d: &Driver) {
 }
 
 /// `Driver::settle` but a held key's parked work isn't "pending" here.
-async fn soft_settle(d: &mut Driver) {
+async fn soft_settle(d: &mut Driver, ctx: &str) {
     for _ in 0..24 {
         let b = d.seal().await;
         d.drain(b, "soft").await;
@@ -629,7 +629,7 @@ async fn soft_settle(d: &mut Driver) {
             return;
         }
     }
-    panic!("soft settle: no quiescence");
+    panic!("{ctx}: soft settle: no quiescence");
 }
 
 async fn define_dyn(d: &Driver, name: &str) {
@@ -661,9 +661,29 @@ async fn check(d: &mut Driver, ctx: &str, walk: bool, dyns: &[String], t: &mut T
     .await;
     for _ in 0..4 {
         trellis::staging::build::settle_builds_with(d.pool(), 3).await;
-        soft_settle(d).await;
+        soft_settle(d, ctx).await;
         correct(d).await;
-        soft_settle(d).await;
+        soft_settle(d, ctx).await;
+        // Only `jq`'s planted overflows may hold keys or trip a fuse: the
+        // release, `RESUME` and column resume below each re-derive from the
+        // live sources, so any other hold would hide a wrong target.
+        let stray = d
+            .rows(
+                "select d.target_table, p.key, p.sqlstate, p.last_error from poison p \
+                 join transform_definitions d on d.id = p.transform_id \
+                 where replace(d.target_table, 'public.', '') <> 'jq' \
+                 or p.sqlstate is distinct from '22003' \
+                 union all select target_table, status, null, null from transform_definitions \
+                 where status = 'quarantined' and replace(target_table, 'public.', '') <> 'jq' \
+                 union all select transform_table, column_name, null, null from column_status \
+                 where local_fuse \
+                 and (replace(transform_table, 'public.', ''), column_name) <> ('jq', 'big')",
+            )
+            .await;
+        assert!(
+            stray.is_empty(),
+            "{ctx}: held or fused beyond jq's overflows: {stray:?}"
+        );
         // Enough held keys trip the definition's fuse (`jq`'s overflows);
         // `RESUME` it now that the repair removed them.
         let fused = d
@@ -733,7 +753,7 @@ async fn check(d: &mut Driver, ctx: &str, walk: bool, dyns: &[String], t: &mut T
                 Err(trellis::staging::ApplyError::DefinitionNotLive { .. }) if tries < 3 => {
                     tries += 1;
                     trellis::staging::build::settle_builds_with(d.pool(), 3).await;
-                    soft_settle(d).await;
+                    soft_settle(d, ctx).await;
                 }
                 Err(e) => {
                     let status = d
@@ -746,7 +766,7 @@ async fn check(d: &mut Driver, ctx: &str, walk: bool, dyns: &[String], t: &mut T
         t.fuse_resumes += 1;
     }
     trellis::staging::build::settle_builds_with(d.pool(), 3).await;
-    soft_settle(d).await;
+    soft_settle(d, ctx).await;
     let bad = d
         .rows(
             "select target_table, status from transform_definitions where status <> 'live' \
@@ -1007,18 +1027,19 @@ async fn write_batch(
     let late = if r.chance(0.2) {
         let s = stmt(r, tables[0]);
         let c = d.user().await;
-        c.batch_execute(&format!("begin; {s}"))
-            .await
-            .ok()
-            .map(|()| (c, s))
+        c.batch_execute("begin").await.expect("begin the straggler");
+        c.execute(s.as_str(), &[]).await.ok().map(|n| (c, s, n))
     } else {
         None
     };
     let seq = d.seal().await;
-    if let Some((c, s)) = late {
-        let _ = c.batch_execute("commit").await;
-        sql.push(format!("late: {s}"));
-        t.stragglers += 1;
+    if let Some((c, s, n)) = late {
+        c.batch_execute("commit")
+            .await
+            .expect("commit the straggler");
+        sql.push(format!("late ({n} rows): {s}"));
+        // Only a write that changed rows is something to claim.
+        t.stragglers += u64::from(n > 0);
     }
     // A batch as an older release seals it: no table lists, so it holds and
     // truncates every table.
@@ -1083,7 +1104,7 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
         };
         if aim.is_some() || r.chance(0.12) {
             seed(&mut d, &mut r).await;
-            soft_settle(&mut d).await;
+            soft_settle(&mut d, &ctx).await;
         }
         t.aimed += u64::from(aim.is_some());
         // Held keys of `jq` (a1.x = 20 joined to b1.w = 50), so the case's
@@ -1096,7 +1117,7 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
                  update public.b1 set w = 50 where k in (select k1 from public.a1 where x = 20)",
             )
             .await;
-            soft_settle(&mut d).await;
+            soft_settle(&mut d, &ctx).await;
             if count(&d, "select count(*) from poison").await > 0 {
                 t.planted_holds += 1;
             }
@@ -1140,7 +1161,8 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
             // The stalled peer's claim goes stale and is reclaimed, so
             // another worker resumes its batch where its cursor stands.
             if stalled && r.chance(0.3) {
-                d.ctl
+                let aged = d
+                    .ctl
                     .execute(
                         "update seg_claims set claimed_at = now() - interval '1 hour' \
                          where claimed_by = 'stall'",
@@ -1148,12 +1170,17 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
                     )
                     .await
                     .expect("age the stalled claim");
-                trellis::staging::liveness::reclaim_stale(
+                let reclaimed = trellis::staging::liveness::reclaim_stale(
                     &d.ctl,
                     std::time::Duration::from_secs(30),
                 )
                 .await
                 .expect("reclaim the stalled claim");
+                assert!(
+                    aged > 0 && reclaimed >= aged,
+                    "{ctx}: the stalled claim was not held until reclaimed \
+                     (aged {aged}, reclaimed {reclaimed})"
+                );
                 log.push("reclaim".into());
                 t.reclaims += 1;
                 stalled = false;
@@ -1194,7 +1221,7 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
                 continue;
             }
             if und.is_empty() {
-                soft_settle(&mut d).await;
+                soft_settle(&mut d, &ctx).await;
                 continue;
             }
             let roll = r.below(100);
@@ -1279,7 +1306,10 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
                 .collect();
             let mut claims = Vec::new();
             for task in tasks {
-                claims.push(task.await.expect("worker task"));
+                claims.push(
+                    task.await
+                        .unwrap_or_else(|e| panic!("{ctx}: worker task: {e:?}")),
+                );
             }
             t.drain_steps += 1;
             t.concurrent_steps += u64::from(workers > 1);
