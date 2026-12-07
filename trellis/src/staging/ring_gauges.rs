@@ -53,14 +53,6 @@ const ROW_SIZE: &str = "(96 + pg_column_size(t.src_table) + pg_column_size(t.key
      + coalesce(pg_column_size(t.new_image), 0) \
      + coalesce(pg_column_size(t.transition_images), 0))";
 
-/// The pages at the start of an undrained slot that its age is read from,
-/// 256 KiB at the default page size.
-pub(crate) const AGE_PAGES: u32 = 32;
-
-/// The rows the age is read from when the first [`AGE_PAGES`] pages hold no
-/// visible row.
-pub(crate) const AGE_ROWS: u32 = 1000;
-
 /// What one read of the ring found: the segment counts and the ring's gauges.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RingReading {

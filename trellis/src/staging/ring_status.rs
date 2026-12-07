@@ -5,9 +5,13 @@
 //! One statement reads it from the database, so it is right while no Trellis
 //! process runs, and it stays cheap on a ring of any size: the bytes are
 //! `pg_total_relation_size` of each slot, the segment counts are registry
-//! rows, and the age is read as the ring gauges read it
-//! ([`super::ring_gauges`]): from the first [`AGE_PAGES`] pages of each
-//! undrained slot, never from a scan of one. The tables named are those of
+//! rows, and the age is read from the first [`AGE_PAGES`] pages of each
+//! undrained slot, never from a scan of one. The heap runs in append order,
+//! so those pages hold its oldest rows; they are named by a TID range, not a
+//! `LIMIT`, which a synchronized sequential scan would start mid-slot. A slot
+//! is undrained while it holds a row the drained prefix's fence doesn't show
+//! ([`shown_by_prefix_sql`]), found through its `row_txid` index. The
+//! tables named are those of
 //! the oldest of those rows still pending ([`ring_row_pending_sql`]), so a
 //! bucket that already drained is not named.
 //!
@@ -27,8 +31,9 @@ use tokio_postgres::types::Type;
 use super::append::RING_SIZE;
 use super::converge::per_ring_table;
 use super::error::StagingError;
-use super::page::{ring_row_pending_sql, ring_slot_applied_sql};
-use super::ring_gauges::{AGE_PAGES, AGE_ROWS};
+use super::page::{
+    pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql, shown_by_prefix_sql,
+};
 use super::session::{OWNER_LEADS_SQL, producer_singleton_lock_key};
 
 /// The default [`crate::TrellisOptions::ring_warn_bytes`]: 1 GiB.
@@ -37,6 +42,14 @@ pub const DEFAULT_RING_WARN_BYTES: u64 = 1 << 30;
 /// The age of the oldest undrained change past which the ring warns,
 /// whatever its size.
 pub(crate) const AGE_HINT: Duration = Duration::from_secs(300);
+
+/// The pages at the start of an undrained slot that its age is read from,
+/// 256 KiB at the default page size.
+const AGE_PAGES: u32 = 32;
+
+/// The rows the age is read from when the first [`AGE_PAGES`] pages hold no
+/// visible row.
+const AGE_ROWS: u32 = 1000;
 
 /// How long the read waits for a lock on a ring slot before it fails.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
@@ -146,7 +159,8 @@ fn sql() -> String {
         format!(
             "select pg_total_relation_size('{table}'::regclass)::bigint as bytes, \
                     extract(epoch from now() - o.at)::float8 as age, o.tables \
-             from (select not {applied} as undrained) u \
+             from (select exists (select 1 from {table} r cross join pfx \
+                                  where {range} and not {shown}) as undrained) u \
              cross join lateral ( \
                  select min(w.oldest) as at, \
                         coalesce( \
@@ -162,13 +176,17 @@ fn sql() -> String {
                                    union all \
                                    select l.* from (select * from {table} limit {AGE_ROWS}) l \
                                    where not exists (select 1 from {table} where {first})) r \
+                             cross join pfx \
                              where u.undrained) v) w) o",
-            applied = ring_slot_applied_sql(slot),
+            range = ring_pending_range_sql(slot, None),
+            shown = shown_by_prefix_sql(slot, "r"),
             pending = ring_row_pending_sql(slot, None),
         )
     });
+    let prefix = pending_prefix_sql();
     format!(
-        "select r.bytes, r.age, r.tables, \
+        "with pfx as materialized ({prefix}) \
+         select r.bytes, r.age, r.tables, \
                 (select count(*) from segments where state in ('sealed', 'draining')), \
                 exists (select 1 from segments a \
                         join segments n on n.ring_slot = (a.ring_slot + 1) % {RING_SIZE} \
@@ -413,6 +431,12 @@ mod tests {
         for slot in 1..4 {
             seed(conn, slot, "public.old", 100, "2 hours").await;
         }
+        // The drained batches' fences show their rows, as their seals' did.
+        conn.batch_execute(
+            "update segments set fence_snapshot = pg_current_snapshot() where state = 'drained'",
+        )
+        .await
+        .expect("fence the drained batches");
         seed(conn, 0, "public.orders", 100, "10 minutes").await;
     }
 
@@ -447,19 +471,25 @@ mod tests {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
         let mut conn = db.pool.get().await.expect("connection");
-        // Slot 0 active (the migration's segment), slot 1 sealed, slot 2
-        // drained.
+        // Slot 2 drained, its fence showing its rows; slot 1 sealed; slot 0
+        // active.
         conn.batch_execute(
-            "insert into segments (seg_seq, ring_slot, state) \
-             values (2, 1, 'sealed'), (3, 2, 'drained')",
+            "delete from segments; \
+             insert into segments (seg_seq, ring_slot, state) \
+             values (2, 2, 'drained'), (3, 1, 'sealed'), (4, 0, 'active')",
         )
         .await
         .expect("segments");
+        seed(&conn, 2, "public.drained", 10, "3 hours").await;
+        conn.batch_execute(
+            "update segments set fence_snapshot = pg_current_snapshot() where seg_seq = 2",
+        )
+        .await
+        .expect("fence slot 2");
         seed(&conn, 0, "public.recent", 10, "1 minute").await;
         seed(&conn, 1, "public.orders", 10, "20 minutes").await;
         seed(&conn, 1, "public.accounts", 10, "20 minutes").await;
         seed(&conn, 1, "public.later", 10, "15 minutes").await;
-        seed(&conn, 2, "public.drained", 10, "3 hours").await;
 
         let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
             .await
@@ -478,7 +508,9 @@ mod tests {
 
         // Young changes under the bound: no warning, the age still read.
         conn.batch_execute(
-            "truncate seg_1; update segments set state = 'drained' where seg_seq = 2",
+            "truncate seg_1; \
+             update segments set state = 'drained', fence_snapshot = pg_current_snapshot() \
+             where seg_seq = 3",
         )
         .await
         .expect("drain slot 1");
