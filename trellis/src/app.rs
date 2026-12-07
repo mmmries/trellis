@@ -2070,10 +2070,9 @@ impl Trellis {
     }
 
     /// The staging ring's slots (0 to 3, table `seg_<slot>`) that have no
-    /// valid `row_txid` index yet. The staging worker builds it on each slot
-    /// where no application writer can reach it; until then a batch read of
-    /// that slot is a sequential scan, which is slower but returns the same
-    /// rows.
+    /// valid `row_txid` index yet, for `trellis status`. Not part of the
+    /// contract: it moves into the ring's status report.
+    #[doc(hidden)]
     pub async fn unindexed_ring_slots(&self) -> Result<Vec<i16>, TrellisError> {
         self.call(async {
             let client = self.pool.get().await?;
