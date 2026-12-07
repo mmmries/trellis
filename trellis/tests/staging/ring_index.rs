@@ -461,6 +461,55 @@ async fn a_build_killed_before_its_commit_leaves_nothing_and_is_redone() {
     assert_eq!(indexes(&c).await[0], SlotIndex::Valid);
 }
 
+/// The build runs with no `statement_timeout`, whatever the session's: a
+/// large slot's build outlasts a timeout the role or database sets, and a
+/// cancelled build would be redone, and cancelled, on every pass. A
+/// transaction holding the index's name makes the build wait, as a long
+/// one runs, past the session's timeout.
+#[tokio::test]
+async fn the_build_outlasts_the_sessions_statement_timeout() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+    insert_rows(&c, 0, 10).await;
+    seal_and_fence(&mut c).await;
+    seal_and_fence(&mut c).await; // slot 0 is behind every writer
+
+    let mut holder = connect_raw(db.dsn()).await;
+    let holder_pid: i32 = holder
+        .query_one("select pg_backend_pid()", &[])
+        .await
+        .expect("pid")
+        .get(0);
+    let hold = holder.transaction().await.expect("begin");
+    hold.batch_execute("create table seg_0_row_txid_idx (x int)")
+        .await
+        .expect("hold the index's name");
+
+    c.batch_execute("set statement_timeout = '1s'")
+        .await
+        .expect("session timeout");
+    let build = tokio::spawn(async move {
+        let built = bootstrap_ring_indexes(&mut c).await;
+        (c, built)
+    });
+    let observer = connect_raw(db.dsn()).await;
+    let waiter =
+        testkit::wait_blocked_behind(&observer, holder_pid, NEVER_BLOCKS, || build.is_finished())
+            .await;
+    assert!(waiter.is_some(), "the build never reached the held name");
+    // Past the session's timeout: a build under it is cancelled by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    hold.rollback().await.expect("release the name");
+
+    let (c, built) = tokio::time::timeout(NEVER_BLOCKS, build)
+        .await
+        .expect("the build ends")
+        .expect("build task");
+    assert_eq!(built.expect("the build was not cancelled"), vec![0]);
+    assert_eq!(indexes(&c).await[0], SlotIndex::Valid);
+}
+
 /// The leader's tick starts the pass in a task of its own and reports the
 /// unindexed slots; the task builds slot 0.
 #[tokio::test]
@@ -549,4 +598,68 @@ async fn the_window_reads_a_large_slot_through_the_index() {
     assert!(pinned);
     assert!(reads_by_index(&long, 0), "{long}");
     assert!(long.contains("row_txid = ANY"), "the in list: {long}");
+    assert_eq!(
+        enable_seqscan(&c).await,
+        "on",
+        "the pin outlived its transaction"
+    );
+}
+
+async fn enable_seqscan(c: &Client) -> String {
+    c.query_one("select current_setting('enable_seqscan')", &[])
+        .await
+        .expect("enable_seqscan")
+        .get(0)
+}
+
+/// The seal's sizing statement runs with `enable_seqscan` off exactly when
+/// its window has an in-progress list, and the setting ends with it. A
+/// trigger on `segments` records the setting the publishing statement runs
+/// under, since that statement's plan can't be asked for from outside.
+#[tokio::test]
+async fn the_seals_sizing_runs_pinned_only_with_an_in_progress_list() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+    c.batch_execute(
+        "create table pin_seen (seg_seq bigint, seqscan text); \
+         create function pin_seen() returns trigger language plpgsql as $$ \
+         begin \
+             insert into pin_seen values (new.seg_seq, current_setting('enable_seqscan')); \
+             return new; \
+         end $$; \
+         create trigger pin_seen before update on segments for each row \
+             when (old.fence_snapshot is null and new.fence_snapshot is not null) \
+             execute function pin_seen()",
+    )
+    .await
+    .expect("record the publishing statement's setting");
+
+    insert_rows(&c, 0, 10).await;
+    // Open at batch 1's fence, so batch 2's window has an in-progress list;
+    // committed before batch 2 seals, so the seal gate lets it.
+    let mut writer = connect_raw(db.dsn()).await;
+    let open = writer.transaction().await.expect("begin");
+    open.execute(
+        "insert into seg_0 (src_table, key, op, hop_gen) values ('orders', 'w', 'recompute', 0)",
+        &[],
+    )
+    .await
+    .expect("open writer insert");
+    seal_and_fence(&mut c).await; // 1: genesis, no list
+    open.commit().await.expect("commit");
+    seal_and_fence(&mut c).await; // 2: batch 1's fence lists the writer
+
+    let seen: Vec<(i64, String)> = c
+        .query(
+            "select seg_seq, seqscan from pin_seen order by seg_seq",
+            &[],
+        )
+        .await
+        .expect("seen")
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(seen, vec![(1, "on".to_string()), (2, "off".to_string())]);
+    assert_eq!(enable_seqscan(&c).await, "on", "the pin outlived the seal");
 }
