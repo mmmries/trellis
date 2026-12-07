@@ -176,7 +176,9 @@ ordinary end-to-end tests pass against every one of these bugs.
       slot, a slot an older transaction may still write, or a locked one, and
       leaves an `INVALID` index to the next truncate (`ring_index.rs`). The
       window then reads a large slot through it, also with a long in-progress
-      list (`the_window_reads_a_large_slot_through_the_index`).
+      list (`the_window_reads_a_large_slot_through_the_index`), and the seal's
+      sizing statement runs pinned exactly when its window has such a list
+      (`the_seals_sizing_runs_pinned_only_with_an_in_progress_list`).
 - **Quarantine release preserves the origin position**, so the predicate never
       reports converged across a parked key.
 - **Crash in the seal's phase gap** wedges, and the age-gated recovery unwedges
