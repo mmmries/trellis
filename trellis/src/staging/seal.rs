@@ -22,6 +22,7 @@ use super::claim::SEG_BUCKETS;
 use super::error::StagingError;
 use super::state::SegmentState;
 use crate::capture::partitions;
+use crate::pool::quote_literal;
 
 /// [`STAMP_SQL`]'s text, for `concat!` into a constant statement.
 macro_rules! stamp_sql {
@@ -67,6 +68,9 @@ impl Default for SealConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct SealOutcome {
     pub sealed_seg_seq: i64,
+    /// Which ring slot the sealed segment held. Read only by tests, so it
+    /// rides the `internals` feature (ADR-0012).
+    #[cfg(any(test, feature = "internals"))]
     pub sealed_ring_slot: i16,
     /// Which ring slot the newly-active segment took. Read only by tests, so
     /// it rides the `internals` feature (ADR-0012).
@@ -233,6 +237,7 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 
     Ok(SealOutcome {
         sealed_seg_seq: active_seq,
+        #[cfg(any(test, feature = "internals"))]
         sealed_ring_slot: ring_slot,
         #[cfg(any(test, feature = "internals"))]
         next_ring_slot,
@@ -560,28 +565,7 @@ pub async fn seal_if_active_nonempty(
         Err(other) => return Err(other),
     };
     seal_phase2(client, outcome.sealed_seg_seq, wake_channel).await?;
-    analyze_sealed_slot_best_effort(client, outcome.sealed_ring_slot).await;
     Ok(Some(outcome))
-}
-
-/// Best-effort, single-column `ANALYZE (origin_lsn)` on a slot that just
-/// stopped growing
-/// (docs/staging-and-claiming/07-convergence-and-await.md#making-the-honest-question-cheap):
-/// ring tables carry `autovacuum_enabled = off`, which also disables
-/// autoANALYZE, so condition 3 of the convergence predicate
-/// (`trellis::staging::converge::converged_through`) would otherwise pick a
-/// sequential scan at every table size. Single-column so no other plan
-/// moves.
-///
-/// Best-effort: a failed `ANALYZE` costs plan quality on this one slot, not
-/// correctness, so it must never fail the seal that has already committed.
-async fn analyze_sealed_slot_best_effort(client: &Client, ring_slot: i16) {
-    let Ok(table) = ring_table_name(ring_slot) else {
-        return;
-    };
-    let _ = client
-        .batch_execute(&format!("analyze {table} (origin_lsn)"))
-        .await;
 }
 
 /// Age-gated crash recovery: finds every segment stuck `state = 'sealed'`
@@ -613,11 +597,8 @@ pub async fn recover_stuck_seals(
         .map(|row| (row.get(0), row.get(1)))
         .collect();
 
-    for &(seg_seq, ring_slot) in &stuck {
+    for &(seg_seq, _) in &stuck {
         seal_phase2(client, seg_seq, wake_channel).await?;
-        // As the normal seal path does: a recovered slot has just stopped
-        // growing too. Best-effort, never fails recovery.
-        analyze_sealed_slot_best_effort(client, ring_slot).await;
     }
     Ok(stuck.into_iter().map(|(seg_seq, _)| seg_seq).collect())
 }
@@ -851,7 +832,16 @@ struct WindowInputs {
 /// arms, so a slot is read once whether or not it has an index on
 /// `row_txid`.
 fn window_sql(w: &WindowInputs, columns: &str) -> (String, Vec<String>) {
-    let visible = "pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot)";
+    let sql = window_sql_spelled(w, columns, "$1::text::pg_snapshot", "$2::text::pg_snapshot");
+    let mut params = vec![w.fence.text.clone()];
+    params.extend(w.pred.as_ref().map(|pred| pred.text.clone()));
+    (sql, params)
+}
+
+/// [`window_sql`]'s SQL with `S_k` spelled `s_k` and `S_{k-1}` spelled
+/// `s_prev`: parameters, or literals.
+fn window_sql_spelled(w: &WindowInputs, columns: &str, s_k: &str, s_prev: &str) -> String {
+    let visible = format!("pg_visible_in_snapshot(row_txid, {s_k})");
     let xmax = xid8_literal(w.fence.bounds.xmax);
     let mut arms = Vec::new();
     for slot in 0..RING_SIZE {
@@ -880,17 +870,52 @@ fn window_sql(w: &WindowInputs, columns: &str) -> (String, Vec<String>) {
             }
         };
         let unseen = if w.pred.is_some() {
-            " and not pg_visible_in_snapshot(row_txid, $2::text::pg_snapshot)"
+            format!(" and not pg_visible_in_snapshot(row_txid, {s_prev})")
         } else {
-            ""
+            String::new()
         };
         arms.push(format!(
             "select {columns} from {table} where {located} and {visible}{unseen}"
         ));
     }
-    let mut params = vec![w.fence.text.clone()];
-    params.extend(w.pred.as_ref().map(|pred| pred.text.clone()));
-    (arms.join(" union all "), params)
+    arms.join(" union all ")
+}
+
+/// Batch `k`'s window (as [`fenced_window`]'s) from registry values read
+/// earlier, with every fence inlined as a literal: for a statement sent
+/// without parameters, which reads no fence itself. `own_slot` and
+/// `next_owner_slot` are the batch's and its successor's tags, `pred` is
+/// `S_{k-1}` (`None`: no row below). Rows are `select {columns}`.
+pub(crate) fn literal_window_sql(
+    own_slot: Option<i16>,
+    fence: &str,
+    pred: Option<&str>,
+    next_owner_slot: Option<i16>,
+    columns: &str,
+) -> String {
+    let w = WindowInputs {
+        own_slot,
+        fence: Fence::new(fence.to_string()),
+        pred: pred.map(|pred| Fence::new(pred.to_string())),
+        next_owner_slot,
+    };
+    let literal = |fence: &Fence| format!("{}::pg_snapshot", quote_literal(&fence.text));
+    let s_prev = w.pred.as_ref().map_or(String::new(), literal);
+    window_sql_spelled(&w, columns, &literal(&w.fence), &s_prev)
+}
+
+/// SQL over ring row `row_txid`: true when the fence `fence` doesn't show
+/// the row, located by `row_txid` literals alone (`xmax` and the
+/// in-progress list), so a slot's `row_txid` index serves it.
+pub(crate) fn unseen_by_fence_sql(fence: &str) -> String {
+    let bounds = Fence::new(fence.to_string()).bounds;
+    let past = format!("row_txid >= {}", xid8_literal(bounds.xmax));
+    if bounds.xip.is_empty() {
+        past
+    } else {
+        let xip: Vec<String> = bounds.xip.iter().map(|&x| xid8_literal(x)).collect();
+        format!("({past} or row_txid in ({}))", xip.join(", "))
+    }
 }
 
 fn xid8_literal(xid: u64) -> String {
