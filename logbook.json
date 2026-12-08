@@ -397,8 +397,14 @@
   },
   {
     "date": "2026-12-07",
-    "runs": 6,
-    "hours": 5.7,
-    "rows_validated": 59835195
+    "runs": 7,
+    "hours": 6.63,
+    "rows_validated": 64492745
+  },
+  {
+    "date": "2026-12-08",
+    "runs": 3,
+    "hours": 1.17,
+    "rows_validated": 1433209
   }
 ]
