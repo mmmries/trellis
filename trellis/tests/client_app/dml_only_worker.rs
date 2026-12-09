@@ -92,7 +92,8 @@ async fn setup(dsn: &str, raw: &mut Client, pool: &trellis::pool::Pool) -> Trell
 /// granted and a pass of the step succeeds. The ring slot's `row_txid`
 /// index, which only the ring's owner may build, is no refusal at all: the
 /// seal flips onto a slot without it, retire truncates without it, and a
-/// worker running as the owner builds it later.
+/// worker running as the owner builds it later. Nor is the older ring's
+/// `origin_lsn` index, which only the owner may drop.
 #[tokio::test]
 async fn a_refused_ring_step_is_reported_pauses_nothing_and_recovers() {
     let cluster = TestCluster::start();
@@ -100,6 +101,14 @@ async fn a_refused_ring_step_is_reported_pauses_nothing_and_recovers() {
     let mut raw = connect(db.dsn()).await;
     let admin = setup(db.dsn(), &mut raw, &db.pool).await;
     let mut worker = dml_worker(db.dsn(), &raw).await;
+    // An older ring's `origin_lsn` index, which only the owner may drop.
+    for slot in 0..4 {
+        raw.batch_execute(&format!(
+            "create index if not exists seg_{slot}_origin_lsn_idx on seg_{slot} (origin_lsn)"
+        ))
+        .await
+        .expect("an older ring's index");
+    }
 
     // A drained segment for the worker to retire.
     raw.batch_execute("insert into public.u values (2, 2)")
@@ -169,6 +178,16 @@ async fn a_refused_ring_step_is_reported_pauses_nothing_and_recovers() {
         "{:?}",
         worker.tick.refused()
     );
+    let kept: i64 = raw
+        .query_one(
+            "select count(*) from generate_series(0, 3) s \
+             where to_regclass(format('seg_%s_origin_lsn_idx', s)) is not null",
+            &[],
+        )
+        .await
+        .expect("the older ring's indexes")
+        .get(0);
+    assert_eq!(kept, 4, "a non-owner's retire leaves the owner's index");
 
     // The ring's owner builds what the worker couldn't: once the batches the
     // worker sealed are drained, its flips onto every slot (one more than

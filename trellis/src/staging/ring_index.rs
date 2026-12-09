@@ -3,10 +3,12 @@
 //! migration creates it. It is built only where no application writer can
 //! reach the slot, so no writer ever waits on it (ADR-0002 I6):
 //!
-//! 1. **Retire** (`create_after_truncate`): in retire's transaction, after
+//! 1. **Retire** (`indexes_after_truncate`): in retire's transaction, after
 //!    the truncate, under the `ACCESS EXCLUSIVE` lock retire already holds.
 //!    `TRUNCATE` rebuilds every index of the table and marks an `INVALID`
-//!    one valid, so an existing index is left as it is.
+//!    one valid, so an existing index is left as it is. Retire also drops
+//!    the slot's old `origin_lsn` index, which `row_txid`'s replaced
+//!    (ADR-0002: the ring's only per-row index).
 //! 2. **The flip** (`create_before_flip`): in the flip's transaction, on
 //!    the next slot, before the pointer moves to it. The slot is free, so
 //!    empty, and no writer reaches it before the mirror set, which follows
@@ -20,7 +22,8 @@
 //! the same SQL with or without it, and a slot without it is read by
 //! sequential scan. So an arm whose role may not build it (only the ring's
 //! owner may) skips it, and the seal and retire go on without it; the slot
-//! waits for a worker running as the owner. An index counts only if
+//! waits for a worker running as the owner. The `origin_lsn` drop is skipped
+//! the same way. An index counts only if
 //! `indisvalid`; an `INVALID` one outside retire is left for the slot's
 //! next truncate (`if not exists` would skip it silently).
 
@@ -32,6 +35,12 @@ use super::error::StagingError;
 /// The index's name on `seg_{slot}`.
 pub fn row_txid_index_name(slot: i16) -> String {
     format!("seg_{slot}_row_txid_idx")
+}
+
+/// The name of the `origin_lsn` index the ring was created with
+/// (`V2__staging_ring`), on `seg_{slot}`.
+pub fn origin_lsn_index_name(slot: i16) -> String {
+    format!("seg_{slot}_origin_lsn_idx")
 }
 
 /// What a slot's `row_txid` index is.
@@ -135,22 +144,23 @@ pub async fn unindexed_ring_slots(client: &impl GenericClient) -> Result<Vec<i16
 
 /// Whether `slot` has no `row_txid` index at all, valid or not.
 async fn index_missing(txn: &impl GenericClient, slot: i16) -> Result<bool, StagingError> {
+    relation_missing(txn, &row_txid_index_name(slot)).await
+}
+
+async fn relation_missing(txn: &impl GenericClient, name: &str) -> Result<bool, StagingError> {
     Ok(txn
-        .query_one(
-            "select to_regclass($1) is null",
-            &[&row_txid_index_name(slot)],
-        )
+        .query_one("select to_regclass($1) is null", &[&name])
         .await?
         .get(0))
 }
 
-/// Runs `build` under a savepoint of the caller's transaction, and rolls
-/// back to it when a lock someone else holds turns the build away
-/// (`NOWAIT`) or the role doesn't own the slot (`42501`): the caller's
-/// transaction goes on without the index.
-async fn build_or_skip(txn: &impl GenericClient, build: &str) -> Result<(), StagingError> {
+/// Runs `ddl` under a savepoint of the caller's transaction, and rolls
+/// back to it when a lock someone else holds turns it away (`NOWAIT`) or
+/// the role doesn't own the slot (`42501`): the caller's transaction goes
+/// on without the change.
+async fn ddl_or_skip(txn: &impl GenericClient, ddl: &str) -> Result<(), StagingError> {
     txn.batch_execute("savepoint ring_index").await?;
-    match txn.batch_execute(build).await {
+    match txn.batch_execute(ddl).await {
         Ok(()) => txn.batch_execute("release savepoint ring_index").await?,
         Err(err)
             if crate::locks::is_lock_not_available(&err)
@@ -165,22 +175,26 @@ async fn build_or_skip(txn: &impl GenericClient, build: &str) -> Result<(), Stag
 }
 
 /// Retire's arm, after its `TRUNCATE` and under the `ACCESS EXCLUSIVE`
-/// lock it holds: an empty build that takes no new lock. The existence
-/// check comes first because Postgres checks ownership before
-/// `if not exists`: a non-owner's retire would fail on an index that is
-/// already there.
-pub(crate) async fn create_after_truncate(
+/// lock it holds: an empty build, and the `origin_lsn` index's drop, that
+/// take no new lock. The existence checks come first because Postgres
+/// checks ownership before `if [not] exists`: a non-owner's retire would
+/// fail on an index that is already there (or already gone).
+pub(crate) async fn indexes_after_truncate(
     txn: &impl GenericClient,
     slot: i16,
 ) -> Result<(), StagingError> {
     let table = ring_table_name(slot)?;
     let index = row_txid_index_name(slot);
     if index_missing(txn, slot).await? {
-        build_or_skip(
+        ddl_or_skip(
             txn,
             &format!("create index if not exists {index} on {table} (row_txid)"),
         )
         .await?;
+    }
+    let old = origin_lsn_index_name(slot);
+    if !relation_missing(txn, &old).await? {
+        ddl_or_skip(txn, &format!("drop index if exists {old}")).await?;
     }
     Ok(())
 }
@@ -198,7 +212,7 @@ pub(crate) async fn create_before_flip(
     let table = ring_table_name(slot)?;
     let index = row_txid_index_name(slot);
     if index_missing(txn, slot).await? {
-        build_or_skip(
+        ddl_or_skip(
             txn,
             &format!(
                 "lock table {table} in share mode nowait; \

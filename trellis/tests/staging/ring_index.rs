@@ -165,6 +165,62 @@ async fn retire_builds_the_index_and_later_truncates_keep_it() {
     assert_eq!(index_oid(&sealer, 0).await, oid, "the truncate keeps it");
 }
 
+async fn has_origin_lsn_index(client: &Client, slot: i16) -> bool {
+    client
+        .query_one(
+            &format!("select to_regclass('seg_{slot}_origin_lsn_idx') is not null"),
+            &[],
+        )
+        .await
+        .expect("origin_lsn index")
+        .get(0)
+}
+
+/// `row_txid`'s is the ring's only per-row index: a ring no writer reaches
+/// yet (no capture triggers) is migrated without the `origin_lsn` index.
+#[tokio::test]
+async fn a_new_ring_has_no_origin_lsn_index() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let client = connect_raw(db.dsn()).await;
+    for slot in 0..4 {
+        assert!(!has_origin_lsn_index(&client, slot).await, "slot {slot}");
+    }
+}
+
+/// A ring migrated while writers reached it keeps V2's `origin_lsn` index
+/// until each slot's retire drops it after the truncate; the other slots
+/// keep theirs until their own retire.
+#[tokio::test]
+async fn retire_drops_an_older_rings_origin_lsn_index() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+    for slot in 0..4 {
+        sealer
+            .batch_execute(&format!(
+                "create index seg_{slot}_origin_lsn_idx on seg_{slot} (origin_lsn)"
+            ))
+            .await
+            .expect("an older ring's index");
+    }
+
+    insert_rows(&sealer, 0, 1000).await;
+    seal_and_fence(&mut sealer).await; // 1, slot 0
+    seal_and_fence(&mut sealer).await; // 2, slot 1
+    mark_drained(&sealer, 1).await;
+    mark_drained(&sealer, 2).await;
+    let retired = tokio::time::timeout(NEVER_BLOCKS, retire::retire_drained_segments(&mut sealer))
+        .await
+        .expect("retire takes no new lock")
+        .expect("retire");
+    assert_eq!(retired, vec![1]);
+    assert!(!has_origin_lsn_index(&sealer, 0).await, "retired slot 0");
+    for slot in 1..4 {
+        assert!(has_origin_lsn_index(&sealer, slot).await, "slot {slot}");
+    }
+}
+
 /// An `INVALID` index (a failed `CONCURRENTLY` build) counts as missing for
 /// status, is left alone by the pass and the flip, and is made valid by the
 /// truncate in retire's transaction: no drop, no rebuild.
