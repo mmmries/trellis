@@ -64,8 +64,10 @@ next slot before the pointer moves; and a slot holding rows gets it under
 the slot has finished. Until a slot has a valid one (the genesis slot, slots
 that held rows when an older release handed over) it is read by sequential
 scan: slower, never different. `status` and the `ring_slot_unindexed` gauge
-name such slots. Await still reads `origin_lsn` through
-`seg_<n>_origin_lsn_idx`.
+name such slots. It is the ring's only per-row index: a slot's retire drops
+the `origin_lsn` index older rings carry, which would cost every append a
+second btree and, without statistics, compete with `row_txid` in the
+planner.
 
 **The pointer** is a single pinned row (`id bool PRIMARY KEY DEFAULT true CHECK
 (id)`) naming which ring slot is `active`. Writers don't read the row itself:

@@ -185,7 +185,7 @@ async fn retire_one(
     }
 
     txn.batch_execute(&format!("truncate {table}")).await?;
-    super::ring_index::create_after_truncate(&*txn, ring_slot).await?;
+    super::ring_index::indexes_after_truncate(&*txn, ring_slot).await?;
     txn.commit().await?;
     Ok(true)
 }
