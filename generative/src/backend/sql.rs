@@ -1155,6 +1155,14 @@ impl From<StagingError> for QuiesceError {
 /// `transform_definitions.status` is neither `live` nor `quarantined` — see
 /// `ManualBackend::unsettled_definitions`'s former doc comment (git history)
 /// for the full rationale behind this query shape.
+///
+/// A `live` definition holding [`crate::run::TRANSFORM_FUSE`] keys is
+/// unsettled too: a 1-1 `JOIN`'s page and a build's chunk commit the held
+/// keys first and trip the whole-transform fuse in a later transaction, so
+/// until then it reads `live` though the fuse is about to quarantine it.
+/// A count, not a time: the fuse's checks run concurrently and stamp the
+/// gate with their transactions' start times, which order neither with the
+/// page's commit nor with each other.
 async fn unsettled_definitions(
     raw: &tokio_postgres::Client,
     defs: &[TransformDef],
@@ -1164,7 +1172,8 @@ async fn unsettled_definitions(
         let Some(row) = raw
             .query_opt(
                 "select d.status, exists (select 1 from resume_requests r \
-                                          where r.transform_id = d.id) \
+                                          where r.transform_id = d.id), \
+                        (select count(*) from poison p where p.transform_id = d.id) \
                  from transform_definitions d \
                  where split_part(d.target_table, '.', 2) = $1",
                 &[&def.target],
@@ -1180,7 +1189,9 @@ async fn unsettled_definitions(
         // definition paused with a resume request, which the capture pass
         // completes: still on its way back, so not settled.
         let resuming: bool = row.get(1);
-        if resuming {
+        let held: i64 = row.get(2);
+        let fuse_due = status == StoredStatus::Live && held >= crate::run::TRANSFORM_FUSE as i64;
+        if resuming || fuse_due {
             unsettled.push(def.target.clone());
             continue;
         }
@@ -2612,6 +2623,75 @@ mod tests {
             }
             other => panic!("expected DefinitionsUnsettled, got {other:?}"),
         }
+    }
+
+    /// A 1-1 `JOIN`'s page commits its held keys and only then trips the
+    /// whole-transform fuse, in a later transaction
+    /// (`held::charge_after_commit`). Until it does, a `live` definition
+    /// holding the fuse's count is unsettled, whatever another worker's
+    /// check stamped on the fuse gate while the page was open. Fewer keys,
+    /// or a frozen definition, leave nothing pending.
+    #[tokio::test]
+    async fn a_live_definition_holding_the_fuse_count_is_unsettled() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let raw = session(db.dsn()).await;
+        let page = session(db.dsn()).await;
+        let def = catalog_definition(&raw, "live").await;
+        let defs = std::slice::from_ref(&def);
+        let hold = |from: usize, to: usize| {
+            format!(
+                "insert into poison (transform_id, src_table, key, last_error) \
+                 select id, '{SOURCE}', k::text, 'boom' \
+                 from transform_definitions, generate_series({from}, {to}) k"
+            )
+        };
+
+        page.batch_execute(&format!(
+            "begin; {}",
+            hold(1, crate::run::TRANSFORM_FUSE - 1)
+        ))
+        .await
+        .expect("a page holds keys");
+        raw.batch_execute(
+            "insert into transform_fuse_gate (transform_id, checks) \
+             select id, 1 from transform_definitions",
+        )
+        .await
+        .expect("another worker's fuse check stamps the gate");
+        page.batch_execute(&format!(
+            "{}; commit",
+            hold(crate::run::TRANSFORM_FUSE, crate::run::TRANSFORM_FUSE)
+        ))
+        .await
+        .expect("the page commits the fuse's count");
+        assert_eq!(
+            unsettled_definitions(&raw, defs).await.expect("read"),
+            vec!["t".to_string()]
+        );
+
+        raw.batch_execute("update transform_definitions set status = 'quarantined'")
+            .await
+            .expect("the page's fuse check trips");
+        assert!(
+            unsettled_definitions(&raw, defs)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        raw.batch_execute(
+            "update transform_definitions set status = 'live'; \
+             delete from poison where key = '1'",
+        )
+        .await
+        .expect("one key short of the fuse");
+        assert!(
+            unsettled_definitions(&raw, defs)
+                .await
+                .expect("read")
+                .is_empty()
+        );
     }
 
     /// A ring row nothing drains, with its segment's holdup at `attempts`
