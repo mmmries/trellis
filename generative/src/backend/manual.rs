@@ -1238,6 +1238,63 @@ impl ManualBackend {
         Ok(outcome.sealed_seg_seq)
     }
 
+    /// [`Backend::quiesce`](super::Backend::quiesce), or with
+    /// [`sql::Maintenance::Leave`] a drain of the ring and definition status
+    /// that leaves partition maintenance to the next reconcile pass: for a
+    /// run that steps the passes itself and must not run one here.
+    pub async fn quiesce_with(
+        &mut self,
+        maintenance: sql::Maintenance,
+    ) -> Result<(), ManualBackendError> {
+        // Opt-in per-call timing: the whole quiesce (the settle and
+        // partition waits as well as the watermark -> converge round trip),
+        // the ring wait's share of it, and how often the ring's progress
+        // extended the deadline past a no-progress window. Silent and free
+        // unless `GENERATIVE_QUIESCE_TIMING` is set: the env lookup happens
+        // once per call.
+        let timing_enabled = std::env::var_os("GENERATIVE_QUIESCE_TIMING").is_some();
+        let start = std::time::Instant::now();
+        let mut deadline = ProgressDeadline::new(QUIESCE_BUDGET, start);
+
+        // Partition maintenance, definition status and the ring,
+        // in that order — see `sql::quiesce` for why the order matters.
+        let result = if self.retire_during_quiesce {
+            let mut retirer = connect_raw(&self.config).await?;
+            let retiring = async {
+                loop {
+                    if let Err(err) = retire_drained_segments(&mut retirer).await {
+                        break err;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::select! {
+                result = sql::quiesce_within(&self.raw, &self.defs, &mut deadline, self.held_keys, maintenance) => result,
+                err = retiring => return Err(err.into()),
+            }
+        } else {
+            sql::quiesce_within(
+                &self.raw,
+                &self.defs,
+                &mut deadline,
+                self.held_keys,
+                maintenance,
+            )
+            .await
+        };
+
+        if timing_enabled {
+            eprintln!(
+                "QUIESCE_TIMING {} ring_ms={} progress_restarts={} ok={}",
+                start.elapsed().as_millis(),
+                deadline.ring_waited().as_millis(),
+                deadline.restarts(),
+                result.is_ok()
+            );
+        }
+        Ok(result?)
+    }
+
     /// [`Backend::quiesce`](super::Backend::quiesce) that seals what the
     /// maintenance tick would have, instead of waiting for the tick:
     /// for a backend whose tick is off ([`SEAL_ON_DEMAND_INTERVAL`])
@@ -1917,46 +1974,7 @@ impl super::Backend for ManualBackend {
     }
 
     async fn quiesce(&mut self) -> Result<(), ManualBackendError> {
-        // Opt-in per-call timing: the whole quiesce (the settle and
-        // partition waits as well as the watermark -> converge round trip),
-        // the ring wait's share of it, and how often the ring's progress
-        // extended the deadline past a no-progress window. Silent and free
-        // unless `GENERATIVE_QUIESCE_TIMING` is set: the env lookup happens
-        // once per call.
-        let timing_enabled = std::env::var_os("GENERATIVE_QUIESCE_TIMING").is_some();
-        let start = std::time::Instant::now();
-        let mut deadline = ProgressDeadline::new(QUIESCE_BUDGET, start);
-
-        // Partition maintenance, definition status and the ring,
-        // in that order — see `sql::quiesce` for why the order matters.
-        let result = if self.retire_during_quiesce {
-            let mut retirer = connect_raw(&self.config).await?;
-            let retiring = async {
-                loop {
-                    if let Err(err) = retire_drained_segments(&mut retirer).await {
-                        break err;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            };
-            tokio::select! {
-                result = sql::quiesce_within(&self.raw, &self.defs, &mut deadline, self.held_keys) => result,
-                err = retiring => return Err(err.into()),
-            }
-        } else {
-            sql::quiesce_within(&self.raw, &self.defs, &mut deadline, self.held_keys).await
-        };
-
-        if timing_enabled {
-            eprintln!(
-                "QUIESCE_TIMING {} ring_ms={} progress_restarts={} ok={}",
-                start.elapsed().as_millis(),
-                deadline.ring_waited().as_millis(),
-                deadline.restarts(),
-                result.is_ok()
-            );
-        }
-        Ok(result?)
+        self.quiesce_with(sql::Maintenance::Await).await
     }
 
     async fn definition_states(

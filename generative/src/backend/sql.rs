@@ -1401,7 +1401,26 @@ pub(super) async fn quiesce(
     budget: QuiesceBudget,
 ) -> Result<(), QuiesceError> {
     let mut deadline = ProgressDeadline::new(budget, Instant::now());
-    quiesce_within(raw, defs, &mut deadline, HeldKeys::Block).await
+    quiesce_within(
+        raw,
+        defs,
+        &mut deadline,
+        HeldKeys::Block,
+        Maintenance::Await,
+    )
+    .await
+}
+
+/// What a quiesce makes of partition maintenance ([`unsettled_partitions`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maintenance {
+    /// It waits for a pass to record the tree and for its corrections to
+    /// apply, as every engine-driven wait does.
+    Await,
+    /// It doesn't: the quiesce drains the ring and settles definition
+    /// status only. For a run that steps the passes itself and runs none
+    /// here, where maintenance no pass has recorded would never settle.
+    Leave,
 }
 
 /// What a quiesce makes of a key a definition holds in quarantine.
@@ -1430,8 +1449,9 @@ pub(super) async fn quiesce_within(
     defs: &[TransformDef],
     deadline: &mut ProgressDeadline,
     held: HeldKeys,
+    maintenance: Maintenance,
 ) -> Result<(), QuiesceError> {
-    let result = quiesce_passes(raw, defs, deadline, held).await;
+    let result = quiesce_passes(raw, defs, deadline, held, maintenance).await;
     if let Err(
         QuiesceError::DefinitionsUnsettled { .. } | QuiesceError::PartitionsUnsettled { .. },
     ) = &result
@@ -1454,11 +1474,20 @@ async fn quiesce_passes(
     defs: &[TransformDef],
     deadline: &mut ProgressDeadline,
     held: HeldKeys,
+    maintenance: Maintenance,
 ) -> Result<(), QuiesceError> {
+    let partitions = || async move {
+        match maintenance {
+            Maintenance::Await => unsettled_partitions(raw).await,
+            Maintenance::Leave => Ok(Vec::new()),
+        }
+    };
     loop {
-        poll_until_empty(deadline.window_start(), deadline.window_budget(), || {
-            unsettled_partitions(raw)
-        })
+        poll_until_empty(
+            deadline.window_start(),
+            deadline.window_budget(),
+            partitions,
+        )
         .await?
         .map_err(|(unsettled, _)| QuiesceError::PartitionsUnsettled {
             unsettled,
@@ -1477,7 +1506,7 @@ async fn quiesce_passes(
         await_ring(raw, token, deadline, held).await?;
 
         let unsettled = unsettled_definitions(raw, defs).await?;
-        if unsettled.is_empty() && unsettled_partitions(raw).await?.is_empty() {
+        if unsettled.is_empty() && partitions().await?.is_empty() {
             // Rows staged with no origin between the ring wait and the read
             // above (an image-less `recompute`) gate every token, `token`
             // included, so this one check fails only if such rows appeared.

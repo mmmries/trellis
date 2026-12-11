@@ -28,7 +28,7 @@ pub use roles::{
     APP_ROLE, CaseDatabase, HEIR_ROLE, OTHER_OWNER_ROLE, Roles, TARGETS_SCHEMA, TRELLIS_ROLE,
     WRITER_ROLE, as_role,
 };
-pub use sql::{HeldKeys, PREPARED_GID_PREFIX};
+pub use sql::{HeldKeys, Maintenance, PREPARED_GID_PREFIX};
 pub use subprocess::{
     REACH_FILE_ENV, SubprocessBackend, SubprocessBackendError, reach_request, write_reach,
 };

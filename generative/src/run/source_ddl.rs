@@ -19,7 +19,9 @@ use trellis::dev::pool::Pool;
 
 use tokio::task::JoinSet;
 
-use crate::backend::{Backend, ConcurrentBackend, DefinitionState, ManualBackend, OpApplier};
+use crate::backend::{
+    Backend, ConcurrentBackend, DefinitionState, Maintenance, ManualBackend, OpApplier,
+};
 use crate::gaps::Gap;
 use crate::generate::deal_to_lanes;
 use crate::model::{
@@ -230,10 +232,12 @@ pub async fn run_convergence_with_source_ddl_allowing(
                 run.refusals.push((event.clone(), seen));
             }
             // A collation decides only what a drain computes: drain the
-            // window under it before it's changed back. With no pass since
-            // the last check settled, nothing waits for one; after the
-            // window's pass, a build it queued would, so settle beside
-            // passes, which don't see a collation. A table away from its
+            // window under it before it's changed back. With no pass inside
+            // the window none runs here either: the drain leaves partition
+            // maintenance since the last check (another source's, in the
+            // event's lead, say) to the check after the close. After the
+            // window's pass, a build it queued waits for more, so settle
+            // beside passes, which don't see a collation. A table away from its
             // name drains too, so the window always meets the drain that
             // purges its changes and pauses its readers, not only when a
             // drain happens to win the race with the close.
@@ -245,7 +249,10 @@ pub async fn run_convergence_with_source_ddl_allowing(
                 if event.pass_inside || (event.partitioned(program) && !away) {
                     passes.settle(backend).await
                 } else {
-                    backend.quiesce().await.map_err(|e| format!("{e:?}"))
+                    backend
+                        .quiesce_with(Maintenance::Leave)
+                        .await
+                        .map_err(|e| format!("{e:?}"))
                 }
                 .map_err(|e| fired(format!("drain the window: {e}")))?;
             }
