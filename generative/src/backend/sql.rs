@@ -1155,6 +1155,14 @@ impl From<StagingError> for QuiesceError {
 /// `transform_definitions.status` is neither `live` nor `quarantined` — see
 /// `ManualBackend::unsettled_definitions`'s former doc comment (git history)
 /// for the full rationale behind this query shape.
+///
+/// A definition with a key poisoned since its fuse gate's last check is
+/// unsettled too: a 1-1 `JOIN`'s page and a build's chunk commit the held
+/// key first and check the fuses in later transactions, and until then the
+/// status can still read `live` when the fuse is about to trip. Every fuse
+/// check stamps the gate, tripping or not, and an eviction poisons under the
+/// gate in one transaction (equal `now()`), so this never waits on a healthy
+/// engine past its own check.
 async fn unsettled_definitions(
     raw: &tokio_postgres::Client,
     defs: &[TransformDef],
@@ -1164,7 +1172,13 @@ async fn unsettled_definitions(
         let Some(row) = raw
             .query_opt(
                 "select d.status, exists (select 1 from resume_requests r \
-                                          where r.transform_id = d.id) \
+                                          where r.transform_id = d.id), \
+                        exists (select 1 from poison p \
+                                left join transform_fuse_gate g \
+                                  on g.transform_id = p.transform_id \
+                                where p.transform_id = d.id \
+                                  and p.poisoned_at > \
+                                      coalesce(g.last_checked_at, '-infinity')) \
                  from transform_definitions d \
                  where split_part(d.target_table, '.', 2) = $1",
                 &[&def.target],
@@ -1180,7 +1194,8 @@ async fn unsettled_definitions(
         // definition paused with a resume request, which the capture pass
         // completes: still on its way back, so not settled.
         let resuming: bool = row.get(1);
-        if resuming {
+        let fuse_unchecked: bool = row.get(2);
+        if resuming || fuse_unchecked {
             unsettled.push(def.target.clone());
             continue;
         }
@@ -2583,6 +2598,60 @@ mod tests {
             }
             other => panic!("expected DefinitionsUnsettled, got {other:?}"),
         }
+    }
+
+    /// A 1-1 `JOIN`'s page commits its held keys and only then checks the
+    /// fuses, in later transactions (`held::charge_after_commit`). Until that
+    /// check stamps the fuse gate, the definition reads `live` whatever the
+    /// fuse will decide, so it is unsettled. An eviction, which poisons
+    /// under the gate in one transaction, leaves nothing pending.
+    #[tokio::test]
+    async fn a_poisoned_key_the_fuse_has_not_checked_is_unsettled() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let raw = session(db.dsn()).await;
+        let def = catalog_definition(&raw, "live").await;
+        let defs = std::slice::from_ref(&def);
+
+        raw.batch_execute(&format!(
+            "insert into poison (transform_id, src_table, key, last_error) \
+             select id, '{SOURCE}', '1', 'boom' from transform_definitions"
+        ))
+        .await
+        .expect("a page holds a key");
+        assert_eq!(
+            unsettled_definitions(&raw, defs).await.expect("read"),
+            vec!["t".to_string()]
+        );
+
+        raw.batch_execute(
+            "insert into transform_fuse_gate (transform_id, checks) \
+             select id, 1 from transform_definitions",
+        )
+        .await
+        .expect("the fuse checks it");
+        assert!(
+            unsettled_definitions(&raw, defs)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        raw.batch_execute(&format!(
+            "begin; \
+             update transform_fuse_gate set checks = checks + 1, last_checked_at = now(); \
+             insert into poison (transform_id, src_table, key, last_error) \
+             select id, '{SOURCE}', '2', 'boom' from transform_definitions; \
+             commit"
+        ))
+        .await
+        .expect("an eviction poisons a key under the gate");
+        assert!(
+            unsettled_definitions(&raw, defs)
+                .await
+                .expect("read")
+                .is_empty()
+        );
     }
 
     /// A ring row nothing drains, with its segment's holdup at `attempts`
