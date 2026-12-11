@@ -3494,3 +3494,85 @@ async fn a_chained_readers_upstream_paused_leaves_it_catching_up_until_the_upstr
     }
     assert!(followed, "no reader followed its upstream's RESUME");
 }
+
+/// A collation change on a plain table, fired right after a leaf of
+/// another, partitioned source is dropped with no pass between (#2416):
+/// the drain before the close runs no pass, so it leaves the dropped leaf
+/// to the check after the close rather than wait for a pass to record it.
+/// Neither aggregate reads the `text` column, so both stay exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collation_change_after_another_sources_partition_maintenance_drains_without_a_pass() {
+    use generative::generate::partition::{
+        MaintenanceKind, PartitionDraw, add_partition_maintenance,
+    };
+    let spec = || TableSpec {
+        seed_values: vec![(Some(10), Some(1)), (Some(20), Some(2))],
+        text_values: vec![None, None],
+        bool_values: vec![None, None],
+        uuid_values: vec![None, None],
+        grain_values: vec![Some("0".to_string()), Some("1".to_string())],
+        mutates: vec![Mutate::Update {
+            pk: 1,
+            c1: Some(100),
+            c2: Some(5),
+        }],
+    };
+    let aggregate = || DefShape::Aggregate {
+        functions: vec![AggregateFn::Sum(AggregateColumn::C1), AggregateFn::Count],
+    };
+    let program =
+        build_program_multi_with_shapes(&[spec(), spec()], &[(0, aggregate()), (1, aggregate())]);
+    let program = partition_table(
+        program,
+        0,
+        PartitionStrategy::List {
+            values: 2,
+            default: false,
+        },
+    );
+    let at = program.ops.len();
+    let program = add_partition_maintenance(
+        program,
+        0,
+        &[PartitionDraw::Maintenance {
+            at,
+            pick: 0,
+            kind: MaintenanceKind::Drop,
+        }],
+    );
+    let dropped = program.ops.len() - 1;
+    assert!(
+        matches!(
+            &program.ops[dropped],
+            generative::model::Op::Partition {
+                action: generative::model::PartitionAction::Drop { .. },
+                ..
+            }
+        ),
+        "{:?}",
+        program.ops[dropped]
+    );
+    let plain = &program.tables[1];
+    assert!(plain.partitioning.is_none());
+    let column = plain
+        .columns
+        .iter()
+        .find(|c| c.value_type == trellis::dev::defs::ast::ValueType::Text)
+        .expect("every table has a text column")
+        .name
+        .clone();
+    let event = SourceDdlEvent {
+        op: dropped,
+        table: plain.name.clone(),
+        action: SourceDdl::Collate {
+            column,
+            collation: Collation::CaseInsensitive,
+        },
+        window: 0,
+        pass_inside: false,
+    };
+    assert!(!event.partitioned(&program));
+    for verdict in run_one(&program, event).await {
+        assert_eq!(verdict, Verdict::Exact);
+    }
+}
