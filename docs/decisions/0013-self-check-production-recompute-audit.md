@@ -178,15 +178,27 @@ extremes' own basis has applied
 ([ADR-0002](0002-async-data-flow.md#min-and-max-recompute-on-retract)), both
 by the type's `=`.
 
-### The audit query is rendered independently of the write path
+### The audit's query is its own; its leaf and structural helpers are shared
 
-`self_check` renders its recompute query — down to the leaf expression level —
-separately from the rendering code the backfill and apply paths use to *write* target
-rows. If the audit reused the write path's renderer, a rendering bug would agree with
-itself: backfilled, never-modified rows would be re-derived by the same code that
-produced them, and the audit would pass on a wrong answer. Independent rendering is
-what makes "Postgres is the oracle" true rather than nominal. The leaf renderer is
-small; duplicating it is the price of an honest audit.
+`self_check` walks the expression tree and assembles its recompute statement
+itself, apart from the code the backfill and apply paths use to *write* target
+rows. A bug in how the write path walks a tree or shapes a statement does not
+agree with itself: the audit re-derives backfilled, never-modified rows by a
+different route.
+
+The audit shares the write path's helpers below that walk:
+
+- **Leaf helpers:** literal typing and rendering, type keywords, operator
+  symbols, `EXTRACT`, identifier quoting.
+- **Structural helpers:** key encoding, group routing, exact-sum parts, `JOIN`
+  column typing.
+
+A bug in a shared helper agrees with itself, so `self_check` does not report
+it. The generative suite checks these helpers: `expr_conformance` compares the
+expression leaves with Postgres evaluating the user's own text, and the
+convergence oracle checks the structural ones. Duplicating them would copy the
+same understanding of Postgres into both sides; the independent check is
+Postgres.
 
 ### Quiescence: distinguish "diverged" from "not yet caught up"
 
@@ -395,11 +407,12 @@ on exactly the targets an operator is most likely to be inspecting.
 ### Independence from the generative oracle, verified continuously
 
 `self_check`'s renderer and the generative suite's SQL oracle are independently
-authored; neither imports the other, and neither shares `SELECT`-assembly logic with
-the engine's write path. The generative suite runs both renderers over the same
-definitions and asserts they agree, on every run. This keeps the two implementations
-from drifting and turns the deliberate duplication into a live guarantee rather than a
-standing cost.
+authored: neither imports the other, and the oracle shares no `SELECT`-assembly
+logic with the engine's write path. Both use the shared literal, operator and
+`EXTRACT` helpers, so what is independent of them is `expr_conformance`'s
+comparison with Postgres. The generative suite runs both renderers over the same
+definitions and asserts they agree, on every run, so the two implementations
+cannot drift apart unnoticed.
 
 ## Consequences
 
@@ -416,5 +429,6 @@ standing cost.
 - Trellis gains a shipped, public answer to "is this target correct right now,"
   usable by operators, by a thin CLI wrapper, and as a shared end-of-test
   assertion that turns integration tests into correctness tests.
-- The public audit path is the independently-rendered query in `self_check`; the
-  engine has no evaluator of its own to audit against.
+- The public audit path is the query `self_check` renders itself, over leaf and
+  structural helpers shared with the write path; the engine has no evaluator of
+  its own to audit against.
