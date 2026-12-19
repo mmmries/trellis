@@ -733,13 +733,15 @@ mod tests {
 
     /// A session on `db` as every case's: the engine's schema on the path,
     /// and `replica` to skip the foreign keys, so a parked row or fan-out
-    /// marker needs no definition.
+    /// marker needs no definition. No case waits on a lock: one that does
+    /// (a statement reading a slot an open retire holds) fails, never hangs.
     async fn session(db: &testkit::TestDatabase) -> tokio_postgres::Client {
         testkit::connect_with(
             db.dsn(),
             &format!(
                 "set search_path to {DEFAULT_SCHEMA}, public; \
-                 set session_replication_role = replica"
+                 set session_replication_role = replica; \
+                 set lock_timeout = '5s'"
             ),
         )
         .await
@@ -828,6 +830,43 @@ mod tests {
         check_with_events(client, db, HeldScope::All, &[(at, event)])
             .await
             .expect("a check")
+    }
+
+    /// Asserts the check under `held` doesn't converge over `batches` and
+    /// `rows`, with `setup` run first and `events` interleaved, and that the
+    /// same case converges with every origin above the token: what gates is
+    /// the rows the events move, never the interleaving itself.
+    async fn gated_by_moved_rows(
+        batches: &[Batch],
+        rows: &[Row],
+        setup: &str,
+        held: HeldScope,
+        events: &[(Step, &str)],
+    ) {
+        for above in [false, true] {
+            let lift = |sql: &str| match above {
+                true => sql.replace("'0/50'", "'0/200'"),
+                false => sql.to_string(),
+            };
+            let rows: Vec<Row> = rows
+                .iter()
+                .map(|&(slot, key, txid, origin)| {
+                    (slot, key, txid, if above { ABOVE } else { origin })
+                })
+                .collect();
+            let (_cluster, db, client) = hand_built(batches, &rows).await;
+            if !setup.is_empty() {
+                client.batch_execute(&lift(setup)).await.expect("the setup");
+            }
+            let events: Vec<(Step, String)> =
+                events.iter().map(|(at, sql)| (*at, lift(sql))).collect();
+            let events: Vec<(Step, &str)> =
+                events.iter().map(|(at, sql)| (*at, sql.as_str())).collect();
+            let converged = check_with_events(&client, &db, held, &events)
+                .await
+                .expect("a check");
+            assert_eq!(converged, above, "origins above the token: {above}");
+        }
     }
 
     async fn check(client: &tokio_postgres::Client) -> bool {
@@ -1026,39 +1065,47 @@ mod tests {
         // Batch 1's drain parks the row's key and the slot retires, all
         // between the registry read and batch 1's statement: the last
         // statement, run after every batch's, sees the parked row.
-        let (_cluster, db, client) = hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 15, BELOW)]).await;
         let parked = "update segments set state = 'drained' where seg_seq = 1; \
                       insert into poison_held (transform_id, src_table, key, seg_seq, origin_lsn) \
                       values (7, 'orders', 'a', 1, '0/50'); \
                       truncate seg_0";
-        assert!(!check_with(&client, &db, Step::Batch(1), parked).await);
+        gated_by_moved_rows(
+            SEALED_THEN_ACTIVE,
+            &[(0, "a", 15, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Batch(1), parked)],
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn a_release_onto_the_active_batch_before_the_last_statement_is_seen() {
-        let (_cluster, db, client) = hand_built(DRAINED_THEN_ACTIVE, &[]).await;
-        client
-            .batch_execute(
-                "insert into poison_held (transform_id, src_table, key, seg_seq, origin_lsn) \
-                 values (7, 'orders', 'a', 1, '0/50')",
-            )
-            .await
-            .expect("park a row");
         let released = "delete from poison_held; \
                         insert into seg_1 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
                         values ('orders', 'a', 'recompute', 0, '25', '0/50')";
-        assert!(!check_with(&client, &db, Step::Last, released).await);
+        gated_by_moved_rows(
+            DRAINED_THEN_ACTIVE,
+            &[],
+            &park("a", 1),
+            HeldScope::All,
+            &[(Step::Last, released)],
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn a_seal_after_the_registry_read_leaves_the_tail_row_seen() {
         // Batch 2 seals and batch 3 opens after the registry read: the check
         // still reads slot 1 as the tail of batch 1's fence.
-        let (_cluster, db, client) = hand_built(SEALED_THEN_ACTIVE, &[(1, "a", 25, BELOW)]).await;
-        let sealed = "update segments set state = 'sealed', \
-                                          fence_snapshot = '30:30:' where seg_seq = 2; \
-                      insert into segments (seg_seq, ring_slot, state) values (3, 2, 'active')";
-        assert!(!check_with(&client, &db, Step::Batch(1), sealed).await);
+        gated_by_moved_rows(
+            SEALED_THEN_ACTIVE,
+            &[(1, "a", 25, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Batch(1), &seal(2, "30:30:", 2))],
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1144,7 +1191,6 @@ mod tests {
         // Between the registry read and batch 1's statement: batch 2 seals,
         // batch 1's drain hops the row into slot 2 (txid 35), batch 2 drains
         // and batch 1 retires. The hop is past `S_1`, R's newest fence.
-        let (_cluster, db, client) = hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 15, BELOW)]).await;
         let hopped = [
             seal(2, "30:30:", 2),
             drain(1),
@@ -1153,7 +1199,14 @@ mod tests {
             retire(1, 0),
         ]
         .concat();
-        assert!(!check_with(&client, &db, Step::Batch(1), &hopped).await);
+        gated_by_moved_rows(
+            SEALED_THEN_ACTIVE,
+            &[(0, "a", 15, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Batch(1), &hopped)],
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1185,14 +1238,14 @@ mod tests {
             (HeldScope::Ignored, vec![(Step::Batch(1), fanned.as_str())]),
         ];
         for (held, events) in cases {
-            let (_cluster, db, client) =
-                hand_built(SEALED_THEN_ACTIVE, &[(0, "a", 15, BELOW)]).await;
-            assert!(
-                !check_with_events(&client, &db, held, &events)
-                    .await
-                    .expect("a check"),
-                "{held:?} {events:?}"
-            );
+            gated_by_moved_rows(
+                SEALED_THEN_ACTIVE,
+                &[(0, "a", 15, BELOW)],
+                "",
+                held,
+                &events,
+            )
+            .await;
         }
     }
 
@@ -1200,7 +1253,8 @@ mod tests {
     async fn a_fan_out_chunk_in_flight_at_the_last_statement_is_seen_on_one_side() {
         // The chunk moves the marker's key into the ring in one transaction:
         // the last statement, one snapshot over both, sees the marker while
-        // the chunk is open and the ring row once it commits.
+        // the chunk is open and the ring row once it commits. Once batch 2
+        // applies that row and drains, nothing gates.
         let (_cluster, db, client) = hand_built(DRAINED_THEN_ACTIVE, &[]).await;
         client
             .batch_execute(
@@ -1220,6 +1274,11 @@ mod tests {
         assert!(!check(&client).await, "the chunk open");
         chunk.batch_execute("commit").await.expect("the chunk");
         assert!(!check(&client).await, "the chunk committed");
+        client
+            .batch_execute(&[seal(2, "30:30:", 2), drain(2)].concat())
+            .await
+            .expect("batch 2 drains");
+        assert!(check(&client).await, "the ring row applied");
     }
 
     #[tokio::test]
@@ -1227,30 +1286,35 @@ mod tests {
         // Txid 22 is in flight at `S_1`; its row in batch 1's slot commits
         // between the registry read and batch 1's statement. Batch 1 never
         // applies it: only the tail's `xip(S_N)` arm reads it.
-        let (_cluster, db, client) = hand_built(
-            &[
-                (1, Some(0), "sealed", Some("20:25:22")),
-                (2, Some(1), "active", None),
-            ],
-            &[],
-        )
-        .await;
-        let writer = session(&db).await;
-        writer
-            .batch_execute(&format!("begin; {}", stage(0, "a", 22)))
+        for (origin, want) in [("'0/50'", false), ("'0/200'", true)] {
+            let (_cluster, db, client) = hand_built(
+                &[
+                    (1, Some(0), "sealed", Some("20:25:22")),
+                    (2, Some(1), "active", None),
+                ],
+                &[],
+            )
+            .await;
+            let writer = session(&db).await;
+            writer
+                .batch_execute(&format!(
+                    "begin; {}",
+                    stage(0, "a", 22).replace("'0/50'", origin)
+                ))
+                .await
+                .expect("the writer, open");
+            let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
+                .await
+                .expect("a plan");
+            let converged = run_plan(&client, &plan, None, &mut async |step| {
+                if step == Step::Batch(1) {
+                    writer.batch_execute("commit").await.expect("the commit");
+                }
+            })
             .await
-            .expect("the writer, open");
-        let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
-            .await
-            .expect("a plan");
-        let converged = run_plan(&client, &plan, None, &mut async |step| {
-            if step == Step::Batch(1) {
-                writer.batch_execute("commit").await.expect("the commit");
-            }
-        })
-        .await
-        .expect("a check");
-        assert!(!converged);
+            .expect("a check");
+            assert_eq!(converged, want, "origin {origin}");
+        }
     }
 
     #[tokio::test]
@@ -1258,31 +1322,36 @@ mod tests {
         // Txid 12 is in flight at `S_1` and shown by `S_2`: batch 2 applies
         // its row in slot 0, through its window's `xip(S_1)` arm. It commits
         // between the registry read and batch 2's statement.
-        let (_cluster, db, client) = hand_built(
-            &[
-                (1, Some(0), "drained", Some("10:20:12")),
-                (2, Some(1), "sealed", Some("30:30:")),
-                (3, Some(2), "active", None),
-            ],
-            &[],
-        )
-        .await;
-        let writer = session(&db).await;
-        writer
-            .batch_execute(&format!("begin; {}", stage(0, "a", 12)))
+        for (origin, want) in [("'0/50'", false), ("'0/200'", true)] {
+            let (_cluster, db, client) = hand_built(
+                &[
+                    (1, Some(0), "drained", Some("10:20:12")),
+                    (2, Some(1), "sealed", Some("30:30:")),
+                    (3, Some(2), "active", None),
+                ],
+                &[],
+            )
+            .await;
+            let writer = session(&db).await;
+            writer
+                .batch_execute(&format!(
+                    "begin; {}",
+                    stage(0, "a", 12).replace("'0/50'", origin)
+                ))
+                .await
+                .expect("the writer, open");
+            let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
+                .await
+                .expect("a plan");
+            let converged = run_plan(&client, &plan, None, &mut async |step| {
+                if step == Step::Batch(2) {
+                    writer.batch_execute("commit").await.expect("the commit");
+                }
+            })
             .await
-            .expect("the writer, open");
-        let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
-            .await
-            .expect("a plan");
-        let converged = run_plan(&client, &plan, None, &mut async |step| {
-            if step == Step::Batch(2) {
-                writer.batch_execute("commit").await.expect("the commit");
-            }
-        })
-        .await
-        .expect("a check");
-        assert!(!converged);
+            .expect("a check");
+            assert_eq!(converged, want, "origin {origin}");
+        }
     }
 
     #[tokio::test]
@@ -1290,45 +1359,56 @@ mod tests {
         // Batch 1's retire is open (its registry row deleted, slot 0
         // truncated under its lock) while the registry is read, and commits
         // before the first statement that reads slot 0. Batch 3's row gates
-        // either way.
+        // by its origin either way.
         let batches: &[Batch] = &[
             (1, Some(0), "drained", Some("10:10:")),
             (2, Some(1), "drained", Some("20:20:")),
             (3, Some(2), "sealed", Some("30:30:")),
             (4, Some(3), "active", None),
         ];
-        let (_cluster, db, client) = hand_built(batches, &[(2, "a", 25, BELOW)]).await;
-        let retiring = session(&db).await;
-        retiring
-            .batch_execute(&format!("begin; {}", retire(1, 0)))
+        for (origin, want) in [(BELOW, false), (ABOVE, true)] {
+            let (_cluster, db, client) = hand_built(batches, &[(2, "a", 25, origin)]).await;
+            let retiring = session(&db).await;
+            retiring
+                .batch_execute(&format!("begin; {}", retire(1, 0)))
+                .await
+                .expect("the retire, open");
+            let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
+                .await
+                .expect("a plan");
+            assert_eq!(plan.batches.iter().map(|b| b.0).collect::<Vec<_>>(), [3]);
+            let converged = run_plan(&client, &plan, None, &mut async |step| {
+                if step == Step::Batch(3) {
+                    retiring.batch_execute("commit").await.expect("the retire");
+                }
+            })
             .await
-            .expect("the retire, open");
-        let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
-            .await
-            .expect("a plan");
-        assert_eq!(plan.batches.iter().map(|b| b.0).collect::<Vec<_>>(), [3]);
-        let converged = run_plan(&client, &plan, None, &mut async |step| {
-            if step == Step::Batch(3) {
-                retiring.batch_execute("commit").await.expect("the retire");
-            }
-        })
-        .await
-        .expect("a check");
-        assert!(!converged, "retire committed after the registry read");
-        assert!(!check(&client).await, "retire committed before it");
+            .expect("a check");
+            assert_eq!(
+                converged, want,
+                "retire committed after the registry read, {origin:?}"
+            );
+            assert_eq!(
+                check(&client).await,
+                want,
+                "retire committed before it, {origin:?}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_release_between_two_batch_statements_is_in_the_tail() {
         // Batches 2 and 3 hold nothing; key `a` is parked. Its release
         // replays it into the active slot between their statements.
-        let (_cluster, db, client) = hand_built(TWO_LISTED, &[]).await;
-        client
-            .batch_execute(&park("a", 1))
-            .await
-            .expect("park a row");
         let released = ["delete from poison_held;".to_string(), stage(3, "a", 45)].concat();
-        assert!(!check_with(&client, &db, Step::Batch(3), &released).await);
+        gated_by_moved_rows(
+            TWO_LISTED,
+            &[],
+            &park("a", 1),
+            HeldScope::All,
+            &[(Step::Batch(3), &released)],
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1353,8 +1433,6 @@ mod tests {
     /// slots retire, all before the gating batch's statement.
     #[tokio::test]
     async fn m2_a_window_read_then_drained_with_a_park_is_seen() {
-        let (_cluster, db, client) =
-            hand_built(TWO_LISTED, &[(1, "z", 15, ABOVE), (2, "y", 25, BELOW)]).await;
         let drained = [
             drain(2),
             retire(1, 0),
@@ -1366,7 +1444,14 @@ mod tests {
             retire(3, 2),
         ]
         .concat();
-        assert!(!check_with(&client, &db, Step::Batch(3), &drained).await);
+        gated_by_moved_rows(
+            TWO_LISTED,
+            &[(1, "z", 15, ABOVE), (2, "y", 25, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Batch(3), &drained)],
+        )
+        .await;
     }
 
     /// (m3) A seal, a drain and a retire, each between different statements.
@@ -1375,27 +1460,20 @@ mod tests {
     /// batch 1 retires: a tail that re-read the newest fence would miss it.
     #[tokio::test]
     async fn m3_a_seal_drain_and_retire_across_statements_leave_the_tail_row_seen() {
-        let (_cluster, db, client) = hand_built(
+        let sealed = seal(3, "30:30:", 3);
+        let drained = [drain(2), retire(1, 0)].concat();
+        gated_by_moved_rows(
             &[
                 (1, Some(0), "drained", Some("10:10:")),
                 (2, Some(1), "sealed", Some("20:25:22")),
                 (3, Some(2), "active", None),
             ],
             &[(1, "a", 22, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Batch(2), &sealed), (Step::Last, &drained)],
         )
         .await;
-        let sealed = seal(3, "30:30:", 3);
-        let drained = [drain(2), retire(1, 0)].concat();
-        assert!(
-            !check_with_events(
-                &client,
-                &db,
-                HeldScope::All,
-                &[(Step::Batch(2), &sealed), (Step::Last, &drained)]
-            )
-            .await
-            .expect("a check")
-        );
     }
 
     /// (m4) After the first batch statement every listed batch drains (the
@@ -1404,7 +1482,6 @@ mod tests {
     /// literals, never the registry's rows: none fails on a row that's gone.
     #[tokio::test]
     async fn m4_a_prune_mid_loop_leaves_the_hopped_row_gating() {
-        let (_cluster, db, client) = hand_built(TWO_LISTED, &[(2, "a", 25, BELOW)]).await;
         let pruned = [
             drain(2),
             retire(1, 0),
@@ -1417,7 +1494,14 @@ mod tests {
             retire(3, 2),
         ]
         .concat();
-        assert!(!check_with(&client, &db, Step::Batch(3), &pruned).await);
+        gated_by_moved_rows(
+            TWO_LISTED,
+            &[(2, "a", 25, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Batch(3), &pruned)],
+        )
+        .await;
     }
 
     /// (m5) A listed batch's row parks and its slot retires between two batch
@@ -1425,7 +1509,6 @@ mod tests {
     /// last statement.
     #[tokio::test]
     async fn m5_a_park_between_batch_statements_and_a_release_before_the_last_are_seen() {
-        let (_cluster, db, client) = hand_built(TWO_LISTED, &[(2, "a", 25, BELOW)]).await;
         let parked = [
             drain(2),
             retire(1, 0),
@@ -1438,30 +1521,20 @@ mod tests {
         ]
         .concat();
         let released = ["delete from poison_held;".to_string(), stage(0, "a", 45)].concat();
-        assert!(
-            !check_with_events(
-                &client,
-                &db,
-                HeldScope::All,
-                &[(Step::Batch(3), &parked), (Step::Last, &released)]
-            )
-            .await
-            .expect("a check")
-        );
+        gated_by_moved_rows(
+            TWO_LISTED,
+            &[(2, "a", 25, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Batch(3), &parked), (Step::Last, &released)],
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn a_tail_row_parked_with_its_slot_truncated_before_the_last_statement_is_seen() {
         // The active slot's row is fenced by batch 2, parked by its drain,
         // and its slot retires, all before the last statement.
-        let (_cluster, db, client) = hand_built(
-            &[
-                (1, Some(0), "drained", Some("10:10:")),
-                (2, Some(1), "active", None),
-            ],
-            &[(1, "a", 15, BELOW)],
-        )
-        .await;
         let parked = [
             seal(2, "20:20:", 2),
             drain(2),
@@ -1472,7 +1545,17 @@ mod tests {
             retire(2, 1),
         ]
         .concat();
-        assert!(!check_with(&client, &db, Step::Last, &parked).await);
+        gated_by_moved_rows(
+            &[
+                (1, Some(0), "drained", Some("10:10:")),
+                (2, Some(1), "active", None),
+            ],
+            &[(1, "a", 15, BELOW)],
+            "",
+            HeldScope::All,
+            &[(Step::Last, &parked)],
+        )
+        .await;
     }
 
     #[tokio::test]
