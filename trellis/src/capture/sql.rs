@@ -415,8 +415,6 @@ pub fn node_trigger_statements(
 }
 
 /// `DROP TRIGGER IF EXISTS` for each of the instance's five capture triggers
-/// on `node`.
-/// `DROP TRIGGER IF EXISTS` for each of the instance's five capture triggers
 /// on `quoted`, a node's identifier already quoted (so a node whose schema
 /// or name holds a `.` can be named).
 pub fn drop_quoted_node_trigger_statements(schema: &str, quoted: &str) -> Vec<String> {

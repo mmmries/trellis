@@ -228,9 +228,7 @@ async fn refresh_attempt(
 ) -> Result<Refreshed, CaptureError> {
     let txn = crate::fence::begin(client).await?;
     locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
-    let widen = Op::Widen(spec);
-    txn.batch_execute(&widen.lock_statement(&sql::quoted_table(widen.locked())?))
-        .await?;
+    txn.batch_execute(&Op::Widen(spec).lock_statement()).await?;
     let stale = Installed::Complete {
         spec: spec.clone(),
         current: false,
@@ -839,10 +837,14 @@ async fn install_tree(
     if let waiting @ Progress::Waiting(_) = run(client, schema, root, deadline).await? {
         return Ok(waiting);
     }
-    for (i, node) in missing.iter().enumerate() {
+    for (i, name) in missing.iter().enumerate() {
+        let quoted = sql::quoted_table(name)?;
         let op = Op::Install {
             spec,
-            scope: Scope::Node(node),
+            scope: Scope::Node(Node {
+                name,
+                quoted: &quoted,
+            }),
             last: i + 1 == missing.len(),
             new_nodes,
             floors,
@@ -963,19 +965,7 @@ pub async fn uninstall(
     if installed(&*client, schema, table).await? == Installed::Absent {
         return Ok(Progress::Done(false));
     }
-    let carrying = bearers(&*client, schema, table).await?;
-    // A node `attempt` can't name and that carries no trigger has none to
-    // drop (`PartitionRefusal::DottedNodeName`).
-    let mut nodes: Vec<String> = descendants(&*client, table)
-        .await?
-        .into_iter()
-        .filter(|node| sql::quoted_table(node).is_ok() || carrying.contains(node))
-        .collect();
-    for bearer in carrying {
-        if !nodes.contains(&bearer) {
-            nodes.push(bearer);
-        }
-    }
+    let nodes = uninstalled_nodes(&*client, schema, table).await?;
     let progress = if nodes.len() < SINGLE_TRANSACTION_TABLES {
         run(
             client,
@@ -990,10 +980,10 @@ pub async fn uninstall(
     } else {
         // The tables under the root first and the root last, so an
         // interrupted uninstall still finds the root's triggers and resumes.
-        for node in nodes.iter().rev() {
+        for (name, quoted) in nodes.iter().rev() {
             let op = Op::Uninstall {
                 table,
-                scope: Scope::Node(node),
+                scope: Scope::Node(Node { name, quoted }),
             };
             if let waiting @ Progress::Waiting(_) = run(client, schema, op, deadline).await? {
                 return Ok(waiting.map(|()| true));
@@ -1024,7 +1014,16 @@ enum Scope<'a> {
     /// The root alone: its functions (an install) and its own triggers.
     Root,
     /// One table under the root: its triggers only.
-    Node(&'a str),
+    Node(Node<'a>),
+}
+
+/// A table of a partition tree, as its `schema.table` text and as the
+/// catalog quotes it. Only the quoted form names it: the text of a table
+/// whose schema or name holds a `.` reads the same as another's.
+#[derive(Clone, Copy)]
+struct Node<'a> {
+    name: &'a str,
+    quoted: &'a str,
 }
 
 /// One of the operations that lock the table, for [`run`].
@@ -1064,22 +1063,26 @@ impl Op<'_> {
         }
     }
 
-    /// The table the attempt locks first.
-    fn locked(&self) -> &str {
+    /// The table the attempt locks first, quoted.
+    fn locked(&self) -> String {
         match self.scope() {
-            Scope::Node(node) => node,
-            _ => self.table(),
+            Scope::Node(node) => node.quoted.to_string(),
+            _ => crate::defs::ddl::regclass_arg(self.table()),
         }
     }
 
     /// The `LOCK TABLE` statement for the attempt.
-    fn lock_statement(&self, locked: &str) -> String {
+    fn lock_statement(&self) -> String {
         let only = if matches!(self.scope(), Scope::All) {
             ""
         } else {
             "only "
         };
-        format!("lock table {only}{locked} in {} mode", self.lock().0)
+        format!(
+            "lock table {only}{} in {} mode",
+            self.locked(),
+            self.lock().0
+        )
     }
 
     fn operation(&self) -> LockingOperation {
@@ -1186,7 +1189,7 @@ async fn attempt(
     let table_exists: bool = txn
         .query_one(
             "select pg_catalog.to_regclass($1) is not null",
-            &[&crate::defs::ddl::regclass_arg(op.locked())],
+            &[&op.locked()],
         )
         .await?
         .get(0);
@@ -1231,8 +1234,7 @@ async fn attempt(
         // From here on the transaction holds the table, so nothing in it may
         // wait longer than the attempt's timeout.
         locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
-        let locked = quoted_node(&*txn, schema, op.table(), op.locked()).await?;
-        txn.batch_execute(&op.lock_statement(&locked)).await?;
+        txn.batch_execute(&op.lock_statement()).await?;
     } else if let Op::Uninstall { table, .. } = op
         && !matches!(op.scope(), Scope::Node(_))
     {
@@ -1295,53 +1297,44 @@ async fn attempt(
             if !matches!(scope, Scope::Node(_)) {
                 statements.extend(sql::install_statements(schema, spec)?);
             }
-            for node in nodes_in_scope(&*txn, scope, table, table_exists).await? {
+            let nodes = match scope {
+                Scope::All => descendants(&*txn, table).await?,
+                Scope::Root => Vec::new(),
+                Scope::Node(node) if table_exists => vec![node.name.to_string()],
+                Scope::Node(_) => Vec::new(),
+            };
+            for node in nodes {
                 statements.extend(sql::node_trigger_statements(schema, spec, &node)?);
             }
             statements
         }
         Op::Widen(spec) => sql::function_statements(schema, spec)?,
         Op::Uninstall { table, scope } => {
-            let mut statements = Vec::new();
-            let mut nodes = nodes_in_scope(&*txn, scope, table, table_exists).await?;
-            // Each node's quoted identifier, from the catalog, so a node
-            // whose schema or name holds a `.` is named as it is.
-            let mut quoted: Vec<(String, String)> = Vec::new();
-            let bearing = bearers_quoted(&*txn, schema, table).await?;
-            let carrying: Vec<String> = bearing.iter().map(|(name, _)| name.clone()).collect();
-            if let Scope::Node(node) = scope {
-                if table_exists {
-                    quoted.push((
-                        node.to_string(),
-                        quoted_node(&*txn, schema, table, node).await?,
-                    ));
-                }
-            } else {
-                quoted = descendants_quoted(&*txn, table).await?;
+            // Each node by its quoted identifier, from the catalog.
+            let mut nodes: Vec<String> = match scope {
+                Scope::Node(node) if table_exists => vec![node.quoted.to_string()],
+                Scope::Node(_) => Vec::new(),
                 // A table that left the tree keeps triggers that call the
                 // root's functions, which can't be dropped while it does.
-                for bearer in &carrying {
-                    if !nodes.contains(bearer) {
-                        nodes.push(bearer.clone());
-                    }
-                }
-                quoted.extend(bearing);
-            }
-            for node in &nodes {
-                // A dotted node that carries no trigger has none to drop (its
-                // readers are paused for it, `PartitionRefusal::DottedNodeName`).
-                let Some((_, quoted)) = quoted.iter().find(|(name, _)| name == node) else {
-                    continue;
-                };
-                if sql::quoted_table(node).is_err() && !carrying.contains(node) {
-                    continue;
-                }
-                statements.extend(sql::drop_quoted_node_trigger_statements(schema, quoted));
-            }
+                Scope::All => uninstalled_nodes(&*txn, schema, table)
+                    .await?
+                    .into_iter()
+                    .map(|(_, quoted)| quoted)
+                    .collect(),
+                Scope::Root => bearers_quoted(&*txn, schema, table)
+                    .await?
+                    .into_iter()
+                    .map(|(_, quoted)| quoted)
+                    .collect(),
+            };
+            let mut statements: Vec<String> = nodes
+                .iter()
+                .flat_map(|quoted| sql::drop_quoted_node_trigger_statements(schema, quoted))
+                .collect();
             if !matches!(scope, Scope::Node(_)) {
                 statements.extend(sql::uninstall_statements(schema, table, table_exists)?);
                 if table_exists {
-                    nodes.push(table.to_string());
+                    nodes.push(crate::defs::ddl::regclass_arg(table));
                 }
             }
             // Whichever root's record names these as its nodes, Trellis is
@@ -1375,7 +1368,7 @@ async fn attempt(
             let covers = match scope {
                 Scope::All => super::triggers::Covers::Whole,
                 Scope::Root => super::triggers::Covers::Root,
-                Scope::Node(node) => super::triggers::Covers::Node(node),
+                Scope::Node(node) => super::triggers::Covers::Node(node.name),
             };
             super::triggers::record(
                 &*txn,
@@ -1407,7 +1400,7 @@ async fn attempt(
         Op::Uninstall {
             scope: Scope::Node(node),
             ..
-        } => super::triggers::forget_node(&*txn, table, node).await?,
+        } => super::triggers::forget_node(&*txn, table, node.quoted).await?,
     }
     if records_gate {
         super::gate::record(&*txn, table, gate).await?;
@@ -1419,21 +1412,30 @@ async fn attempt(
     Ok(())
 }
 
-/// The tables of the tree rooted at `root` that `scope` names: the tree under
-/// the root for [`Scope::All`], the one table for [`Scope::Node`] and none for
-/// [`Scope::Root`].
-async fn nodes_in_scope(
+/// The tables under `root` whose capture triggers an uninstall of `root`
+/// drops, as `(text, quoted)` ([`Node`]): its tree's nodes and the tables
+/// that carry its triggers ([`bearers`]), each once. A node whose schema or
+/// name holds a `.` and that carries no trigger has none to drop (its
+/// readers are paused for it, `PartitionRefusal::DottedNodeName`).
+async fn uninstalled_nodes(
     client: &impl GenericClient,
-    scope: Scope<'_>,
+    schema: &str,
     root: &str,
-    exists: bool,
-) -> Result<Vec<String>, CaptureError> {
-    match scope {
-        Scope::All => descendants(client, root).await,
-        Scope::Root => Ok(Vec::new()),
-        Scope::Node(node) if exists => Ok(vec![node.to_string()]),
-        Scope::Node(_) => Ok(Vec::new()),
+) -> Result<Vec<(String, String)>, CaptureError> {
+    let carrying = bearers_quoted(client, schema, root).await?;
+    let mut nodes: Vec<(String, String)> = descendants_quoted(client, root)
+        .await?
+        .into_iter()
+        .filter(|(name, quoted)| {
+            sql::quoted_table(name).is_ok() || carrying.iter().any(|(_, q)| q == quoted)
+        })
+        .collect();
+    for bearer in carrying {
+        if !nodes.iter().any(|(_, quoted)| *quoted == bearer.1) {
+            nodes.push(bearer);
+        }
     }
+    Ok(nodes)
 }
 
 /// Every table other than `root` that carries a capture trigger calling one
@@ -1496,28 +1498,6 @@ fn carriers_lock_statement(quoted: &[String]) -> String {
         "lock table only {} in access exclusive mode",
         quoted.join(", ")
     )
-}
-
-/// `name` (an unquoted `schema.table`) as a statement can name it: quoted
-/// from the text when that is unambiguous, otherwise from the catalog, where
-/// a node whose schema or name holds a `.` is found among the root's tree and
-/// the tables that carry its triggers.
-async fn quoted_node(
-    client: &impl GenericClient,
-    schema: &str,
-    root: &str,
-    name: &str,
-) -> Result<String, CaptureError> {
-    if let Ok(quoted) = sql::quoted_table(name) {
-        return Ok(quoted);
-    }
-    let mut known = descendants_quoted(client, root).await?;
-    known.extend(bearers_quoted(client, schema, root).await?);
-    known
-        .into_iter()
-        .find(|(unquoted, _)| unquoted == name)
-        .map(|(_, quoted)| quoted)
-        .ok_or_else(|| CaptureError::InvalidTableName(name.to_string()))
 }
 
 /// A scalar subquery for the oid of the role that owns the ring of the
@@ -1713,12 +1693,18 @@ pub async fn blockers(
     table: &str,
     conflicts: &[&str],
 ) -> Result<Vec<Blocker>, tokio_postgres::Error> {
-    blockers_of(client, table, false, conflicts).await
+    blockers_of(
+        client,
+        &crate::defs::ddl::regclass_arg(table),
+        false,
+        conflicts,
+    )
+    .await
 }
 
 /// [`blockers`], and with `tree` also those on any table of `table`'s
 /// partition tree, which a `LOCK TABLE` without `ONLY` waits for too: a
-/// writer that names a leaf locks only the leaf.
+/// writer that names a leaf locks only the leaf. `table` is quoted.
 async fn blockers_of(
     client: &impl GenericClient,
     table: &str,
@@ -1762,12 +1748,7 @@ async fn blockers_of(
                and l.mode = any($2) \
              order by l.pid, p.gid, l.mode, l.granted"
             ),
-            &[
-                &crate::defs::ddl::regclass_arg(table),
-                &conflicts,
-                &BLOCKER_QUERY_CHARS,
-                &tree,
-            ],
+            &[&table, &conflicts, &BLOCKER_QUERY_CHARS, &tree],
         )
         .await?
         .into_iter()
@@ -1797,7 +1778,7 @@ async fn lock_wait(
         .await?
         .get(0);
     let tree = matches!(op.scope(), Scope::All);
-    let mut blockers = blockers_of(client, op.locked(), tree, conflicts).await?;
+    let mut blockers = blockers_of(client, &op.locked(), tree, conflicts).await?;
     // An uninstall of a table gone from its name waits on the tables that
     // carry its triggers under their new names (`attempt`).
     if let Op::Uninstall { table, .. } = op
@@ -1810,7 +1791,7 @@ async fn lock_wait(
             .await?
             .get::<_, bool>(0)
     {
-        for carrier in bearers(client, schema, table).await? {
+        for (_, carrier) in bearers_quoted(client, schema, table).await? {
             for blocker in blockers_of(client, &carrier, false, conflicts).await? {
                 if !blockers.contains(&blocker) {
                     blockers.push(blocker);
