@@ -111,6 +111,12 @@ soak/canary.py status                                       # status.json and th
   20 writes/s). While a logbook reservation of kind `bench` is active the load stops and the
   daemon waits. The daemon holds one `--background` logbook entry per release, which doesn't
   hold the box.
+- **Storage.** After every round (before its quiet point) the oldest orders go, so `orders` keeps
+  the newest 200k and the cluster plateaus near its day-0 size, about 110 MB of relations, instead
+  of growing with the order count (#2415). A round deletes at most 30k rows, so an instance that
+  grew before this drains its backlog over a few days; the load aims its order updates and deletes
+  at the newest 200k ids (`loadgen.py --track-orders`). Autovacuum reuses the freed pages; the
+  weekly `vacuum full orders` migration returns the backlog's pages to the OS.
 - **Quiet points.** After every round, churn and upgrade (each a line in `history.tsv`). A quiet
   point holds only on correctness or a fault that doesn't recover:
   - every definition `live` and the oracle at no differences within 15 minutes;
