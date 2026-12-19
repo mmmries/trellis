@@ -188,6 +188,38 @@ async fn rot_xid_is_assigned_after_the_mirror_set() {
     );
 }
 
+/// Retire compares full `xid8`s: past the 32-bit epoch boundary a slot
+/// whose batch hasn't drained still waits, where a `rot_xid` cut to 32 bits
+/// would sit below every fence and free it.
+#[tokio::test]
+async fn retire_holds_an_undrained_slot_past_the_epoch_boundary() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    cluster.age_xids_to_epoch_edge(testkit::XID_PAGE);
+    cluster.burn_xids(testkit::XID_PAGE);
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    mark_drained(&sealer, 1).await;
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: `P + 1`'s, excluded
+    seal_and_fence(&mut sealer).await; // segment 3, slot 2: sealed, not drained
+    let epoch: i64 = sealer
+        .query_one(
+            "select (pg_snapshot_xmin(fence_snapshot)::text::numeric / 4294967296)::int8 \
+             from segments where seg_seq = 1",
+            &[],
+        )
+        .await
+        .expect("read S_1")
+        .get(0);
+    assert!(epoch >= 1, "S_1 is past the boundary");
+
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(retired, vec![0], "batches 2 and 3 haven't drained");
+}
+
 /// Retire waits for the writers: one that read slot 0 from the mirror
 /// before the rotation and is still open holds the slot, though every
 /// batch sealed so far has drained. It hasn't inserted yet, so it holds no
