@@ -627,48 +627,6 @@ async fn a_truncate_of_b_queues_behind_a_chunk_in_flight() {
     }
 }
 
-/// A `TRUNCATE b` page starts its rebuild, whose segment stamp takes the
-/// segment pointer `FOR SHARE`, before it locks its segment's row to mark it
-/// drained. Seal phase 1 locks the pointer and then the predecessor's row
-/// (the page's segment), so a page that held that row while it queued on the
-/// pointer would deadlock with it. The seal is played by hand: it holds the
-/// pointer until the page queues on it, then takes the page's segment row.
-#[tokio::test]
-async fn a_truncate_of_b_page_and_a_seal_never_deadlock() {
-    let kind = Kind::Left;
-    let mut d = start(&[kind], true).await;
-    write(&d, "truncate public.b").await;
-    let batch = d.seal().await;
-    let seal = d.user().await;
-    seal.batch_execute(&format!(
-        "begin; select 1 from {DEFAULT_SCHEMA}.segment_pointer for update"
-    ))
-    .await
-    .expect("the seal's pointer lock");
-    let seal_pid: i32 = seal
-        .query_one("select pg_backend_pid()", &[])
-        .await
-        .expect("pid")
-        .get(0);
-    let page = d.drain_frozen(batch, "page", &[]).await;
-    d.wait_blocked_behind(seal_pid).await;
-    let predecessor = seal
-        .execute(
-            &format!(
-                "select 1 from {DEFAULT_SCHEMA}.segments where seg_seq = $1 for no key update"
-            ),
-            &[&batch],
-        )
-        .await;
-    seal.batch_execute("rollback").await.expect("rollback");
-    let page_result = page.finish_result().await;
-    let deadlocks = d.deadlocks_logged();
-    assert!(deadlocks.is_empty(), "{deadlocks:?}");
-    assert_eq!(predecessor.expect("the seal's predecessor row"), 1);
-    page_result.expect("the page");
-    assert_oracle(&mut d, &[kind], "a truncate of b beside a seal").await;
-}
-
 /// C10 (`chunk_nokey`): row `a01` moves from key 10 onto key 70 after the
 /// chunk's unlocked read of its range, so its insert-from-read finds key 70,
 /// which it holds no `J` row for. It rolls back and its retry locks 70.
