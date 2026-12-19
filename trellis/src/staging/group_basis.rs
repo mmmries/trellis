@@ -3676,59 +3676,56 @@ impl GroupTargetPlan {
         [fill, write]
     }
 
-    /// A rebuild's enumeration ([`rebuild`], R8): adds to
+    /// A rebuild's enumeration ([`rebuild`], R8), first statement: adds to
     /// [`Self::recomputed`] every group of the target's own (its hidden
-    /// rows, zero groups included, and its visible rows), every group of the
-    /// source, and the group of every image in the ring for the source
-    /// (`$1`): an old or new image, or a statement's transition `old` or
-    /// `new` row. The ring read covers every undrained change, and may name
-    /// the groups of drained changes whose segment is not yet retired, which
-    /// costs only their recompute.
-    ///
-    /// A new image's group is usually the source's too, or an old image's
-    /// of a later change. Not after a same-type `USING` rewrite, which moves
-    /// rows between groups with no trigger (#2219): an insert staged before
-    /// it names a group the source no longer has. Left out, that group has
-    /// no basis, so its page would apply the insert, which the snapshot
-    /// already counted under the row's new group.
-    ///
-    /// With a `scope` (one structure of a partitioned source's rebuild) it
-    /// adds only the groups the scope's predicates route to the structure,
-    /// and, for a leaf, the groups of the leaf's own rows instead of the
-    /// source's.
-    fn rebuild_groups_sql(&self, scope: Option<&RebuildScope>, record: &ImageColumns) -> String {
+    /// rows, zero groups included, and its visible rows) and every group of
+    /// the source ([`Self::own_groups_select`]). The ring's groups follow in
+    /// a later statement ([`Self::ring_groups_select`], [`read_ring_groups`]).
+    fn own_groups_sql(&self, scope: Option<&RebuildScope>) -> String {
         format!(
             "insert into {} ({}) {}",
             self.recomputed,
             quoted(&self.shape.group_cols).join(", "),
-            self.rebuild_groups_select(scope, "$1", true, record)
+            self.own_groups_select(scope, true)
         )
     }
 
-    /// The `select` of [`Self::rebuild_groups_sql`]: `source` is the SQL of
-    /// the ring's name for the source (`src_table`). Without `own`, it leaves
-    /// out the groups of the source's (or leaf's) own rows, which a write
-    /// that reads them by its `GROUP BY` has already.
-    fn rebuild_groups_select(
+    /// A write-once build's enumeration, read in its one statement
+    /// ([`Self::write_once_sql`]): [`Self::own_groups_select`] without the
+    /// source's (or leaf's) own rows, which its `GROUP BY` reads, and the
+    /// ring's images ([`Self::ring_images_select`]) for the source `source`
+    /// (the SQL of its ring name).
+    fn write_once_groups_select(
         &self,
         scope: Option<&RebuildScope>,
         source: &str,
-        own: bool,
         record: &ImageColumns,
     ) -> String {
+        format!(
+            "{} union all {}",
+            self.own_groups_select(scope, false),
+            self.ring_images_select(scope, source, false, record)
+        )
+    }
+
+    /// The groups an enumeration names without the ring: the hidden table's,
+    /// the visible target's, and with `own` the source's (or leaf's) rows'.
+    /// With a `scope` (one structure of a partitioned source's rebuild) only
+    /// the groups the scope's predicates route to the structure, and, for a
+    /// leaf, the groups of the leaf's own rows instead of the source's.
+    fn own_groups_select(&self, scope: Option<&RebuildScope>, own: bool) -> String {
         let cols = quoted(&self.shape.group_cols).join(", ");
-        let (hidden_filter, target_filter, image_filter) = match scope {
+        let (hidden_filter, target_filter) = match scope {
             Some(scope) => (
                 format!(" where {}", scope.hidden),
                 format!(" where {}", scope.target),
-                format!(" where {}", scope.images),
             ),
             None => Default::default(),
         };
         // Planted bugs: a write-once build's enumeration (`!own`) without
         // one branch. See `crate::plant`.
         #[cfg(any(test, feature = "test-util"))]
-        let (hidden_filter, target_filter, image_filter) = {
+        let (hidden_filter, target_filter) = {
             use crate::plant::{Plant, fires};
             let without = |plant, filter: String| {
                 if !own && fires(plant, true) {
@@ -3740,9 +3737,76 @@ impl GroupTargetPlan {
             (
                 without(Plant::GbBuildNoHiddenBranch, hidden_filter),
                 without(Plant::GbBuildNoTargetBranch, target_filter),
-                without(Plant::GbBuildNoRingBranch, image_filter),
             )
         };
+        // A leaf's own rows; the whole source for an unpartitioned rebuild;
+        // none for the remainder, whose groups have no row of their own.
+        let own = match scope {
+            _ if !own => String::new(),
+            None => format!(
+                " union all select distinct {values} from {src} s{filter}",
+                values = self.group_values().join(", "),
+                src = self.source_row,
+                filter = self.with_stage_filter(""),
+            ),
+            Some(RebuildScope {
+                node: Some(node), ..
+            }) => format!(
+                " union all select distinct {values} from {node} s{filter}",
+                values = self.group_values().join(", "),
+                filter = self.with_stage_filter(""),
+            ),
+            Some(_) => String::new(),
+        };
+        // A `JOIN` side's cells have no visible target of their own.
+        let target_branch = match self.writer {
+            Writer::JoinPartials { .. } => String::new(),
+            _ => format!(
+                " union all select {} from {} t{target_filter}",
+                self.target_group_values(),
+                self.target_ident
+            ),
+        };
+        format!(
+            "select {cols} from {hidden} h{hidden_filter}{target_branch}{own}",
+            hidden = self.hidden_ident,
+        )
+    }
+
+    /// The groups of every image in the ring for the source (`source`, the
+    /// SQL of its ring name, `src_table`): an old or new image, or a
+    /// statement's transition `old` or `new` row. The ring read covers every
+    /// undrained change, and may name the groups of drained changes whose
+    /// segment is not yet retired, which costs only their recompute.
+    ///
+    /// A new image's group is usually the source's too, or an old image's
+    /// of a later change. Not after a same-type `USING` rewrite, which moves
+    /// rows between groups with no trigger (#2219): an insert staged before
+    /// it names a group the source no longer has. Left out, that group has
+    /// no basis, so its page would apply the insert, which the snapshot
+    /// already counted under the row's new group.
+    fn ring_images_select(
+        &self,
+        scope: Option<&RebuildScope>,
+        source: &str,
+        own: bool,
+        record: &ImageColumns,
+    ) -> String {
+        let image_filter = match scope {
+            Some(scope) => format!(" where {}", scope.images),
+            None => String::new(),
+        };
+        // Planted bug: a write-once build's enumeration (`!own`) without its
+        // ring branch. See `crate::plant`.
+        #[cfg(any(test, feature = "test-util"))]
+        let image_filter =
+            if !own && crate::plant::fires(crate::plant::Plant::GbBuildNoRingBranch, true) {
+                " where false".to_string()
+            } else {
+                image_filter
+            };
+        #[cfg(not(any(test, feature = "test-util")))]
+        let _ = own;
         let images: Vec<String> = self
             .ring
             .iter()
@@ -3760,57 +3824,49 @@ impl GroupTargetPlan {
                 )
             })
             .collect();
-        // The stage filter (` and …`, a `JOIN`'s joined side's: a row with a
-        // `NULL` key part is no `M` cell, as on a page) added to `filter` (a
-        // ` where …` or nothing). Empty for every other writer, so the
-        // statement is unchanged for them.
-        let staged = |filter: &str| -> String {
-            match (filter.is_empty(), self.stage_filter.is_empty()) {
-                (_, true) => filter.to_string(),
-                (true, false) => format!(" where true{}", self.stage_filter),
-                (false, false) => format!("{filter}{}", self.stage_filter),
-            }
-        };
-        // A leaf's own rows; the whole source for an unpartitioned rebuild;
-        // none for the remainder, whose groups have no row of their own.
-        let own = match scope {
-            _ if !own => String::new(),
-            None => format!(
-                " union all select distinct {values} from {src} s{filter}",
-                values = self.group_values().join(", "),
-                src = self.source_row,
-                filter = staged(""),
-            ),
-            Some(RebuildScope {
-                node: Some(node), ..
-            }) => format!(
-                " union all select distinct {values} from {node} s{filter}",
-                values = self.group_values().join(", "),
-                filter = staged(""),
-            ),
-            Some(_) => String::new(),
-        };
-        let image_filter = staged(&image_filter);
-        // A `JOIN` side's cells have no visible target of their own.
-        let target_branch = match self.writer {
-            Writer::JoinPartials { .. } => String::new(),
-            _ => format!(
-                " union all select {} from {} t{target_filter}",
-                self.target_group_values(),
-                self.target_ident
-            ),
-        };
         format!(
-            "select {cols} from {hidden} h{hidden_filter}{target_branch}{own} \
-             union all select {values} from ({images}) as r \
+            "select {values} from ({images}) as r \
                  cross join lateral {image}{image_filter}",
-            hidden = self.hidden_ident,
             values = self.group_values().join(", "),
             image = record.sql("r.__i", "s"),
             images = images.join(" union all "),
+            image_filter = self.with_stage_filter(&image_filter),
         )
     }
 
+    /// A rebuild's or a `JOIN` build step's enumeration, second statement
+    /// ([`read_ring_groups`]), for the source `$1`: the ring's images
+    /// ([`Self::ring_images_select`]) and every hidden row with no basis (in
+    /// the scope). It follows the first ([`Self::own_groups_select`]), so a
+    /// change committed between the two is in the ring or seen by both. A
+    /// page can apply a change committed before the first between the two,
+    /// and its slot can be retired before this one: the hidden row the page
+    /// left is then the change's only trace, so it is read here, in the
+    /// ring's statement (ADR-0017's one-statement argument).
+    fn ring_groups_select(&self, scope: Option<&RebuildScope>, record: &ImageColumns) -> String {
+        let hidden_filter = match scope {
+            Some(scope) => format!(" and {}", scope.hidden),
+            None => String::new(),
+        };
+        format!(
+            "{} union all select {} from {} h where h.__basis is null{hidden_filter}",
+            self.ring_images_select(scope, "$1", true, record),
+            quoted(&self.shape.group_cols).join(", "),
+            self.hidden_ident,
+        )
+    }
+
+    /// The stage filter (` and …`, a `JOIN`'s joined side's: a row with a
+    /// `NULL` key part is no `M` cell, as on a page) added to `filter` (a
+    /// ` where …` or nothing). Empty for every other writer, so the
+    /// statement is unchanged for them.
+    fn with_stage_filter(&self, filter: &str) -> String {
+        match (filter.is_empty(), self.stage_filter.is_empty()) {
+            (_, true) => filter.to_string(),
+            (true, false) => format!(" where true{}", self.stage_filter),
+            (false, false) => format!("{filter}{}", self.stage_filter),
+        }
+    }
     /// A rebuild's write ([`rebuild`], R1, R5): over the groups of
     /// [`Self::recomputed`], already locked, takes the snapshot and reads
     /// the stamp ([`super::seal::STAMP_SQL`]) in this one statement, runs the
@@ -4031,7 +4087,7 @@ impl GroupTargetPlan {
             fresh =
                 self.planted_unfiltered_build(self.fresh_select(&self.group_values(), from, false)),
             col_list = cols.join(", "),
-            enumeration = self.rebuild_groups_select(routed, "$1", false, record),
+            enumeration = self.write_once_groups_select(routed, "$1", record),
             c_cols = c_cols.join(", "),
             hidden = self.hidden_ident,
             insert_cols = insert_cols.join(", "),
@@ -4921,15 +4977,15 @@ async fn set_leaf_settings(txn: &Transaction<'_>) -> Result<[String; 4], ApplyEr
 }
 
 /// A JOIN build's enumeration of one side's cells (`super::join::build`,
-/// ADR-0002's R8): every cell the side's hidden table holds, every cell of
-/// its table's rows, and the cell of every image of the ring's changes
-/// to the table ([`GroupTargetPlan::rebuild_groups_select`]), into `cells`
-/// (a session temp table, quoted and `pg_temp.`-qualified, dropped at
-/// commit), which becomes the plan's [`GroupTargetPlan::recomputed`]. A
-/// `create … as select`, so the read of the table runs in parallel where
-/// Postgres can. With a `scope` (one leaf of a partitioned side, or its
-/// remainder) only the cells the scope routes to the structure.
-/// Reads without a lock.
+/// ADR-0002's R8), into `cells` (a session temp table, quoted and
+/// `pg_temp.`-qualified, dropped at commit), which becomes the plan's
+/// [`GroupTargetPlan::recomputed`]. First every cell the side's hidden table
+/// holds and every cell of its table's rows
+/// ([`GroupTargetPlan::own_groups_select`]), by a `create … as select`, so
+/// the read of the table runs in parallel where Postgres can; then the cell
+/// of every image of the ring's changes to the table ([`read_ring_groups`]).
+/// With a `scope` (one leaf of a partitioned side, or its remainder) only
+/// the cells the scope routes to the structure. Reads without a lock.
 pub(super) async fn enumerate_cells(
     txn: &Transaction<'_>,
     plan: &mut GroupTargetPlan,
@@ -4944,19 +5000,75 @@ pub(super) async fn enumerate_cells(
     txn.batch_execute(&format!(
         "create temp table {} on commit drop as {}",
         cells.trim_start_matches("pg_temp."),
-        plan.rebuild_groups_select(
-            scope,
-            &crate::pool::quote_literal(&plan.source),
-            true,
-            &record
-        )
+        plan.own_groups_select(scope, true)
     ))
+    .await?;
+    // Test-only pause point: the first statement has read the side, and the
+    // ring is not read yet. See `super::interleave`.
+    #[cfg(any(test, feature = "test-util"))]
+    super::interleave::pause_at(
+        txn,
+        super::interleave::PausePoint::BeforeBuildRingRead,
+        &plan.target,
+    )
+    .await?;
+    read_ring_groups(
+        txn,
+        cells,
+        &plan.ring_groups_select(scope, &record),
+        &plan.source,
+    )
     .await?;
     if let Some(saved) = saved {
         restore_settings(txn, &saved).await?;
     }
     plan.recomputed = cells.to_string();
     analyze(txn, &[cells]).await
+}
+
+/// The second statement of a rebuild's or a `JOIN` build step's
+/// enumeration: runs `ring` ([`GroupTargetPlan::ring_groups_select`], its
+/// `$1` the source's ring name `source`) between a savepoint and its
+/// rollback, then inserts its rows into `table`, whose columns are the group
+/// columns, in order. The rollback releases the locks the statement took on
+/// every ring slot and its indexes, so the build holds none to its commit
+/// and retire can truncate a slot under it (`super::retire`). The first
+/// statement took the source's lock, which keeps a rewrite out until the
+/// write, before the savepoint, so it stays.
+///
+/// The rows cross the client as record text, printed and read back on the
+/// engine's session, whose output settings make each value's text exact
+/// (`crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS`).
+async fn read_ring_groups(
+    txn: &Transaction<'_>,
+    table: &str,
+    ring: &str,
+    source: &str,
+) -> Result<(), ApplyError> {
+    txn.batch_execute("savepoint trellis_ring_read").await?;
+    let rows = txn
+        .query(
+            &format!("select distinct __trellis_ring::text from ({ring}) as __trellis_ring"),
+            &[&source],
+        )
+        .await?;
+    txn.batch_execute(
+        "rollback to savepoint trellis_ring_read; release savepoint trellis_ring_read",
+    )
+    .await?;
+    let groups: Vec<String> = rows.into_iter().map(|row| row.get(0)).collect();
+    if groups.is_empty() {
+        return Ok(());
+    }
+    txn.execute(
+        &format!(
+            "insert into {table} select (g.r).* \
+             from (select t::{table} as r from unnest($1::text[]) as t offset 0) as g"
+        ),
+        &[&groups],
+    )
+    .await?;
+    Ok(())
 }
 
 /// A JOIN build's enumeration of `T`'s groups: one zero row per group of the
@@ -5365,9 +5477,11 @@ enum RebuildRead {
 /// instead over an unpartitioned source, and over a leaf of a tree as
 /// recorded when [`leaf_settings_agree`] holds.
 ///
-/// 1. **Enumerate** ([`GroupTargetPlan::rebuild_groups_sql`], R8): the
-///    target's own groups, the source's, and those named by the images of
-///    the ring's changes to the source.
+/// 1. **Enumerate** (R8) in two statements: the target's own groups and the
+///    source's ([`GroupTargetPlan::own_groups_sql`]), which takes the
+///    source's lock; then those named by the images of the ring's changes to
+///    the source, read in a savepoint that releases the slots
+///    ([`read_ring_groups`]).
 /// 2. **Lock** them in key order, in a statement of their own (R6), creating
 ///    the hidden rows of those that have none.
 /// 3. **Replace** ([`GroupTargetPlan::rebuild_sql`]): one statement takes the
@@ -5438,8 +5552,23 @@ pub(crate) async fn rebuild(
         None
     };
     let record = plan.image_columns(txn).await?;
-    txn.execute(&plan.rebuild_groups_sql(scope, &record), &[&plan.source])
-        .await?;
+    txn.execute(&plan.own_groups_sql(scope), &[]).await?;
+    // Test-only pause point: the first statement has read the source, and
+    // the ring is not read yet. See `super::interleave`.
+    #[cfg(any(test, feature = "test-util"))]
+    super::interleave::pause_at(
+        txn,
+        super::interleave::PausePoint::BeforeBuildRingRead,
+        &plan.target,
+    )
+    .await?;
+    read_ring_groups(
+        txn,
+        &plan.recomputed,
+        &plan.ring_groups_select(scope, &record),
+        &plan.source,
+    )
+    .await?;
     if let Some(saved) = session {
         restore_settings(txn, &saved).await?;
     }
@@ -6430,6 +6559,77 @@ mod tests {
         let mut int8 = columns();
         int8.insert("g".to_string(), ValueType::Integer(IntWidth::Int8));
         name_one_group(&mut client, &int8, 5_000_000_000).await;
+    }
+
+    /// The ring read's rows cross the client as record text and come back
+    /// as they were on an engine session: a float that needs every digit,
+    /// `NaN` and infinities, quotes, commas, parentheses and a backslash in
+    /// text, `NULL` columns, a timestamp with fractional seconds, an
+    /// interval with mixed signs and `bytea`.
+    #[tokio::test]
+    async fn the_ring_read_round_trips_every_value() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(
+                "create table public.src (f float8, t text, ts timestamptz, n numeric, \
+                     i interval, b bytea); \
+                 insert into public.src values \
+                     (0.1::float8 + 0.2, 'a,\"b\" (c)\\', '2020-01-02 03:04:05.678901+00', \
+                      1.50, '-1 day +02:03:04.5', '\\x00ff'), \
+                     ('NaN', '', '-infinity', 'NaN', '1 mon -2 days', ''), \
+                     ('-Infinity', null, null, null, null, null), \
+                     (1e-310, ' lead', '1999-12-31 23:59:59+05:30', -0.000, '0', '\\x2c28'); \
+                 create temp table g (f float8, t text, ts timestamptz, n numeric, \
+                     i interval, b bytea)",
+            )
+            .await
+            .expect("setup");
+        client
+            .batch_execute(crate::pool::DETERMINISTIC_TEXT_OUTPUT_GUCS)
+            .await
+            .expect("the engine's output settings");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
+        read_ring_groups(
+            &txn,
+            "pg_temp.g",
+            "select * from public.src where $1::text is not null",
+            "public.src",
+        )
+        .await
+        .expect("read");
+        let held: i64 = txn
+            .query_one(
+                "select count(*) from pg_locks where pid = pg_backend_pid() \
+                   and relation = 'public.src'::regclass",
+                &[],
+            )
+            .await
+            .expect("pg_locks")
+            .get(0);
+        assert_eq!(held, 0, "the read's lock went with its savepoint");
+        let texts = |table: &str| {
+            format!(
+                "select coalesce(string_agg(x::text, ' | ' order by x::text), '') from {table} x"
+            )
+        };
+        let read: String = txn
+            .query_one(&texts("pg_temp.g"), &[])
+            .await
+            .expect("read back")
+            .get(0);
+        let source: String = txn
+            .query_one(&texts("public.src"), &[])
+            .await
+            .expect("source")
+            .get(0);
+        assert_eq!(read, source);
     }
 
     /// The `explain` text of `sql` on `txn`.

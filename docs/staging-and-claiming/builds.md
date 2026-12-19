@@ -119,7 +119,9 @@ structure, applied while pages apply. Its statements are in
 [the group basis](group-basis.md#absolute-writes): a fresh build or a resume
 inserts each group with no hidden row from its own read and locks the rest,
 which a later statement rewrites from a new snapshot; a rebuild in place locks
-every group, then replaces them all from one snapshot. The zero-group GC
+every group, then replaces them all from one snapshot. A rebuild in place and
+every `JOIN` step read the ring after the source, in a savepoint they roll
+back, so they hold no ring slot to their commit. The zero-group GC
 collects nothing of the definition from the build's start to its commit.
 
 - **Over a partitioned source**, or a partitioned table of a `JOIN`, the write
