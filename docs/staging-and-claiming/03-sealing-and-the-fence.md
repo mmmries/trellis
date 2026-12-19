@@ -137,6 +137,14 @@ for the mirror:
 > `S_k` (batch *k* claims it) or in its in-progress list (the gate blocks
 > `S_{k+1}` until it settles; batch *k+1* claims it).
 
+**The writer contract.** Every transaction that inserts into a slot assigns
+its xid, then reads the mirror, in that transaction, before the insert, at
+every isolation level. The capture trigger and `staging::append` are the only
+two writers. The read also takes a lock on the sequence that lasts until the
+top-level transaction ends, which is how retire recognises a writer still in
+progress ([06](06-cleanup-and-reclaim.md#retiring-a-batch)). A writer that
+skips the mirror is invisible to retire.
+
 Between phase 1's commit and the set, writers keep landing in the sealed slot.
 That is the phase gap with the pointer's side of it moved, and the argument
 covers it. `segment_pointer` stays the registry's authority: the seal's own

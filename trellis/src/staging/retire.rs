@@ -3,10 +3,12 @@
 //! docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch.
 //!
 //! **The guarantee: no cleanup step can retire un-applied work.** A slot is
-//! truncated only once every writer that could have landed in it has
-//! finished ([`writers_finished_sql`]) and every row it holds is applied
-//! ([`rows_applied_sql`]). Registry rows are pruned apart from that, by the
-//! drained prefix alone ([`prune_registry`]).
+//! truncated only once no writer that could land in it is in progress
+//! ([`writers_finished_sql`], which asks `pg_locks` for the holders of the
+//! mirror's lock rather than waiting on every older transaction), the slot
+//! is locked, and every row it holds is applied ([`rows_applied_sql`]), in
+//! that order. Registry rows are pruned apart from that, by the drained
+//! prefix alone ([`prune_registry`]).
 //!
 //! [`retire_drained_segments`] is the retirement pass, run by
 //! [`crate::client`]'s maintenance loop and as `seal_if_active_nonempty`'s
@@ -28,32 +30,101 @@ use super::error::StagingError;
 use crate::defs::join_one_to_one::HiddenTable;
 use crate::pool::quote_ident;
 
+/// The ring writers in progress, as one `xid8` column `xid`: each other
+/// transaction in this database that holds a lock on `ring_slot_mirror` and
+/// has an xid. Retire's check (a) asks it ([`writers_finished_sql`]).
+///
+/// **Why the lock names a writer.** Every ring writer takes its xid, then
+/// reads the mirror with `pg_sequence_last_value`
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror).
+/// That call takes `ROW EXCLUSIVE` on the sequence before it reads, owned by
+/// the top-level transaction until it ends: through a rolled-back savepoint
+/// and into `PREPARE TRANSACTION`. Postgres doesn't document this;
+/// `retire_writers`'s `the_mirror_read_takes_a_lock_retire_can_see` pins it.
+///
+/// `pg_locks` gives a holder's xid in 32 bits, as the `transactionid` row
+/// of the same `virtualtransaction`. It is matched against the in-progress
+/// list of this statement's snapshot, which holds full top-level `xid8`s,
+/// and never compared by itself. A holder with no xid is no writer, and
+/// this transaction's own xid is never in its own list. The list holds only
+/// xids below the snapshot's `xmax`; every writer below a committed xid,
+/// such as `rot_xid`, is.
+pub(crate) const RING_WRITERS_SQL: &str = "\
+    select x.xid from pg_catalog.pg_locks l \
+    join pg_catalog.pg_locks t \
+      on t.locktype = 'transactionid' and t.mode = 'ExclusiveLock' and t.granted \
+     and t.virtualtransaction = l.virtualtransaction \
+    join pg_catalog.pg_snapshot_xip(pg_catalog.pg_current_snapshot()) x (xid) \
+      on x.xid::text::bigint % 4294967296 = t.transactionid::text::bigint \
+    where l.locktype = 'relation' and l.relation = 'ring_slot_mirror'::regclass \
+      and l.database = (select oid from pg_catalog.pg_database \
+                        where datname = pg_catalog.current_database())";
+
 /// Retire's check (a), over a `retiring` slot's `rot_xid` (an SQL
-/// expression): no writer of the slot is still in progress. A writer takes
-/// its xid before it reads the mirror, and `rot_xid` was assigned after the
-/// rotation's mirror set, so every writer of the slot has an xid below it;
-/// once the oldest running transaction is past it, all of them have ended.
+/// expression): no writer of the slot is in progress. A writer takes its
+/// xid before it reads the mirror, and `rot_xid` was assigned after the
+/// rotation's mirror set, so a writer that read the old slot has an xid
+/// below `rot_xid` and holds the mirror's lock ([`RING_WRITERS_SQL`]). One
+/// whose xid is below it but that hadn't read the mirror by the set reads
+/// the new slot. When nothing older than `rot_xid` is in progress at all,
+/// the test passes without reading `pg_locks`.
 ///
 /// The one writer test: the `row_txid` index's behind-every-writer arm
 /// (`super::ring_index`) asks it too.
 pub(crate) fn writers_finished_sql(rot_xid: &str) -> String {
-    format!("pg_snapshot_xmin(pg_current_snapshot()) > {rot_xid}")
+    format!(
+        "(case when pg_snapshot_xmin(pg_current_snapshot()) > {rot_xid} then true \
+               else not exists (select 1 from ({RING_WRITERS_SQL}) w \
+                                where w.xid < {rot_xid}) end)"
+    )
 }
 
 /// Retire's check (b), over ring slot `slot` and its `rot_xid` (SQL
 /// expressions), with the drained prefix `pfx`
 /// (`super::page::pending_prefix_sql`) in scope: every row of the slot is
-/// applied. Each writer of the slot has an xid below `rot_xid`, so when
-/// `xmin(S_P)` is past it, every one of them committed (or aborted) before
-/// `S_P` was taken, and `S_P` shows its rows: their batches are at or below
-/// `P`, all drained. The exception is the slot batch `P + 1` owns by its
-/// tag, whose rows `S_P` can show and `P + 1` still has to apply (rule 16).
-/// With no `S_P` (genesis, a restore) nothing is proved.
+/// applied. A row `S_P` shows is in a batch at or below `P`, all drained.
+/// The rows it doesn't show have a `row_txid` at or past `xmax(S_P)`, or in
+/// `xip(S_P)`; the slot's `row_txid` index finds both. Every writer of the
+/// slot is below `rot_xid`, so only the in-progress ids below it are
+/// probed. The exception is the slot batch `P + 1` owns by its tag, whose
+/// rows `S_P` can show and `P + 1` still has to apply (rule 16). With no
+/// `S_P` (genesis, a restore) nothing is proved.
+///
+/// **Its snapshot comes after (a) and (c).** The statement sees only rows
+/// committed before it starts. A writer that commits between an earlier
+/// snapshot and (a)'s read of `pg_locks` would be missed by both, and one
+/// (a) cannot see that commits before the lock would be truncated with its
+/// row. So (b) is a statement of its own, after the lock
+/// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch).
 pub(crate) fn rows_applied_sql(slot: &str, rot_xid: &str) -> String {
+    rows_applied_form(slot, rot_xid, true)
+}
+
+/// [`rows_applied_sql`], with or without the probe of `xip(S_P)` (without
+/// is the `retire_no_xip_arm` plant).
+fn rows_applied_form(slot: &str, rot_xid: &str, xip_arm: bool) -> String {
+    let arms = (0..super::append::RING_SIZE)
+        .map(|s| {
+            let table = ring_table_name(s).expect("every slot below RING_SIZE has a table");
+            let xip = if xip_arm {
+                format!(
+                    " or exists (select 1 from {table} w where w.row_txid = any(array( \
+                         select x from pg_snapshot_xip(pfx.sp) x where x < {rot_xid})))"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "when {s} then not (exists (select 1 from {table} w \
+                                            where w.row_txid >= pg_snapshot_xmax(pfx.sp)){xip})"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "exists (select 1 from pfx where pfx.sp is not null \
                    and pfx.p1_slot is distinct from {slot} \
-                   and pg_snapshot_xmin(pfx.sp) > {rot_xid})"
+                   and case {slot} {arms} end)"
     )
 }
 
@@ -72,11 +143,57 @@ pub(crate) fn retirable_sql(r: &str) -> String {
 /// The candidates: `retiring` slots with `rot_xid` set that pass check (a),
 /// each with its `rot_xid` (text), the oldest rotation first.
 fn retire_candidates_sql() -> String {
+    #[allow(unused_mut)]
+    let mut a = writers_finished_sql("r.rot_xid");
+    #[allow(unused_mut)]
+    let mut b = String::new();
+    // Planted bugs: retire with no writer test, with a 32-bit one, or with
+    // (b) read in (a)'s statement, before the lock. See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        use crate::plant::{Plant, fires};
+        if fires(Plant::RetireNoWriterTest, true) {
+            a = "true".to_string();
+        } else if fires(Plant::RetireXid32, true) {
+            a = planted_writers_finished_32_sql("r.rot_xid");
+        }
+        if fires(Plant::RetireRowsBeforeLock, true) {
+            b = format!(" and {}", rows_applied_sql("r.slot", "r.rot_xid"));
+        }
+    }
+    let prefix = if b.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "with pfx as materialized ({}) ",
+            super::page::pending_prefix_sql()
+        )
+    };
     format!(
-        "select r.slot, r.rot_xid::text from ring_slots r \
-         where r.state = 'retiring' and r.rot_xid is not null and {a} \
-         order by r.rotated_at, r.slot",
-        a = writers_finished_sql("r.rot_xid"),
+        "{prefix}select r.slot, r.rot_xid::text from ring_slots r \
+         where r.state = 'retiring' and r.rot_xid is not null and {a}{b} \
+         order by r.rotated_at, r.slot"
+    )
+}
+
+/// Planted bug `retire_xid32` (`crate::plant`): check (a) comparing the
+/// 32-bit xid `pg_locks` gives against `rot_xid`'s low 32 bits, so a writer
+/// whose xid is below an epoch boundary that `rot_xid` is past reads as
+/// younger than the rotation.
+#[cfg(any(test, feature = "test-util"))]
+fn planted_writers_finished_32_sql(rot_xid: &str) -> String {
+    format!(
+        "(case when pg_snapshot_xmin(pg_current_snapshot()) > {rot_xid} then true \
+               else not exists ( \
+                   select 1 from pg_catalog.pg_locks l \
+                   join pg_catalog.pg_locks t \
+                     on t.locktype = 'transactionid' and t.mode = 'ExclusiveLock' \
+                    and t.granted and t.virtualtransaction = l.virtualtransaction \
+                   where l.locktype = 'relation' \
+                     and l.relation = 'ring_slot_mirror'::regclass \
+                     and l.pid is distinct from pg_backend_pid() \
+                     and t.transactionid::text::bigint \
+                         < {rot_xid}::text::bigint % 4294967296) end)"
     )
 }
 
@@ -113,20 +230,29 @@ pub async fn retire_drained_segments(client: &mut Client) -> Result<Vec<i16>, St
 /// means skip and retry next pass: a blocking retire would turn a slow
 /// drain into a stalled fleet. Lock contention is the one expected failure,
 /// told from a genuine error (which propagates) by SQLSTATE
-/// `lock_not_available`.
+/// `lock_not_available`. The lock is on the slot alone: retire never locks
+/// `segment_pointer` or `ring_slots` before it, so it adds no edge to the
+/// seal's lock order.
 ///
-/// **(b) after the lock, in its own statement.** Read Committed takes its
-/// snapshot after the lock is granted, and the update re-checks the slot is
-/// still `retiring` with the `rot_xid` (a) passed for: a racing reclaimer
-/// that freed it first, or freed it and a later rotation made it `retiring`
-/// again, leaves nothing to match, and the transaction rolls back without
-/// truncating. Until this commits the slot isn't `free`, so no flip can
-/// rotate into it.
+/// **(b) after the lock, in its own statement** ([`rows_applied_sql`]).
+/// Read Committed takes its snapshot after the lock is granted, and the
+/// update re-checks the slot is still `retiring` with the `rot_xid` (a)
+/// passed for: a racing reclaimer that freed it first, or freed it and a
+/// later rotation made it `retiring` again, leaves nothing to match, and
+/// the transaction rolls back without truncating. Until this commits the
+/// slot isn't `free`, so no flip can rotate into it.
 ///
 /// Returns whether this call retired the slot.
 async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<bool, StagingError> {
     let table = ring_table_name(slot)?;
     let txn = crate::fence::begin(client).await?;
+    #[cfg(any(test, feature = "test-util"))]
+    super::interleave::pause_at(
+        &*txn,
+        super::interleave::PausePoint::BeforeRetireLock,
+        table,
+    )
+    .await?;
 
     if let Err(err) = txn
         .batch_execute(&format!(
@@ -140,6 +266,19 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
         return Err(err.into());
     }
 
+    #[allow(unused_mut)]
+    let mut b = rows_applied_sql("r.slot", "r.rot_xid");
+    // Planted bugs: no (b), (b) without its `xip(S_P)` probe, or (b) taken
+    // in the candidate scan (`retire_candidates_sql`). See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        use crate::plant::{Plant, armed, fires};
+        if fires(Plant::RetireNoRowsCheck, true) || armed() == Some(Plant::RetireRowsBeforeLock) {
+            b = "true".to_string();
+        } else if fires(Plant::RetireNoXipArm, true) {
+            b = rows_applied_form("r.slot", "r.rot_xid", false);
+        }
+    }
     let freed = txn
         .execute(
             &format!(
@@ -148,7 +287,6 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
                  where r.slot = $1 and r.state = 'retiring' \
                    and r.rot_xid = $2::text::xid8 and {b}",
                 prefix = super::page::pending_prefix_sql(),
-                b = rows_applied_sql("r.slot", "r.rot_xid"),
             ),
             &[&slot, &rot_xid],
         )
@@ -163,6 +301,21 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
     super::ring_index::indexes_after_truncate(&*txn, slot).await?;
     txn.commit().await?;
     Ok(true)
+}
+
+/// The ring writers in progress ([`RING_WRITERS_SQL`]), as `xid8` text,
+/// for a test of what the writer test sees from `client`'s session.
+#[cfg(any(test, feature = "internals"))]
+pub async fn ring_writers(client: &Client) -> Result<Vec<String>, StagingError> {
+    Ok(client
+        .query(
+            &format!("select w.xid::text from ({RING_WRITERS_SQL}) w order by 1"),
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect())
 }
 
 /// Fence pruning (ADR-0002, rule 9): deletes the registry rows below the

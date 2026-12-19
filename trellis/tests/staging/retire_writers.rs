@@ -1,0 +1,602 @@
+//! Retire's writer test against real writers, in two or more sessions:
+//! which transactions hold a slot back (check (a)), the Postgres lock it
+//! reads them by, and the order of (a), (c) and (b).
+//! docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch
+//! states the rule.
+//!
+//! Each writer here does what a production ring writer does: takes its xid,
+//! reads its slot from `ring_slot_mirror`, then inserts. While the seal gate
+//! stands, a transaction open across a seal holds the next one, so each
+//! writer spans one rotation.
+
+use std::time::Duration;
+
+use testkit::{TestCluster, TestDatabase, XID_PAGE, connect_raw, connect_with, wait_until};
+use tokio_postgres::Client;
+use trellis::staging::interleave::{PausePoint, PauseScope, with_scope};
+use trellis::staging::{retire, seal};
+
+/// The advisory key a test's gate session holds while a pause is armed.
+const GATE: i64 = 2426;
+
+async fn seal_and_fence(sealer: &mut Client) -> i64 {
+    let outcome = seal::seal_phase1_waiting(sealer).await;
+    seal::seal_phase2(sealer, outcome.sealed_seg_seq, "wake")
+        .await
+        .expect("seal phase 2");
+    outcome.sealed_seg_seq
+}
+
+/// Drains batch `seg_seq` as a drain would: reads the keys its fenced read
+/// claims, then marks it drained. Returns the keys.
+async fn drain(client: &Client, seg_seq: i64) -> Vec<String> {
+    let keys = seal::fenced_keys(client, seg_seq)
+        .await
+        .expect("the batch's window");
+    client
+        .execute(
+            "update segments set state = 'drained' where seg_seq = $1",
+            &[&seg_seq],
+        )
+        .await
+        .expect("mark drained");
+    keys
+}
+
+async fn retire_pass(client: &mut Client) -> Vec<i16> {
+    retire::retire_drained_segments(client)
+        .await
+        .expect("retire")
+}
+
+async fn rows_in(client: &Client, slot: i16) -> i64 {
+    client
+        .query_one(&format!("select count(*) from seg_{slot}"), &[])
+        .await
+        .expect("count the slot")
+        .get(0)
+}
+
+/// Takes an xid on a table the ring never captures, in `writer`'s open
+/// transaction.
+async fn take_unrelated_xid(writer: &Client) {
+    writer
+        .batch_execute("insert into public.unrelated values (1)")
+        .await
+        .expect("an unrelated write");
+}
+
+/// What every ring writer does before it inserts (8b): takes its xid, then
+/// reads the mirror. Returns its xid (text) and the slot it read.
+async fn read_mirror(writer: &Client) -> (String, i16) {
+    let row = writer
+        .query_one(
+            "select pg_current_xact_id()::text, pg_sequence_last_value('ring_slot_mirror')",
+            &[],
+        )
+        .await
+        .expect("take an xid and read the mirror");
+    (row.get(0), row.get::<_, i64>(1) as i16)
+}
+
+async fn write_ring(writer: &Client, slot: i16, key: &str) {
+    writer
+        .execute(
+            &format!(
+                "insert into seg_{slot} (src_table, key, op, hop_gen) \
+                 values ('orders', $1, 'recompute', 0)"
+            ),
+            &[&key],
+        )
+        .await
+        .expect("the writer's ring row");
+}
+
+fn times(batches: &[Vec<String>], key: &str) -> usize {
+    batches.iter().flatten().filter(|k| *k == key).count()
+}
+
+async fn setup(db: &TestDatabase) -> Client {
+    let sealer = connect_raw(db.dsn()).await;
+    sealer
+        .batch_execute("create table public.unrelated (v int)")
+        .await
+        .expect("the unrelated table");
+    sealer
+}
+
+/// A prepared transaction's gid, unique to the database: gids are
+/// cluster-wide.
+fn gid(db: &TestDatabase, what: &str) -> String {
+    format!("{}_{what}", db.name())
+}
+
+/// **Retire depends on this Postgres behaviour, which is not documented.**
+/// `pg_sequence_last_value` takes `ROW EXCLUSIVE` on the sequence before it
+/// reads, owned by the top-level transaction until that transaction ends.
+/// Check (a) finds the ring writers in progress by that lock
+/// (`staging::retire`'s `RING_WRITERS_SQL`), so a writer that read a slot
+/// from the mirror holds the slot until it ends. Asserted here, as a role
+/// that is not a superuser: the lock shows in `pg_locks` with the writer's
+/// `transactionid` row; it survives a rolled-back savepoint and a plpgsql
+/// exception block; it stays until the transaction ends; it shows for a
+/// prepared transaction; and it is taken before the read.
+///
+/// **If this fails on a new Postgres major, do not weaken it.** Switch check
+/// (a) back to waiting for `xmin(S_P) > rot_xid` (every older transaction
+/// in the cluster), which is correct and only waits longer. A lock on a
+/// marker table or an advisory lock is no substitute: a rolled-back
+/// savepoint releases either. See #2426.
+#[tokio::test]
+async fn the_mirror_read_takes_a_lock_retire_can_see() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let admin = setup(&db).await;
+    let role = format!("w{}", db.name().replace('-', "_"));
+    admin
+        .batch_execute(&format!(
+            "create role {role} login; grant usage on schema {} to {role}",
+            trellis::dev::config::DEFAULT_SCHEMA
+        ))
+        .await
+        .expect("the watching role");
+    let watcher = connect_with(
+        &db.dsn().replace("user=postgres", &format!("user={role}")),
+        &testkit::raw::engine_session(),
+    )
+    .await;
+    let superuser: bool = watcher
+        .query_one(
+            "select rolsuper from pg_roles where rolname = current_user",
+            &[],
+        )
+        .await
+        .expect("read the role")
+        .get(0);
+    assert!(!superuser);
+    // As retire asks it: after a later xid (its `rot_xid`) has committed,
+    // so every writer below it is in the snapshot's in-progress list.
+    let writers = async || {
+        admin
+            .batch_execute("select pg_current_xact_id()")
+            .await
+            .expect("commit a later xid");
+        retire::ring_writers(&watcher).await.expect("ring writers")
+    };
+
+    // A plain writer, until it ends.
+    let writer = connect_raw(db.dsn()).await;
+    writer.batch_execute("begin").await.expect("begin");
+    let (xid, _) = read_mirror(&writer).await;
+    writer
+        .batch_execute("insert into public.unrelated values (1); select 1")
+        .await
+        .expect("more statements");
+    assert_eq!(writers().await, vec![xid.clone()], "the plain writer");
+    writer.batch_execute("commit").await.expect("commit");
+    assert!(writers().await.is_empty(), "released at commit");
+
+    // The read in a savepoint that rolls back.
+    writer
+        .batch_execute(
+            "begin; savepoint s; insert into public.unrelated values (2); \
+             select pg_sequence_last_value('ring_slot_mirror'); rollback to savepoint s",
+        )
+        .await
+        .expect("a read in a rolled-back savepoint");
+    let xid: String = writer
+        .query_one("select pg_current_xact_id()::text", &[])
+        .await
+        .expect("the xid")
+        .get(0);
+    assert_eq!(
+        writers().await,
+        vec![xid],
+        "after the rolled-back savepoint"
+    );
+    writer.batch_execute("rollback").await.expect("rollback");
+
+    // The read in a plpgsql exception block.
+    writer
+        .batch_execute(
+            "begin; select pg_current_xact_id(); \
+             do $$ begin \
+                 perform pg_sequence_last_value('ring_slot_mirror'); \
+                 raise exception 'undo the block'; \
+             exception when others then null; end $$",
+        )
+        .await
+        .expect("a read in an exception block");
+    let xid: String = writer
+        .query_one("select pg_current_xact_id()::text", &[])
+        .await
+        .expect("the xid")
+        .get(0);
+    assert_eq!(writers().await, vec![xid], "after the exception block");
+    writer.batch_execute("rollback").await.expect("rollback");
+
+    // A prepared transaction.
+    let prepared = gid(&db, "pin");
+    writer.batch_execute("begin").await.expect("begin");
+    let (xid, _) = read_mirror(&writer).await;
+    writer
+        .batch_execute(&format!("prepare transaction '{prepared}'"))
+        .await
+        .expect("prepare");
+    assert_eq!(writers().await, vec![xid], "the prepared transaction");
+    writer
+        .batch_execute(&format!("rollback prepared '{prepared}'"))
+        .await
+        .expect("rollback prepared");
+    assert!(writers().await.is_empty());
+
+    // Taken before the read: a reader queued on the lock reads the value
+    // set while it waited, where one that read first would return the old.
+    let before: i64 = admin
+        .query_one("select pg_sequence_last_value('ring_slot_mirror')", &[])
+        .await
+        .expect("the mirror")
+        .get(0);
+    let mut locker = connect_raw(db.dsn()).await;
+    let lock = locker.transaction().await.expect("begin");
+    // `ALTER SEQUENCE` holds `SHARE ROW EXCLUSIVE`, which the read's `ROW
+    // EXCLUSIVE` queues behind (`LOCK` refuses a sequence).
+    lock.batch_execute("alter sequence ring_slot_mirror cache 1")
+        .await
+        .expect("lock the mirror");
+    let writer_pid: i32 = writer
+        .query_one("select pg_backend_pid()", &[])
+        .await
+        .expect("pid")
+        .get(0);
+    writer.batch_execute("begin").await.expect("begin");
+    let (read, ()) = tokio::join!(
+        async {
+            writer
+                .query_one(
+                    "select pg_current_xact_id()::text, \
+                            pg_sequence_last_value('ring_slot_mirror')",
+                    &[],
+                )
+                .await
+                .expect("the queued read")
+                .get::<_, i64>(1)
+        },
+        async {
+            wait_until(
+                "the read queues on the mirror's lock",
+                Duration::from_secs(30),
+                async || {
+                    admin
+                        .query_one(
+                            "select exists (select 1 from pg_locks where pid = $1 \
+                             and relation = 'ring_slot_mirror'::regclass and not granted)",
+                            &[&writer_pid],
+                        )
+                        .await
+                        .expect("read pg_locks")
+                        .get(0)
+                },
+            )
+            .await;
+            lock.batch_execute(&format!(
+                "select setval('ring_slot_mirror', {}, true)",
+                (before + 1) % 4
+            ))
+            .await
+            .expect("move the mirror");
+            lock.commit().await.expect("release the lock");
+        },
+    );
+    assert_eq!(read, (before + 1) % 4, "the read follows the lock");
+    writer.batch_execute("rollback").await.expect("rollback");
+    admin
+        .batch_execute(&format!(
+            "select setval('ring_slot_mirror', {before}, true)"
+        ))
+        .await
+        .expect("restore the mirror");
+}
+
+/// A transaction that never read the mirror holds no slot, whatever its
+/// age: an open write on an unrelated table and a prepared one, both older
+/// than slot 1's rotation, leave slots 0 and 1 to retire. Waiting for every
+/// older transaction (`xmin > rot_xid`) would hold slot 1.
+#[tokio::test]
+async fn an_unrelated_transaction_holds_no_slot() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = setup(&db).await;
+
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    let open = connect_raw(db.dsn()).await;
+    open.batch_execute("begin").await.expect("begin");
+    take_unrelated_xid(&open).await;
+    let prepared = gid(&db, "unrelated");
+    let preparer = connect_raw(db.dsn()).await;
+    preparer
+        .batch_execute(&format!(
+            "begin; insert into public.unrelated values (1); prepare transaction '{prepared}'"
+        ))
+        .await
+        .expect("a prepared unrelated write");
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: both below its rot_xid
+    drain(&sealer, 1).await;
+    drain(&sealer, 2).await;
+
+    let retired = retire_pass(&mut sealer).await;
+    sealer
+        .batch_execute(&format!("rollback prepared '{prepared}'"))
+        .await
+        .expect("rollback prepared");
+    open.batch_execute("commit").await.expect("commit");
+    assert_eq!(retired, vec![0, 1]);
+}
+
+/// Rule 8a's order: (b)'s snapshot is taken after (c)'s lock. A row that
+/// (a) cannot see a writer of (here a direct insert that skipped the
+/// mirror, as a writer would with its `rot_xid` taken too early) commits
+/// between the candidate scan and the lock; (b) sees it and the slot
+/// stays. Read before the lock (`retire_rows_before_lock`), it is
+/// truncated.
+#[tokio::test]
+async fn rows_committed_before_the_lock_hold_the_slot() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = setup(&db).await;
+    let other = connect_raw(db.dsn()).await;
+    let gate = connect_raw(db.dsn()).await;
+
+    write_ring(&sealer, 0, "early").await;
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    drain(&sealer, 1).await;
+
+    gate.execute("select pg_advisory_lock($1)", &[&GATE])
+        .await
+        .expect("hold the gate");
+    let scope = PauseScope::new();
+    let reached = scope.arm(PausePoint::BeforeRetireLock, "seg_0", GATE);
+    let (retired, ()) = tokio::join!(with_scope(scope, retire_pass(&mut sealer)), async {
+        reached.await.expect("retire reached its lock");
+        write_ring(&other, 0, "between").await;
+        gate.execute("select pg_advisory_unlock($1)", &[&GATE])
+            .await
+            .expect("release the gate");
+    });
+    assert!(retired.is_empty(), "{retired:?}");
+    assert_eq!(rows_in(&sealer, 0).await, 2, "the row (b) saw is kept");
+}
+
+/// Rule 7's order: a writer that reads the mirror between a seal's flip and
+/// its mirror set reads the sealed slot, and its xid is below `rot_xid`,
+/// assigned after the set, so it holds the slot until it ends. With
+/// `rot_xid` taken before the set (`rot_xid_before_mirror_set`), the writer
+/// is younger than the rotation, retire frees the slot, and the writer's
+/// row lands in a `free` slot.
+#[tokio::test]
+async fn a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = setup(&db).await;
+    let writer = connect_raw(db.dsn()).await;
+    let gate = connect_raw(db.dsn()).await;
+
+    let outcome = seal::seal_phase1_waiting(&mut sealer).await; // segment 1, slot 0
+    gate.execute("select pg_advisory_lock($1)", &[&GATE])
+        .await
+        .expect("hold the gate");
+    let scope = PauseScope::new();
+    let reached = scope.arm(
+        PausePoint::BeforeMirrorSet,
+        &outcome.sealed_seg_seq.to_string(),
+        GATE,
+    );
+    let (sealed, slot) = tokio::join!(
+        with_scope(
+            scope,
+            seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
+        ),
+        async {
+            reached.await.expect("phase 2 reached the mirror set");
+            writer.batch_execute("begin").await.expect("begin");
+            let (_, slot) = read_mirror(&writer).await;
+            gate.execute("select pg_advisory_unlock($1)", &[&GATE])
+                .await
+                .expect("release the gate");
+            slot
+        },
+    );
+    sealed.expect("seal phase 2");
+    assert_eq!(slot, 0, "the writer read the sealed slot");
+    let mut batches = vec![drain(&sealer, 1).await];
+
+    let retired = retire_pass(&mut sealer).await;
+    assert!(retired.is_empty(), "the writer holds slot 0: {retired:?}");
+
+    write_ring(&writer, slot, "late").await;
+    writer.batch_execute("commit").await.expect("commit");
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: claims the row
+    batches.push(drain(&sealer, 2).await);
+    assert_eq!(retire_pass(&mut sealer).await, vec![0, 1]);
+    assert_eq!(times(&batches, "late"), 1);
+}
+
+/// (a) matches `pg_locks`' 32-bit xids against full ones: a writer that
+/// took its xid below the 32-bit epoch boundary, read slot 0, and stays
+/// open while the rotation's `rot_xid` lands past the boundary, holds the
+/// slot. Compared in 32 bits (`retire_xid32`), the writer reads as younger
+/// than `rot_xid` and the slot is freed under it.
+#[tokio::test]
+async fn a_writer_below_the_epoch_boundary_holds_its_slot_past_it() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    cluster.age_xids_to_epoch_edge(XID_PAGE);
+    let mut sealer = setup(&db).await;
+    let writer = connect_raw(db.dsn()).await;
+
+    writer.batch_execute("begin").await.expect("begin");
+    let (xid, slot) = read_mirror(&writer).await;
+    assert_eq!(slot, 0);
+    cluster.burn_xids(XID_PAGE);
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    let crossed: bool = sealer
+        .query_one(
+            "select div(rot_xid::text::numeric, 4294967296) \
+                    > div($1::text::numeric, 4294967296) \
+             from ring_slots where slot = 0",
+            &[&xid],
+        )
+        .await
+        .expect("read rot_xid")
+        .get(0);
+    let rot: String = sealer
+        .query_one("select rot_xid::text from ring_slots where slot = 0", &[])
+        .await
+        .expect("rot_xid")
+        .get(0);
+    assert!(
+        crossed,
+        "rot_xid {rot} is past the boundary the writer ({xid}) is below"
+    );
+    let mut batches = vec![drain(&sealer, 1).await];
+
+    let retired = retire_pass(&mut sealer).await;
+    assert!(retired.is_empty(), "the writer holds slot 0: {retired:?}");
+
+    write_ring(&writer, slot, "late").await;
+    writer.batch_execute("commit").await.expect("commit");
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: claims the row
+    batches.push(drain(&sealer, 2).await);
+    assert_eq!(retire_pass(&mut sealer).await, vec![0, 1]);
+    assert_eq!(times(&batches, "late"), 1);
+}
+
+/// How a late writer runs ([`a_late_writer_is_applied_once`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Late {
+    ReadCommitted,
+    RepeatableRead,
+    /// Also reads the mirror and writes a row inside a savepoint it rolls
+    /// back, before the rotation.
+    RolledBackSavepoint,
+}
+
+/// A writer that takes its xid on an unrelated table, stays open across a
+/// rotation and that slot's retire, then writes the ring, is applied
+/// exactly once. Until it reads the mirror it holds nothing: the slot
+/// sealed meanwhile retires. One whose savepoint read the mirror and rolled
+/// back holds that slot to its end (the lock survives the rollback), and
+/// the rolled-back row is applied nowhere.
+async fn a_late_writer_is_applied_once(late: Late) {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = setup(&db).await;
+    let writer = connect_raw(db.dsn()).await;
+
+    write_ring(&sealer, 0, "early").await;
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    let mut batches = vec![drain(&sealer, 1).await];
+    assert_eq!(retire_pass(&mut sealer).await, vec![0]);
+
+    writer
+        .batch_execute(match late {
+            Late::RepeatableRead => "begin isolation level repeatable read",
+            _ => "begin",
+        })
+        .await
+        .expect("begin");
+    take_unrelated_xid(&writer).await;
+    if late == Late::RolledBackSavepoint {
+        writer
+            .batch_execute("savepoint s")
+            .await
+            .expect("savepoint");
+        let (_, slot) = read_mirror(&writer).await;
+        assert_eq!(slot, 1);
+        write_ring(&writer, slot, "rolled back").await;
+        writer
+            .batch_execute("rollback to savepoint s")
+            .await
+            .expect("rollback to savepoint");
+    }
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: the writer in flight
+    batches.push(drain(&sealer, 2).await);
+    let retired = retire_pass(&mut sealer).await;
+    if late == Late::RolledBackSavepoint {
+        assert!(
+            retired.is_empty(),
+            "the savepoint's read holds slot 1: {retired:?}"
+        );
+    } else {
+        assert_eq!(retired, vec![1], "an unrelated xid holds nothing");
+    }
+
+    let (_, slot) = read_mirror(&writer).await;
+    assert_eq!(slot, 2);
+    write_ring(&writer, slot, "late").await;
+    writer.batch_execute("commit").await.expect("commit");
+    seal_and_fence(&mut sealer).await; // segment 3, slot 2: claims the row
+    batches.push(drain(&sealer, 3).await);
+    let retired = retire_pass(&mut sealer).await;
+    assert!(retired.contains(&2), "{retired:?}");
+    assert!(
+        late != Late::RolledBackSavepoint || retired.contains(&1),
+        "slot 1 goes once the writer ends: {retired:?}"
+    );
+    assert_eq!(times(&batches, "late"), 1, "{batches:?}");
+    assert_eq!(times(&batches, "rolled back"), 0, "{batches:?}");
+    assert_eq!(times(&batches, "early"), 1, "{batches:?}");
+}
+
+#[tokio::test]
+async fn a_late_writer_at_read_committed_is_applied_once() {
+    a_late_writer_is_applied_once(Late::ReadCommitted).await;
+}
+
+#[tokio::test]
+async fn a_late_writer_at_repeatable_read_is_applied_once() {
+    a_late_writer_is_applied_once(Late::RepeatableRead).await;
+}
+
+#[tokio::test]
+async fn a_late_writer_after_a_rolled_back_savepoint_is_applied_once() {
+    a_late_writer_is_applied_once(Late::RolledBackSavepoint).await;
+}
+
+/// A prepared writer holds the slot it wrote: it read the mirror, so its
+/// lock outlives its session, and (b) can't see its uncommitted row. Once
+/// committed, the row is applied exactly once and the slot retires.
+#[tokio::test]
+async fn a_prepared_writer_holds_its_slot_and_is_applied_once() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = setup(&db).await;
+    let writer = connect_raw(db.dsn()).await;
+    let prepared = gid(&db, "writer");
+
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    let mut batches = vec![drain(&sealer, 1).await];
+    writer.batch_execute("begin").await.expect("begin");
+    take_unrelated_xid(&writer).await;
+    let (_, slot) = read_mirror(&writer).await;
+    assert_eq!(slot, 1);
+    write_ring(&writer, slot, "late").await;
+    writer
+        .batch_execute(&format!("prepare transaction '{prepared}'"))
+        .await
+        .expect("prepare");
+    drop(writer);
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: the writer prepared
+    batches.push(drain(&sealer, 2).await);
+    let retired = retire_pass(&mut sealer).await;
+    assert_eq!(retired, vec![0], "the prepared writer holds slot 1");
+
+    sealer
+        .batch_execute(&format!("commit prepared '{prepared}'"))
+        .await
+        .expect("commit prepared");
+    seal_and_fence(&mut sealer).await; // segment 3, slot 2: claims the row
+    batches.push(drain(&sealer, 3).await);
+    assert_eq!(retire_pass(&mut sealer).await, vec![1, 2]);
+    assert_eq!(times(&batches, "late"), 1, "{batches:?}");
+}

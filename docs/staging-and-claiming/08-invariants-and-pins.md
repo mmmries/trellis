@@ -170,6 +170,15 @@ ordinary end-to-end tests pass against every one of these bugs.
       drain interleavings.
 - **Retire-then-seal on the same slot.** Assert a re-seeded slot is never
       truncated by a stale reclaimer.
+- **Retire waits for ring writers, not every old transaction.** A writer
+      that read a slot from the mirror holds it to its end, through a
+      rolled-back savepoint and as a prepared transaction; an unrelated
+      transaction holds nothing; (b) runs after (c)
+      ([06](06-cleanup-and-reclaim.md#retiring-a-batch);
+      `retire_writers.rs`, which also pins the Postgres lock retire reads).
+      Plants: `retire_no_writer_test`, `retire_xid32`,
+      `retire_rows_before_lock`, `retire_no_rows_check`, `retire_no_xip_arm`,
+      `rot_xid_before_mirror_set`.
 - **The `row_txid` index is built where no writer can reach the slot.** The
       flip, retire and the behind-every-writer pass each build it; the pass
       never builds or waits on the active slot, the mirror's, a phase-gap

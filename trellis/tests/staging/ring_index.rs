@@ -348,6 +348,12 @@ async fn a_writer_mid_transaction_in_the_slot_holds_it_back_without_a_wait() {
     insert_rows(&c, 0, 50_000).await;
     let mut writer = connect_raw(db.dsn()).await;
     let open = writer.transaction().await.expect("begin");
+    open.query_one(
+        "select pg_current_xact_id(), pg_sequence_last_value('ring_slot_mirror')",
+        &[],
+    )
+    .await
+    .expect("take an xid and read the mirror, as every ring writer does");
     open.execute(
         "insert into seg_0 (src_table, key, op, hop_gen) values ('orders', 'w', 'recompute', 0)",
         &[],
@@ -365,11 +371,12 @@ async fn a_writer_mid_transaction_in_the_slot_holds_it_back_without_a_wait() {
     assert_eq!(indexes(&c).await[0], SlotIndex::Valid);
 }
 
-/// A transaction whose xid is below the slot's `rot_xid` holds the slot
-/// back even if it never touched it: it may have read the old mirror and
-/// yet write there. One that took its xid after the rotation doesn't.
+/// A ring writer whose xid is below the slot's `rot_xid` holds the slot
+/// back though it never inserted: it read the old slot from the mirror and
+/// may yet write there. A transaction below `rot_xid` that never read the
+/// mirror doesn't, nor does one that took its xid after the rotation.
 #[tokio::test]
-async fn a_transaction_older_than_the_rotation_holds_the_slot_back() {
+async fn a_writer_older_than_the_rotation_holds_the_slot_back() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut c = connect_raw(db.dsn()).await;
@@ -378,20 +385,33 @@ async fn a_transaction_older_than_the_rotation_holds_the_slot_back() {
     let mut old = connect_raw(db.dsn()).await;
     let old_txn = old.transaction().await.expect("begin");
     old_txn
+        .query_one(
+            "select pg_current_xact_id(), pg_sequence_last_value('ring_slot_mirror')",
+            &[],
+        )
+        .await
+        .expect("assign xid and read the mirror");
+    let mut unrelated = connect_raw(db.dsn()).await;
+    let unrelated_txn = unrelated.transaction().await.expect("begin");
+    unrelated_txn
         .query_one("select pg_current_xact_id()", &[])
         .await
         .expect("assign xid");
-    seal_and_fence(&mut c).await; // 1: slot 0 rotated away, `old` below its rot_xid
+    seal_and_fence(&mut c).await; // 1: slot 0 rotated away, both below its rot_xid
     let mut young = connect_raw(db.dsn()).await;
     let young_txn = young.transaction().await.expect("begin");
     young_txn
-        .query_one("select pg_current_xact_id()", &[])
+        .query_one(
+            "select pg_current_xact_id(), pg_sequence_last_value('ring_slot_mirror')",
+            &[],
+        )
         .await
-        .expect("assign xid");
+        .expect("assign xid and read the mirror");
     assert!(!pass(&mut c).await.contains(&0));
     old_txn.commit().await.expect("commit");
     assert!(pass(&mut c).await.contains(&0));
     young_txn.commit().await.expect("commit");
+    unrelated_txn.commit().await.expect("commit");
 }
 
 /// A slot whose lock another transaction holds is skipped at once
@@ -692,6 +712,12 @@ async fn the_seals_sizing_runs_pinned_only_with_an_in_progress_list() {
     // committed before batch 2 seals, so the seal gate lets it.
     let mut writer = connect_raw(db.dsn()).await;
     let open = writer.transaction().await.expect("begin");
+    open.query_one(
+        "select pg_current_xact_id(), pg_sequence_last_value('ring_slot_mirror')",
+        &[],
+    )
+    .await
+    .expect("take an xid and read the mirror, as every ring writer does");
     open.execute(
         "insert into seg_0 (src_table, key, op, hop_gen) values ('orders', 'w', 'recompute', 0)",
         &[],
