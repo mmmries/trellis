@@ -208,8 +208,17 @@ impl Ring<'_> {
     /// The changes I2 refuses are always a prefix of a key's in `lsn` order,
     /// so the rest are the changes the target hasn't applied.
     ///
-    /// `__unledgered` says the key has no entry on `ledger` at all, which
-    /// [`Self::uncertain_keys_sql`] reads.
+    /// That telescoping holds only while a transaction's rows of the key are
+    /// applied together. A two-phase seal's phase gap can split one
+    /// transaction across two batches (ADR-0002, "The seal fence under
+    /// application writers"): with its first batch applied, its rows still
+    /// unapplied no longer telescope to the row the target holds. `__split`
+    /// marks such a key: a transaction with an unapplied change of it has
+    /// another ring row of it that is applied, found through each slot's
+    /// `row_txid` index.
+    ///
+    /// `__unledgered` says the key has no entry on `ledger` at all. Both
+    /// flags are read by [`Self::uncertain_keys_sql`].
     pub(super) fn one_to_one_ctes(&self, ledger: &super::one_to_one_ledger::LedgerRef) -> String {
         let rows = self.cte("rows");
         let pend = self.cte("pend");
@@ -218,7 +227,7 @@ impl Ring<'_> {
             "{rows} as materialized ({rows_sql}), \
              {pend} as materialized ( \
                  with s as ( \
-                 select d.__key, d.__lsn, \
+                 select d.__key, d.__txid, d.__lsn, \
                         {old} as __old, {new} as __new, {live} as __live, \
                         l.{key_col} is null as __unledgered \
                  from {rows} d \
@@ -232,8 +241,15 @@ impl Ring<'_> {
                    and (l.{applied} is null or d.__lsn > l.{applied}) \
                    and d.__lsn > coalesce( \
                        (select floor from ledger_truncate_floor where target_table = {floor}), \
-                       '0/0'::pg_lsn)) \
-                 select distinct on (__k) __k, __i, __unledgered from ( \
+                       '0/0'::pg_lsn)), \
+                 c as (select __txid, __key, count(*) as __n from {rows} \
+                       group by __txid, __key), \
+                 split as (select c.__key from c \
+                           where exists (select 1 from s \
+                                         where s.__txid = c.__txid and s.__key = c.__key) \
+                             and {ring_count} > c.__n) \
+                 select distinct on (__k) __k, __i, __unledgered, \
+                        __k in (select __key from split) as __split from ( \
                      select __key as __k, __i, bool_or(__unledgered) as __unledgered, \
                             0 as __last, min(__lsn) filter (where __sgn < 0) as __at \
                      from (select __key, __lsn, __unledgered, -1 as __sgn, __old as __i from s \
@@ -252,6 +268,11 @@ impl Ring<'_> {
             ),
             live = image_or_null("d.__n"),
             rows_sql = self.rows_sql(),
+            ring_count = per_ring_table(" + ", |_, table| format!(
+                "(select count(*) from {table} r where r.row_txid = c.__txid \
+                    and r.src_table = {src} and r.key = c.__key)",
+                src = quote_literal(self.src_table),
+            )),
             id = self.transform_id,
             src = quote_literal(self.src_table),
             ledger = ledger.ident,
@@ -270,8 +291,9 @@ impl Ring<'_> {
 
     /// The keys (`(__k)`) of a 1-1 page the comparison can't vouch for: those
     /// with an unapplied row that isn't subtractable, held keys whose parked
-    /// origin is unknown, and keys with no ledger entry that had a row before
-    /// their unapplied changes. Applying a change always leaves an
+    /// origin is unknown, keys a transaction split across two batches
+    /// ([`Self::one_to_one_ctes`]'s `__split`), and keys with no ledger entry
+    /// that had a row before their unapplied changes. Applying a change always leaves an
     /// entry (a delete its tombstone), so only a build makes the last kind:
     /// it read the source past a change still in the ring, and wrote no entry
     /// for a row that change had already changed or deleted. Until the change
@@ -301,7 +323,8 @@ impl Ring<'_> {
              union select ph.key from poison_held ph \
              where ph.transform_id = {id} and ph.src_table = {src} and ph.origin_lsn is null \
              union select __k from {pend} \
-             where __unledgered and jsonb_typeof(__i) = 'object'{member}",
+             where __unledgered and jsonb_typeof(__i) = 'object'{member} \
+             union select __k from {pend} where __split",
             rows = self.cte("rows"),
             pend = self.cte("pend"),
             id = self.transform_id,
