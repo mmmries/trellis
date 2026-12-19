@@ -1814,13 +1814,13 @@ rollback_with_floors() {
 ring_takeover() {
   local db=ring dump_secs=20 stall_secs=40 t0 secs states full iters dump_pid stall_pid
   sql "$port" "$db" -c "create table r(id bigint primary key, g bigint not null, v bigint not null)" \
-    -c "create table q(id bigint primary key, v bigint not null)" \
+    -c "create index on r(g)" -c "create table q(id bigint primary key, v bigint not null)" \
     -c "insert into r select g, g % 11, g from generate_series(1, 2000) g" \
     -c "insert into q select g, g from generate_series(1, 500) g"
   seed_rows=$((seed_rows + 2500))
-  apply_old "$db" 'TRANSFORM r_agg FROM r GROUP BY g SELECT g AS g, COUNT(*) AS n, SUM(v) AS s' || return 0
-  apply_old "$db" 'TRANSFORM r_copy FROM r SELECT g AS g, v AS v' || return 0
-  apply_old "$db" 'TRANSFORM q_copy FROM q SELECT v AS v' || return 0
+  apply_old "$db" 'TRANSFORM r_agg FROM r GROUP BY g SELECT g AS g, COUNT(*) AS n, SUM(v) AS s' || { record FAIL ring "$old_tag refused a definition (see $logs/apply-old.log)"; return 0; }
+  apply_old "$db" 'TRANSFORM r_copy FROM r SELECT g AS g, v AS v' || { record FAIL ring "$old_tag refused a definition (see $logs/apply-old.log)"; return 0; }
+  apply_old "$db" 'TRANSFORM q_copy FROM q SELECT v AS v' || { record FAIL ring "$old_tag refused a definition (see $logs/apply-old.log)"; return 0; }
   run_bg old-ring "$port" "$db" "$old_bin"
   WAIT=180 wait_all "$port" "$db" "$old_bin" live r_agg r_copy q_copy || { record FAIL ring "$old_tag did not bring the definitions live"; stop_run old-ring; return 0; }
   : >"$work/ring-writers.on"; : >"$work/ring-iters.log"
@@ -1838,12 +1838,14 @@ ring_takeover() {
   ) &
   bg_pids+=("$!")
   sleep 3
-  # The old release stages and seals, but drains nothing: the ring fills.
+  # The old release stages and seals, but drains nothing: the ring fills,
+  # every slot owned by a registry row (a drained one keeps its slot until
+  # its successor drains), so its next seal is RingFull.
   stop_run old-ring
   run_bg old-ring-stage "$port" "$db" "$old_bin" --drain-threads 0
   full=0
   for _ in $(seq 1 60); do
-    if [ "$(scalar "$port" "$db" "select count(*) from trellis.segments where state <> 'drained' and fence_snapshot is not null")" -ge 3 ]; then full=1; break; fi
+    if [ "$(scalar "$port" "$db" "select count(distinct ring_slot) from trellis.segments")" -ge 4 ]; then full=1; break; fi
     sleep 0.5
   done
   sleep 4
