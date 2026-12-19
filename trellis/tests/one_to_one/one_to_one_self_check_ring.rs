@@ -165,8 +165,7 @@ async fn a_pending_truncate_leaves_every_key_uncertain() {
 /// A 1-1 page reads the ring through the helper the group and `JOIN` pages
 /// share: every slot through its `row_txid` index, from the drained
 /// prefix's fence up, never by a sequential scan; the slot the active
-/// segment owns is read whole. (A split transaction's probe of each slot
-/// runs only for a pending change, so it may never execute.)
+/// segment owns is read whole.
 #[tokio::test]
 async fn a_one_to_one_page_reads_the_ring_by_its_row_txid_index() {
     let mut d = start().await;
@@ -200,7 +199,7 @@ async fn a_one_to_one_page_reads_the_ring_by_its_row_txid_index() {
     }
     let active = scans(slots.last().unwrap());
     assert!(
-        active.iter().any(|l| !l.contains("(never executed)")),
+        active.iter().all(|l| !l.contains("(never executed)")),
         "the active slot:\n{plan}"
     );
 }

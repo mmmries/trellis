@@ -187,7 +187,7 @@ view stay separate.
 A 1-1 page expects a key as the row before its unapplied changes, read off their
 transition rows, since a nested write's capture comes first with a mid-statement old
 image. It can't vouch for a key with no ledger entry that had such a row (a build read
-the source past those changes), nor for a key whose unapplied change belongs to a
-transaction with another, applied ring row of that key: a two-phase seal's phase gap
-split the transaction across two batches, and its unapplied rows no longer telescope to
-the row the target holds.
+the source past those changes), nor for a key with an unapplied phase-gap row
+([03](03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about)). That row's
+transaction may have rows in the batch before, already applied, and retire may have
+truncated them: its unapplied rows then no longer telescope to the row the target holds.

@@ -39,7 +39,9 @@ use crate::pool::{quote_ident, quote_literal};
 
 use super::ImageColumns;
 use super::converge::per_ring_table;
-use super::page::{pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
+use super::page::{
+    pending_prefix_sql, phase_gap_row_sql, ring_pending_range_sql, ring_row_pending_sql,
+};
 
 /// The weight column of [`Ring::weighted_sql`]'s rows.
 pub(super) const WEIGHT: &str = "__trellis_w";
@@ -131,7 +133,7 @@ impl Ring<'_> {
              {sides} as materialized ({sides_sql}), \
              {kept} as materialized ({kept_sql}), ",
             rows = self.cte("rows"),
-            rows_sql = self.rows_sql(),
+            rows_sql = self.rows_sql(false),
             sides = self.cte("sides"),
             sides_sql = self.sides_sql(),
             kept = self.cte("kept"),
@@ -143,8 +145,9 @@ impl Ring<'_> {
     /// `(__txid, __lsn, __key, __op, __o, __n, __x, __kind)`. `__kind` is
     /// `side` for a change whose images apply as deltas, `uncertain` for one
     /// that can't be subtracted but names its groups, and `global` for an op
-    /// that touches every group.
-    fn rows_sql(&self) -> String {
+    /// that touches every group. With `phase_gap`, also `__gap`: whether the
+    /// row is a phase-gap row ([`phase_gap_row_sql`]).
+    fn rows_sql(&self, phase_gap: bool) -> String {
         let src = quote_literal(self.src_table);
         let id = self.transform_id;
         let held_keys = format!(
@@ -152,9 +155,14 @@ impl Ring<'_> {
                      where hk.transform_id = {id} and hk.src_table = {src})"
         );
         let arms = per_ring_table(" union all ", |slot, table| {
+            let gap = if phase_gap {
+                format!("{} as __gap, ", phase_gap_row_sql(slot, "r"))
+            } else {
+                String::new()
+            };
             format!(
                 "select r.row_txid as __txid, r.lsn as __lsn, r.key as __key, r.op as __op, \
-                        r.old_image as __o, r.new_image as __n, r.transition_images as __x, \
+                        r.old_image as __o, r.new_image as __n, r.transition_images as __x, {gap}\
                         case when r.op not in ('insert', 'update', 'delete', 'recompute') \
                                   then 'global' \
                              when r.op = 'recompute' or h.unknown then 'uncertain' \
@@ -212,10 +220,10 @@ impl Ring<'_> {
     /// applied together. A two-phase seal's phase gap can split one
     /// transaction across two batches (ADR-0002, "The seal fence under
     /// application writers"): with its first batch applied, its rows still
-    /// unapplied no longer telescope to the row the target holds. `__split`
-    /// marks such a key: a transaction with an unapplied change of it has
-    /// another ring row of it that is applied, found through each slot's
-    /// `row_txid` index.
+    /// unapplied no longer telescope to the row the target holds. Its rows in
+    /// the later batch are phase-gap rows, so `__split` marks a key with an
+    /// unapplied phase-gap row. The applied half can't be the test: retire
+    /// may have truncated its slot.
     ///
     /// `__unledgered` says the key has no entry on `ledger` at all. Both
     /// flags are read by [`Self::uncertain_keys_sql`].
@@ -227,7 +235,7 @@ impl Ring<'_> {
             "{rows} as materialized ({rows_sql}), \
              {pend} as materialized ( \
                  with s as ( \
-                 select d.__key, d.__txid, d.__lsn, \
+                 select d.__key, d.__lsn, d.__gap, \
                         {old} as __old, {new} as __new, {live} as __live, \
                         l.{key_col} is null as __unledgered \
                  from {rows} d \
@@ -241,15 +249,9 @@ impl Ring<'_> {
                    and (l.{applied} is null or d.__lsn > l.{applied}) \
                    and d.__lsn > coalesce( \
                        (select floor from ledger_truncate_floor where target_table = {floor}), \
-                       '0/0'::pg_lsn)), \
-                 c as (select __txid, __key, count(*) as __n from {rows} \
-                       group by __txid, __key), \
-                 split as (select c.__key from c \
-                           where exists (select 1 from s \
-                                         where s.__txid = c.__txid and s.__key = c.__key) \
-                             and {ring_count} > c.__n) \
+                       '0/0'::pg_lsn)) \
                  select distinct on (__k) __k, __i, __unledgered, \
-                        __k in (select __key from split) as __split from ( \
+                        __k in (select __key from s where __gap) as __split from ( \
                      select __key as __k, __i, bool_or(__unledgered) as __unledgered, \
                             0 as __last, min(__lsn) filter (where __sgn < 0) as __at \
                      from (select __key, __lsn, __unledgered, -1 as __sgn, __old as __i from s \
@@ -267,12 +269,7 @@ impl Ring<'_> {
                 "case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'new' else d.__n end"
             ),
             live = image_or_null("d.__n"),
-            rows_sql = self.rows_sql(),
-            ring_count = per_ring_table(" + ", |_, table| format!(
-                "(select count(*) from {table} r where r.row_txid = c.__txid \
-                    and r.src_table = {src} and r.key = c.__key)",
-                src = quote_literal(self.src_table),
-            )),
+            rows_sql = self.rows_sql(true),
             id = self.transform_id,
             src = quote_literal(self.src_table),
             ledger = ledger.ident,
@@ -291,14 +288,15 @@ impl Ring<'_> {
 
     /// The keys (`(__k)`) of a 1-1 page the comparison can't vouch for: those
     /// with an unapplied row that isn't subtractable, held keys whose parked
-    /// origin is unknown, keys a transaction split across two batches
+    /// origin is unknown, keys with an unapplied phase-gap row, whose
+    /// transaction a seal may have split across two batches
     /// ([`Self::one_to_one_ctes`]'s `__split`), and keys with no ledger entry
-    /// that had a row before their unapplied changes. Applying a change always leaves an
-    /// entry (a delete its tombstone), so only a build makes the last kind:
-    /// it read the source past a change still in the ring, and wrote no entry
-    /// for a row that change had already changed or deleted. Until the change
-    /// drains, that row is not what the target holds. In a statement
-    /// with [`Self::one_to_one_ctes`]'s CTEs.
+    /// that had a row before their unapplied changes. Applying a change
+    /// always leaves an entry (a delete its tombstone), so only a build makes
+    /// the last kind: it read the source past a change still in the ring, and
+    /// wrote no entry for a row that change had already changed or deleted.
+    /// Until the change drains, that row is not what the target holds. In a
+    /// statement with [`Self::one_to_one_ctes`]'s CTEs.
     pub(super) fn uncertain_keys_sql(&self) -> String {
         self.uncertain_keys_sql_where(None)
     }
@@ -571,7 +569,7 @@ mod tests {
         };
         let keys: Vec<String> = conn
             .query(
-                &format!("select __key from ({}) x order by 1", ring.rows_sql()),
+                &format!("select __key from ({}) x order by 1", ring.rows_sql(false)),
                 &[],
             )
             .await

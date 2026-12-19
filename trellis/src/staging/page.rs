@@ -317,6 +317,23 @@ pub(crate) fn shown_by_prefix_sql(slot: i16, alias: &str) -> String {
     )
 }
 
+/// SQL, over ring row `alias` of ring slot `slot` and the prefix `pfx`
+/// ([`pending_prefix_sql`]): true when the row is a two-phase seal's
+/// phase-gap row, owned by the batch after the first fence that shows it
+/// ([`ring_row_pending_sql`]). Its transaction committed in that seal's
+/// phase gap and may have rows in the earlier batch too (ADR-0002, "The seal
+/// fence under application writers"), which retire can truncate first.
+/// A later fence shows the row too, but its successor owns `slot` only once
+/// the slot has been truncated and reused, so for a row still in the ring
+/// the test is exact.
+pub(crate) fn phase_gap_row_sql(slot: i16, alias: &str) -> String {
+    format!(
+        "exists (select 1 from segments n join segments k on k.seg_seq = n.seg_seq - 1 \
+                 where n.ring_slot = {slot} and k.seg_seq >= coalesce(pfx.base, 0) \
+                   and pg_visible_in_snapshot({alias}.row_txid, k.fence_snapshot))"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,6 +891,64 @@ mod tests {
         // Batch 3 sealed but not drained: its phase-gap row is pending.
         set_state(&client, 3, "sealed").await;
         assert_pending(&client, &[(2, "gap-of-3", true)]).await;
+    }
+
+    /// [`phase_gap_row_sql`] names exactly the rows owned by the batch after
+    /// their first fence: `P + 1`'s, a later batch's, and with no `S_P`
+    /// at all. A batch's own row and a late row (in an older slot, first
+    /// seen by its fence) are not, nor is a row no fence sees yet.
+    #[tokio::test]
+    async fn a_phase_gap_row_is_one_its_first_fences_successor_owns() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, Some(0), "drained", Some("1010:1010:")),
+                batch(2, Some(1), "sealed", Some("1020:1020:")),
+                batch(3, Some(2), "drained", Some("1030:1030:")),
+                batch(4, Some(3), "active", None),
+            ],
+            &[
+                (1, "gap-of-2", 1005),
+                (3, "gap-of-4", 1025),
+                (2, "gap-of-3", 1015),
+                (2, "own-3", 1025),
+                (1, "own-2", 1015),
+                (1, "late-of-3", 1025),
+                (3, "unfenced", 1035),
+            ],
+        )
+        .await;
+        let gap = |slot: i16, key: &'static str| {
+            let client = &client;
+            async move {
+                let row = client
+                    .query_one(
+                        &format!(
+                            "with pfx as materialized ({prefix}) \
+                             select {gap} from seg_{slot} r, pfx where r.key = $1",
+                            prefix = pending_prefix_sql(),
+                            gap = phase_gap_row_sql(slot, "r"),
+                        ),
+                        &[&key],
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("gap {key}: {e}"));
+                row.get::<_, bool>(0)
+            }
+        };
+        for (slot, key, want) in [
+            (1, "gap-of-2", true),
+            (3, "gap-of-4", true),
+            (2, "gap-of-3", true),
+            (2, "own-3", false),
+            (1, "own-2", false),
+            (1, "late-of-3", false),
+            (3, "unfenced", false),
+        ] {
+            assert_eq!(gap(slot, key).await, want, "row {key} of slot {slot}");
+        }
+        // With no drained prefix, the gap row of batch 2 still is one.
+        set_state(&client, 1, "sealed").await;
+        assert!(gap(1, "gap-of-2").await);
     }
 
     /// No row at or below `P` (genesis, a restore): `S_P` is empty, every

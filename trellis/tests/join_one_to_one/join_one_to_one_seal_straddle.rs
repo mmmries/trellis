@@ -288,6 +288,36 @@ async fn a_one_to_one_target_holds_a_split_transactions_key_uncertain() {
     assert_eq!(no_unchecked_divergence(&d).await, Vec::<String>::new());
 }
 
+/// The batch-`k` half can be gone while `k + 1` is pending: retire may
+/// truncate a slot once every row in it is applied. The truncate stands in
+/// for that, so the key's only ring row is the outer one, and it is still
+/// uncertain.
+#[tokio::test]
+async fn a_split_transaction_stays_uncertain_once_its_first_slot_is_truncated() {
+    for definition in [JOIN, ONE_TO_ONE] {
+        let mut d = start(definition).await;
+        let k = straddle(&mut d, "update public.a set x = 25 where id = 40").await;
+        d.drain(k, "k").await;
+        let slot: i16 = d
+            .ctl
+            .query_one("select ring_slot from segments where seg_seq = $1", &[&k])
+            .await
+            .expect("batch k's slot")
+            .get(0);
+        d.ctl
+            .batch_execute(&format!("truncate seg_{slot}"))
+            .await
+            .expect("truncate batch k's slot");
+        assert_eq!(ring_rows(&d, "40").await.len(), 1, "the outer row alone");
+        let keys = no_unchecked_divergence(&d).await;
+        assert_eq!(keys, ["40"], "{definition}: 40 is re-checked");
+
+        let next = d.seal().await;
+        d.drain(next, "k+1").await;
+        assert_eq!(no_unchecked_divergence(&d).await, Vec::<String>::new());
+    }
+}
+
 /// The negative control: a nested write in one batch, after an earlier
 /// transaction of the same key drained, is subtracted exactly. Its key is
 /// not uncertain, on either path.
@@ -301,7 +331,12 @@ async fn a_transaction_in_one_batch_keeps_its_exact_subtraction() {
         d.write("update public.a set x = 25 where id = 40").await;
         let pending = d.seal().await;
         let rows = ring_rows(&d, "40").await;
-        assert_eq!(rows.len(), 4, "two transactions of two rows: {rows:?}");
+        let last = &rows.last().expect("the pending rows").1;
+        assert_eq!(
+            rows.iter().filter(|(_, txid)| txid == last).count(),
+            2,
+            "the pending transaction's nested and outer rows: {rows:?}"
+        );
 
         assert_eq!(
             no_unchecked_divergence(&d).await,
