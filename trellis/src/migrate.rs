@@ -271,7 +271,7 @@ pub async fn migrate_with_report(pool: &Pool, config: &Config) -> Result<Migrate
 /// version `last`, declaring the catalog floor `floor`, claimed as
 /// `config`'s binary version. Released migrations are never edited, so this
 /// builds the catalog of the release whose last migration is `last`.
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(feature = "internals")]
 pub async fn migrate_as_release_through(
     config: &Config,
     last: i32,
