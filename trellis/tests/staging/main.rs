@@ -10,6 +10,7 @@
 #[allow(dead_code, unused_imports)]
 mod support;
 
+mod aggregate_release_rehold;
 mod apply;
 mod apply_entrypoint;
 mod attribution;
