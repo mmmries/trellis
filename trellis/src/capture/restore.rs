@@ -80,7 +80,7 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     // Two passes responding at once take turns, and a seal waits. The order
     // is definition rows, then this pointer, then `segments` rows, then
     // `ring_slots` rows (with #2452's rotation), and a seal takes them the
-    // same way (`staging::seal::active_pointer_for_update`): the delete
+    // same way (`staging::seal::active_pointer`): the delete
     // below waits on a seal's active-row lock, so a seal that held that row
     // before the pointer would deadlock with this response.
     txn.execute("select 1 from segment_pointer for update", &[])

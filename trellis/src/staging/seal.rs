@@ -78,24 +78,15 @@ pub struct SealOutcome {
     pub next_ring_slot: i16,
 }
 
-/// Fetches the currently active segment's `(seg_seq, ring_slot)` from the
-/// pointer — a plain read, no lock (see `trellis::staging::append`).
+/// Fetches the active segment's `(seg_seq, ring_slot)` from the pointer
+/// table with the row locked `FOR UPDATE`: phase 1's first statement.
 ///
-/// This reads the `segment_pointer` table, not the `ring_slot_mirror`
-/// sequence ring writers read ([`append::active_ring_slot`]), on purpose:
-/// the seal's own statements run at `READ COMMITTED`, and the table is the
+/// This reads `segment_pointer`, not the `ring_slot_mirror` sequence ring
+/// writers read ([`append::active_ring_slot`]), on purpose: the table is the
 /// registry's authority for `active_seq`. The two disagree between phase 1's
 /// commit and phase 2's mirror set, which the fence argument in
 /// [`seal_phase2`] depends on.
-async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), StagingError> {
-    let row = client
-        .query_typed_one("select active_seq, ring_slot from segment_pointer", &[])
-        .await?;
-    Ok((row.get(0), row.get(1)))
-}
-
-/// [`active_pointer`], with the pointer row locked `FOR UPDATE`: phase 1's
-/// first statement.
+///
 ///
 /// Lock order, shared with `capture::restore::respond`: definition rows,
 /// then the pointer, then `segments` rows, then `ring_slots` rows. The seal
@@ -106,9 +97,7 @@ async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), Stagi
 /// (`40P01`). Moving the seal's lock to the front changes only when its
 /// flip's lock is taken, not which rows it writes; the restore response keeps
 /// its place after the definition rows (ADR-0028 I5).
-async fn active_pointer_for_update(
-    client: &impl GenericClient,
-) -> Result<(i64, i16), StagingError> {
+async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), StagingError> {
     let row = client
         .query_typed_one(
             "select active_seq, ring_slot from segment_pointer for update",
@@ -198,7 +187,7 @@ async fn seal_gate_blocked(
 pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingError> {
     let txn = crate::fence::begin(client).await?;
 
-    let (active_seq, ring_slot) = active_pointer_for_update(&*txn).await?;
+    let (active_seq, ring_slot) = active_pointer(&*txn).await?;
     let next_ring_slot = (ring_slot + 1) % RING_SIZE;
     let next_seg_seq = active_seq + 1;
 
