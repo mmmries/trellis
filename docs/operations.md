@@ -286,9 +286,8 @@ audit. What clears a held key:
   itself. A key whose failure persists is held again after one attempt, and
   a paused definition keeps its keys.
 
-A released key whose cause is still there is held again; an operator's
-release of an aggregate's key says so with
-[T0259](errors.md#t0259-releaseheldagain). A release first
+A released key whose cause is still there is held again
+([transforms — Held keys](transforms.md#held-keys)). A release first
 waits for the drain pages in flight on the key's table to commit, so it can't
 miss a change one of them is parking for the key. If that wait runs past the
 lock timeout every Trellis connection has (30 seconds at most), the release

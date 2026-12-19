@@ -348,9 +348,10 @@ What it leaves stale depends on the target's shape
   stages one image-less `Recompute` of it, which re-derives the key from its
   current row. The parked changes are discarded, not replayed. The `Recompute` reaches every reader of
   the table: one that doesn't hold the key re-derives it, which is idempotent,
-  and one that does parks it. If the cause is still there, the `Recompute`
-  fails as the changes before it did, and the key is poisoned again once its
-  fresh death count reaches the threshold.
+  and one that does parks it. If the cause is still there, the key is held
+  again: on a 1-1 target the release commits before its `Recompute` runs,
+  and the `Recompute` fails as the changes before it did and holds the key
+  as they did.
 
   On a group-basis aggregate, a held key's changes are skipped, so the
   groups they feed drift until the release. The release and the
@@ -367,13 +368,14 @@ What it leaves stale depends on the target's shape
   ([recommendations](../recommendations.md)). Without one, it scans the
   source, and pages touching those groups wait for it.
 
-  On a group-basis aggregate and an aggregate over a `JOIN`, a recompute that
-  fails with a failure the isolation path would charge to the key rolls
-  back to a savepoint taken before the release's first write, keeps the key
-  held and counts the attempt (the automatic retry's, not an operator's), so
-  the retry backs off further each time. An operator's release then errs
-  with [T0259](../errors.md#t0259-releaseheldagain), as it knows the key is
-  held again; a 1-1 release returns before its `Recompute` runs.
+  On a group-basis aggregate and an aggregate over a `JOIN`, a recompute
+  that fails for the key's data (a failure isolation would charge to it)
+  holds the key again in the release itself. None of the recompute commits
+  and no lock it took outlives the release. The key is stamped as an
+  eviction stamps it: the automatic retry counts the attempt, so it backs
+  off further each time, and an operator's release restarts the backoff and
+  errs with [T0259](../errors.md#t0259-releaseheldagain), since it knows the
+  key is held again.
 
   An unknown transform is
   `TransformNotFound`, and a key the transform doesn't hold (a table it doesn't

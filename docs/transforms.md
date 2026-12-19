@@ -774,16 +774,16 @@ while it is held, and how its release repairs it:
 | Shape | Stale while held | Release |
 |---|---|---|
 | 1-1 | The key's target row, at its last applied state. | Discards the parked changes and stages a `Recompute`; a page drains it. |
-| 1-1 `JOIN`, `a` row | That target row. Fan-outs skip it. Held on its first data exception. | Re-derives the row in the release's transaction, under the `J` lock. |
+| 1-1 `JOIN`, `a` row | That target row. Fan-outs skip it. Held on its first data exception, and as a plain 1-1 key for any other failure. | Re-derives the row in the release's transaction, under the `J` lock. |
 | 1-1 `JOIN`, `b` key | That key's `M` entry, at its last applied state. The `a` rows on the key keep applying against it. Held only for errors outside SQLSTATE class 22. | A `Recompute` re-derives `b` and fans out to every row on its key. |
 | Aggregate | The groups: the key's last applied contribution stays in its old group, and other keys keep applying. After a group move the old group still counts it and the new group lacks it. Whole-group rewrites (another key's release, a page's `Recompute`, the `MIN`/`MAX` probe, partition correction, `request_backfill`, a rebuild) count its live row, so a held key can be counted in two groups, and `MIN`/`MAX` can show its new value while `SUM` shows the old. Trellis does not filter it out. | Recomputes every group the key could owe from a live `GROUP BY`, in the release's transaction. |
-| Aggregate over `JOIN` | The held side's cell (`P` for `FROM`, `M` for the joined side). The other side applies against it. | Recomputes the side's cells and carries them into `T` under the `J` lock, in the release's transaction. |
+| Aggregate over `JOIN` | As for an aggregate, in the held side's cells (`P` for the `FROM` table, `M` for the joined table). The other side keeps applying against them. | Recomputes the side's cells and carries them into `T` under the `J` lock, in the release's transaction. |
 
 A release whose cause persists holds the key again, and the automatic retry
 backs off further. An operator's release of an aggregate's key says so with
-[T0259](errors.md#t0259-releaseheldagain). A `TRUNCATE` or a rebuild repairs
-a held key exactly, and `RESUME` releases every key. Nothing stays stale
-after a release, so the [known gaps](known-correctness-gaps.md) list nothing
+[T0259](errors.md#t0259-releaseheldagain). `RESUME` releases every key.
+Nothing stays stale after a release, a key held across a `TRUNCATE` or a
+rebuild included, so the [known gaps](known-correctness-gaps.md) list nothing
 for it. A key held on one side of a `JOIN` does not hold the other. The
 column fuse applies only to 1-1 targets and 1-1 `JOIN` `a` rows
 ([ADR-0003](decisions/0003-quarantine-storage-and-api.md#quarantine-has-two-independent-fuse-tiers-with-no-auto-escalation)).
