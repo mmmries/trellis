@@ -287,9 +287,10 @@ writer is the application, at whatever isolation level it chose.
   slot holds a row and has been active for `ring_rotate_age`. The flip comes
   first, then the mirror set guarded on the pointer, then the rotation's xid
   in its own transaction. A slot that is not free defers rotation and
-  refuses nothing. A slot is truncated once no transaction that may have
-  written it is still in progress, every row it holds is applied, and
-  retire holds its lock, checked in that order, each in its own statement.
+  refuses nothing. A slot is truncated once three checks pass, in this
+  order, each its own Read Committed statement: no transaction that may
+  have written it is still in progress; retire holds its lock; every row it
+  holds is applied, read on a snapshot taken after the first two passed.
   A writer is recognised by the lock its mirror read takes on
   `ring_slot_mirror`, which Postgres holds until the transaction ends. An
   unrelated long transaction holds no slot back. *Evidence:* a committed row
@@ -298,7 +299,8 @@ writer is the application, at whatever isolation level it chose.
   waiting for the slot's writers. In my model of this retire, 840
   deterministic runs and 10 soak runs lost no row and applied none twice;
   dropping the applied check, dropping its in-flight arm, taking its
-  snapshot before the writer check, or comparing 32-bit xids each lost rows.
+  snapshot before the writer check or the lock, or comparing 32-bit xids
+  each lost rows.
   The lock is undocumented Postgres behaviour, pinned by a test on every
   supported major. If a major changes it, the fallback is an explicit marker
   lock taken in capture, at about 1% of capture throughput.
