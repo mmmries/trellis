@@ -38,5 +38,6 @@ mod table_catch_ups;
 mod target_mutation_seam;
 mod tracing_instrumentation;
 mod truncate_sentinel_key;
+mod upgrade_from_one_batch_per_slot;
 mod wide_rows;
 mod work_wake_edges;
