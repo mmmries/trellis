@@ -96,35 +96,55 @@ pub(crate) fn writers_finished_sql(rot_xid: &str) -> String {
 /// (a) cannot see that commits before the lock would be truncated with its
 /// row. So (b) is a statement of its own, after the lock
 /// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch).
+///
+/// It is a `CASE` over every slot's table, so its statement takes `ACCESS
+/// SHARE` on all of them. Retire itself, under (c)'s lock, reads its own
+/// slot's table alone ([`rows_applied_in_sql`]).
 pub(crate) fn rows_applied_sql(slot: &str, rot_xid: &str) -> String {
-    rows_applied_form(slot, rot_xid, true)
-}
-
-/// [`rows_applied_sql`], with or without the probe of `xip(S_P)` (without
-/// is the `retire_no_xip_arm` plant).
-fn rows_applied_form(slot: &str, rot_xid: &str, xip_arm: bool) -> String {
     let arms = (0..super::append::RING_SIZE)
         .map(|s| {
             let table = ring_table_name(s).expect("every slot below RING_SIZE has a table");
-            let xip = if xip_arm {
-                format!(
-                    " or exists (select 1 from {table} w where w.row_txid = any(array( \
-                         select x from pg_snapshot_xip(pfx.sp) x where x < {rot_xid})))"
-                )
-            } else {
-                String::new()
-            };
-            format!(
-                "when {s} then not (exists (select 1 from {table} w \
-                                            where w.row_txid >= pg_snapshot_xmax(pfx.sp)){xip})"
-            )
+            format!("when {s} then {}", slot_applied(table, rot_xid, true))
         })
         .collect::<Vec<_>>()
         .join(" ");
+    applied_given_prefix(slot, &format!("case {slot} {arms} end"))
+}
+
+/// [`rows_applied_sql`] over ring slot `slot` (an SQL expression) whose
+/// table is `table`, reading no other slot's table: under (c)'s `ACCESS
+/// EXCLUSIVE` on one slot, a lock taken on another could wait on a retire
+/// of that slot, which waits on this one. `xip_arm: false` is the
+/// `retire_no_xip_arm` plant.
+fn rows_applied_in_sql(slot: &str, table: &str, rot_xid: &str, xip_arm: bool) -> String {
+    applied_given_prefix(slot, &slot_applied(table, rot_xid, xip_arm))
+}
+
+/// Check (b)'s condition on `pfx`: an `S_P` exists, batch `P + 1` doesn't
+/// own `slot` by its tag, and `applied` holds.
+fn applied_given_prefix(slot: &str, applied: &str) -> String {
     format!(
         "exists (select 1 from pfx where pfx.sp is not null \
                    and pfx.p1_slot is distinct from {slot} \
-                   and case {slot} {arms} end)"
+                   and {applied})"
+    )
+}
+
+/// Whether ring slot table `table` holds no row `S_P` doesn't show: none at
+/// or past `xmax(S_P)`, and, with `xip_arm`, none in `xip(S_P)` below
+/// `rot_xid`.
+fn slot_applied(table: &str, rot_xid: &str, xip_arm: bool) -> String {
+    let xip = if xip_arm {
+        format!(
+            " or exists (select 1 from {table} w where w.row_txid = any(array( \
+                 select x from pg_snapshot_xip(pfx.sp) x where x < {rot_xid})))"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "not (exists (select 1 from {table} w \
+                      where w.row_txid >= pg_snapshot_xmax(pfx.sp)){xip})"
     )
 }
 
@@ -267,7 +287,7 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
     }
 
     #[allow(unused_mut)]
-    let mut b = rows_applied_sql("r.slot", "r.rot_xid");
+    let mut b = rows_applied_in_sql("r.slot", table, "r.rot_xid", true);
     // Planted bugs: no (b), (b) without its `xip(S_P)` probe, or (b) taken
     // in the candidate scan (`retire_candidates_sql`). See `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]
@@ -276,7 +296,7 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
         if fires(Plant::RetireNoRowsCheck, true) || armed() == Some(Plant::RetireRowsBeforeLock) {
             b = "true".to_string();
         } else if fires(Plant::RetireNoXipArm, true) {
-            b = rows_applied_form("r.slot", "r.rot_xid", false);
+            b = rows_applied_in_sql("r.slot", table, "r.rot_xid", false);
         }
     }
     let freed = txn

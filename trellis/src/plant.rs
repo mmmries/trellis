@@ -951,7 +951,7 @@ pub enum Plant {
     /// `rot_xid` is past reads as younger than the rotation.
     ///
     /// Pinned by `staging`'s `retire_writers`
-    /// `a_writer_below_the_epoch_boundary_holds_its_slot_past_it`.
+    /// `writers_on_both_sides_of_the_epoch_boundary_hold_their_slot`.
     RetireXid32,
     /// Retire reads its check (b) in check (a)'s statement, before (c)'s
     /// lock (rule 8a): a row (a) cannot see that commits before the lock is

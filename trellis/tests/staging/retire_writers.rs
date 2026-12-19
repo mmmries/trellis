@@ -123,10 +123,10 @@ fn gid(db: &TestDatabase, what: &str) -> String {
 /// prepared transaction; and it is taken before the read.
 ///
 /// **If this fails on a new Postgres major, do not weaken it.** Switch check
-/// (a) back to waiting for `xmin(S_P) > rot_xid` (every older transaction
-/// in the cluster), which is correct and only waits longer. A lock on a
-/// marker table or an advisory lock is no substitute: a rolled-back
-/// savepoint releases either. See #2426.
+/// (a) back to waiting for `xmin(now) > rot_xid` (every older transaction
+/// in the cluster), which is correct and only waits longer. A table or
+/// advisory lock is no drop-in substitute: a rolled-back savepoint releases
+/// either while the transaction stays open. See #2426.
 #[tokio::test]
 async fn the_mirror_read_takes_a_lock_retire_can_see() {
     let cluster = TestCluster::start();
@@ -421,41 +421,42 @@ async fn a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot() {
     assert_eq!(times(&batches, "late"), 1);
 }
 
-/// (a) matches `pg_locks`' 32-bit xids against full ones: a writer that
-/// took its xid below the 32-bit epoch boundary, read slot 0, and stays
-/// open while the rotation's `rot_xid` lands past the boundary, holds the
-/// slot. Compared in 32 bits (`retire_xid32`), the writer reads as younger
-/// than `rot_xid` and the slot is freed under it.
+/// (a) matches `pg_locks`' 32-bit xids against full ones, on both sides of
+/// the 32-bit epoch boundary. A writer that took its xid below the boundary,
+/// read slot 0, and stays open while the rotation's `rot_xid` lands past
+/// the boundary, holds the slot; so does a writer that took its xid past
+/// the boundary. Compared in 32 bits (`retire_xid32`), the first reads as
+/// younger than `rot_xid`; matched against the in-progress list without
+/// reducing it to 32 bits, the second is never found. Either way its slot
+/// is freed under it.
 #[tokio::test]
-async fn a_writer_below_the_epoch_boundary_holds_its_slot_past_it() {
+async fn writers_on_both_sides_of_the_epoch_boundary_hold_their_slot() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     cluster.age_xids_to_epoch_edge(XID_PAGE);
     let mut sealer = setup(&db).await;
     let writer = connect_raw(db.dsn()).await;
+    let epoch = |xid: &str| xid.parse::<u64>().expect("an xid8") >> 32;
+    let rot_xid = async |sealer: &Client, slot: i16| -> String {
+        sealer
+            .query_one(
+                "select rot_xid::text from ring_slots where slot = $1",
+                &[&slot],
+            )
+            .await
+            .expect("rot_xid")
+            .get(0)
+    };
 
+    // Below the boundary, with `rot_xid` past it.
     writer.batch_execute("begin").await.expect("begin");
     let (xid, slot) = read_mirror(&writer).await;
     assert_eq!(slot, 0);
     cluster.burn_xids(XID_PAGE);
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    let crossed: bool = sealer
-        .query_one(
-            "select div(rot_xid::text::numeric, 4294967296) \
-                    > div($1::text::numeric, 4294967296) \
-             from ring_slots where slot = 0",
-            &[&xid],
-        )
-        .await
-        .expect("read rot_xid")
-        .get(0);
-    let rot: String = sealer
-        .query_one("select rot_xid::text from ring_slots where slot = 0", &[])
-        .await
-        .expect("rot_xid")
-        .get(0);
+    let rot = rot_xid(&sealer, 0).await;
     assert!(
-        crossed,
+        epoch(&rot) > epoch(&xid),
         "rot_xid {rot} is past the boundary the writer ({xid}) is below"
     );
     let mut batches = vec![drain(&sealer, 1).await];
@@ -463,12 +464,30 @@ async fn a_writer_below_the_epoch_boundary_holds_its_slot_past_it() {
     let retired = retire_pass(&mut sealer).await;
     assert!(retired.is_empty(), "the writer holds slot 0: {retired:?}");
 
-    write_ring(&writer, slot, "late").await;
+    write_ring(&writer, slot, "below").await;
     writer.batch_execute("commit").await.expect("commit");
     seal_and_fence(&mut sealer).await; // segment 2, slot 1: claims the row
     batches.push(drain(&sealer, 2).await);
     assert_eq!(retire_pass(&mut sealer).await, vec![0, 1]);
-    assert_eq!(times(&batches, "late"), 1);
+
+    // Past the boundary.
+    writer.batch_execute("begin").await.expect("begin");
+    let (xid, slot) = read_mirror(&writer).await;
+    assert_eq!(slot, 2);
+    assert_eq!(epoch(&xid), epoch(&rot), "the writer ({xid}) is past it");
+    seal_and_fence(&mut sealer).await; // segment 3, slot 2
+    batches.push(drain(&sealer, 3).await);
+
+    let retired = retire_pass(&mut sealer).await;
+    assert!(retired.is_empty(), "the writer holds slot 2: {retired:?}");
+
+    write_ring(&writer, slot, "past").await;
+    writer.batch_execute("commit").await.expect("commit");
+    seal_and_fence(&mut sealer).await; // segment 4, slot 3: claims the row
+    batches.push(drain(&sealer, 4).await);
+    assert_eq!(retire_pass(&mut sealer).await, vec![2, 3]);
+    assert_eq!(times(&batches, "below"), 1, "{batches:?}");
+    assert_eq!(times(&batches, "past"), 1, "{batches:?}");
 }
 
 /// How a late writer runs ([`a_late_writer_is_applied_once`]).
@@ -599,4 +618,30 @@ async fn a_prepared_writer_holds_its_slot_and_is_applied_once() {
     batches.push(drain(&sealer, 3).await);
     assert_eq!(retire_pass(&mut sealer).await, vec![1, 2]);
     assert_eq!(times(&batches, "late"), 1, "{batches:?}");
+}
+
+/// (b) reads only the slot it retires. Under (c)'s lock it then takes no
+/// lock on another slot, so a lock held on another slot (another retire's,
+/// mid-truncate) never makes it wait, and two retires of different slots
+/// can't deadlock.
+#[tokio::test]
+async fn retire_takes_no_lock_on_another_slot() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = setup(&db).await;
+    let mut other = connect_raw(db.dsn()).await;
+
+    write_ring(&sealer, 0, "early").await;
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    drain(&sealer, 1).await;
+
+    let held = other.transaction().await.expect("begin");
+    held.batch_execute("lock table seg_1 in access exclusive mode")
+        .await
+        .expect("lock the active slot");
+    let retired = tokio::time::timeout(Duration::from_secs(10), retire_pass(&mut sealer))
+        .await
+        .expect("retire waits on no other slot's lock");
+    held.rollback().await.expect("release");
+    assert_eq!(retired, vec![0]);
 }
