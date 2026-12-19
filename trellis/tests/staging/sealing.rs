@@ -1499,8 +1499,8 @@ async fn ring_full_runs_retirement_then_retries_once() {
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
-    // Walk the ring around: seal segments 1, 2, 3 so slots 0, 1, 2 all hold
-    // a live registry row, leaving segment 4 active in slot 3.
+    // Walk the ring around: seal segments 1, 2, 3 so slots 0, 1, 2 are all
+    // `retiring`, leaving segment 4 active in slot 3.
     for _ in 0..3 {
         let outcome = seal::seal_phase1(&mut sealer).await.expect("seal phase 1");
         seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
@@ -1510,8 +1510,8 @@ async fn ring_full_runs_retirement_then_retries_once() {
     let (active_seq, ring_slot) = active_pointer(&sealer).await;
     assert_eq!((active_seq, ring_slot), (4, 3));
 
-    // Sealing segment 4 would need slot 0 — still occupied by segment 1's
-    // registry row — so it must fail with RingFull, not lap it.
+    // Sealing segment 4 would need slot 0 — still `retiring`, not `free` —
+    // so it must fail with RingFull, not lap it.
     match seal::seal_phase1(&mut sealer).await {
         Err(StagingError::RingFull { ring_slot: 0 }) => {}
         other => panic!("expected RingFull{{ring_slot: 0}}, got {other:?}"),
@@ -1520,8 +1520,7 @@ async fn ring_full_runs_retirement_then_retries_once() {
     // Simulate stage 05's apply ∪ mark-drained having fully drained segments
     // 1 and 2 (the real apply isn't wired into this test's own drain path, so
     // this stands in for it): both flip to 'drained' and their slots empty
-    // out. Segment 2 must be drained too — retirement's condition 3 needs
-    // segment 1's *successor* to be drained, not merely segment 1 itself.
+    // out.
     sealer
         .execute(
             "update segments set state = 'drained' where seg_seq in (1, 2)",
@@ -1555,8 +1554,8 @@ async fn ring_full_runs_retirement_then_retries_once() {
         "slot 0 must be free again after retirement"
     );
 
-    // Segment 1 (fully retired) no longer has a registry row; segment 2
-    // stays behind (its own successor, segment 3, isn't drained yet).
+    // Pruning deletes the registry rows below the drained prefix's own row,
+    // segment 2's; segment 2 stays, as `S_P`.
     let remaining: Vec<i64> = sealer
         .query("select seg_seq from segments order by seg_seq", &[])
         .await

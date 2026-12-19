@@ -18,7 +18,7 @@ about one batch.
 The rotation marks the old slot `retiring` and gives it a `rot_xid`: an xid
 assigned after the mirror moved off the slot, so above every writer that read
 it ([03](03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror)).
-Today that xid is the seal's phase-2 bump. A `retiring` slot with `rot_xid` set
+That xid is the seal's phase-2 bump. A `retiring` slot with `rot_xid` set
 is truncated in three steps, each its own statement, in this order:
 
 1. **(a) No writer is in progress:** `xmin(now) > rot_xid`.
