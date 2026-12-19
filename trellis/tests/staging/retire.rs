@@ -147,6 +147,47 @@ async fn the_seal_records_the_rotated_slots_rot_xid_below_its_fence() {
     assert_eq!(row.get::<_, String>(3), "active");
 }
 
+/// Whether slot 0's `rot_xid` was assigned after the last mirror set. The
+/// mirror set locks the pointer row `for update`, which leaves its xid as
+/// the row's `xmax`; `age` compares the two across any epoch.
+async fn rot_xid_follows_the_mirror_set(client: &Client) -> bool {
+    client
+        .query_one(
+            "select age(p.xmax) > age(r.rot_xid::xid) \
+             from ring_slots r, segment_pointer p where r.slot = 0",
+            &[],
+        )
+        .await
+        .expect("read the pointer's lock and rot_xid")
+        .get(0)
+}
+
+/// Rule 7's order: `rot_xid` is assigned after the mirror set, by the seal's
+/// phase 2 and by the rotation recovery alike. Assigned before it, a writer
+/// that takes its xid in between still reads the old slot, with an xid
+/// above `rot_xid`, and retire frees the slot under it.
+#[tokio::test]
+async fn rot_xid_is_assigned_after_the_mirror_set() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    assert!(rot_xid_follows_the_mirror_set(&sealer).await, "phase 2");
+
+    sealer
+        .execute("update ring_slots set rot_xid = null where slot = 0", &[])
+        .await
+        .expect("lose the rot_xid");
+    recover_stuck_seals(&sealer, &SealConfig::default(), "wake")
+        .await
+        .expect("recover");
+    assert!(
+        rot_xid_follows_the_mirror_set(&sealer).await,
+        "the rotation recovery"
+    );
+}
+
 /// Retire waits for the writers: one that read slot 0 from the mirror
 /// before the rotation and is still open holds the slot, though every
 /// batch sealed so far has drained. It hasn't inserted yet, so it holds no
