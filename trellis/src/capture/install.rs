@@ -228,7 +228,8 @@ async fn refresh_attempt(
 ) -> Result<Refreshed, CaptureError> {
     let txn = crate::fence::begin(client).await?;
     locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
-    txn.batch_execute(&Op::Widen(spec).lock_statement()?)
+    let widen = Op::Widen(spec);
+    txn.batch_execute(&widen.lock_statement(&sql::quoted_table(widen.locked())?))
         .await?;
     let stale = Installed::Complete {
         spec: spec.clone(),
@@ -485,10 +486,24 @@ pub async fn descendants(
     client: &impl GenericClient,
     table: &str,
 ) -> Result<Vec<String>, CaptureError> {
+    Ok(descendants_quoted(client, table)
+        .await?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// [`descendants`] with each table's identifier already quoted, the form a
+/// statement can name even when the schema or name holds a `.`.
+async fn descendants_quoted(
+    client: &impl GenericClient,
+    table: &str,
+) -> Result<Vec<(String, String)>, CaptureError> {
     Ok(client
         .query(
             concat!(
-                "select n.nspname::text || '.' || c.relname::text from ",
+                "select n.nspname::text || '.' || c.relname::text, \
+                 pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.relname) from ",
                 partition_nodes!("pg_catalog.to_regclass($1)"),
                 " d join pg_catalog.pg_class c on c.oid = d.relid \
                  join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
@@ -498,7 +513,7 @@ pub async fn descendants(
         )
         .await?
         .into_iter()
-        .map(|row| row.get(0))
+        .map(|row| (row.get(0), row.get(1)))
         .collect())
 }
 
@@ -1058,17 +1073,13 @@ impl Op<'_> {
     }
 
     /// The `LOCK TABLE` statement for the attempt.
-    fn lock_statement(&self) -> Result<String, CaptureError> {
+    fn lock_statement(&self, locked: &str) -> String {
         let only = if matches!(self.scope(), Scope::All) {
             ""
         } else {
             "only "
         };
-        Ok(format!(
-            "lock table {only}{} in {} mode",
-            sql::quoted_table(self.locked())?,
-            self.lock().0
-        ))
+        format!("lock table {only}{locked} in {} mode", self.lock().0)
     }
 
     fn operation(&self) -> LockingOperation {
@@ -1220,17 +1231,22 @@ async fn attempt(
         // From here on the transaction holds the table, so nothing in it may
         // wait longer than the attempt's timeout.
         locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
-        txn.batch_execute(&op.lock_statement()?).await?;
+        let locked = quoted_node(&*txn, schema, op.table(), op.locked()).await?;
+        txn.batch_execute(&op.lock_statement(&locked)).await?;
     } else if let Op::Uninstall { table, .. } = op
         && !matches!(op.scope(), Scope::Node(_))
     {
         // A table gone from its name (renamed away, moved to another schema)
         // carries its triggers under its new name: lock the tables that carry
         // them, under the same timeout, before dropping their triggers.
-        let carriers = bearers(&*txn, schema, table).await?;
+        let carriers: Vec<String> = bearers_quoted(&*txn, schema, table)
+            .await?
+            .into_iter()
+            .map(|(_, quoted)| quoted)
+            .collect();
         if !carriers.is_empty() {
             locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
-            txn.batch_execute(&carriers_lock_statement(&carriers)?)
+            txn.batch_execute(&carriers_lock_statement(&carriers))
                 .await?;
         }
     }
@@ -1288,25 +1304,39 @@ async fn attempt(
         Op::Uninstall { table, scope } => {
             let mut statements = Vec::new();
             let mut nodes = nodes_in_scope(&*txn, scope, table, table_exists).await?;
-            let mut carrying = Vec::new();
-            if !matches!(scope, Scope::Node(_)) {
+            // Each node's quoted identifier, from the catalog, so a node
+            // whose schema or name holds a `.` is named as it is.
+            let mut quoted: Vec<(String, String)> = Vec::new();
+            let bearing = bearers_quoted(&*txn, schema, table).await?;
+            let carrying: Vec<String> = bearing.iter().map(|(name, _)| name.clone()).collect();
+            if let Scope::Node(node) = scope {
+                if table_exists {
+                    quoted.push((
+                        node.to_string(),
+                        quoted_node(&*txn, schema, table, node).await?,
+                    ));
+                }
+            } else {
+                quoted = descendants_quoted(&*txn, table).await?;
                 // A table that left the tree keeps triggers that call the
                 // root's functions, which can't be dropped while it does.
-                carrying = bearers(&*txn, schema, table).await?;
                 for bearer in &carrying {
                     if !nodes.contains(bearer) {
                         nodes.push(bearer.clone());
                     }
                 }
+                quoted.extend(bearing);
             }
             for node in &nodes {
-                // A node whose schema or name holds a `.` can't be named
-                // here; one that carries no trigger has none to drop (its
+                // A dotted node that carries no trigger has none to drop (its
                 // readers are paused for it, `PartitionRefusal::DottedNodeName`).
+                let Some((_, quoted)) = quoted.iter().find(|(name, _)| name == node) else {
+                    continue;
+                };
                 if sql::quoted_table(node).is_err() && !carrying.contains(node) {
                     continue;
                 }
-                statements.extend(sql::drop_node_trigger_statements(schema, node)?);
+                statements.extend(sql::drop_quoted_node_trigger_statements(schema, quoted));
             }
             if !matches!(scope, Scope::Node(_)) {
                 statements.extend(sql::uninstall_statements(schema, table, table_exists)?);
@@ -1416,11 +1446,25 @@ pub(crate) async fn bearers(
     schema: &str,
     root: &str,
 ) -> Result<Vec<String>, CaptureError> {
+    Ok(bearers_quoted(client, schema, root)
+        .await?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// [`bearers`] with each table's identifier already quoted.
+async fn bearers_quoted(
+    client: &impl GenericClient,
+    schema: &str,
+    root: &str,
+) -> Result<Vec<(String, String)>, CaptureError> {
     let functions = function_names(root)?;
     let triggers = trigger_names(schema);
     Ok(client
         .query(
-            "select distinct n.nspname::text || '.' || c.relname::text \
+            "select distinct n.nspname::text || '.' || c.relname::text, \
+             pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.relname) \
              from pg_catalog.pg_trigger t \
              join pg_catalog.pg_proc p on p.oid = t.tgfoid \
              join pg_catalog.pg_class c on c.oid = t.tgrelid \
@@ -1440,22 +1484,40 @@ pub(crate) async fn bearers(
         )
         .await?
         .into_iter()
-        .map(|row| row.get(0))
+        .map(|row| (row.get(0), row.get(1)))
         .collect())
 }
 
 /// The `LOCK TABLE` statement for an uninstall of a table gone from its name:
 /// `ACCESS EXCLUSIVE` (`DROP TRIGGER`'s) on each table that carries its
 /// triggers, and on nothing else.
-fn carriers_lock_statement(carriers: &[String]) -> Result<String, CaptureError> {
-    let tables = carriers
-        .iter()
-        .map(|t| sql::quoted_table(t))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(format!(
+fn carriers_lock_statement(quoted: &[String]) -> String {
+    format!(
         "lock table only {} in access exclusive mode",
-        tables.join(", ")
-    ))
+        quoted.join(", ")
+    )
+}
+
+/// `name` (an unquoted `schema.table`) as a statement can name it: quoted
+/// from the text when that is unambiguous, otherwise from the catalog, where
+/// a node whose schema or name holds a `.` is found among the root's tree and
+/// the tables that carry its triggers.
+async fn quoted_node(
+    client: &impl GenericClient,
+    schema: &str,
+    root: &str,
+    name: &str,
+) -> Result<String, CaptureError> {
+    if let Ok(quoted) = sql::quoted_table(name) {
+        return Ok(quoted);
+    }
+    let mut known = descendants_quoted(client, root).await?;
+    known.extend(bearers_quoted(client, schema, root).await?);
+    known
+        .into_iter()
+        .find(|(unquoted, _)| unquoted == name)
+        .map(|(_, quoted)| quoted)
+        .ok_or_else(|| CaptureError::InvalidTableName(name.to_string()))
 }
 
 /// A scalar subquery for the oid of the role that owns the ring of the

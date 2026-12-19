@@ -416,9 +416,11 @@ pub fn node_trigger_statements(
 
 /// `DROP TRIGGER IF EXISTS` for each of the instance's five capture triggers
 /// on `node`.
-pub fn drop_node_trigger_statements(schema: &str, node: &str) -> Result<Vec<String>, CaptureError> {
-    let quoted = quoted_table(node)?;
-    Ok(CaptureEvent::ALL
+/// `DROP TRIGGER IF EXISTS` for each of the instance's five capture triggers
+/// on `quoted`, a node's identifier already quoted (so a node whose schema
+/// or name holds a `.` can be named).
+pub fn drop_quoted_node_trigger_statements(schema: &str, quoted: &str) -> Vec<String> {
+    CaptureEvent::ALL
         .iter()
         .map(|event| {
             format!(
@@ -426,7 +428,7 @@ pub fn drop_node_trigger_statements(schema: &str, node: &str) -> Result<Vec<Stri
                 quote_ident(&trigger_name(schema, *event))
             )
         })
-        .collect())
+        .collect()
 }
 
 /// Every statement that replaces `spec`'s capture functions without touching
