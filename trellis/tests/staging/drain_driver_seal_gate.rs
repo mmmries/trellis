@@ -76,14 +76,14 @@ async fn seal_fails_naming_a_transaction_that_never_commits() {
     d.seal().await;
 }
 
-/// Fills the ring as `join_one_to_one_over_targets`' S9 does: two batches
-/// sealed, the older drained, so the next seal needs the slot of the
-/// drained segment three behind the active one, which only a retirement
-/// pass frees. Then opens a session reading that slot (`ACCESS SHARE` held,
+/// Fills the ring: three batches sealed, the oldest then drained, so the
+/// next seal needs the slot of that drained segment, three behind the
+/// active one, which only a retirement pass frees. Then opens a session reading that slot (`ACCESS SHARE` held,
 /// as a convergence wait's poll holds it for its statement) and returns it
 /// with its pid: retirement's `NOWAIT` lock skips the slot while it is open.
 async fn read_the_slot_the_next_seal_needs(d: &mut Driver) -> (tokio_postgres::Client, i32) {
     let first = d.seal().await;
+    d.seal().await;
     d.seal().await;
     d.drain(first, "w").await;
     let slot: i16 = d

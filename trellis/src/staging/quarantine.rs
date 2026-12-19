@@ -4811,13 +4811,20 @@ async fn complete_resume(
 }
 
 /// Deletes the ring rows of `tables` with an `origin_lsn` at or below `gate`
-/// that every definition has drained: their segment is `drained`
-/// and its fence saw them. They wait in their slot until a later segment
-/// reuses it, and a group-basis or JOIN rebuild names groups from the old
-/// images of every row there (`super::group_basis`), casting their text.
+/// that every definition has applied: the drained prefix's fence `S_P`
+/// shows them, and batch `P + 1` doesn't own their slot by its tag
+/// (`super::page::shown_by_prefix_sql`, rule 26). They wait in their slot
+/// until it retires, and a group-basis or JOIN rebuild names groups from the
+/// old images of every row there (`super::group_basis`), casting their text.
 /// After a relabel, below `gate` that text may name a label that no longer
-/// exists. A drained row has reached every definition it will, so no
-/// reader loses a change.
+/// exists. An applied row has reached every definition it will, so no
+/// reader loses a change. A slot holds rows of any batch its writers'
+/// commits fell in, so "the slot's segment drained" would also delete rows
+/// an undrained batch still has to apply.
+///
+/// `row_txid < xmax(S_P)` is implied by the visibility test and only bounds
+/// the read. The plan is the planner's: this runs only on a relabel's
+/// resume, never polled and never on a writer's path.
 async fn discard_drained_changes(
     txn: &Transaction<'_>,
     tables: &[String],
@@ -4827,15 +4834,14 @@ async fn discard_drained_changes(
         let ring = super::append::ring_table_name(slot)?;
         txn.execute(
             &format!(
-                "delete from {ring} r \
+                "with pfx as materialized ({prefix}) \
+                 delete from {ring} r using pfx \
                  where r.src_table = any($1) and r.origin_lsn <= $2 \
-                   and exists (select 1 from segments s \
-                               where s.ring_slot = $3 and s.state = 'drained' \
-                                 and pg_visible_in_snapshot(r.row_txid, s.fence_snapshot)) \
-                   and not exists (select 1 from segments s \
-                                   where s.ring_slot = $3 and s.state <> 'drained')"
+                   and r.row_txid < pg_snapshot_xmax(pfx.sp) and {shown}",
+                prefix = super::page::pending_prefix_sql(),
+                shown = super::page::shown_by_prefix_sql(slot, "r"),
             ),
-            &[&tables, &gate, &slot],
+            &[&tables, &gate],
         )
         .await?;
     }
@@ -9477,5 +9483,82 @@ mod unit_tests {
             assert_eq!(cancels_of(&raw, id).await, None, "{timeout_cancel}");
         }
         assert_eq!(status_of(&raw).await, "waiting_to_backfill");
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::discard_drained_changes;
+    use crate::config::DEFAULT_SCHEMA;
+
+    async fn ring_rows(client: &tokio_postgres::Client) -> Vec<String> {
+        client
+            .query(
+                "select key from seg_0 union all select key from seg_1 order by 1",
+                &[],
+            )
+            .await
+            .expect("ring rows")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    async fn discard(client: &mut tokio_postgres::Client) {
+        let txn = crate::fence::begin(client).await.expect("begin");
+        discard_drained_changes(&txn, &["orders".to_string()], crate::PgLsn::from(u64::MAX))
+            .await
+            .expect("discard");
+        txn.commit().await.expect("commit");
+    }
+
+    /// A relabel's discard deletes only the rows the drained prefix's fence
+    /// shows, never a row of a batch still undrained because a later batch
+    /// that owns its slot drained first: that row is gone with nothing to
+    /// apply it. Nor the rows of the slot batch `P + 1` owns by its tag,
+    /// which `S_P` shows and `P + 1` still has to apply.
+    #[tokio::test]
+    async fn discard_deletes_only_rows_the_drained_prefix_applied() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        // Batch 1 (untagged) sees `early` in slot 0 and is undrained; batch
+        // 2 owns slot 0 by its tag and drained out of order; batch 3 owns
+        // slot 1, whose `gap` row batch 2's fence shows.
+        client
+            .batch_execute(&format!(
+                "set search_path to {DEFAULT_SCHEMA}, public; \
+                 alter table segments alter column ring_slot drop not null; \
+                 delete from segments; \
+                 insert into segments (seg_seq, ring_slot, state, fence_snapshot) values \
+                     (1, null, 'sealed', '100:100:'), (2, 0, 'drained', '200:200:'), \
+                     (3, 1, 'sealed', '300:300:'), (4, 2, 'active', null); \
+                 insert into seg_0 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                     values ('orders', 'early', 'recompute', 0, '50', '0/1'), \
+                            ('orders', 'mid', 'recompute', 0, '150', '0/1'); \
+                 insert into seg_1 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                     values ('orders', 'gap', 'recompute', 0, '160', '0/1')"
+            ))
+            .await
+            .expect("the ring");
+
+        discard(&mut client).await;
+        assert_eq!(ring_rows(&client).await, ["early", "gap", "mid"]);
+
+        client
+            .batch_execute("update segments set state = 'drained' where seg_seq = 1")
+            .await
+            .expect("drain batch 1");
+        discard(&mut client).await;
+        assert_eq!(
+            ring_rows(&client).await,
+            ["gap"],
+            "batch 3 owns slot 1 and hasn't applied its row"
+        );
     }
 }

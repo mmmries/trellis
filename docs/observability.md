@@ -151,8 +151,9 @@ below, and the histograms above, also carries the `trellis_instance` label
   state (ties to [the staging ring](staging-and-claiming/02-the-staging-ring.md)),
   chosen over a per-transform depth gauge for lower cost. The staging worker
   counts them every 5 s (`housekeeping_interval`).
-* `ring_rows`, `ring_bytes`, `ring_oldest_undrained_age_seconds` and
-  `ring_undrained_bytes{source_table}` — the staging ring's backlog, read by the
+* `ring_rows`, `ring_bytes`, `ring_oldest_undrained_age_seconds`,
+  `ring_reclaim_age_seconds` and `ring_undrained_bytes{source_table}` — the
+  staging ring's backlog, read by the
   same 5 s housekeeping statement that counts the segments, so they add no
   statement or transaction to the staging worker's idle load. A process
   standing by for another version reads the same statement at each of its
@@ -170,6 +171,10 @@ below, and the histograms above, also carries the `trellis_instance` label
     fully drained has waited since its seal, as of the read. When that batch
     is the active one, it is the active batch's age once it holds a row, and
     0 while it holds none. Between two reads the gauge holds its last value.
+  * `ring_reclaim_age_seconds` is how long the oldest `retiring` ring slot has
+    waited to be truncated since its rotation, and 0 while none is. It grows
+    while an open transaction or an undrained batch holds the slot
+    ([06](staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch)).
   * `ring_undrained_bytes{source_table}` is the bytes of the ring rows not
     yet applied, split by the table each row belongs to. A sampled row counts
     unless the fence of the drained prefix shows it, so a batch counts until

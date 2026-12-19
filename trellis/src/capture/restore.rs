@@ -125,6 +125,19 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
         &[],
     )
     .await?;
+    // The slot table holds the original cluster's transaction ids. The ring
+    // is emptied below, so every slot but the pointer's is `free`: a seal
+    // needs a free slot to rotate into, and no fence exists yet that could
+    // retire one. A writer that read the mirror before the `setval` above
+    // and lands in another slot after this commits is read whole by the
+    // batch that later owns that slot; every definition is paused anyway.
+    txn.execute(
+        "update ring_slots r set rot_xid = null, rotated_at = null, \
+                state = case when r.slot = p.ring_slot then 'active' else 'free' end \
+         from segment_pointer p",
+        &[],
+    )
+    .await?;
     // A resume request was made against the original database's state.
     txn.batch_execute(
         "delete from resume_requests; \

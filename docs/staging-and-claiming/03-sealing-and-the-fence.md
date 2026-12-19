@@ -90,7 +90,7 @@ version.
 **Phase 1** (one transaction):
 1. check the guards (below);
 2. stamp `seal_step1 = pg_current_xact_id()`;
-3. fill the **predecessor's** `seal_step2` with this flip's xid;
+3. rotate the slots: this slot `retiring`, the next one `active`;
 4. allocate the next `seg_seq` into the next slot as `active`;
 5. build the next slot's [`row_txid` index](02-the-staging-ring.md#the-objects)
    if it has none: the slot is free, so empty, and no writer reaches it before
@@ -102,7 +102,9 @@ version.
 **Phase 2** (separate autocommit statements, after the flip has committed and is
 visible):
 1. set the pointer's mirror to the new slot (below);
-2. bump the xid horizon (the `xmax` trap, below);
+2. bump the xid horizon (the `xmax` trap, below), and record the bump as the
+   sealed slot's `rot_xid`, write-once
+   ([06](06-cleanup-and-reclaim.md#retiring-a-batch));
 3. capture `S_k`, then publish it and **size the batch in one statement** (below).
 
 **`seal_snapshot` must never be taken inside the flip transaction.** Taken after
@@ -241,11 +243,11 @@ nothing.
 
 A refused seal is always the correct outcome:
 
-- **`RingFull`** — the next slot still carries a live registry row. Sealing would
-  lap it and destroy un-applied work. Cleared by the cleanup pass removing that
-  row ([06](06-cleanup-and-reclaim.md)), so a seal that hits `RingFull` runs
-  cleanup and retries once. Without the retry, a ring full of
-  drained-but-not-retired slots wedges the whole system.
+- **`RingFull`** — the next slot is not `free`. Sealing would lap it and destroy
+  un-applied work. Cleared by retire freeing the slot
+  ([06](06-cleanup-and-reclaim.md#retiring-a-batch)), so a seal that hits
+  `RingFull` runs retirement and retries once. Without the retry, a ring full of
+  retirable slots wedges the whole system.
 - **The seal gate** — `xmin(now) < xmax(predecessor's S_k)` means a writer in
   flight at the previous seal has not yet committed or aborted. Advancing the
   epoch now could admit a straggler spanning **two** batch boundaries, outside
@@ -269,12 +271,12 @@ seal per tick. An empty active segment seals in two cases, both decided by askin
 the predecessor's slot:
 
 - **The idle seal.** The predecessor is `drained` and its slot still holds any row
-  (`exists (select 1 from seg_N)`, which stops at the first row). A drained batch
-  retires only once its successor has sealed and drained
+  (`exists (select 1 from seg_N)`, which stops at the first row). A writer still
+  open at the predecessor's fence holds its slot until a later fence drains
   ([06](06-cleanup-and-reclaim.md#retiring-a-batch)), so without this seal the
-  last batch of a burst stays resident for as long as the ring is idle, and every
-  check that asks the slot reads it whole on every tick. Sealing the empty active
-  segment lets it drain and the old batch retire, freeing its slot.
+  last batch of a burst can stay resident for as long as the ring is idle, and
+  every check that asks the slot reads it whole on every tick. Sealing the empty
+  active segment lets that later fence drain and the slot retire.
 - **The straggler seal.** The predecessor isn't drained yet and its slot holds a
   phase-gap straggler (below).
 

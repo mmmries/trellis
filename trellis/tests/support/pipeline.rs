@@ -193,7 +193,7 @@ pub async fn try_seal(client: &mut Client) -> Option<i64> {
 /// `ACCESS EXCLUSIVE ... NOWAIT` and skips it while a concurrent reader of
 /// the ring holds it (a convergence wait's poll reads every slot, so a
 /// `self_check` running alongside the drain is one), and holds it back while
-/// a session holding an xid from before the successor's seal is open. Work
+/// a session holding an xid from before the slot's rotation is open. Work
 /// that is not drained keeps the ring full until the test drains it, which
 /// it cannot do while it waits here, so that panics at once, naming the
 /// slots.
@@ -378,6 +378,11 @@ async fn ring_state(client: &Client) -> String {
         "select seg_seq, ring_slot, state::text from segments order by seg_seq",
     )
     .await;
+    let slots = rows(
+        client,
+        "select slot, state, rot_xid::text from ring_slots order by slot",
+    )
+    .await;
     let locks = rows(
         client,
         "select l.pid, c.relname::text, l.mode, l.granted, \
@@ -389,8 +394,10 @@ async fn ring_state(client: &Client) -> String {
     )
     .await;
     format!(
-        "segments (seg_seq, ring_slot, state): {}; ring slot locks held: {}",
+        "segments (seg_seq, ring_slot, state): {}; ring slots (slot, state, rot_xid): {}; \
+         ring slot locks held: {}",
         segments.join(", "),
+        slots.join(", "),
         if locks.is_empty() {
             "none".to_string()
         } else {
@@ -399,20 +406,25 @@ async fn ring_state(client: &Client) -> String {
     )
 }
 
-/// Whether `ring_slot`'s segment stays unretirable until the test drains
-/// more: it, its successor, or a segment older than it is not drained. That
-/// is retirement's eligibility less its lock and its `xmin` condition, the
-/// two that clear on their own.
+/// Whether `ring_slot` stays unretirable until the test drains more: no
+/// fence of the drained prefix is past its `rot_xid`. That is retirement's
+/// rule less its lock and its writer check, the two that clear on their
+/// own.
 async fn undrained_work_holds(client: &Client, ring_slot: i16) -> bool {
     client
         .query_one(
-            "select exists (select 1 from segments o join segments s \
-                              on s.seg_seq <= o.seg_seq + 1 \
-                            where o.ring_slot = $1 and s.state <> 'drained')",
+            "select not exists ( \
+                 select 1 from ring_slots r \
+                 cross join (select coalesce(min(seg_seq) filter (where state <> 'drained') - 1, \
+                                             max(seg_seq)) as p from segments) d \
+                 cross join lateral (select fence_snapshot from segments \
+                                     where seg_seq <= d.p order by seg_seq desc limit 1) b \
+                 where r.slot = $1 and r.rot_xid is not null \
+                   and pg_snapshot_xmin(b.fence_snapshot) > r.rot_xid)",
             &[&ring_slot],
         )
         .await
-        .expect("read the ring slot's occupant")
+        .expect("read the ring slot")
         .get(0)
 }
 

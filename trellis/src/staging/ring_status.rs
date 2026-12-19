@@ -112,7 +112,7 @@ pub(crate) struct Reading {
     /// Segments `sealed` or `draining`: batches still to drain.
     pub(crate) undrained_batches: i64,
     /// Whether the active segment can't seal for reclaim's sake: the slot it
-    /// seals into still holds a drained batch, or a transaction older than its
+    /// seals into isn't retired yet, or a transaction older than its
     /// predecessor's fence is still open (the seal's two guards,
     /// [`super::seal::seal_phase1`]).
     pub(crate) seal_held: bool,
@@ -188,9 +188,9 @@ fn sql() -> String {
         "with pfx as materialized ({prefix}) \
          select r.bytes, r.age, r.tables, \
                 (select count(*) from segments where state in ('sealed', 'draining')), \
-                exists (select 1 from segments a \
-                        join segments n on n.ring_slot = (a.ring_slot + 1) % {RING_SIZE} \
-                        where a.state = 'active') \
+                exists (select 1 from segment_pointer a \
+                        join ring_slots n on n.slot = (a.ring_slot + 1) % {RING_SIZE} \
+                        where n.state <> 'free') \
                 or exists (select 1 from segments a \
                            join segments p on p.seg_seq = a.seg_seq - 1 \
                            where a.state = 'active' and p.fence_snapshot is not null \
@@ -415,16 +415,17 @@ mod tests {
     }
 
     /// The ring parked as a dump or a stopped worker leaves it: segments 2,
-    /// 3 and 4 drained in slots 1 to 3, the active segment 5 back in slot 0
-    /// with changes 10 minutes old.
+    /// 3 and 4 drained in slots 1 to 3, which are `retiring`, the active
+    /// segment 5 back in slot 0 with changes 10 minutes old.
     async fn park(conn: &tokio_postgres::Client) {
         conn.batch_execute(
             "delete from segments; \
-             insert into segments (seg_seq, ring_slot, state, seal_step2) \
-             values (2, 1, 'drained', pg_current_xact_id()), \
-                    (3, 2, 'drained', pg_current_xact_id()), \
-                    (4, 3, 'drained', pg_current_xact_id()), \
-                    (5, 0, 'active', null)",
+             insert into segments (seg_seq, ring_slot, state) \
+             values (2, 1, 'drained'), (3, 2, 'drained'), (4, 3, 'drained'), \
+                    (5, 0, 'active'); \
+             update ring_slots set state = 'retiring', rot_xid = pg_current_xact_id(), \
+                                   rotated_at = now() \
+             where slot <> 0",
         )
         .await
         .expect("segments");
@@ -581,11 +582,10 @@ mod tests {
         assert_eq!(status.warning, Some(RingWarning::ReclaimWaiting));
 
         dump.batch_execute("commit").await.expect("end the dump");
-        // Segment 4 waits for its successor, the active one, to drain.
         let retired = crate::staging::retire_drained_segments(&mut conn)
             .await
             .expect("retire");
-        assert_eq!(retired, vec![2, 3]);
+        assert_eq!(retired, vec![1, 2, 3]);
         let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert!(near(age_of(&status), 10 * MIN), "{status:?}");
         assert_eq!(
@@ -699,7 +699,9 @@ mod tests {
         // Slot 1, the next, free; slot 2 still holds a drained batch.
         conn.batch_execute(
             "update segments set state = 'drained' where seg_seq = 4; \
-             delete from segments where seg_seq = 2; truncate seg_1",
+             delete from segments where seg_seq = 2; truncate seg_1; \
+             update ring_slots set state = 'free', rot_xid = null, rotated_at = null \
+             where slot = 1",
         )
         .await
         .expect("free slot 1");

@@ -131,6 +131,13 @@ pub const CLASSIFICATION: &[(&str, Class)] = &[
         },
     ),
     (
+        "ring_slots",
+        Class::Seed {
+            statements: &["insert into {s}.ring_slots (slot, state) \
+                 values (0, 'active'), (1, 'free'), (2, 'free'), (3, 'free')"],
+        },
+    ),
+    (
         "segments",
         Class::Seed {
             statements: &[
