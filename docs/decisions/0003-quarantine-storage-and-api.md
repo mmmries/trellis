@@ -322,8 +322,9 @@ resume: it clears on `resume_column`.
 
 ## Releasing held keys
 
-A key poisoned for a transform stays held, its target row for the key frozen,
-until one of these releases it:
+A key poisoned for a transform stays held until one of these releases it.
+What it leaves stale depends on the target's shape
+([transforms — Held keys](../transforms.md#held-keys)):
 
 * **Resume.** `RESUME TRANSFORM` deletes every key the transform holds (above)
   and re-derives every key from the source, so the parked work is superseded
@@ -365,6 +366,14 @@ until one of these releases it:
   890k with an index whose leading column is the group key
   ([recommendations](../recommendations.md)). Without one, it scans the
   source, and pages touching those groups wait for it.
+
+  On a group-basis aggregate and an aggregate over a `JOIN`, a recompute that
+  fails with a failure the isolation path would charge to the key rolls
+  back to a savepoint taken before the release's first write, keeps the key
+  held and counts the attempt (the automatic retry's, not an operator's), so
+  the retry backs off further each time. An operator's release then errs
+  with [T0259](../errors.md#t0259-releaseheldagain), as it knows the key is
+  held again; a 1-1 release returns before its `Recompute` runs.
 
   An unknown transform is
   `TransformNotFound`, and a key the transform doesn't hold (a table it doesn't
@@ -528,7 +537,7 @@ parked changes.
 * A paused column freezes at its last computed value. Its staleness is visible
   only through `column_status` and the API, not in the target row, and a
   pause stops at aggregates.
-* A held key stays frozen until it is released, or its transform is resumed or
+* A held key stays held until it is released, or its transform is resumed or
   dropped. Nothing moves it on by age, and nothing retries it unless the automatic
   retry is on or a build of an upstream target completes
   ([Retry policy](#retry-policy)). While it waits it holds back the transform's
