@@ -31,7 +31,8 @@ use trellis::dev::staging::{
 
 use super::DefinitionState;
 use super::ring_wait::{
-    ProgressDeadline, QuiesceBudget, await_ring, dump_state, expiry_reason, unbounded_holdups,
+    ProgressDeadline, QuiesceBudget, TimedOut, await_ring, dump_state, expiry_reason,
+    unbounded_holdups,
 };
 
 use crate::model::{
@@ -1462,14 +1463,15 @@ pub(super) async fn quiesce_within(
     maintenance: Maintenance,
 ) -> Result<(), QuiesceError> {
     let result = quiesce_passes(raw, defs, deadline, held, maintenance).await;
-    if let Err(
-        QuiesceError::DefinitionsUnsettled { .. } | QuiesceError::PartitionsUnsettled { .. },
-    ) = &result
-    {
-        // `None`: the ring wait finished; it was the status or partition
-        // wait that ran out its own window.
+    let settle = match &result {
+        Err(QuiesceError::DefinitionsUnsettled { .. }) => Some("definition status"),
+        Err(QuiesceError::PartitionsUnsettled { .. }) => Some("partition maintenance"),
+        _ => None,
+    };
+    if let Some(what) = settle {
         let expiry = deadline.expired(Instant::now());
-        dump_state(raw, None, &expiry_reason(expiry, deadline)).await;
+        let timed_out = TimedOut::Settle { what, expiry };
+        dump_state(raw, None, &expiry_reason(timed_out, deadline)).await;
         // A status wait stuck behind a page retried without bound (a build's
         // drain, say) is that page's failure.
         if let Some(holdups) = unbounded_holdups(raw).await {

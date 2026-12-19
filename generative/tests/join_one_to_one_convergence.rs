@@ -437,10 +437,11 @@ fn run_star_case(case: &StarCase) -> Result<(), String> {
 /// for as long as it lives. They are process-wide, like the commit stall:
 /// any other test running in this binary's threads meanwhile (another
 /// ignored property run in the same `--ignored` invocation) drains under
-/// them too. A correct engine still converges, but a stall of another
-/// case's lengthens this one's settle wait past its budget, so the guard
-/// holds `InterleaveExclusive` and cases never overlap. The planted-bug sweep runs each plant's cases in a process of
-/// its own, one test at a time, so its counts see only the star case's.
+/// them too. A correct engine still converges, but another case's stall
+/// can stretch this case's settle wait past its budget, so the guard holds
+/// `InterleaveExclusive` and cases never overlap. The planted-bug sweep
+/// runs each plant's cases in a process of its own, one test at a time, so
+/// its counts see only the star case's.
 struct StarKnobsGuard(generative::run::InterleaveExclusive);
 
 impl StarKnobsGuard {
