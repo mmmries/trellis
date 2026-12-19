@@ -1014,11 +1014,9 @@ impl ManualBackend {
     ///
     /// For a backend whose housekeeping is held off
     /// ([`ManualBackend::set_housekeeping_interval`] raised so the zero-group
-    /// GC can't race a pin). Convergence counts a straggler row in a drained
-    /// segment's slot as pending until the slot is retired, and with
-    /// housekeeping off only a seal that hits `RingFull` retires; an idle
-    /// seal reaches back one segment, so a straggler two or more behind an
-    /// empty active segment would never clear (#2135). Only segments retire:
+    /// GC can't race a pin): with it off, only a seal retires a slot. Retire
+    /// truncates only applied rows, so this frees slots for later seals but
+    /// never makes a pending row read as converged. Only segments retire:
     /// tombstones and zero groups are left alone.
     pub fn set_retire_during_quiesce(&mut self, retire: bool) {
         self.retire_during_quiesce = retire;

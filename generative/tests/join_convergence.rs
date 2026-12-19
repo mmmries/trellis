@@ -451,6 +451,10 @@ fn join_sweep_tier() -> SweepTier {
         generative::plant_sweep::NO_BUILD_START,
     ));
     not_gated.extend(not_on_path(
+        &[PlantPath::Retire],
+        generative::plant_sweep::NO_RETIRE,
+    ));
+    not_gated.extend(not_on_path(
         &[PlantPath::SourceKey],
         generative::plant_sweep::NO_SOURCE_KEY,
     ));

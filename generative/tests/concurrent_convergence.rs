@@ -2079,6 +2079,7 @@ fn not_gated(listed: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'st
             &[PlantPath::BuildStart],
             plant_sweep::NO_BUILD_START,
         ))
+        .chain(not_on_path(&[PlantPath::Retire], plant_sweep::NO_RETIRE))
         .chain(ONE_TO_ONE_PINNED.iter().copied())
         .chain([
             LEAF_UNREACHED,
@@ -2178,6 +2179,10 @@ fn min_max_not_gated() -> Vec<(&'static str, &'static str)> {
     out.extend(not_on_path(
         &[PlantPath::BuildStart],
         generative::plant_sweep::NO_BUILD_START,
+    ));
+    out.extend(not_on_path(
+        &[PlantPath::Retire],
+        generative::plant_sweep::NO_RETIRE,
     ));
     out
 }
