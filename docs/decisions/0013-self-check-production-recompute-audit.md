@@ -328,32 +328,18 @@ of `self_check`, `self_check_groups` and `self_check_joins` say what each part
 needs indexed.
 
 **Cost.** A page of an aggregate or JOIN target reads its page of keys plus the
-undrained ring segments. No index serves the ring slot tables by source, so a page
-reads a slot whole, but a slot whose segment is drained is skipped: the statement
-carries a condition over no row for each slot, evaluated once, that is false when
-every row of the slot is applied, and the slot's scan is not executed. A definition
-that holds keys (`poison_held`) reads every slot, as the keys' parked rows may sit
-in a drained one.
+ring rows the target hasn't applied. A ring row is pending by its owner batch
+([ADR-0002](0002-async-data-flow.md#convergence-and-status)), so a slot is read
+only from the lowest transaction `S_P` doesn't show, through the slot's
+`row_txid` index, and its drained prefix is not scanned. A definition that holds
+keys (`poison_held`) reads every slot whole, as the keys' parked rows may sit
+anywhere in it. The predicate and the pending prefix are read in the page's one
+statement, so a segment that finishes draining mid-statement is read on one
+snapshot.
 
-Drained is not enough on its own. A writer in flight at a segment's fence can leave
-a late row in the segment's slot, which the successor's window takes
-([03](../staging-and-claiming/03-sealing-and-the-fence.md)), so the row stays
-pending after the segment drains. A drained slot is skipped when one of these
-holds:
-
-* its fence had no transaction in flight;
-* the retire pass counted no late row in it (`segments.late_rows`, counted once,
-  after every transaction in the fence has finished);
-* its successor is drained too, or gone.
-
-The decision and the pending predicate are read in the page's one statement, so a
-segment that finishes draining mid-statement is read or skipped on one snapshot.
-The page's ring reads are then bounded by the segment size, not by the rows a ring
-has applied and not yet retired. The convergence wait before each page asks the
-slot itself ([07](../staging-and-claiming/07-convergence-and-await.md), condition
-3), so it still reads a drained slot whole. That cost lasts only while writes keep a
-drained segment resident: an idle ring retires its drained tail
-([06](../staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch)).
+The convergence wait before each page asks one statement per undrained batch,
+each through the same index
+([07](../staging-and-claiming/07-convergence-and-await.md#making-the-honest-question-cheap)).
 
 ### Scope: every target; aggregate and JOIN targets detect, never repair
 
