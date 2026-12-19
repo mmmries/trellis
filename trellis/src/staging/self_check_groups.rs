@@ -55,6 +55,7 @@ use crate::pool::{Pool, quote_ident};
 
 use super::group_basis::exact_sums::{self, FLOAT_SCALE, SumKind};
 use super::group_basis::{self, Agg, GroupShape, SumPart};
+use super::page::PendingFence;
 use super::self_check::{
     AuditRender, ComparePass, Divergence, SelfCheckError, SelfCheckScope, render_audit, render_leaf,
 };
@@ -773,6 +774,7 @@ async fn statement(
         transform_id: def.id,
         tag: "s",
         columns,
+        fence: PendingFence::read(client).await?,
     };
     let mut keyset = Keyset::resolve(client, identity).await?;
     keyset.set_cursor(after)?;

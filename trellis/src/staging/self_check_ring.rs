@@ -24,7 +24,7 @@
 //! ([`Lands`]): above its hidden table's truncate floor, and not seen by the
 //! basis of the group or cell it lands in.
 //!
-//! A slot is read only from `xmin(S_P)` up
+//! A slot is read only for the rows `S_P` doesn't show
 //! ([`super::page::ring_pending_range_sql`]), through its `row_txid` index,
 //! unless the definition holds keys of the source: their parked rows count
 //! wherever they sit.
@@ -39,7 +39,7 @@ use crate::pool::{quote_ident, quote_literal};
 
 use super::ImageColumns;
 use super::converge::per_ring_table;
-use super::page::{pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
+use super::page::{PendingFence, pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
 
 /// The weight column of [`Ring::weighted_sql`]'s rows.
 pub(super) const WEIGHT: &str = "__trellis_w";
@@ -60,6 +60,8 @@ pub(super) struct Ring<'a> {
     /// at their current types: what an image is read as, and what the
     /// weighted rows hold ([`super::ImageColumns`]).
     pub(super) columns: ImageColumns,
+    /// `S_P`, read ahead of the statement ([`PendingFence`]).
+    pub(super) fence: PendingFence,
 }
 
 /// Where a side of an unapplied change lands, for the page that would apply
@@ -173,7 +175,7 @@ impl Ring<'_> {
                  where r.src_table = {src} \
                    and {range} \
                    and (coalesce(h.unknown or h.parked, false) or {pending})",
-                range = ring_pending_range_sql(slot, Some(&held_keys)),
+                range = ring_pending_range_sql(slot, Some(&held_keys), &self.fence),
                 pending = ring_row_pending_sql(slot, None),
             )
         });
@@ -517,7 +519,7 @@ mod tests {
     use crate::staging::ImageColumns;
 
     /// A key the audited definition holds has its parked rows read wherever
-    /// they sit, below `xmin(S_P)` included, where the pending range would
+    /// they sit, rows `S_P` shows included, where the pending range would
     /// otherwise cut them; another key's applied row there is not read.
     #[tokio::test]
     async fn a_held_keys_parked_rows_are_read_below_the_drained_prefix() {
@@ -545,6 +547,7 @@ mod tests {
             transform_id: 7,
             tag: "t",
             columns: ImageColumns(Vec::new()),
+            fence: PendingFence::read(&**conn).await.expect("read S_P"),
         };
         let keys: Vec<String> = conn
             .query(
