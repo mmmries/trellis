@@ -258,8 +258,10 @@ writer is the application, at whatever isolation level it chose.
   in my model of the ring, fence-window batches applied every committed
   change exactly once through long transactions, `ACCESS SHARE` holds and
   stuck batches, and drain lag stayed at its unstalled p99 under each.
-- **Must:** every ring slot has one btree index, on `row_txid`, and every
-  reader of a batch finds the batch's rows in a slot through it. It reads
+- **Must:** every ring slot gets one btree index, on `row_txid`, built only
+  where no application writer can reach the slot and never waited for, and
+  every reader of a batch finds the batch's rows in a slot through it once
+  it is valid, by the same read run as a sequential scan until then. It reads
   `row_txid` from `xmax` of the previous fence up to `xmax` of its own, plus
   the xids in flight at the previous fence as literals, and checks each
   row's visibility in the two fences. *Evidence:* in a 15M-row slot a batch
