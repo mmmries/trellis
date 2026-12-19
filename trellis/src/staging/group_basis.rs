@@ -6565,7 +6565,10 @@ mod tests {
     /// as they were on an engine session: a float that needs every digit,
     /// `NaN` and infinities, quotes, commas, parentheses and a backslash in
     /// text, `NULL` columns, a timestamp with fractional seconds, an
-    /// interval with mixed signs and `bytea`.
+    /// interval with mixed signs, `bytea`, `money`, dates and times, arrays,
+    /// `jsonb`, `bpchar`, an enum and a composite. The session starts under
+    /// settings that would print some of them lossily or ambiguously (a
+    /// role's or database's defaults), which the engine's pins override.
     #[tokio::test]
     async fn the_ring_read_round_trips_every_value() {
         let cluster = testkit::TestCluster::start();
@@ -6576,19 +6579,35 @@ mod tests {
         tokio::spawn(async move {
             let _ = connection.await;
         });
+        let cols = "f float8, t text, ts timestamptz, n numeric, i interval, b bytea, \
+                    m money, d date, tl timestamp, tz timetz, r float4, u uuid, a int4[], \
+                    ta text[], j jsonb, c char(3), e public.mood, p public.pair";
         client
-            .batch_execute(
-                "create table public.src (f float8, t text, ts timestamptz, n numeric, \
-                     i interval, b bytea); \
+            .batch_execute(&format!(
+                "set extra_float_digits to -15; set intervalstyle to 'sql_standard'; \
+                 set datestyle to 'Postgres, DMY'; set timezone to 'Asia/Kolkata'; \
+                 set bytea_output to 'escape'; \
+                 create type public.mood as enum ('sad', 'ok, fine'); \
+                 create type public.pair as (x text, y numeric); \
+                 create table public.src ({cols}); \
                  insert into public.src values \
                      (0.1::float8 + 0.2, 'a,\"b\" (c)\\', '2020-01-02 03:04:05.678901+00', \
-                      1.50, '-1 day +02:03:04.5', '\\x00ff'), \
-                     ('NaN', '', '-infinity', 'NaN', '1 mon -2 days', ''), \
-                     ('-Infinity', null, null, null, null, null), \
-                     (1e-310, ' lead', '1999-12-31 23:59:59+05:30', -0.000, '0', '\\x2c28'); \
-                 create temp table g (f float8, t text, ts timestamptz, n numeric, \
-                     i interval, b bytea)",
-            )
+                      1.50, '-1 day +02:03:04.5', '\\x00ff', 1234567.89, '0044-03-15 BC', \
+                      '2020-02-29 23:59:59.999999', '13:14:15.5+05:45', 0.1::float4, \
+                      'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{{1,NULL,-3}}', \
+                      '{{\"x,y\",\"\\\\\",NULL,\"\"}}', '{{\"k\": [1.10, \"v\"]}}', 'ab', \
+                      'ok, fine', '(\"q,\"\"r\",2.50)'), \
+                     ('NaN', '', '-infinity', 'NaN', '1 mon -2 days', '', -0.01, 'infinity', \
+                      '-infinity', '00:00:00-12', 'NaN', null, '{{}}', '{{}}', 'null', '', 'sad', \
+                      '(,)'), \
+                     ('-Infinity', null, null, null, null, null, null, null, null, null, \
+                      '-Infinity', null, null, null, null, null, null, null), \
+                     (1e-310, ' lead', '1999-12-31 23:59:59+05:30', -0.000, '0', '\\x2c28', 0, \
+                      '1999-12-31', '1999-12-31 00:00:00', '24:00:00+00', 3.4028235e38, \
+                      '00000000-0000-0000-0000-000000000000', '{{{{1,2}},{{3,4}}}}', '{{\" \"}}', \
+                      '\"\\\\u00e9\"', 'abc', 'sad', '(\"\",)'); \
+                 create temp table g ({cols})",
+            ))
             .await
             .expect("setup");
         client
