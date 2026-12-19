@@ -618,16 +618,21 @@ pub async fn judge(
     for (i, gap, _) in &repaired {
         let def = &defs[*i];
         // A definition reading another's target is rebuilt by backfilling
-        // the table at the head of the chain.
-        let source = root_source(defs, def);
+        // the table at the head of the chain. A swap can be on any table the
+        // definition reads, a joined one included, so each is rebuilt.
+        let sources = root_sources(defs, def);
         let repair = match gap.repair() {
-            Repair::RequestBackfill | Repair::UndoThenBackfill if backfilled.contains(&source) => {
-                Vec::new()
-            }
-            Repair::RequestBackfill | Repair::UndoThenBackfill => {
-                backfilled.push(source.clone());
-                vec![BurstAction::RequestBackfill { table: source }]
-            }
+            Repair::RequestBackfill | Repair::UndoThenBackfill => sources
+                .into_iter()
+                .filter(|source| {
+                    let fresh = !backfilled.contains(source);
+                    if fresh {
+                        backfilled.push(source.clone());
+                    }
+                    fresh
+                })
+                .map(|table| BurstAction::RequestBackfill { table })
+                .collect(),
             Repair::PauseResume => vec![
                 BurstAction::Pause {
                     target: def.target.clone(),
@@ -706,11 +711,21 @@ fn upstream_of(defs: &[TransformDef], def: &TransformDef, target: &str) -> bool 
         })
 }
 
-/// The table `def` ultimately reads: its source, or, where that is the
-/// target of a plain 1-1 definition among `defs` (a chained reader), that
-/// definition's own root.
-pub(super) fn root_source(defs: &[TransformDef], def: &TransformDef) -> String {
-    let mut source = def.source.clone();
+/// The root of every table `def` reads, its joined ones included: each
+/// source that is the target of a plain 1-1 definition among `defs` (a
+/// chained reader) is replaced by that definition's own root.
+pub(super) fn root_sources(defs: &[TransformDef], def: &TransformDef) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    for table in crate::model::read_tables(def) {
+        let root = chain_root(defs, table);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+fn chain_root(defs: &[TransformDef], mut source: String) -> String {
     while let Some(upstream) = defs.iter().find(|d| {
         d.target == source && matches!(d.key_space, trellis::dev::defs::ast::KeySpace::OneToOne)
     }) {

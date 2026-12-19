@@ -1018,7 +1018,10 @@ mod tests {
         assert_eq!(allowed_for(Some(&event), &defs, &defs[1], &gaps), gaps);
         assert!(allowed_for(Some(&event), &defs, &defs[2], &gaps).is_empty());
         // The chain's head is where the repair backfills.
-        assert_eq!(super::super::judge::root_source(&defs, &defs[1]), "s");
-        assert_eq!(super::super::judge::root_source(&defs, &defs[2]), "other");
+        assert_eq!(super::super::judge::root_sources(&defs, &defs[1]), ["s"]);
+        assert_eq!(
+            super::super::judge::root_sources(&defs, &defs[2]),
+            ["other"]
+        );
     }
 }

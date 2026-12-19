@@ -825,6 +825,13 @@ pub fn reads(def: &TransformDef, table: &str) -> bool {
     def.source == table || joined(def).any(|j| j.right == table)
 }
 
+/// Every table `def` reads: its `FROM` and the tables it joins.
+pub fn read_tables(def: &TransformDef) -> Vec<String> {
+    std::iter::once(def.source.clone())
+        .chain(joined(def).map(|j| j.right.clone()))
+        .collect()
+}
+
 /// The tables `def` joins, none for a definition without a `JOIN`.
 fn joined(def: &TransformDef) -> impl Iterator<Item = &JoinedTable> {
     match &def.key_space {
