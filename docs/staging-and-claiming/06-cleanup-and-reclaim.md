@@ -45,8 +45,7 @@ snapshot hides a writer still in progress, which could then commit and pass
 
 The lock that (a) reads is undocumented Postgres behaviour, pinned on every
 supported major by `retire_writers`'s
-`the_mirror_read_takes_a_lock_retire_can_see`. If a release breaks it, (a)
-falls back to waiting for `xmin(now) > rot_xid`.
+`the_mirror_read_takes_a_lock_retire_can_see`.
 
 Then, in the same transaction: mark the slot `free`, `TRUNCATE` it, and create
 its [`row_txid` index](02-the-staging-ring.md#the-objects) if it has none. The
