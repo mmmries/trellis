@@ -219,7 +219,7 @@ pub(super) async fn await_ring_with(
     };
     deadline.ring_waited += started.elapsed();
     if let Some(expiry) = expired {
-        dump_state(raw, Some(token), &expiry_reason(expiry, deadline)).await;
+        dump_state(raw, Some(token), &expiry_reason(Some(expiry), deadline)).await;
     }
     result
 }
@@ -246,10 +246,16 @@ pub(super) async fn unbounded_holdups(raw: &tokio_postgres::Client) -> Option<St
 }
 
 /// The line [`dump_state`] opens with for an expired `deadline`.
-pub(super) fn expiry_reason(expiry: Expiry, deadline: &ProgressDeadline) -> String {
+pub(super) fn expiry_reason(expiry: Option<Expiry>, deadline: &ProgressDeadline) -> String {
     let what = match expiry {
-        Expiry::NoProgress => format!("no ring progress for {:?}", deadline.budget.no_progress),
-        Expiry::Cap => format!("cap of {:?} reached", deadline.budget.cap),
+        None => format!(
+            "status wait gave up after its {:?} window (the ring wait had finished)",
+            deadline.budget.no_progress
+        ),
+        Some(Expiry::NoProgress) => {
+            format!("no ring progress for {:?}", deadline.budget.no_progress)
+        }
+        Some(Expiry::Cap) => format!("cap of {:?} reached", deadline.budget.cap),
     };
     format!(
         "{what}; quiesce ran {:?}, ring wait {:?}, {} progress restarts",

@@ -31,8 +31,7 @@ use trellis::dev::staging::{
 
 use super::DefinitionState;
 use super::ring_wait::{
-    Expiry, ProgressDeadline, QuiesceBudget, await_ring, dump_state, expiry_reason,
-    unbounded_holdups,
+    ProgressDeadline, QuiesceBudget, await_ring, dump_state, expiry_reason, unbounded_holdups,
 };
 
 use crate::model::{
@@ -1467,9 +1466,9 @@ pub(super) async fn quiesce_within(
         QuiesceError::DefinitionsUnsettled { .. } | QuiesceError::PartitionsUnsettled { .. },
     ) = &result
     {
-        let expiry = deadline
-            .expired(Instant::now())
-            .unwrap_or(Expiry::NoProgress);
+        // `None`: the ring wait finished; it was the status or partition
+        // wait that ran out its own window.
+        let expiry = deadline.expired(Instant::now());
         dump_state(raw, None, &expiry_reason(expiry, deadline)).await;
         // A status wait stuck behind a page retried without bound (a build's
         // drain, say) is that page's failure.
@@ -2264,7 +2263,7 @@ mod tests {
         assert!(retry_pause(2, early, false, 500).unwrap() >= Duration::from_millis(2));
     }
 
-    use super::super::ring_wait::{MAX_DRAIN_ATTEMPTS, await_ring_with};
+    use super::super::ring_wait::{Expiry, MAX_DRAIN_ATTEMPTS, await_ring_with};
     use super::*;
     use trellis::dev::defs::parse;
 
