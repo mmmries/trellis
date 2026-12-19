@@ -302,7 +302,9 @@ writer is the application, at whatever isolation level it chose.
   snapshot before the writer check or the lock, or comparing 32-bit xids
   each lost rows.
   The lock is undocumented Postgres behaviour, pinned by a test on every
-  supported major. If a major changes it, the fallback is an explicit marker
+  supported major; the seam marker
+  ([builds](#a-build-is-re-derive-over-chunks-and-applies-from-its-first-chunk))
+  relies on the same behaviour. If a major changes it, the fallback is an explicit marker
   lock taken in capture, at about 1% of capture throughput.
 - **Must:** the truncate barrier decides `has_truncate` over the whole
   fenced window, every slot, in the sealing statement.
@@ -747,11 +749,17 @@ The steps are in [builds](../staging-and-claiming/builds.md).
   fence. A seam writer decides inside its own apply transaction whether a
   definition applies, so one that decided before the build's start can
   commit after a chunk's snapshot, and neither the chunk nor the ring carries
-  its write. The build plans no chunk, and a group-basis or `JOIN` build
-  writes nothing, until every transaction older than the fence has ended;
-  `status` names the fence. The seam stays, so this fence stays. *Evidence:*
-  a test freezes an upstream writer after its reader check and starts the
-  downstream: without the fence the downstream misses the writer's row.
+  its write. Each seam writer takes its transaction id and the seam marker, a
+  sequence lock Postgres holds until the transaction ends, before it reads
+  the definitions. The build plans no chunk, and a group-basis or `JOIN`
+  build writes nothing, until no transaction holding the marker with an id
+  below the fence is in progress; `status` names the fence. A transaction
+  that never checked the seam doesn't hold it. The seam stays, so this fence
+  stays. *Evidence:* a test freezes an upstream writer after its reader check
+  and starts the downstream: without the fence the downstream misses the
+  writer's row. In a model on Postgres 15–18, a fence on the writers' lock on
+  the definitions table lost the row when the check ran inside a rolled-back
+  savepoint; the marker did not.
 - **Every definition has a build.** Define refuses a definition whose fields
   inline into more than a build can render (a chain of fields that each read
   the previous one more than once).
