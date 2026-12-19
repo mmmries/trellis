@@ -231,7 +231,7 @@ What it does there is one append. The mechanism is
   `wal_level = logical`, and no second path needing its own proof of the
   ordering argument.
 - **Cost to state.** On disk at 1,000 rows/commit with 16 writers the
-  writer's throughput is 0.49x no-capture and the ring row is ~2.9x the
+  writer's throughput is 0.39x no-capture and the ring row is ~2.9x the
   source row's WAL bytes; the `WHEN` cut and the transition image a re-read
   row carries for a group-basis reader are unmeasured. No synchronous capture can lose less than 25% at
   1,000 rows/commit. On disk, batched capture's CPU per row is 1.3x one
