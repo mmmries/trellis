@@ -70,10 +70,10 @@ pub(crate) fn retirable_sql(r: &str) -> String {
 }
 
 /// The candidates: `retiring` slots with `rot_xid` set that pass check (a),
-/// the oldest rotation first.
+/// each with its `rot_xid` (text), the oldest rotation first.
 fn retire_candidates_sql() -> String {
     format!(
-        "select r.slot from ring_slots r \
+        "select r.slot, r.rot_xid::text from ring_slots r \
          where r.state = 'retiring' and r.rot_xid is not null and {a} \
          order by r.rotated_at, r.slot",
         a = writers_finished_sql("r.rot_xid"),
@@ -86,16 +86,16 @@ fn retire_candidates_sql() -> String {
 ///
 /// Returns the ring slots actually retired this pass.
 pub async fn retire_drained_segments(client: &mut Client) -> Result<Vec<i16>, StagingError> {
-    let candidates: Vec<i16> = client
+    let candidates: Vec<(i16, String)> = client
         .query_typed(&retire_candidates_sql(), &[])
         .await?
         .into_iter()
-        .map(|row| row.get(0))
+        .map(|row| (row.get(0), row.get(1)))
         .collect();
 
     let mut retired = Vec::with_capacity(candidates.len());
-    for slot in candidates {
-        if retire_one(client, slot).await? {
+    for (slot, rot_xid) in candidates {
+        if retire_one(client, slot, &rot_xid).await? {
             retired.push(slot);
         }
     }
@@ -103,10 +103,10 @@ pub async fn retire_drained_segments(client: &mut Client) -> Result<Vec<i16>, St
     Ok(retired)
 }
 
-/// One slot's retire, after check (a) passed: (c) lock the slot
-/// `ACCESS EXCLUSIVE NOWAIT`, then (b) mark it `free` if every row is
-/// applied, truncate it, and build its `row_txid` index if it has none
-/// ([`super::ring_index`]'s first arm), all in one transaction
+/// One slot's retire, after check (a) passed for its rotation `rot_xid`:
+/// (c) lock the slot `ACCESS EXCLUSIVE NOWAIT`, then (b) mark it `free` if
+/// every row is applied, truncate it, and build its `row_txid` index if it
+/// has none ([`super::ring_index`]'s first arm), all in one transaction
 /// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch).
 ///
 /// **`NOWAIT`.** A held lock (an in-flight reader, or another reclaimer)
@@ -117,13 +117,14 @@ pub async fn retire_drained_segments(client: &mut Client) -> Result<Vec<i16>, St
 ///
 /// **(b) after the lock, in its own statement.** Read Committed takes its
 /// snapshot after the lock is granted, and the update re-checks the slot is
-/// still `retiring` with its `rot_xid`: a racing reclaimer that freed it
-/// first leaves nothing to match, and the transaction rolls back without
+/// still `retiring` with the `rot_xid` (a) passed for: a racing reclaimer
+/// that freed it first, or freed it and a later rotation made it `retiring`
+/// again, leaves nothing to match, and the transaction rolls back without
 /// truncating. Until this commits the slot isn't `free`, so no flip can
 /// rotate into it.
 ///
 /// Returns whether this call retired the slot.
-async fn retire_one(client: &mut Client, slot: i16) -> Result<bool, StagingError> {
+async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<bool, StagingError> {
     let table = ring_table_name(slot)?;
     let txn = crate::fence::begin(client).await?;
 
@@ -144,11 +145,12 @@ async fn retire_one(client: &mut Client, slot: i16) -> Result<bool, StagingError
             &format!(
                 "with pfx as materialized ({prefix}) \
                  update ring_slots r set state = 'free', rot_xid = null, rotated_at = null \
-                 where r.slot = $1 and r.state = 'retiring' and r.rot_xid is not null and {b}",
+                 where r.slot = $1 and r.state = 'retiring' \
+                   and r.rot_xid = $2::text::xid8 and {b}",
                 prefix = super::page::pending_prefix_sql(),
                 b = rows_applied_sql("r.slot", "r.rot_xid"),
             ),
-            &[&slot],
+            &[&slot, &rot_xid],
         )
         .await?;
     if freed == 0 {
