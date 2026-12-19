@@ -78,12 +78,25 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
         )
         .await?;
     // Two passes responding at once take turns, and a seal waits. A seal,
-    // like this response, takes the pointer before any `segments` row.
+    // like this response, takes the pointer before any `segments` row (and a
+    // retire takes no pointer).
     txn.execute("select 1 from segment_pointer for update", &[])
         .await?;
     if recheck && !txn.query_one(STALE_RECORDS, &[]).await?.get::<_, bool>(0) {
         return Ok(false);
     }
+    // The slot tables, before any `segments` row. A retire takes its slot
+    // table `ACCESS EXCLUSIVE` (`NOWAIT`) and then deletes its `segments`
+    // row; the delete from each slot table below would take the same two in
+    // the opposite order once this response holds every row, so each side
+    // would wait on the other (`40P01`). `ROW EXCLUSIVE` is the mode that
+    // delete takes, so this lock adds none of its own. Retire's `NOWAIT`
+    // then skips a slot this response holds, and this wait never meets a
+    // reader (they take `ACCESS SHARE`, which `ROW EXCLUSIVE` admits): it
+    // meets only a retire mid-transaction, which waits on no lock this
+    // response holds, because a seal takes the pointer first.
+    txn.batch_execute("lock table seg_0, seg_1, seg_2, seg_3 in row exclusive mode")
+        .await?;
     let pauses = definitions.iter().map(|row| {
         let table = row.get(1);
         (
@@ -355,6 +368,108 @@ mod tests {
         let (_, sealed) = sealing.await.expect("seal task");
         let (_, responded) = responding.await.expect("response task");
         sealed.expect("the seal finishes");
+        assert!(
+            responded.expect("the response finishes"),
+            "the response ran"
+        );
+    }
+
+    /// A retire's slot lock and a restore's response, interleaved the way
+    /// that deadlocked when the response deleted every `segments` row before
+    /// it touched the slot tables (#2463): a retire holds its slot table and
+    /// is about to delete its row; the response starts. With the slot tables
+    /// first the response queues on the table and the retire finishes; with
+    /// the rows first the response holds the retire's row while it queues on
+    /// the table (`40P01`).
+    #[tokio::test]
+    async fn a_retire_and_a_restore_response_take_the_slot_table_and_segments_in_one_order() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let connect = || async {
+            let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .batch_execute(&format!(
+                    "set search_path to {}, public; \
+                     set lock_timeout = '20s'; set deadlock_timeout = '100ms'",
+                    crate::config::DEFAULT_SCHEMA
+                ))
+                .await
+                .expect("session settings");
+            client
+        };
+        let mut setup = connect().await;
+        crate::staging::seal::seal_phase1(&mut setup)
+            .await
+            .expect("seal");
+        let slot: i16 = setup
+            .query_one("select ring_slot from segments where seg_seq = 1", &[])
+            .await
+            .expect("slot")
+            .get(0);
+        setup
+            .execute(
+                "update segments set state = 'drained' where seg_seq = 1",
+                &[],
+            )
+            .await
+            .expect("drained");
+        let table = crate::staging::append::ring_table_name(slot).expect("slot table");
+
+        // The retire's two statements (`staging::retire::retire_one`), with
+        // the pause between them that the test needs.
+        let mut retirer = connect().await;
+        let retirer_pid: i32 = retirer
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .expect("pid")
+            .get(0);
+        let retire = crate::fence::begin(&mut retirer).await.expect("txn");
+        retire
+            .batch_execute(&format!(
+                "lock table {table} in access exclusive mode nowait"
+            ))
+            .await
+            .expect("the retire's slot lock");
+
+        let mut responder = connect().await;
+        let responder_pid: i32 = responder
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .expect("pid")
+            .get(0);
+        let responding = tokio::spawn(async move {
+            let responded = super::respond(&mut responder, false).await;
+            (responder, responded)
+        });
+        let watcher = connect().await;
+        // A lock state the response reaches once, not a convergence; a
+        // response that never queues fails the wait rather than hanging.
+        assert_eq!(
+            testkit::wait_blocked_behind(
+                &watcher,
+                retirer_pid,
+                std::time::Duration::from_secs(60),
+                || false,
+            )
+            .await,
+            Some(responder_pid)
+        );
+        let deleted = retire
+            .execute(
+                "delete from segments where seg_seq = 1 and ring_slot = $1 and state = 'drained'",
+                &[&slot],
+            )
+            .await
+            .expect("the retire's row delete waits on no one");
+        assert_eq!(deleted, 1);
+        retire.commit().await.expect("retire commits");
+
+        let (_, responded) = responding.await.expect("response task");
         assert!(
             responded.expect("the response finishes"),
             "the response ran"
