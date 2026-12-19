@@ -649,6 +649,7 @@ async fn every_segment_state_is_taken_over_without_losing_or_reapplying_a_row() 
 /// still on the sealed slot, and writers still landing there across the
 /// upgrade. The slot table leaves that slot without a `rot_xid`; this
 /// build's recovery publishes the fence, sized over the both-slots window
+/// with its own slot read whole, which holds the predecessor's phase-gap row
 /// (#2193 section F `boundary_sized`), and records the bump as `rot_xid`
 /// below it. The slot retires only after the batch drains.
 #[tokio::test]
@@ -658,7 +659,12 @@ async fn a_seal_cut_between_its_phases_is_completed_and_sized_by_the_new_build()
     let mut writer = connect_raw(db.dsn()).await;
 
     ring.write("k1a").await;
-    assert_eq!(ring.seal().await, 1);
+    assert_eq!(ring.phase1().await, 1);
+    ring.mirror_set(1).await;
+    // Segment 1's phase gap: in slot 1 and visible in segment 1's fence, so
+    // only segment 2's tagged window, its own slot read whole, holds it.
+    ring.write("g1").await;
+    ring.fence(1).await;
     ring.write("k2a").await;
     assert_eq!(ring.phase1().await, 2, "phase 1 only");
     ring.write("k2-after-flip").await;
@@ -719,6 +725,7 @@ async fn a_seal_cut_between_its_phases_is_completed_and_sized_by_the_new_build()
         .get(0);
     let read = ring.new_read(2).await;
     assert_eq!(read, ring.old_read(2).await);
+    assert!(read.contains(&"g1".to_string()), "segment 1's phase gap");
     assert_eq!(row_count, read.len() as i64, "sized over the window");
     // `k2-open` is in flight at the recovered fence: segment 3 reads it.
     assert!(!read.contains(&"k2-open".to_string()));
