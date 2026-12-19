@@ -234,9 +234,12 @@ What it does there is one append. The mechanism is
   writer's throughput is 0.49x no-capture and the ring row is ~2.9x the
   source row's WAL bytes; the `WHEN` cut and the transition image a re-read
   row carries for a group-basis reader are unmeasured. No synchronous capture can lose less than 25% at
-  1,000 rows/commit, so the bar is: batched writes cost no more than one
-  expression index's CPU per row; p99 commit latency at 1 row/commit rises by
-  less than 2.5x on tmpfs and is unchanged on disk. A bulk-load pattern (drop
+  1,000 rows/commit. On disk, batched capture's CPU per row is 1.6x one
+  expression index's at 1,000 rows/statement with 16 writers and 2.1x at
+  100 rows/statement with 8, measured with the ring's per-row btree on
+  `origin_lsn`, which the `row_txid` btree replaced at equal cost. p99
+  commit latency at 1 row/commit rises by less than 2.5x on tmpfs and is
+  unchanged on disk. A bulk-load pattern (drop
   the triggers, load, rebuild the readers) is documented and exact.
 
 ### The seal fence under application writers
@@ -275,17 +278,28 @@ writer is the application, at whatever isolation level it chose.
   and its xid is assigned in the same statement as that read. *Evidence:*
   `REPEATABLE READ` and `SERIALIZABLE` writers across flips read a pointer
   two flips old from the table, and their rows landed in a slot no batch
-  would read.
+  would read. This holds for every ring writer at every isolation level,
+  because retire recognises a slot's writers by that read.
 - **Must:** rotation and reclaim are decoupled from the seal. The pointer
   rotates on the maintenance tick when the next slot is free and the active
   slot holds a row and has been active for `ring_rotate_age`. The flip comes
   first, then the mirror set guarded on the pointer, then the rotation's xid
   in its own transaction. A slot that is not free defers rotation and
-  refuses nothing. A slot is truncated once the drained prefix's fence has
-  `xmin` above its rotation xid. *Evidence:* a committed row was truncated
-  before any batch took it in three cases: with the xid taken before the
+  refuses nothing. A slot is truncated once no transaction that may have
+  written it is still in progress, every row it holds is applied, and
+  retire holds its lock, checked in that order, each in its own statement.
+  A writer is recognised by the lock its mirror read takes on
+  `ring_slot_mirror`, which Postgres holds until the transaction ends. An
+  unrelated long transaction holds no slot back. *Evidence:* a committed row
+  was truncated before any batch took it with the xid taken before the
   mirror set, with the mirror set unguarded, and with the truncate not
-  waiting for that `xmin`.
+  waiting for the slot's writers. In my model of this retire, 840
+  deterministic runs and 10 soak runs lost no row and applied none twice;
+  dropping the applied check, dropping its in-flight arm, taking its
+  snapshot before the writer check, or comparing 32-bit xids each lost rows.
+  The lock is undocumented Postgres behaviour, pinned by a test on every
+  supported major. If a major changes it, the fallback is an explicit marker
+  lock taken in capture, at about 1% of capture throughput.
 - **Must:** the truncate barrier decides `has_truncate` over the whole
   fenced window, every slot, in the sealing statement.
 - **Must:** a quiet ring seals while a committed ring row is visible in no
@@ -1048,6 +1062,7 @@ Each alternative below is recorded with the number that rejected it.
 | **Serialize absolute writes per target** through one writer or one advisory lock. | Does not fix identity: a serialized write still reads live state ahead of pending deltas and still needs a horizon. Serializes the build, the largest producer of absolute writes, which is already CPU-bound on eight workers at 14–15k rows/s. |
 | **A two-phase seal kept for an exact stamp** (commit the next segment, then capture the fence). | It keeps a crash window between the phases that wedges the ring until an age-gated recovery, to save one batch of tombstone lifetime; the one-transaction seal's stamp is exact with `+ 1`. |
 | **Block ranges as a batch's row location** (each fence records every slot's block count). | Postgres places a row written after a fence below the fence's block count (a backend's cached target block, spare pages from bulk extension); in my model and in Trellis such reads lost rows, and under an open write transaction a range reads the whole tail of the slot. |
+| **A hard ring bound** (capture pauses for the largest sources at a byte threshold). | No byte threshold is free of false positives, and during a dump the pause can never get the ring back under the bound. |
 | **Thread source transaction ids through the ring.** | Adopted, in the exact form `row_txid` gives for free under trigger capture. |
 
 ## Consequences and costs
@@ -1102,24 +1117,17 @@ Each alternative below is recorded with the number that rejected it.
   privilege): no event trigger, replication privilege, slot or publication.
   A physical backup-and-restore carries the ring with the data; a logical
   restore discards it ([I2](#invariants)).
-- **The ring's growth has two bounds.** Capture can outrun the drain by
+- **The ring's growth has one bound, a soft one.** Capture can outrun the drain by
   ~20x (1.9M rows/s against ~85k folded rows/s with the ledger), and I
   measured the ring at ~188 B per captured row when nothing drains. Gauges report the ring's rows and bytes, the age of its oldest
   undrained row, and its undrained bytes per source table.
-  - **A soft bound, `ring_warn_bytes`, is on by default.** Above it,
-    `self_check` and `status()` report a backlog warning and the drain takes
-    priority over optional work, as a build already yields to it. Nothing is
-    paused.
-  - **A hard bound, `ring_max_bytes`, is opt-in.** At it, capture pauses for
-    the definitions whose source tables hold the most undrained bytes,
-    largest first, until the ring is back under the bound: pause kind
-    `backpressure`, triggers dropped under the `lock_timeout` fence (I6),
-    ring rows discarded. They are stale until `RESUME` rebuilds them, never
-    silently wrong; no application writer is slowed or failed, and no
-    captured row is skipped while capture is on.
-  - **No bound applies while every Trellis process is down**: the triggers
+  - **`ring_warn_bytes` is on by default.** Above it, `self_check` and
+    `status()` report a backlog warning, the ring line in `status` shows it,
+    and the drain takes priority over optional work, as a build already
+    yields to it. Nothing is paused.
+  - **Nothing warns while every Trellis process is down**: the triggers
     keep appending, and only the database's disk alerts guard the disk. On
-    restart, the bounds are checked first
+    restart, the bound is checked first
     ([recommendations — Ring sizing](../recommendations.md#ring-sizing)).
 - **A 1-1 build is per-row work on every worker**, held to linear time with
   a per-row cost independent of table size. An aggregate's build is one
