@@ -1382,8 +1382,8 @@ async fn attempt(
     if records_gate {
         super::gate::record(&*txn, table, gate).await?;
     }
-    // Last, so the share lock on the active segment is held only for the
-    // commit, not for the table lock's wait.
+    // Last, so a 1-1 `JOIN`'s lock rows are held only for the commit, not
+    // for the table lock's wait.
     rebuilt.stamp(&*txn).await?;
     txn.commit().await?;
     Ok(())

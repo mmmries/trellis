@@ -1583,7 +1583,7 @@ async fn a_b_row_reinserted_after_the_walk_of_ms_probe_stays_live() {
 }
 
 /// The build start under the lock row: a rebuild start of a live join takes
-/// the pair's lock row `FOR UPDATE` before it stamps the build's segment, so
+/// the pair's lock row `FOR UPDATE` before it records its transaction, so
 /// it waits for a page in flight on the definition, which holds the row
 /// `FOR SHARE` to its commit. (Whether the rule is needed is untested, as
 /// in the #1375 model; this pins that the start queues.)

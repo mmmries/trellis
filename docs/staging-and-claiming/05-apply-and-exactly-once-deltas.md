@@ -209,10 +209,10 @@ whose entry for a key holds only the ordering state ([below](#the-ledger)); the
 target row holds the values. A change is an **Apply** when it carries the
 image of the commit it came from (its `lsn` and source `txid`), and a
 **Re-derive** when it was staged as a `recompute` or folded with one. Every
-record of a page whose oldest batch is at or below the target's `build_seg`,
-the segment its Re-derive build started in, is a Re-derive too: such a
-batch may hold a change committed before the start whose later change drained
-before it, unapplied, so its image is stale. An Apply is written from its
+record of a page that predates the target's Re-derive build
+([the start](builds.md#the-start)) is a Re-derive too: such a page may hold a
+change committed before the start whose later change drained before it,
+unapplied, so its image is stale. An Apply is written from its
 image; Phase 3 settles each 1-1 target's records in one pass:
 
 1. **The entry lock (I5).** Insert an entry for every key with none, then
@@ -518,7 +518,7 @@ rest (or an upsert that does both).
 | A page's definition rows, then its parked rows (`poison_held`) | definition rows as above; parked rows upserted | id; `(transform_id, src_table, key)` | A page: `KEY SHARE` for each definition it parks a quarantined key's change for and each 1-1 `JOIN` target that may hold a row, `UPDATE` for each 1-1 `JOIN` whose `b` it truncates, then its parks. A group-basis build's last transaction: its target's readers `UPDATE`, after its groups. Exception: a page takes its definition rows in one id order but one statement per run of ids that share a mode, since Postgres can't mix lock modes in one statement and taking them all `FOR UPDATE` would serialize pages |
 | 1-1 `JOIN` targets, in target order: lock row, `J`, `R`, `M`, target rows | lock row as for `JOIN`; `J`, `R` and `M` insert-then-lock `FOR UPDATE`; fan-out markers and target rows `FOR UPDATE` | `J` `(position, key)`; `R` entry key; `M` `(position, id)`; markers and target rows none, since every writer of a marker holds its key's `J` row and every writer of a target row its `R` entry | A page (its markers after `M`), a build step, a fan-out chunk (one key's `J`, its marker, then `R`) |
 | Segment claims and rows (`seg_claims`, `segments`), then `drain_cursor` and `drain_holdups` | update or delete; `FOR NO KEY UPDATE`; upsert; `FOR UPDATE` | `seg_seq` | A page's completion; a drain holdup's record (claims `FOR KEY SHARE`, then its upsert). Exception: both take one segment per statement, all of a segment's classes before the next segment's, in the ascending `seg_seq` order the drain claims segments in |
-| Segment pointer (`segment_pointer`) | `FOR SHARE` or `FOR UPDATE`; updated by a seal after a segment's row | — | `SHARE`: a build's or rebuild's start, last: a page that truncates a 1-1 `JOIN`'s `b` starts its rebuilds after its completion. `UPDATE`: a restore's response, after every definition row |
+| Segment pointer (`segment_pointer`) | `FOR UPDATE`; updated by a seal after a segment's row | — | A restore's response, after every definition row |
 
 The [1-1 ledger](#absolute-writes-do-not-commute-the-1-1-ledger), the
 [group basis](group-basis.md#a-page) and
