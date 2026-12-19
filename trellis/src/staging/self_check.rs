@@ -29,12 +29,12 @@
 //!
 //! [`render_leaf`], [`FieldInliner`] and their walk [`render_audit`] render
 //! an expression to SQL for the audit alone
-//! (`docs/decisions/0013-self-check-production-recompute-audit.md#the-audit-query-is-rendered-independently-of-the-write-path`).
+//! (`docs/decisions/0013-self-check-production-recompute-audit.md#the-audits-query-is-its-own-its-leaf-and-structural-helpers-are-shared`).
 //! They call neither [`crate::defs::oracle::render_expr_sql`], which the
 //! write path uses, nor `defs::backfill::substitute_all_fields`, nor
 //! `generative::oracle`'s renderer; the generative suite's
-//! `self_check_cross_check.rs` keeps the renderers from drifting apart. Only
-//! a number literal's type is the write path's ([`number_literal`]).
+//! `self_check_cross_check.rs` keeps the renderers from drifting apart. The
+//! leaves they call are the write path's.
 //!
 //! A paused column is left out of the comparison ([`paused_columns`]). The
 //! keys the definition holds and the open drain failures are reported with

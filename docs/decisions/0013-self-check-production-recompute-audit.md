@@ -331,14 +331,15 @@ needs indexed.
 ring rows the target hasn't applied. A ring row is pending by its owner batch
 ([ADR-0002](0002-async-data-flow.md#convergence-and-status)), so a slot is read
 only from the lowest transaction `S_P` doesn't show, through the slot's
-`row_txid` index, and its drained prefix is not scanned. A definition that holds
-keys (`poison_held`) reads every slot whole, as the keys' parked rows may sit
-anywhere in it. The predicate and the pending prefix are read in the page's one
+`row_txid` index, and its drained prefix is not scanned. The slot batch `P + 1`
+owns is read whole, as `S_P` may show rows that batch still has to apply. A
+definition that holds keys of the source (`poison_held`) reads every slot whole,
+as the keys' parked rows may sit anywhere in it. The predicate and the pending prefix are read in the page's one
 statement, so a segment that finishes draining mid-statement is read on one
 snapshot.
 
 The convergence wait before each page asks one statement per undrained batch,
-each through the same index
+then one for the tail, each through the same index
 ([07](../staging-and-claiming/07-convergence-and-await.md#making-the-honest-question-cheap)).
 
 ### Scope: every target; aggregate and JOIN targets detect, never repair
