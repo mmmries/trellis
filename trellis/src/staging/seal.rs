@@ -94,6 +94,30 @@ async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), Stagi
     Ok((row.get(0), row.get(1)))
 }
 
+/// [`active_pointer`], with the pointer row locked `FOR UPDATE`: phase 1's
+/// first statement.
+///
+/// Lock order, shared with `capture::restore::respond`: definition rows,
+/// then the pointer, then `segments` rows, then `ring_slots` rows. The seal
+/// takes the pointer ahead of the segment rows it rewrites because the
+/// restore response can't take it later: it holds the pointer to serialize
+/// two responders and then deletes every segment row, so a seal holding the
+/// active row while it waited for the pointer would deadlock with it
+/// (`40P01`). Moving the seal's lock to the front changes only when its
+/// flip's lock is taken, not which rows it writes; the restore response keeps
+/// its place after the definition rows (ADR-0028 I5).
+async fn active_pointer_for_update(
+    client: &impl GenericClient,
+) -> Result<(i64, i16), StagingError> {
+    let row = client
+        .query_typed_one(
+            "select active_seq, ring_slot from segment_pointer for update",
+            &[],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
 /// [`active_pointer`] and whether the active ring slot holds a row, as one
 /// statement: this is what the staging worker asks every tick, and two
 /// autocommit statements cost two transactions on an idle database.
@@ -174,7 +198,7 @@ async fn seal_gate_blocked(
 pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingError> {
     let txn = crate::fence::begin(client).await?;
 
-    let (active_seq, ring_slot) = active_pointer(&*txn).await?;
+    let (active_seq, ring_slot) = active_pointer_for_update(&*txn).await?;
     let next_ring_slot = (ring_slot + 1) % RING_SIZE;
     let next_seg_seq = active_seq + 1;
 
@@ -226,7 +250,7 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
     // after this transaction commits.
     super::ring_index::create_before_flip(&*txn, next_ring_slot).await?;
 
-    // Flip the pointer last.
+    // Flip the pointer (locked since the first statement).
     txn.execute(
         "update segment_pointer set active_seq = $1, ring_slot = $2",
         &[&next_seg_seq, &next_ring_slot],
