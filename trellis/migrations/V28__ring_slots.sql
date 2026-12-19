@@ -14,10 +14,13 @@
 -- before the fence, so `xmax` is above every writer of the slot. One whose
 -- owner has no fence yet gets its `rot_xid` from the seal's recovery.
 --
+-- Runs again harmlessly (a test re-runs the migrations after V15): a slot
+-- already recorded keeps its row.
+--
 -- Raises the catalog floor to 0.5.0: from here a registry row outlives its
 -- slot's truncation, and an older release's retire would truncate a slot
 -- by a drained registry row that no longer owns it.
-create table ring_slots (
+create table if not exists ring_slots (
     slot smallint primary key check (slot between 0 and 3),
     state text not null check (state in ('free', 'active', 'retiring')),
     rot_xid xid8,
@@ -46,11 +49,12 @@ cross join lateral (
            max(pg_snapshot_xmax(g.fence_snapshot)) as xmax,
            min(g.sealed_at) as sealed_at
     from segments g where g.ring_slot = s.slot
-) o;
+) o
+on conflict (slot) do nothing;
 
 -- Only the registry-row retire rule read these.
-alter table segments drop column seal_step2;
-alter table segments drop column late_rows;
+alter table segments drop column if exists seal_step2;
+alter table segments drop column if exists late_rows;
 
 update catalog_floor set version = '0.5.0'
  where string_to_array(version, '.')::int[] < '{0,5,0}';
