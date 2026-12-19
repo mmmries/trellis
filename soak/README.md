@@ -112,11 +112,13 @@ soak/canary.py status                                       # status.json and th
   daemon waits. The daemon holds one `--background` logbook entry per release, which doesn't
   hold the box.
 - **Storage.** After every round (before its quiet point) the oldest orders go, so `orders` keeps
-  the newest 200k and the cluster plateaus near its day-0 size, about 110 MB of relations, instead
-  of growing with the order count (#2415). A round deletes at most 30k rows, so an instance that
-  grew before this drains its backlog over a few days; the load aims its order updates and deletes
-  at the newest 200k ids (`loadgen.py --track-orders`). Autovacuum reuses the freed pages; the
-  weekly `vacuum full orders` migration returns the backlog's pages to the OS.
+  as many as the seed (200k) instead of growing (#2415). A round deletes at most 30k rows, so an
+  instance that grew before this drains its backlog over a few days; the load aims its order updates
+  and deletes at the newest ids (`loadgen.py --track-orders`). Autovacuum reuses the freed pages.
+  The churn returns the files to the live size: the weekly `vacuum full orders` compacts the
+  source, and a redefine rebuilds a target and its hidden tables (`order_view`, the one that grows
+  with `orders`, every five days). `pg_wal` is outside this: Postgres keeps recycled segments, up
+  to `max_wal_size` (4 GB).
 - **Quiet points.** After every round, churn and upgrade (each a line in `history.tsv`). A quiet
   point holds only on correctness or a fault that doesn't recover:
   - every definition `live` and the oracle at no differences within 15 minutes;

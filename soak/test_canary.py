@@ -60,6 +60,13 @@ class Trim(unittest.TestCase):
         self.assertEqual(canary.trim_orders(h, 100, 10, 3), 30)  # a backlog drains over rounds
         self.assertEqual(canary.trim_orders(mock.Mock(psql=mock.Mock(return_value="0")), 100, 10, 3), 0)
 
+    def test_keeps_the_seeds_order_count_by_default(self):
+        """The load aims at the seed's count of newest ids (chaos.start_loadgen), so the trim keeps as many."""
+        h = mock.Mock(cfg={"orders": 1234})
+        h.psql.return_value = "0"
+        canary.trim_orders(h)
+        self.assertIn("max(id) from orders) - 1234 ", h.psql.call_args.args[0])
+
     def test_a_round_trims_before_its_quiet_point(self):
         """The trim's deletes must reach the targets before the oracle looks."""
         order = []

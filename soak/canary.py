@@ -33,7 +33,7 @@ METRICS_BASE = 59600
 WORKERS = 2
 DRAIN_THREADS = 2
 ACCOUNTS, ORDERS = 20000, 200000
-# After every round the oldest orders go, so the table holds the newest ORDERS (#2415) and the
+# After every round the oldest orders go, so the table holds as many as the seed (#2415) and the
 # cluster's size plateaus; at most TRIM_BATCH * TRIM_BATCHES a round, so the first rounds on an
 # instance that grew before this drain its backlog in steps the targets can absorb.
 TRIM_BATCH, TRIM_BATCHES = 10000, 3
@@ -873,8 +873,10 @@ def trim_sql(keep=ORDERS, batch=TRIM_BATCH):
     )
 
 
-def trim_orders(h, keep=ORDERS, batch=TRIM_BATCH, batches=TRIM_BATCHES):
-    """Trim the oldest orders as the application role, in `batch`-row transactions; returns the rows deleted."""
+def trim_orders(h, keep=None, batch=TRIM_BATCH, batches=TRIM_BATCHES):
+    """Trim the oldest orders as the application role, in `batch`-row transactions; returns the rows deleted.
+    `keep` defaults to the seed's order count, the window `loadgen.py --track-orders` aims at."""
+    keep = h.cfg["orders"] if keep is None else keep
     total = 0
     for _ in range(batches):
         n = int(h.psql(trim_sql(keep, batch), user=chaos.APP))
