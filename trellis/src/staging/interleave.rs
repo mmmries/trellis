@@ -31,7 +31,8 @@
 //! The generative concurrent tier's drains run on the engine's own worker
 //! tasks, outside any [`PauseScope`], so it makes steps randomly slow
 //! instead: [`set_stall`], [`set_group_lock_stall`], [`set_commit_stall`],
-//! [`set_lock_step_stall`] and [`set_rederived_pages`], each documented with
+//! [`set_lock_step_stall`], [`set_rederived_pages`] and [`hold_next_page`],
+//! each documented with
 //! the race window it opens. A stall changes when things happen, never what
 //! a step does, so a correct engine converges under it. A stall is
 //! process-wide, like a plant, and an armed point ignores it: a harness that
@@ -572,6 +573,22 @@ pub fn set_lock_step_stall(max: Option<Duration>, per_mille: u16) {
     LOCK_STEP_STALL_MAX_MICROS.store(micros, Ordering::Relaxed);
 }
 
+/// The armed held page's wait, in microseconds; 0 for none.
+static HELD_PAGE_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Arms one held page: the next 1-1 page or build chunk to reach
+/// [`PausePoint::AfterPlaceholders`], or aggregate page to reach
+/// [`PausePoint::BeforeGroupLock`], waits `hold` there, inside its
+/// transaction and holding its claim, before it locks anything it writes. A
+/// later batch's page of the same keys then locks, applies and commits
+/// first, and the batches above it drain while the prefix stays below it:
+/// the stuck page the decoupled ring drains past (#2200). Arming again
+/// before one is taken replaces it, and a zero `hold` disarms it.
+pub fn hold_next_page(hold: Duration) {
+    let micros = u64::try_from(hold.as_micros()).unwrap_or(u64::MAX);
+    HELD_PAGE_MICROS.store(micros, Ordering::Relaxed);
+}
+
 /// The share of 1-1 `JOIN` pages re-derived, in thousandths
 /// ([`set_rederived_pages`]).
 static REDERIVED_PAGES_PER_MILLE: AtomicU64 = AtomicU64::new(0);
@@ -638,6 +655,16 @@ async fn stall(point: PausePoint) {
             tokio::time::sleep(Duration::from_micros(micros)).await;
         }
         return;
+    }
+    if matches!(
+        point,
+        PausePoint::AfterPlaceholders | PausePoint::BeforeGroupLock
+    ) {
+        let held = HELD_PAGE_MICROS.swap(0, Ordering::Relaxed);
+        if held > 0 {
+            tokio::time::sleep(Duration::from_micros(held)).await;
+            return;
+        }
     }
     let max = match point {
         PausePoint::AfterPlaceholders

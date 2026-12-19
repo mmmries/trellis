@@ -14,7 +14,7 @@ use super::pause::RunKind;
 use super::{Outcome, RunError, check_op_outcome, quiesce_snapshot_and_check};
 use crate::backend::{ConcurrentBackend, DrainAudit, HeldPrepared, OpApplier};
 use crate::invariant::{self, InRunInvariant, SampleStats};
-use crate::model::{BurstAction, ConcurrentPlan, Op, Program, TxnWrap};
+use crate::model::{BurstAction, ConcurrentPlan, Op, Program, RingStall, TimedStall, TxnWrap};
 
 /// What [`run_convergence_concurrent`] reports alongside [`Outcome::Ran`]:
 /// how the engine actually sealed and claimed the run's batches, and what
@@ -211,6 +211,18 @@ pub async fn run_convergence_concurrent_sampled<B: ConcurrentBackend>(
         // start, for a load paced from it): from then on, under a steady
         // load, the lanes keep to its pace.
         let building = Arc::new(AtomicBool::new(paced_from_start));
+        // Set once the burst's lanes have all finished, which ends its
+        // stalls (each after its own hold).
+        let lanes_done = Arc::new(watch::channel(false).0);
+        let mut stalls = JoinSet::new();
+        for timed in plan.stalls.iter().filter(|s| s.burst == index) {
+            stalls.spawn(hold_stall(
+                timed.clone(),
+                pool.clone(),
+                progress.subscribe(),
+                lanes_done.subscribe(),
+            ));
+        }
         let mut tasks = JoinSet::new();
         for (lane_index, lane) in burst.lanes.iter().enumerate() {
             let building = Arc::clone(&building);
@@ -408,6 +420,7 @@ pub async fn run_convergence_concurrent_sampled<B: ConcurrentBackend>(
             (stats, None)
         };
         let (burst_error, (burst_stats, sampled_failure)) = tokio::join!(burst_run, sampler);
+        lanes_done.send_replace(true);
         stats.add(&burst_stats);
         if let Some(failure) = sampled_failure {
             return Err(RunError::InRunInvariant {
@@ -430,6 +443,17 @@ pub async fn run_convergence_concurrent_sampled<B: ConcurrentBackend>(
             RunKind::Concurrent,
         )
         .await?;
+        // A stall drawn as the lanes end holds into the quiesce, which waits
+        // it out; every stall has ended by the time the quiesce returns or
+        // soon after.
+        while let Some(joined) = stalls.join_next().await {
+            if let Err(error) = joined.expect("a stall task panicked") {
+                return Err(RunError::Stall {
+                    burst: index,
+                    error,
+                });
+            }
+        }
         if invariant.is_some() {
             for target in join1_targets(&installed) {
                 let failure = match invariant::sample(pool, &target, &mut stats).await {
@@ -648,6 +672,67 @@ impl Drop for CommitStallGuard {
 }
 
 /// Whether a transaction of the suite is in `pg_prepared_xacts` now.
+/// The longest a stall outlives its hold waiting for its burst's lanes, so
+/// a lane that waits on the stall can't hold the run forever.
+const STALL_RELEASE_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Holds `timed`'s stall (#2200): starts once `progress` reaches its
+/// `after`, then holds until its `hold` has passed and `lanes_done` is set
+/// (or [`STALL_RELEASE_MAX`] past the hold), so one that starts as the
+/// lanes end holds into the burst's quiesce. A held page is armed in the
+/// engine and holds on its own, so it waits for nothing. Each session stall
+/// runs on a connection of its own from `pool` and ends with a rollback.
+async fn hold_stall(
+    timed: TimedStall,
+    pool: Pool,
+    mut progress: watch::Receiver<usize>,
+    mut lanes_done: watch::Receiver<bool>,
+) -> Result<(), String> {
+    // A lane that stops at a failure counts its other ops as applied, so
+    // this ends; a dropped sender means the burst is over.
+    let _ = progress.wait_for(|&n| n >= timed.after).await;
+    let client = match timed.stall {
+        RingStall::HeldPage => {
+            trellis::dev::interleave::hold_next_page(timed.hold);
+            return Ok(());
+        }
+        RingStall::ShareLockRing | RingStall::LongSnapshot => {
+            pool.get().await.map_err(|e| format!("{e:?}"))?
+        }
+    };
+    let take = match timed.stall {
+        // Every ring slot of this instance's schema, as `pg_dump` locks
+        // every table it dumps.
+        RingStall::ShareLockRing => {
+            let slots: String = client
+                .query_one(
+                    "select string_agg(format('%I.%I', n.nspname, c.relname), ', ') \
+                     from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+                     where n.nspname = current_schema() and c.relname ~ '^seg_[0-9]+$'",
+                    &[],
+                )
+                .await
+                .map_err(|e| format!("{e:?}"))?
+                .get(0);
+            format!("begin; lock table {slots} in access share mode")
+        }
+        // The snapshot is taken by the first statement and kept; reading no
+        // table, it locks nothing a lane or the engine waits on.
+        RingStall::LongSnapshot => "begin isolation level repeatable read; select 1".to_string(),
+        RingStall::HeldPage => unreachable!("armed above"),
+    };
+    client
+        .batch_execute(&take)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    tokio::time::sleep(timed.hold).await;
+    let _ = tokio::time::timeout(STALL_RELEASE_MAX, lanes_done.wait_for(|&done| done)).await;
+    client
+        .batch_execute("rollback")
+        .await
+        .map_err(|e| format!("{e:?}"))
+}
+
 async fn prepared_in_doubt(pool: &Pool) -> bool {
     let Ok(client) = pool.get().await else {
         return false;

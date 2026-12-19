@@ -364,14 +364,16 @@ pub async fn seal_phase2(
     let Some(row) = client.query_opt(WINDOW_REGISTRY_SQL, &[&seg_seq]).await? else {
         return Ok(());
     };
+    let inputs = window_inputs(seg_seq, &row, fence)?;
+    #[cfg(any(test, feature = "test-util"))]
+    let columns = planted_sizing_columns(client, &inputs).await?;
+    #[cfg(not(any(test, feature = "test-util")))]
+    let columns = "op, src_table, new_image".to_string();
     let Window {
         sql: window,
         params,
         pin_plan,
-    } = Window::new(
-        &window_inputs(seg_seq, &row, fence)?,
-        "op, src_table, new_image",
-    );
+    } = Window::new(&inputs, &columns);
     let sql = publish_sql(&window, params.len() + 1, params.len() + 2);
     let mut param_refs: Vec<&(dyn ToSql + Sync)> =
         params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
@@ -382,6 +384,43 @@ pub async fn seal_phase2(
     let pin = pin_plan.then_some(PIN_PLAN_SQL);
     crate::fence::execute_after(client, pin, &sql, &param_refs).await?;
     Ok(())
+}
+
+/// The columns [`seal_phase2`]'s sizing reads from the window: with the
+/// `trunc_slot_only` plant armed, a truncate row outside the batch's own
+/// slot reads as no truncate when the window holds one.
+#[cfg(any(test, feature = "test-util"))]
+async fn planted_sizing_columns(
+    client: &Client,
+    inputs: &WindowInputs,
+) -> Result<String, StagingError> {
+    use crate::plant::{Plant, fires, visit};
+    let columns = "op, src_table, new_image".to_string();
+    let Some(own) = inputs.own_slot.filter(|_| visit(Plant::TruncSlotOnly)) else {
+        return Ok(columns);
+    };
+    let elsewhere = format!("op = 'truncate' and tableoid <> 'seg_{own}'::regclass");
+    let probe = Window::new(inputs, &format!("({elsewhere}) as elsewhere"));
+    let params: Vec<&(dyn ToSql + Sync)> = probe
+        .params
+        .iter()
+        .map(|p| p as &(dyn ToSql + Sync))
+        .collect();
+    let found: bool = client
+        .query_one(
+            &format!(
+                "select exists (select 1 from ({}) w where elsewhere)",
+                probe.sql
+            ),
+            &params,
+        )
+        .await?
+        .get(0);
+    Ok(if fires(Plant::TruncSlotOnly, found) {
+        format!("case when {elsewhere} then 'planted' else op end as op, src_table, new_image")
+    } else {
+        columns
+    })
 }
 
 /// [`seal_phase2`]'s publishing statement over `window`, the batch's fenced
@@ -858,6 +897,17 @@ fn window_sql(w: &WindowInputs, columns: &str) -> (String, Vec<String>) {
 fn window_sql_spelled(w: &WindowInputs, columns: &str, s_k: &str, s_prev: &str) -> String {
     let visible = format!("pg_visible_in_snapshot(row_txid, {s_k})");
     let xmax = xid8_literal(w.fence.bounds.xmax);
+    // Planted bug: the window without the `xip(S_{k-1})` arm. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let without_xip = crate::plant::fires(
+        crate::plant::Plant::WindowWithoutXip,
+        w.pred
+            .as_ref()
+            .is_some_and(|pred| !pred.bounds.xip.is_empty()),
+    );
+    #[cfg(not(any(test, feature = "test-util")))]
+    let without_xip = false;
     let mut arms = Vec::new();
     for slot in 0..RING_SIZE {
         let table = format!("seg_{slot}");
@@ -875,7 +925,7 @@ fn window_sql_spelled(w: &WindowInputs, columns: &str, s_k: &str, s_prev: &str) 
                     "row_txid >= {} and row_txid < {xmax}",
                     xid8_literal(pred.bounds.xmax)
                 );
-                if pred.bounds.xip.is_empty() {
+                if pred.bounds.xip.is_empty() || without_xip {
                     range
                 } else {
                     let xip: Vec<String> =

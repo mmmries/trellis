@@ -733,7 +733,7 @@ GATE_AFTER_IDLE_RATIO = 2.0  # first write after an idle, as a multiple of stead
 GATE_IDLE_WAL_MB_PER_HOUR = 6.5  # settled WAL rate of an idle segment
 GATE_XMIN_HOLD_SECS = 2.0  # settled backend_xmin hold of Trellis's sessions
 # Steps that hold the vacuum horizon back on purpose; a segment with one is exempt from the hold gate.
-HOLDS_XMIN_STEPS = ("long-txn", "pg-dump")
+HOLDS_XMIN_STEPS = ("long-txn", "pg-dump", "held-page")
 
 
 def check_gates(m, after_idle_floor_s=0.0):
@@ -1023,6 +1023,43 @@ def pg_dump(h, n):
     h.event(f"pg_dump finished ({p.wait()})")
 
 
+def hold_session(h, n, statements, what, user=ADMIN):
+    """Run `statements` in a transaction on a session of its own, hold it open for SECS, roll back."""
+    conn = psycopg2.connect(h.dsn(user=user))
+    try:
+        with conn.cursor() as cur:
+            for sql in statements:
+                cur.execute(sql)
+        h.event(f"{what} held for {n}s")
+        h.sleep(secs(n))
+        conn.rollback()
+        h.event(f"{what} released")
+    finally:
+        conn.close()
+
+
+@action("ring-share-lock:SECS")
+def ring_share_lock(h, n):
+    """Hold ACCESS SHARE on every ring slot for SECS, as a dump of the trellis schema does: retire waits."""
+    slots = h.psql(
+        "select string_agg(format('trellis.%I', relname), ', ') from pg_class "
+        "where relnamespace = 'trellis'::regnamespace and relname ~ '^seg_[0-9]+$'"
+    )
+    hold_session(h, n, [f"lock table {slots} in access share mode"], "ring ACCESS SHARE")
+
+
+@action("long-snapshot:SECS")
+def long_snapshot(h, n):
+    """Hold a REPEATABLE READ snapshot with no transaction id for SECS: the vacuum horizon stops."""
+    hold_session(h, n, ["set transaction isolation level repeatable read", "select 1"], "long snapshot", user=APP)
+
+
+@action("held-page:SECS")
+def held_page(h, n):
+    """Lock one acct_view row FOR UPDATE for SECS: the page that writes it waits, later batches drain past it."""
+    hold_session(h, n, ["select 1 from public.acct_view order by 1 limit 1 for update"], "held acct_view row")
+
+
 def fill_and_hold(h, tablespace, n, rows_per_insert):
     """Fill `tablespace` with a ballast table until a write fails, hold SECS, drop it."""
     clause = f" tablespace {tablespace}" if tablespace else ""
@@ -1190,6 +1227,22 @@ SCENARIOS = {
     "tablespace-full": (
         {"load_secs": 420, "tps": 200, "threads": 4, "workers": 1},
         ["sleep:30", "tablespace-full:120"],
+    ),
+    # The decoupled ring's stalls (#2200), one after another under load: each must leave
+    # drain lag at its normal level, and the oracle exact once the run settles.
+    "ring-stalls": (
+        {"load_secs": 900, "tps": 1000},
+        [
+            "sleep:60",
+            "ring-share-lock:120",
+            "wait-caught-up:300",
+            "long-txn:120",
+            "wait-caught-up:300",
+            "long-snapshot:120",
+            "wait-caught-up:300",
+            "held-page:60",
+            "wait-caught-up:300",
+        ],
     ),
     "soak": ({"load_secs": 10800, "tps": 1000}, []),
     # Load profiles (#2189). Steps at an idle point address it with until:SEGMENT:OFFSET.
