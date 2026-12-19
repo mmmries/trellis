@@ -42,6 +42,14 @@ A `retiring` slot without `rot_xid` never retires. The housekeeping pass's
 rotation recovery gives it one: the mirror set, guarded on the pointer row
 locked `FOR UPDATE`, then a fresh xid, each committed on its own.
 
+**An upgrade from a release before the slot table** (0.4.x, one batch per
+slot) derives it from the registry, in the migration that adds it, under the
+claim's exclusive handover lock: the pointer's slot is `active`, a slot a
+registry row owns is `retiring`, and any other is `free`. A `retiring` slot
+whose owner is fenced takes the fence's `xmax` as `rot_xid`: the old seal's
+bump came before that fence, so it is above every writer of the slot. One
+whose seal was cut between its phases gets the bump from the seal's recovery.
+
 **Registry rows are pruned by the drained prefix alone.** Rows below `P`'s own
 row are deleted on each pass; `S_P` and everything above it stay, since batch
 `P + 1`'s window and every pending read need `S_P`. A row's deletion is never
@@ -227,7 +235,8 @@ them:
 
 - **A logical restore.** When a `pg_restore` of the database is detected,
   one transaction pauses every definition and deletes every ring row, drained
-  or not, with the segment registry (`capture::restore`). The rows carry the
+  or not, with the segment registry, and frees every slot but the pointer's
+  (`capture::restore`). The rows carry the
   original cluster's positions and transaction ids, and the restored sources
   already hold their changes, which every definition rebuilds from on
   `RESUME`. That `RESUME` first resets the ordering state the dump carried: a

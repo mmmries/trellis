@@ -73,7 +73,8 @@ empty. A predecessor row that is gone while an older one is live fails loud
 A two-phase seal records its slot on the registry row (`ring_slot`). Such a
 batch keeps the read it was sealed under: its own slot **without** the `NOT
 visible in S_{k-1}` filter, and nothing from the slot its successor owns. Every
-other slot is read as above.
+other slot is read as above. Every batch a release before 0.5.0 sealed is such a batch, so an
+upgrade reads each one as it was sealed.
 
 The two terms go together. A writer that resolves the pointer between the
 flip's `COMMIT` and the capture of `S_k` writes into the *new* slot and can
