@@ -706,4 +706,49 @@ mod tests {
         );
         assert_eq!(super::join1_targets(&[two, star]), ["two", "star"]);
     }
+
+    /// `InterleaveExclusive` is re-entrant on one thread, excludes every
+    /// other thread until the outermost hold drops, and survives a case that
+    /// panicked while holding it.
+    #[test]
+    fn interleave_exclusive_excludes_other_threads_and_reenters() {
+        use super::InterleaveExclusive;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let held = |wait: Duration| {
+            let (tx, rx) = mpsc::channel();
+            let other = std::thread::spawn(move || {
+                let _exclusive = InterleaveExclusive::acquire();
+                tx.send(()).unwrap();
+            });
+            let got = rx.recv_timeout(wait).is_ok();
+            (got, other, rx)
+        };
+
+        let outer = InterleaveExclusive::acquire();
+        let inner = InterleaveExclusive::acquire();
+        let (got, other, rx) = held(Duration::from_millis(200));
+        assert!(!got, "another thread acquired it during a nested hold");
+        drop(inner);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "dropping the inner hold released it"
+        );
+        drop(outer);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the other thread acquires it once the outer hold drops");
+        other.join().unwrap();
+
+        // A panic while holding it poisons the mutex; later holds still work.
+        let panicked = std::thread::spawn(|| {
+            let _exclusive = InterleaveExclusive::acquire();
+            panic!("a failing case");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let (got, other, _rx) = held(Duration::from_secs(10));
+        assert!(got, "a poisoned lock blocked a later case");
+        other.join().unwrap();
+    }
 }
