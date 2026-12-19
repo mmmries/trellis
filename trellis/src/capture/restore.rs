@@ -77,12 +77,8 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
             &[],
         )
         .await?;
-    // Two passes responding at once take turns, and a seal waits. The order
-    // is definition rows, then this pointer, then `segments` rows, then
-    // `ring_slots` rows (with #2452's rotation), and a seal takes them the
-    // same way (`staging::seal::active_pointer`): the delete
-    // below waits on a seal's active-row lock, so a seal that held that row
-    // before the pointer would deadlock with this response.
+    // Two passes responding at once take turns, and a seal waits. A seal,
+    // like this response, takes the pointer before any `segments` row.
     txn.execute("select 1 from segment_pointer for update", &[])
         .await?;
     if recheck && !txn.query_one(STALE_RECORDS, &[]).await?.get::<_, bool>(0) {
@@ -319,6 +315,7 @@ mod tests {
 
         // Holds the predecessor's row, where the seal's write to it stops.
         let mut holder = connect().await;
+        let holder_pid = pid(&holder).await;
         let hold = crate::fence::begin(&mut holder).await.expect("txn");
         hold.execute("select 1 from segments where seg_seq = 1 for update", &[])
             .await
@@ -330,26 +327,19 @@ mod tests {
             (sealer, sealed)
         });
         let watcher = connect().await;
-        let wait_on_a_lock = async |backend: i32| {
-            loop {
-                let waiting: bool = watcher
-                    .query_one(
-                        "select coalesce((select wait_event_type = 'Lock' \
-                                            from pg_stat_activity where pid = $1), false)",
-                        &[&backend],
-                    )
-                    .await
-                    .expect("wait state")
-                    .get(0);
-                if waiting {
-                    return;
-                }
-                tokio::task::yield_now().await;
-            }
+        // A lock state each side reaches once, not a convergence; a side
+        // that never queues fails the wait rather than hanging the test.
+        let queued_behind = async |blocker: i32| {
+            testkit::wait_blocked_behind(
+                &watcher,
+                blocker,
+                std::time::Duration::from_secs(60),
+                || false,
+            )
+            .await
         };
-        // The seal has written the active row and queued on the held one: a
-        // lock state, which it reaches once, not a convergence.
-        wait_on_a_lock(sealer_pid).await;
+        // The seal has written the active row and queued on the held one.
+        assert_eq!(queued_behind(holder_pid).await, Some(sealer_pid));
 
         let mut responder = connect().await;
         let responder_pid = pid(&responder).await;
@@ -357,7 +347,9 @@ mod tests {
             let responded = super::respond(&mut responder, false).await;
             (responder, responded)
         });
-        wait_on_a_lock(responder_pid).await;
+        // The response has queued behind the seal: on the pointer, or, with
+        // the seal's pointer last, on the active row.
+        assert_eq!(queued_behind(sealer_pid).await, Some(responder_pid));
         hold.commit().await.expect("release the predecessor row");
 
         let (_, sealed) = sealing.await.expect("seal task");

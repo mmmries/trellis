@@ -87,16 +87,11 @@ pub struct SealOutcome {
 /// commit and phase 2's mirror set, which the fence argument in
 /// [`seal_phase2`] depends on.
 ///
-///
-/// Lock order, shared with `capture::restore::respond`: definition rows,
-/// then the pointer, then `segments` rows, then `ring_slots` rows. The seal
-/// takes the pointer ahead of the segment rows it rewrites because the
-/// restore response can't take it later: it holds the pointer to serialize
-/// two responders and then deletes every segment row, so a seal holding the
-/// active row while it waited for the pointer would deadlock with it
-/// (`40P01`). Moving the seal's lock to the front changes only when its
-/// flip's lock is taken, not which rows it writes; the restore response keeps
-/// its place after the definition rows (ADR-0028 I5).
+/// The pointer comes before every `segments` row phase 1 writes, as in a
+/// restore's response (`capture::restore::respond`), which holds the
+/// pointer while it deletes every segment row; a seal that held the active
+/// row while it waited for the pointer would deadlock with it. It also
+/// serializes two sealers.
 async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), StagingError> {
     let row = client
         .query_typed_one(
