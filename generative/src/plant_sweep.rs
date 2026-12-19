@@ -155,7 +155,9 @@ pub enum PlantPath {
 
 /// Why a tier other than `ring_stall` doesn't gate a [`PlantPath::RingStall`]
 /// plant.
-pub const NO_RING_STALL: &str = "it needs a writer held open across seals or a page held while      later batches drain, which only the concurrent tier's ring_stall shape draws; its      deterministic pin and that tier gate it";
+pub const NO_RING_STALL: &str = "it needs a writer held open across seals or a page held while \
+     later batches drain, which only the concurrent tier's ring_stall shape draws; its \
+     deterministic pin and that tier gate it";
 
 /// Why no sweep tier gates a [`PlantPath::DrainOrder`] plant.
 pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncate; trellis's \

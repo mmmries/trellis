@@ -568,9 +568,9 @@ pub enum RingStall {
     /// `ACCESS SHARE` on every ring slot, as `pg_dump` takes: a slot's
     /// retire, which needs `ACCESS EXCLUSIVE NOWAIT`, gives up until it ends.
     ShareLockRing,
-    /// A `REPEATABLE READ` transaction that has read a source and holds its
-    /// snapshot, with no transaction id: the oldest `xmin` every vacuum and
-    /// horizon waits on.
+    /// A `REPEATABLE READ` transaction that holds its first statement's
+    /// snapshot, with no transaction id and no table lock: the oldest `xmin`
+    /// every vacuum and horizon waits on.
     LongSnapshot,
     /// The next drain page or build chunk that reaches its entry-lock step
     /// waits there for the stall's `hold`

@@ -214,6 +214,11 @@ pub async fn run_convergence_concurrent_sampled<B: ConcurrentBackend>(
         // Set once the burst's lanes have all finished, which ends its
         // stalls (each after its own hold).
         let lanes_done = Arc::new(watch::channel(false).0);
+        let _held_page = plan
+            .stalls
+            .iter()
+            .any(|s| s.burst == index && s.stall == RingStall::HeldPage)
+            .then_some(HeldPageGuard);
         let mut stalls = JoinSet::new();
         for timed in plan.stalls.iter().filter(|s| s.burst == index) {
             stalls.spawn(hold_stall(
@@ -654,6 +659,17 @@ impl Drop for StallGuard {
     }
 }
 
+/// Disarms a held page (`trellis::dev::interleave::hold_next_page`) when it
+/// drops: one armed as a burst's lanes end with no page left to take it
+/// would otherwise hold the first page of a later burst or of the next case.
+struct HeldPageGuard;
+
+impl Drop for HeldPageGuard {
+    fn drop(&mut self) {
+        trellis::dev::interleave::hold_next_page(std::time::Duration::ZERO);
+    }
+}
+
 /// Sets a commit stall (`trellis::dev::interleave::set_commit_stall`) for as
 /// long as it lives.
 struct CommitStallGuard;
@@ -671,7 +687,6 @@ impl Drop for CommitStallGuard {
     }
 }
 
-/// Whether a transaction of the suite is in `pg_prepared_xacts` now.
 /// The longest a stall outlives its hold waiting for its burst's lanes, so
 /// a lane that waits on the stall can't hold the run forever.
 const STALL_RELEASE_MAX: std::time::Duration = std::time::Duration::from_secs(20);
@@ -733,6 +748,7 @@ async fn hold_stall(
         .map_err(|e| format!("{e:?}"))
 }
 
+/// Whether a transaction of the suite is in `pg_prepared_xacts` now.
 async fn prepared_in_doubt(pool: &Pool) -> bool {
     let Ok(client) = pool.get().await else {
         return false;

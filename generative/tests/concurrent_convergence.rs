@@ -143,8 +143,9 @@
 //! the cooling-key case with every burst under stalls on the ring (slots held
 //! `ACCESS SHARE`, a long snapshot, transactions held open across seals, a
 //! page held while later batches drain). Its held page is a one-shot
-//! (`trellis::dev::interleave::hold_next_page`) that only delays whichever
-//! page takes it, so unlike the steady load it also runs as a property,
+//! (`trellis::dev::interleave::hold_next_page`) that delays only the page
+//! that takes it and is disarmed at each burst's end, so unlike the steady
+//! load's stall on every page it also runs as a property,
 //! [`property_ring_stalls_converge_under_concurrent_drains`]. The sweep tier
 //! `ring_stall` gates the plants in `RING_STALL_GATED`.
 //!
@@ -703,9 +704,9 @@ proptest! {
 
     /// The ring-stall tier (#2200): the cooling-key tier under stalls on
     /// the ring. Its held page is a process-wide one-shot
-    /// (`trellis::dev::interleave::hold_next_page`): another test's page
-    /// may take it, which delays that page and leaves this case without
-    /// it, never a wrong target. See `generative::generate::ring_stall`.
+    /// (`trellis::dev::interleave::hold_next_page`); the run holds
+    /// `InterleaveExclusive`, so no other concurrent case's page takes it.
+    /// See `generative::generate::ring_stall`.
     #[test]
     #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
     fn property_ring_stalls_converge_under_concurrent_drains(case in ring_stall_case()) {
