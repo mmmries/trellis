@@ -731,8 +731,8 @@ pub(crate) struct BuildStarts(Vec<i64>);
 
 impl BuildStarts {
     /// Records the transaction as the definitions' `build_xid` (see
-    /// [`start`]'s doc). It takes no lock on `segment_pointer`, so a seal
-    /// never waits on a start.
+    /// [`start`]'s doc). It takes no lock on `segment_pointer`, so no seal
+    /// queues on a start's lock.
     ///
     /// A 1-1 `JOIN` among them has its pair's lock row taken `FOR UPDATE` first
     /// (ADR-0021's build start): a page holds

@@ -3549,13 +3549,12 @@ type AppliedTarget = (usize, usize);
 /// latest Apply.
 ///
 /// `first_seg` and `seg_seq` are the lowest and highest segments of the
-/// page's batches. A page whose first is at or below the target's
-/// `build_seg` re-derives every record instead of applying it, as a ledger
-/// target's page does (`super::ledger::page_may_predate_build`): a
-/// change committed before the target's Re-derive build started may have
-/// had a later change drained before the start, which never reached the
-/// target, and a key deleted that way has no source row for a chunk to
-/// find. A tombstone takes `seg_seq` as its `applied_seg`, or the
+/// page's batches. A page that predates the target's build
+/// (`super::ledger::page_may_predate_build`) re-derives every record
+/// instead of applying it: a change committed before the target's
+/// Re-derive build started may have had a later change drained before the
+/// start, which never reached the target, and a key deleted that way has no
+/// source row for a chunk to find. A tombstone takes `seg_seq` as its `applied_seg`, or the
 /// Re-derive read's stamp when that is newer: the read is
 /// live, so it can see a later batch's delete, and a tombstone stamped below
 /// that batch could be collected while an older change in it is pending.

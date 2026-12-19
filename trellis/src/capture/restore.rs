@@ -68,8 +68,7 @@ pub(crate) async fn detect(client: &mut Client) -> Result<bool, CaptureError> {
 pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, CaptureError> {
     let txn = crate::fence::begin(client).await?;
     // Every definition's row, in one sorted statement, before the pointer
-    // (ADR-0028 I5): a build's start holds its row while it takes the
-    // pointer. These are the rows the pauses below take
+    // (ADR-0028 I5). These are the rows the pauses below take
     // (`lifecycle::lock_for_pause`'s mode).
     let definitions = txn
         .query(
@@ -159,11 +158,9 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     /// A restore's response takes every definition row before the segment
-    /// pointer, as a build's start does (ADR-0028 I5, #2095): the start
-    /// takes its definition row `FOR UPDATE`, then the pointer `FOR SHARE`.
-    /// Frozen with a definition's row held by a transaction that then takes
-    /// the pointer, as a start would: had the response taken the pointer
-    /// first, the two would deadlock.
+    /// pointer (ADR-0028 I5). Frozen with a definition's row held by a
+    /// transaction that then takes the pointer: had the response taken the
+    /// pointer first, the two would deadlock.
     #[tokio::test]
     async fn a_restore_response_locks_definitions_before_the_segment_pointer() {
         use std::collections::HashMap;
