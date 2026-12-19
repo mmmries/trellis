@@ -523,6 +523,7 @@ async fn audit_creating_missing_indexes(
 /// indexes the run's changes so far have dropped
 /// ([`SourceDdl::unindexes`](crate::model::SourceDdl::unindexes)): a source
 /// index `self_check` finds missing is created only when it is one of them.
+/// `changed` is the table the shape changed, the one a repair backfills.
 #[allow(clippy::too_many_arguments)]
 pub async fn judge(
     backend: &mut ManualBackend,
@@ -532,6 +533,7 @@ pub async fn judge(
     defs: &[TransformDef],
     op_index: usize,
     unindexed: &[(String, String)],
+    changed: Option<&str>,
     allowed: impl Fn(&TransformDef) -> Vec<Gap>,
 ) -> Result<Vec<Judged>, RunError> {
     let fail = |target: &str, problem: String, detail: String| RunError::NeverSilentlyWrong {
@@ -617,22 +619,22 @@ pub async fn judge(
     let mut backfilled: Vec<String> = Vec::new();
     for (i, gap, _) in &repaired {
         let def = &defs[*i];
-        // A definition reading another's target is rebuilt by backfilling
-        // the table at the head of the chain. A swap can be on any table the
-        // definition reads, a joined one included, so each is rebuilt.
-        let sources = root_sources(defs, def);
+        // The register's repair: `request_backfill` the table the shape
+        // changed, which rebuilds every reader of it, a joined or chained
+        // one included. Nothing wider, so a repair the register gets wrong
+        // shows as a divergence.
         let repair = match gap.repair() {
-            Repair::RequestBackfill | Repair::UndoThenBackfill => sources
-                .into_iter()
-                .filter(|source| {
-                    let fresh = !backfilled.contains(source);
-                    if fresh {
-                        backfilled.push(source.clone());
-                    }
-                    fresh
-                })
-                .map(|table| BurstAction::RequestBackfill { table })
-                .collect(),
+            Repair::RequestBackfill | Repair::UndoThenBackfill => {
+                let table = changed
+                    .expect("a definition is excused a gap only under a shape")
+                    .to_string();
+                if backfilled.contains(&table) {
+                    Vec::new()
+                } else {
+                    backfilled.push(table.clone());
+                    vec![BurstAction::RequestBackfill { table }]
+                }
+            }
             Repair::PauseResume => vec![
                 BurstAction::Pause {
                     target: def.target.clone(),
@@ -709,29 +711,6 @@ fn upstream_of(defs: &[TransformDef], def: &TransformDef, target: &str) -> bool 
                 && crate::model::reads(def, &upstream.target)
                 && upstream_of(defs, upstream, target)
         })
-}
-
-/// The root of every table `def` reads, its joined ones included: each
-/// source that is the target of a plain 1-1 definition among `defs` (a
-/// chained reader) is replaced by that definition's own root.
-pub(super) fn root_sources(defs: &[TransformDef], def: &TransformDef) -> Vec<String> {
-    let mut roots: Vec<String> = Vec::new();
-    for table in crate::model::read_tables(def) {
-        let root = chain_root(defs, table);
-        if !roots.contains(&root) {
-            roots.push(root);
-        }
-    }
-    roots
-}
-
-fn chain_root(defs: &[TransformDef], mut source: String) -> String {
-    while let Some(upstream) = defs.iter().find(|d| {
-        d.target == source && matches!(d.key_space, trellis::dev::defs::ast::KeySpace::OneToOne)
-    }) {
-        source = upstream.source.clone();
-    }
-    source
 }
 
 fn quote_ident(name: &str) -> String {
