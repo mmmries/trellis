@@ -234,10 +234,9 @@ What it does there is one append. The mechanism is
   writer's throughput is 0.49x no-capture and the ring row is ~2.9x the
   source row's WAL bytes; the `WHEN` cut and the transition image a re-read
   row carries for a group-basis reader are unmeasured. No synchronous capture can lose less than 25% at
-  1,000 rows/commit. On disk, batched capture's CPU per row is 1.6x one
-  expression index's at 1,000 rows/statement with 16 writers and 2.1x at
-  100 rows/statement with 8, measured with the ring's per-row btree on
-  `origin_lsn`, which the `row_txid` btree replaced at equal cost. p99
+  1,000 rows/commit. On disk, batched capture's CPU per row is 1.3x one
+  expression index's at 1,000 rows/statement with 16 writers and 1.6x at
+  100 rows/statement with 8 (`20261219T060009-b-bench`). p99
   commit latency at 1 row/commit rises by less than 2.5x on tmpfs and is
   unchanged on disk. A bulk-load pattern (drop
   the triggers, load, rebuild the readers) is documented and exact.
