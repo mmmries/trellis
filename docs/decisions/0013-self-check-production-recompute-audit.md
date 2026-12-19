@@ -191,7 +191,8 @@ The audit shares the write path's helpers below that walk:
 - **Leaf helpers:** literal typing and rendering, type keywords, operator
   symbols, `EXTRACT`, identifier quoting.
 - **Structural helpers:** key encoding, group routing, exact-sum parts, `JOIN`
-  column typing.
+  column typing, and an aggregate's field substitution (the expressions it
+  groups and aggregates).
 
 A bug in a shared helper agrees with itself, so `self_check` does not report
 it. The generative suite checks these helpers: `expr_conformance` compares the

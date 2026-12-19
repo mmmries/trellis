@@ -34,9 +34,10 @@
 //! The hidden basis decides which unapplied changes a group has counted
 //! already: the basis's absolute write did, and its page will refuse them.
 //!
-//! The SQL here is rendered from the definition separately from the apply
-//! path's (`group_basis::GroupTargetPlan`), so a rendering bug there
-//! disagrees with this oracle instead of agreeing with itself.
+//! The statement here is assembled apart from the apply path's
+//! (`group_basis::GroupTargetPlan`), but both read the same `GroupShape`,
+//! built from the write path's field substitution: a bug in that
+//! substitution agrees with itself (ADR-0013).
 //!
 //! Cost: with a source index that leads with the group columns, a page reads
 //! about a page of groups; without one it scans the source, aggregating only
