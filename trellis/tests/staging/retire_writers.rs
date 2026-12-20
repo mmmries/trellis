@@ -131,12 +131,8 @@ fn gid(db: &TestDatabase, what: &str) -> String {
 /// (`staging::retire`'s `lock_writers_sql`), so a writer that read a slot
 /// from the mirror holds the slot until it ends ([`pin_the_sequence_lock`]).
 ///
-/// **If this fails on a new Postgres major, do not weaken it.** Switch to
-/// ADR-0002's fallback, an explicit marker lock taken in capture. Take it
-/// with every ring write, not once per transaction: a rolled-back savepoint
-/// releases a table or advisory lock while the transaction stays open, so a
-/// once-only lock can vanish under a later write. Until that marker exists,
-/// waiting for `xmin(now) > rot_xid` is correct and only waits longer.
+/// **If this fails on a new Postgres major, do not weaken it.** Retire would
+/// miss ring writers on that major; how to find them there is decided then.
 #[tokio::test]
 async fn the_mirror_read_takes_a_lock_retire_can_see() {
     pin_the_sequence_lock("ring_slot_mirror").await;
