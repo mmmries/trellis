@@ -434,8 +434,9 @@ async fn chunks_wait_while_the_ring_has_a_backlog() {
 /// The ring's next slot holds a drained segment and nothing seals (#2210):
 /// a chunk is held back only while the seal's retirement pass couldn't free
 /// that slot, and claimed as soon as it could, with no retirement pass run.
-/// An undrained successor is what keeps the segment unretirable (`retire`'s
-/// successor condition).
+/// A writer of the first segment's slot that was still open at its fence
+/// keeps the slot unretirable: its row is the successor's, so the slot
+/// retires only once the successor has drained too.
 #[tokio::test]
 async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it() {
     let mut f = Fixture::new(40, &[ONE]).await;
@@ -453,31 +454,39 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
     // fill every slot but the active one. Only the first is drained, before
     // the third seal's pass needs it drained to retire its predecessor.
     let mut sealed = Vec::new();
+    let mut late = testkit::connect_raw(f.db.dsn()).await;
     for id in 1..=3 {
         f.raw
             .batch_execute(&format!("update public.src set v = v + 1 where id = {id}"))
             .await
             .expect("write");
+        let open = late.transaction().await.expect("begin the late writer");
+        if id == 1 {
+            open.batch_execute("update public.src set v = v + 1 where id = 10")
+                .await
+                .expect("late write");
+        }
         let outcome = trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
             .await
             .expect("seal")
             .expect("the seal ran");
+        open.commit().await.expect("commit the late writer");
         sealed.push(outcome.sealed_seg_seq);
         if id == 1 {
             drain(outcome.sealed_seg_seq).await;
         }
     }
     let next_slot = format!(
-        "select seg_seq, state from segments \
-         where ring_slot = ((select ring_slot from segment_pointer) + 1) % {}",
+        "select slot, state from ring_slots \
+         where slot = ((select ring_slot from segment_pointer) + 1) % {}",
         trellis::staging::append::RING_SIZE
     );
-    let read_next = async |raw: &Client| -> (i64, String) {
+    let read_next = async |raw: &Client| -> (i16, String) {
         let row = raw.query_one(&next_slot, &[]).await.expect("next slot");
         (row.get(0), row.get(1))
     };
     let held = read_next(&f.raw).await;
-    assert_eq!(held, (sealed[0], "drained".to_string()));
+    assert_eq!(held, (0, "retiring".to_string()));
 
     assert_eq!(
         f.step(&OPTIONS).await,
@@ -487,7 +496,7 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
     let retired = trellis::staging::retire_drained_segments(&mut f.raw)
         .await
         .expect("retirement pass");
-    assert_eq!(retired, Vec::<i64>::new(), "nor could a retirement pass");
+    assert_eq!(retired, Vec::<i16>::new(), "nor could a retirement pass");
 
     drain(sealed[1]).await;
     drain(sealed[2]).await;

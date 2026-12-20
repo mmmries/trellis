@@ -227,6 +227,59 @@ async fn pp_t8_a_stale_page_after_the_truncate_is_refused() {
     }
 }
 
+/// #2193 rule 29 against a reverse reorder over the rebuild a `TRUNCATE` of
+/// the joined table starts: two `a` batches below the truncate drain after
+/// its page, the newer first. The truncate's page starts the rebuild, and no
+/// fence below it shows that start, so each `a` page re-derives its keys
+/// (their entries take a basis that shows the start) rather than applying
+/// them, and the rebuild ends at the oracle. Planted `predate_never`, the
+/// pages apply.
+#[tokio::test]
+async fn a_page_below_a_truncates_rebuild_drained_after_it_re_derives() {
+    for shape in SHAPES {
+        for star in shape.stars() {
+            let name = star.name();
+            let mut d = star::start(&[star], A_ROWS, B_ROWS).await;
+            star::write(
+                &d,
+                &shape.sql(
+                    "insert into {a_ins} values (9, 20, 9, 'nine'); \
+                     update public.a set x = 11 where id = 1",
+                ),
+            )
+            .await;
+            let older = d.seal().await;
+            star::write(
+                &d,
+                "delete from public.a where id = 9; update public.a set x = 12 where id = 1",
+            )
+            .await;
+            let newer = d.seal().await;
+            star::write(&d, &shape.sql("truncate {b}")).await;
+            let truncate = d.seal().await;
+            d.drain(truncate, "truncate").await;
+            d.drain(newer, "newer").await;
+            d.drain(older, "older").await;
+            let r = star::r_table(&d, star).await;
+            let id = star::definition_id(&d, star).await;
+            assert_eq!(
+                count(
+                    &d,
+                    &format!(
+                        "select count(*) from {r} r, transform_definitions t \
+                         where t.id = {id} and r.__from_key in ('1', '9') \
+                           and pg_visible_in_snapshot(t.build_xid, r.__basis)"
+                    )
+                )
+                .await,
+                "(2)",
+                "{name}: both keys re-derived after the rebuild's start"
+            );
+            star::assert_rebuilt(&mut d, &[star]).await;
+        }
+    }
+}
+
 /// The barrier: a `TRUNCATE` of the table under test, then a later batch
 /// with an insert into `a` and a change of that table (a mixed page).
 /// Nothing past the truncate's batch is claimable until it drains, so the
@@ -358,7 +411,7 @@ async fn px5_a_truncate_of_a_joined_table_empties_its_m_before_the_rebuild_runs(
 /// PX6: a `TRUNCATE` of the table under test empties its `M` and raises its
 /// floor in its page, leaves the other positions' `M`s as they were, and
 /// starts a rebuild: the definition reads `backfilling` with the plan and
-/// sweep jobs queued and the segment it starts in recorded. Its rows keep the side they
+/// sweep jobs queued and its start recorded. Its rows keep the side they
 /// held until the rebuild reaches them; then a `LEFT` row's is `NULL` and
 /// an `INNER` row is gone. Planted `join1_truncate_no_rebuild`, nothing
 /// rewrites them.
@@ -371,6 +424,18 @@ async fn px6_a_truncate_of_a_joined_table_rebuilds_the_target() {
             let id = star::definition_id(&d, star).await;
             let seg = format!("select build_seg from transform_definitions where id = {id}");
             let built: i64 = d.ctl.query_one(&seg, &[]).await.expect("build_seg").get(0);
+            let xid_before: String = d
+                .ctl
+                .query_one(
+                    &format!(
+                        "select quote_literal(build_xid::text) from transform_definitions \
+                         where id = {id}"
+                    ),
+                    &[],
+                )
+                .await
+                .expect("build_xid")
+                .get(0);
             let mut m_expected = m_counts(&d, star).await;
             m_expected[shape.at - 1] = "(0)".to_string();
             star::step(&mut d, &shape.sql("truncate {b}")).await;
@@ -388,6 +453,12 @@ async fn px6_a_truncate_of_a_joined_table_rebuilds_the_target() {
             );
             let rebuilt: i64 = d.ctl.query_one(&seg, &[]).await.expect("build_seg").get(0);
             assert!(rebuilt > built, "{name}: the rebuild recorded its segment");
+            let xid = format!(
+                "select build_xid is not null and build_xid <> {xid_before}::text::xid8 \
+                 from transform_definitions where id = {id}"
+            );
+            let started: bool = d.ctl.query_one(&xid, &[]).await.expect("build_xid").get(0);
+            assert!(started, "{name}: the rebuild recorded its transaction");
             let tagged = format!(
                 "select count(*) from {} where tag{} is not null",
                 star.target(),
@@ -575,14 +646,13 @@ async fn a_truncate_page_of_several_joins_takes_their_definition_rows_in_id_orde
 
 /// A `TRUNCATE` page of the table under test against seal phase 1 sealing
 /// the segment after the truncate's. Phase 1 locks the segment pointer and
-/// then updates the truncate's segment row (its `seal_step2`); the page
-/// stamps the rebuild's segment under a share lock on the pointer and marks
-/// its segment row drained. The page takes them in phase 1's order, the
-/// pointer first, so it queues on the pointer holding no lock on its row,
-/// and phase 1 goes on. Phase 1 is played by hand, once the page has claimed
-/// its segment.
+/// then updates the active segment's row and the ring slots' rows; the page
+/// marks its segment row drained and starts the rebuild, which takes no lock
+/// on the pointer, so the page doesn't wait on phase 1's pointer and phase 1
+/// goes on. Phase 1 is played by hand, once the page has claimed its
+/// segment.
 #[tokio::test]
-async fn a_truncate_page_takes_the_segment_pointer_before_its_segment_row() {
+async fn a_truncate_page_and_seal_phase_1_take_their_locks_in_one_order() {
     for shape in SHAPES {
         let star = shape.stars()[0];
         let target = star.target();
@@ -611,19 +681,23 @@ async fn a_truncate_page_takes_the_segment_pointer_before_its_segment_row() {
             .await
             .expect("pid")
             .get(0);
-        assert!(
-            star::queued_or_finished(&d, pid, &page).await,
-            "{}: the page didn't queue on the segment pointer",
-            star.name()
-        );
+        // Queued behind phase 1, or done: either way it holds no lock on the
+        // rows phase 1 then takes.
+        star::queued_or_finished(&d, pid, &page).await;
         txn.execute(
             &format!(
-                "update {DEFAULT_SCHEMA}.segments set seal_step2 = seal_step2 where seg_seq = $1"
+                "update {DEFAULT_SCHEMA}.segments set state = state where seg_seq = $1::int8 + 1"
             ),
             &[&truncate],
         )
         .await
-        .expect("the truncate's segment row, with no deadlock");
+        .expect("the active segment's row, with no deadlock");
+        txn.execute(
+            &format!("update {DEFAULT_SCHEMA}.ring_slots set state = state"),
+            &[],
+        )
+        .await
+        .expect("the ring slots' rows, with no deadlock");
         txn.rollback().await.expect("roll phase 1 back");
         page.finish().await;
         let deadlocks = d.deadlocks_logged();

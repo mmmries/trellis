@@ -1,10 +1,12 @@
-//! Retirement: freeing a `drained` segment's ring slot for reuse (stage 06's
-//! cleanup half; quarantine is stage 06's other half):
+//! Retirement: truncating a `retiring` ring slot and freeing it for the next
+//! rotation (stage 06's cleanup half; quarantine is stage 06's other half):
 //! docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch.
 //!
-//! **The guarantee: no cleanup step can retire un-applied work.** Every
-//! removal is gated on a proof that nobody can still need it — the four
-//! conditions in [`RETIRE_CANDIDATES_SQL`] below.
+//! **The guarantee: no cleanup step can retire un-applied work.** A slot is
+//! truncated only once every writer that could have landed in it has
+//! finished ([`writers_finished_sql`]) and every row it holds is applied
+//! ([`rows_applied_sql`]). Registry rows are pruned apart from that, by the
+//! drained prefix alone ([`prune_registry`]).
 //!
 //! [`retire_drained_segments`] is the retirement pass, run by
 //! [`crate::client`]'s maintenance loop and as `seal_if_active_nonempty`'s
@@ -26,138 +28,104 @@ use super::error::StagingError;
 use crate::defs::join_one_to_one::HiddenTable;
 use crate::pool::quote_ident;
 
-/// The four eligibility conditions, as one query, ordered oldest-`seg_seq`
-/// first: skipping *s* and retiring *s+1* is safe (it leaves *s* for the next
-/// pass), and oldest-first makes that the exception.
+/// Retire's check (a), over a `retiring` slot's `rot_xid` (an SQL
+/// expression): no writer of the slot is still in progress. A writer takes
+/// its xid before it reads the mirror, and `rot_xid` was assigned after the
+/// rotation's mirror set, so every writer of the slot has an xid below it;
+/// once the oldest running transaction is past it, all of them have ended.
 ///
-/// 1. `seal_step2 is not null` — the successor has sealed, closing this
-///    batch's own fence boundary.
-/// 2. `pg_snapshot_xmin(pg_current_snapshot()) > seal_step2` — every
-///    transaction that could still be writing into this batch's slot has
-///    finished. `seal_step2` is a plain `xid8` (the successor's flip
-///    transaction), not a snapshot, compared directly against the current
-///    snapshot's `xmin` ([`super::seal`]'s `xid8`/`pg_snapshot` family).
-/// 3. The successor (`seg_seq + 1`) is also `drained` — written as *no
-///    successor row with a state other than `drained`*, so an **absent**
-///    successor (already retired) qualifies too.
-/// 4. No live row with `seg_seq` less than the successor's is anything but
-///    `drained` — a lagging batch anywhere behind the boundary makes every
-///    candidate ineligible, not just its own slot.
-pub(super) const RETIRE_CANDIDATES_SQL: &str = "\
-    select seg_seq, ring_slot from segments s \
-    where s.state = 'drained' \
-      and s.seal_step2 is not null \
-      and pg_snapshot_xmin(pg_current_snapshot()) > s.seal_step2 \
-      and not exists ( \
-          select 1 from segments successor \
-          where successor.seg_seq = s.seg_seq + 1 and successor.state <> 'drained' \
-      ) \
-      and not exists ( \
-          select 1 from segments older \
-          where older.seg_seq < s.seg_seq + 1 and older.state <> 'drained' \
-      ) \
-    order by s.seg_seq asc";
+/// The one writer test: the `row_txid` index's behind-every-writer arm
+/// (`super::ring_index`) asks it too.
+pub(crate) fn writers_finished_sql(rot_xid: &str) -> String {
+    format!("pg_snapshot_xmin(pg_current_snapshot()) > {rot_xid}")
+}
 
-/// Retires every eligible `drained` segment: locks its ring slot, deletes
-/// the registry row, then truncates the slot — in that exact order, each in
-/// its own transaction so one candidate's outcome (retired, skipped, or
-/// raced) never blocks another's.
+/// Retire's check (b), over ring slot `slot` and its `rot_xid` (SQL
+/// expressions), with the drained prefix `pfx`
+/// (`super::page::pending_prefix_sql`) in scope: every row of the slot is
+/// applied. Each writer of the slot has an xid below `rot_xid`, so when
+/// `xmin(S_P)` is past it, every one of them committed (or aborted) before
+/// `S_P` was taken, and `S_P` shows its rows: their batches are at or below
+/// `P`, all drained. The exception is the slot batch `P + 1` owns by its
+/// tag, whose rows `S_P` can show and `P + 1` still has to apply (rule 16).
+/// With no `S_P` (genesis, a restore) nothing is proved.
+pub(crate) fn rows_applied_sql(slot: &str, rot_xid: &str) -> String {
+    format!(
+        "exists (select 1 from pfx where pfx.sp is not null \
+                   and pfx.p1_slot is distinct from {slot} \
+                   and pg_snapshot_xmin(pfx.sp) > {rot_xid})"
+    )
+}
+
+/// Whether ring slot row `r` (`ring_slots`) is retirable now: `retiring`,
+/// with `rot_xid` set, and both checks hold. Needs `pfx` in scope. For a
+/// reader that asks what retire would do without the lock
+/// (`super::build::chunk_allowed`).
+pub(crate) fn retirable_sql(r: &str) -> String {
+    format!(
+        "({r}.state = 'retiring' and {r}.rot_xid is not null and {a} and {b})",
+        a = writers_finished_sql(&format!("{r}.rot_xid")),
+        b = rows_applied_sql(&format!("{r}.slot"), &format!("{r}.rot_xid")),
+    )
+}
+
+/// The candidates: `retiring` slots with `rot_xid` set that pass check (a),
+/// each with its `rot_xid` (text), the oldest rotation first.
+fn retire_candidates_sql() -> String {
+    format!(
+        "select r.slot, r.rot_xid::text from ring_slots r \
+         where r.state = 'retiring' and r.rot_xid is not null and {a} \
+         order by r.rotated_at, r.slot",
+        a = writers_finished_sql("r.rot_xid"),
+    )
+}
+
+/// Retires every eligible ring slot, each in its own transaction so one
+/// slot's outcome (retired, skipped or raced) never blocks another's, then
+/// prunes the registry ([`prune_registry`]).
 ///
-/// Returns the `seg_seq`s actually retired this pass. A candidate that a
-/// concurrent reclaimer already removed, or a seal already re-seeded under a
-/// new `seg_seq`, is silently skipped: the delete decides (`retire_one`).
-pub async fn retire_drained_segments(client: &mut Client) -> Result<Vec<i64>, StagingError> {
-    count_late_rows(client).await?;
-    let candidates: Vec<(i64, i16)> = client
-        .query_typed(RETIRE_CANDIDATES_SQL, &[])
+/// Returns the ring slots actually retired this pass.
+pub async fn retire_drained_segments(client: &mut Client) -> Result<Vec<i16>, StagingError> {
+    let candidates: Vec<(i16, String)> = client
+        .query_typed(&retire_candidates_sql(), &[])
         .await?
         .into_iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
 
     let mut retired = Vec::with_capacity(candidates.len());
-    for (seg_seq, ring_slot) in candidates {
-        if retire_one(client, seg_seq, ring_slot).await? {
-            retired.push(seg_seq);
+    for (slot, rot_xid) in candidates {
+        if retire_one(client, slot, &rot_xid).await? {
+            retired.push(slot);
         }
     }
+    prune_registry(client).await?;
     Ok(retired)
 }
 
-/// A drained segment whose `late_rows` isn't counted yet, though its count
-/// can no longer change: every transaction in its fence has finished
-/// (`xmin` of the current snapshot is at or above the fence's `xmax`), so no
-/// writer can still land a row in its slot. Only a count a reader needs is
-/// made, as it reads the slot whole: one whose fence had a transaction in
-/// flight (with none, the slot holds no late row) and whose successor hasn't
-/// drained (once it has, it applied the late rows). A segment left uncounted
-/// keeps `late_rows` NULL.
-const LATE_ROWS_CANDIDATES_SQL: &str = "\
-    select seg_seq, ring_slot from segments s \
-    where s.state = 'drained' and s.late_rows is null \
-      and s.fence_snapshot is not null \
-      and pg_snapshot_xmin(pg_current_snapshot()) >= pg_snapshot_xmax(s.fence_snapshot) \
-      and exists (select 1 from pg_snapshot_xip(s.fence_snapshot)) \
-      and exists (select 1 from segments n \
-                  where n.seg_seq = s.seg_seq + 1 and n.state <> 'drained') \
-    order by s.seg_seq asc";
-
-/// Counts the rows of each drained segment's slot that its fence doesn't
-/// show (`segments.late_rows`): the late writers' rows, which its
-/// successor's window takes. `self_check` reads a drained slot only while
-/// the count is more than 0 (or not yet counted) and the successor hasn't
-/// drained. The count is final once [`LATE_ROWS_CANDIDATES_SQL`] holds, so
-/// it is made once.
-async fn count_late_rows(client: &mut Client) -> Result<(), StagingError> {
-    let candidates: Vec<(i64, i16)> = client
-        .query_typed(LATE_ROWS_CANDIDATES_SQL, &[])
-        .await?
-        .into_iter()
-        .map(|row| (row.get(0), row.get(1)))
-        .collect();
-    for (seg_seq, ring_slot) in candidates {
-        let table = ring_table_name(ring_slot)?;
-        crate::fence::execute(
-            client,
-            &format!(
-                "update segments s set late_rows = ( \
-                     select count(*) from {table} r \
-                     where not pg_visible_in_snapshot(r.row_txid, s.fence_snapshot)) \
-                 where s.seg_seq = $1 and s.ring_slot = $2 \
-                   and s.state = 'drained' and s.late_rows is null"
-            ),
-            &[&seg_seq, &ring_slot],
-        )
-        .await?;
-    }
-    Ok(())
-}
-
-/// One candidate's retire attempt: lock the slot, delete the registry row,
-/// truncate (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch),
-/// then build the slot's `row_txid` index if it has none
-/// ([`super::ring_index`]'s first arm), under the same lock.
+/// One slot's retire, after check (a) passed for its rotation `rot_xid`:
+/// (c) lock the slot `ACCESS EXCLUSIVE NOWAIT`, then (b) mark it `free` if
+/// every row is applied, truncate it, and build its `row_txid` index if it
+/// has none ([`super::ring_index`]'s first arm), all in one transaction
+/// (docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch).
 ///
-/// **`NOWAIT`.** A held lock (an in-flight claim reader, or another
-/// reclaimer) means skip and retry next tick — a blocking retirement pass
-/// would turn a slow drain into a stalled fleet. Lock contention is the one
-/// expected failure, told from a genuine error (which propagates) by
-/// SQLSTATE `lock_not_available`.
+/// **`NOWAIT`.** A held lock (an in-flight reader, or another reclaimer)
+/// means skip and retry next pass: a blocking retire would turn a slow
+/// drain into a stalled fleet. Lock contention is the one expected failure,
+/// told from a genuine error (which propagates) by SQLSTATE
+/// `lock_not_available`.
 ///
-/// **`DELETE` before `TRUNCATE`.** The registry delete *is* the reclaim
-/// claim, keyed on `(seg_seq, ring_slot, state = 'drained')`. `seg_seq` is
-/// monotonic and never reused, so if another reclaimer already removed the
-/// row, or a seal re-seeded this slot under a *new* `seg_seq`, the delete
-/// matches zero rows and this rolls back **without truncating** — truncating
-/// first could destroy a slot a seal had already re-seeded.
+/// **(b) after the lock, in its own statement.** Read Committed takes its
+/// snapshot after the lock is granted, and the update re-checks the slot is
+/// still `retiring` with the `rot_xid` (a) passed for: a racing reclaimer
+/// that freed it first, or freed it and a later rotation made it `retiring`
+/// again, leaves nothing to match, and the transaction rolls back without
+/// truncating. Until this commits the slot isn't `free`, so no flip can
+/// rotate into it.
 ///
-/// Returns whether this call actually retired the segment.
-async fn retire_one(
-    client: &mut Client,
-    seg_seq: i64,
-    ring_slot: i16,
-) -> Result<bool, StagingError> {
-    let table = ring_table_name(ring_slot)?;
+/// Returns whether this call retired the slot.
+async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<bool, StagingError> {
+    let table = ring_table_name(slot)?;
     let txn = crate::fence::begin(client).await?;
 
     if let Err(err) = txn
@@ -172,22 +140,52 @@ async fn retire_one(
         return Err(err.into());
     }
 
-    let deleted = txn
+    let freed = txn
         .execute(
-            "delete from segments where seg_seq = $1 and ring_slot = $2 and state = 'drained'",
-            &[&seg_seq, &ring_slot],
+            &format!(
+                "with pfx as materialized ({prefix}) \
+                 update ring_slots r set state = 'free', rot_xid = null, rotated_at = null \
+                 where r.slot = $1 and r.state = 'retiring' \
+                   and r.rot_xid = $2::text::xid8 and {b}",
+                prefix = super::page::pending_prefix_sql(),
+                b = rows_applied_sql("r.slot", "r.rot_xid"),
+            ),
+            &[&slot, &rot_xid],
         )
         .await?;
-    if deleted == 0 {
-        // Retired or re-seeded since the candidate scan. Dropping `txn`
-        // rolls back — no truncate.
+    if freed == 0 {
+        // Not yet applied, or retired since the candidate scan. Dropping
+        // `txn` rolls back: no truncate.
         return Ok(false);
     }
 
     txn.batch_execute(&format!("truncate {table}")).await?;
-    super::ring_index::indexes_after_truncate(&*txn, ring_slot).await?;
+    super::ring_index::indexes_after_truncate(&*txn, slot).await?;
     txn.commit().await?;
     Ok(true)
+}
+
+/// Fence pruning (ADR-0002, rule 9): deletes the registry rows below the
+/// drained prefix's own row, the newest at or below `P`. That row's fence
+/// `S_P` and every row above it are kept: batch `P + 1`'s window and every
+/// pending read need `S_P`. Nothing ties a row's deletion to its slot's
+/// truncation: a slot holds rows of any batch its writers' commits fell in.
+/// The rows are locked in `seg_seq` order, as a page's completion and a
+/// restore's response take them, so a prune never deadlocks against either.
+async fn prune_registry(client: &Client) -> Result<(), StagingError> {
+    crate::fence::execute(
+        client,
+        &format!(
+            "with pfx as materialized ({prefix}), \
+             doomed as materialized (select seg_seq from segments \
+               where seg_seq < (select base from pfx) order by seg_seq for update) \
+             delete from segments where seg_seq in (select seg_seq from doomed)",
+            prefix = super::page::pending_prefix_sql(),
+        ),
+        &[],
+    )
+    .await?;
+    Ok(())
 }
 
 /// The highest `seg_seq` at or below which every segment is drained (the

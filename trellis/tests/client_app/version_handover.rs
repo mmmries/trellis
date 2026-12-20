@@ -762,10 +762,15 @@ async fn migrate_beside_a_newer_version_still_refuses_below_the_catalog_floor() 
     )
     .await
     .expect("a migration this binary lacks");
-    // A release at the floor: a development build's own version is below it,
-    // and its own migrations' floor doesn't cover one it lacks.
+    // A release at the floor: a development build's own version can be below
+    // it, and its own migrations' floor doesn't cover one it lacks.
+    let floor: String = raw
+        .query_one("select version from catalog_floor", &[])
+        .await
+        .expect("the floor")
+        .get(0);
     let trellis = Trellis::connect(
-        config(&db).with_binary_version(OLD),
+        config(&db).with_binary_version(&floor),
         TrellisOptions::default(),
     )
     .await

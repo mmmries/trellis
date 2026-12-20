@@ -379,6 +379,10 @@ fn chained_sweep_tier() -> SweepTier {
         &[PlantPath::RingStall],
         generative::plant_sweep::NO_RING_STALL,
     ));
+    not_gated.extend(not_on_path(
+        &[PlantPath::BuildStart],
+        generative::plant_sweep::NO_BUILD_START,
+    ));
     SweepTier {
         name: generative::baseline_quarantine::JOIN_CHAINED_TIER,
         known_misses: CHAINED_KNOWN_MISSES,

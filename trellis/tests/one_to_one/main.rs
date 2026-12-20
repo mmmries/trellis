@@ -12,6 +12,7 @@ mod support;
 
 mod one_to_one_backfill_composite_nullable_group_key;
 mod one_to_one_build_interleavings;
+mod one_to_one_build_start;
 mod one_to_one_chained_off_nullable_aggregate_group_key;
 mod one_to_one_composite_primary_key;
 mod one_to_one_control_char_pk;

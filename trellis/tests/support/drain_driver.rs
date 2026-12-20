@@ -57,6 +57,17 @@ pub fn split_seed(ddl: &str) -> (String, String) {
 /// Opens a plain connection to `dsn` with the engine's schema on the path.
 pub use pipeline::connect;
 
+/// How far [`Driver::start_inner`] takes the definitions' builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Builds {
+    /// Run to `live`, and the pipeline settled.
+    Run,
+    /// Started, their jobs unclaimed.
+    Start,
+    /// Not started: `waiting_to_backfill`.
+    None,
+}
+
 /// Fields drop in declaration order: the clients first, then the database,
 /// then the cluster, so `TestDatabase::drop`'s `dropdb` runs against a live
 /// server instead of retrying against a stopped one and leaking.
@@ -103,7 +114,15 @@ impl Driver {
         definitions: &[&str],
         captured: &[&str],
     ) -> Self {
-        Self::start_inner(defaults, source_ddl, columns, definitions, captured, true).await
+        Self::start_inner(
+            defaults,
+            source_ddl,
+            columns,
+            definitions,
+            captured,
+            Builds::Run,
+        )
+        .await
     }
 
     /// [`Self::start`] for definitions over tables that hold rows: the
@@ -117,7 +136,43 @@ impl Driver {
         definitions: &[&str],
         captured: &[&str],
     ) -> Self {
-        Self::start_inner(defaults, source_ddl, columns, definitions, captured, false).await
+        Self::start_inner(
+            defaults,
+            source_ddl,
+            columns,
+            definitions,
+            captured,
+            Builds::Start,
+        )
+        .await
+    }
+
+    /// [`Self::start`] with the definitions only registered
+    /// (`waiting_to_backfill`): capture is installed, so writes are staged,
+    /// and no build starts until the test calls [`Self::start_builds`].
+    pub async fn start_registered(
+        source_ddl: &str,
+        columns: &[(&str, ValueType)],
+        definitions: &[&str],
+        captured: &[&str],
+    ) -> Self {
+        Self::start_inner(
+            &[],
+            source_ddl,
+            columns,
+            definitions,
+            captured,
+            Builds::None,
+        )
+        .await
+    }
+
+    /// Starts every registered definition's build, as the staging worker
+    /// does, leaving its jobs unclaimed.
+    pub async fn start_builds(&self) {
+        harness::start_registered_builds(&self.db.pool)
+            .await
+            .expect("start the builds");
     }
 
     async fn start_inner(
@@ -126,7 +181,7 @@ impl Driver {
         columns: &[(&str, ValueType)],
         definitions: &[&str],
         captured: &[&str],
-        built: bool,
+        builds: Builds,
     ) -> Self {
         let cluster = TestCluster::start();
         let mut db = cluster.create_isolated_database().await;
@@ -178,12 +233,12 @@ impl Driver {
         }
         phases.push(("capture_install", started.elapsed()));
         let started = Instant::now();
-        if built {
-            harness::settle_builds(&db.pool).await;
-        } else {
-            harness::start_registered_builds(&db.pool)
+        match builds {
+            Builds::Run => harness::settle_builds(&db.pool).await,
+            Builds::Start => harness::start_registered_builds(&db.pool)
                 .await
-                .expect("start the builds");
+                .expect("start the builds"),
+            Builds::None => {}
         }
         let mut driver = Driver {
             cluster,
@@ -193,7 +248,7 @@ impl Driver {
             next_lock: AtomicI64::new(623_000),
             phases,
         };
-        if !built {
+        if builds != Builds::Run {
             return driver;
         }
         driver.settle().await;

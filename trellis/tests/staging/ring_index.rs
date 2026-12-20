@@ -129,13 +129,12 @@ async fn retire_builds_the_index_and_later_truncates_keep_it() {
     seal_and_fence(&mut sealer).await; // 1, slot 0
     seal_and_fence(&mut sealer).await; // 2, slot 1
     mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
     assert_eq!(indexes(&sealer).await[0], SlotIndex::Missing);
 
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
         .expect("retire");
-    assert_eq!(retired, vec![1]);
+    assert_eq!(retired, vec![0]);
     assert_eq!(indexes(&sealer).await[0], SlotIndex::Valid);
     let oid = index_oid(&sealer, 0).await;
 
@@ -209,12 +208,11 @@ async fn retire_drops_an_older_rings_origin_lsn_index() {
     seal_and_fence(&mut sealer).await; // 1, slot 0
     seal_and_fence(&mut sealer).await; // 2, slot 1
     mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
     let retired = tokio::time::timeout(NEVER_BLOCKS, retire::retire_drained_segments(&mut sealer))
         .await
         .expect("retire takes no new lock")
         .expect("retire");
-    assert_eq!(retired, vec![1]);
+    assert_eq!(retired, vec![0]);
     assert!(!has_origin_lsn_index(&sealer, 0).await, "retired slot 0");
     for slot in 1..4 {
         assert!(has_origin_lsn_index(&sealer, slot).await, "slot {slot}");
@@ -247,17 +245,16 @@ async fn an_invalid_index_is_left_for_retire_whose_truncate_makes_it_valid() {
     assert_eq!(indexes(&sealer).await[0], SlotIndex::Invalid);
 
     mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
         .expect("retire");
-    assert_eq!(retired, vec![1]);
+    assert_eq!(retired, vec![0]);
     assert_eq!(indexes(&sealer).await[0], SlotIndex::Valid);
 }
 
 /// The flip builds the (free, empty) next slot's index before the pointer
-/// moves; the pass leaves free slots, and the genesis slot until it is
-/// behind every writer.
+/// moves; the pass leaves free slots and builds the rotated-away genesis
+/// slot once it is behind every writer.
 #[tokio::test]
 async fn the_flip_builds_the_next_slot_and_the_pass_leaves_free_slots() {
     let cluster = TestCluster::start();
@@ -270,13 +267,8 @@ async fn the_flip_builds_the_next_slot_and_the_pass_leaves_free_slots() {
     seal_and_fence(&mut c).await; // flip to slot 1
     use SlotIndex::{Missing, Valid};
     assert_eq!(indexes(&c).await, vec![Missing, Valid, Missing, Missing]);
-    assert!(
-        pass(&mut c).await.is_empty(),
-        "batch 1's successor is unfenced"
-    );
-    seal_and_fence(&mut c).await; // flip to slot 2; batch 1's successor fenced
     assert_eq!(pass(&mut c).await, vec![0]);
-    assert_eq!(indexes(&c).await, vec![Valid, Valid, Valid, Missing]);
+    assert_eq!(indexes(&c).await, vec![Valid, Valid, Missing, Missing]);
 }
 
 /// Around the ring twice, every flip activates a slot that has its index,
@@ -344,9 +336,9 @@ async fn the_old_slot_of_a_phase_gap_is_not_built() {
     assert_eq!(indexes(&c).await[0], SlotIndex::Missing);
 }
 
-/// A sealed slot holding rows is built once its successor's fence is
-/// published and nothing older than that fence's `xmax` runs. A writer still
-/// open in the slot holds it back, without being waited on.
+/// A rotated-away slot holding rows is built once nothing older than its
+/// `rot_xid` runs. A writer still open in the slot holds it back, without
+/// being waited on.
 #[tokio::test]
 async fn a_writer_mid_transaction_in_the_slot_holds_it_back_without_a_wait() {
     let cluster = TestCluster::start();
@@ -363,39 +355,43 @@ async fn a_writer_mid_transaction_in_the_slot_holds_it_back_without_a_wait() {
     .await
     .expect("open writer insert");
 
-    seal_and_fence(&mut c).await; // 1 (slot 0) sealed, the writer in its fence's xip
+    seal_and_fence(&mut c).await; // 1 (slot 0) rotated away, the writer below its rot_xid
     assert!(!slot_states(&c).await.expect("states")[0].buildable);
     assert!(pass(&mut c).await.is_empty());
     assert_eq!(indexes(&c).await[0], SlotIndex::Missing);
     open.commit().await.expect("commit open writer");
 
-    seal_and_fence(&mut c).await; // 2 (slot 1): batch 1's successor fenced
     assert_eq!(pass(&mut c).await, vec![0]);
     assert_eq!(indexes(&c).await[0], SlotIndex::Valid);
 }
 
-/// A transaction whose xid is below the successor's fence `xmax` holds
-/// the slot back even if it never touched it: it may yet read the old
-/// mirror and write there. (It starts after batch 1's fence, so the
-/// two-phase seal gate lets batch 2 seal.)
+/// A transaction whose xid is below the slot's `rot_xid` holds the slot
+/// back even if it never touched it: it may have read the old mirror and
+/// yet write there. One that took its xid after the rotation doesn't.
 #[tokio::test]
-async fn an_old_transaction_anywhere_holds_the_slot_back() {
+async fn a_transaction_older_than_the_rotation_holds_the_slot_back() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut c = connect_raw(db.dsn()).await;
 
     insert_rows(&c, 0, 10).await;
-    seal_and_fence(&mut c).await; // 1
     let mut old = connect_raw(db.dsn()).await;
     let old_txn = old.transaction().await.expect("begin");
     old_txn
         .query_one("select pg_current_xact_id()", &[])
         .await
         .expect("assign xid");
-    seal_and_fence(&mut c).await; // 2: batch 1's successor fenced, `old` in its xip
+    seal_and_fence(&mut c).await; // 1: slot 0 rotated away, `old` below its rot_xid
+    let mut young = connect_raw(db.dsn()).await;
+    let young_txn = young.transaction().await.expect("begin");
+    young_txn
+        .query_one("select pg_current_xact_id()", &[])
+        .await
+        .expect("assign xid");
     assert!(!pass(&mut c).await.contains(&0));
     old_txn.commit().await.expect("commit");
     assert!(pass(&mut c).await.contains(&0));
+    young_txn.commit().await.expect("commit");
 }
 
 /// A slot whose lock another transaction holds is skipped at once
@@ -447,7 +443,7 @@ async fn the_pass_never_builds_or_waits_on_the_active_or_mirror_slot() {
     .expect("mirror writer");
 
     let built = pass(&mut c).await;
-    assert_eq!(built, vec![0], "slot 1 is unfenced-successor, 2 active");
+    assert_eq!(built, vec![0, 1], "slot 2 is active and the mirror's");
     let states = slot_states(&c).await.expect("states");
     assert!(states.iter().all(|state| !state.buildable), "{states:?}");
     assert_eq!(indexes(&c).await[2], SlotIndex::Missing);
@@ -633,7 +629,7 @@ async fn the_window_reads_a_large_slot_through_the_index() {
     seal_and_fence(&mut c).await; // 1, slot 0 holds 500k rows
     insert_rows(&c, 1, 100).await;
     seal_and_fence(&mut c).await; // 2, slot 1: its window locates slot 0 by row_txid
-    seal_and_fence(&mut c).await; // 3, so batch 2's successor is fenced
+    seal_and_fence(&mut c).await; // 3
 
     let (before, _) = seal::fenced_window_plan(&mut c, 2).await.expect("plan");
     eprintln!("--- no index\n{before}");

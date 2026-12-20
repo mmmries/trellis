@@ -368,7 +368,7 @@ pub(super) async fn dump_state(raw: &tokio_postgres::Client, token: Option<PgLsn
             )
         })
         .collect();
-    let fixed: [(&str, &str); 14] = [
+    let fixed: [(&str, &str); 15] = [
         (
             "segment_pointer",
             "select active_seq, ring_slot from segment_pointer",
@@ -376,8 +376,13 @@ pub(super) async fn dump_state(raw: &tokio_postgres::Client, token: Option<PgLsn
         (
             "segments",
             "select seg_seq, ring_slot, state, bucket_count, drained_mask, row_count, \
-                    late_rows, has_truncate, now() - created_at as age, now() - sealed_at as sealed_for \
+                    has_truncate, now() - created_at as age, now() - sealed_at as sealed_for \
                from segments order by seg_seq",
+        ),
+        (
+            "ring_slots",
+            "select slot, state, rot_xid, now() - rotated_at as retiring_for \
+               from ring_slots order by slot",
         ),
         (
             "seg_claims",

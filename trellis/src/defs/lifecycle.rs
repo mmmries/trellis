@@ -523,7 +523,7 @@ pub(crate) async fn start_rederive(
 /// new fuse epoch (`fuse_rearmed_at = now()`) that a stale chunk or
 /// eviction checks against. One statement, so the epoch and the status
 /// change together. The caller holds its row. A dump's reset
-/// (`crate::dump`) also clears `build_seg`; this keeps it.
+/// (`crate::dump`) also clears `build_seg` and `build_xid`; this keeps them.
 pub(crate) async fn start_over(
     txn: &impl GenericClient,
     id: i64,

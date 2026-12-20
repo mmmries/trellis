@@ -151,6 +151,12 @@ pub enum PlantPath {
     /// batches drain; every other tier lists these in its `not_gated` with
     /// [`NO_RING_STALL`].
     RingStall,
+    /// The build start's predate test (#2193 rules 29 and 32): a page below a
+    /// start, drained after it, re-derives, and a page reads its definitions
+    /// after it claims. No sweep tier holds a drain across a start, so no
+    /// tier gates these: every tier lists them in its `not_gated` with
+    /// [`NO_BUILD_START`], and the pins each plant names gate it.
+    BuildStart,
 }
 
 /// Why a tier other than `ring_stall` doesn't gate a [`PlantPath::RingStall`]
@@ -162,6 +168,10 @@ pub const NO_RING_STALL: &str = "it needs a writer held open across seals or a p
 /// Why no sweep tier gates a [`PlantPath::DrainOrder`] plant.
 pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncate; trellis's \
      join truncate_barrier property does (the GitHub nightly runs it), and its pins gate it";
+
+/// Why no sweep tier gates a [`PlantPath::BuildStart`] plant.
+pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build start on purpose; \
+     trellis's one_to_one_build_start and join_star_truncate pins gate it";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
 pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \
@@ -284,6 +294,9 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         | Plant::I2NoLsn
         | Plant::ConvHighest
         | Plant::PendingWithoutTail => PlantPath::RingStall,
+        Plant::PredateNever | Plant::PredateNewestFence | Plant::DefinitionsBeforeClaim => {
+            PlantPath::BuildStart
+        }
     }
 }
 
@@ -310,6 +323,8 @@ pub fn plant_reaches(plant: &str, key_space: &KeySpace) -> bool {
         // I2's position check is a plain 1-1 ledger's; the rest are every
         // target's ring reads.
         PlantPath::RingStall => plant != Plant::I2NoLsn || (!aggregate && !join),
+        // A 1-1 target or a 1-1 `JOIN`'s page predates a build.
+        PlantPath::BuildStart => !aggregate && !join,
     }
 }
 
@@ -1082,7 +1097,7 @@ mod tests {
                     assert!(!plant_reaches(name, &group_by), "{name}");
                     assert!(!plant_reaches(name, &one_to_one), "{name}");
                 }
-                PlantPath::OneToOne => {
+                PlantPath::OneToOne | PlantPath::BuildStart => {
                     assert!(plant_reaches(name, &one_to_one), "{name}");
                     assert!(!plant_reaches(name, &group_by), "{name}");
                 }

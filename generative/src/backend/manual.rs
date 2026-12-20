@@ -1548,8 +1548,8 @@ impl ManualBackend {
     /// A sequence only ever moves up, so ids already drawn stay unique. The
     /// segment number moves only while the ring is pristine (its one segment
     /// the active one, nothing parked against it): a sealed or draining
-    /// segment's `seal_step2` is written by the *next* seal, and renumbering
-    /// the active segment would strand it. Call it before the install, so the
+    /// segment's window reads its predecessor's fence by number, and
+    /// renumbering the active segment above it would strand it. Call it before the install, so the
     /// definitions and their builds draw past the start too, and no engine
     /// races the renumbering. Fails if the ring isn't pristine.
     ///

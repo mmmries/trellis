@@ -304,7 +304,7 @@ async fn a_dump_loads_as_defined_not_built() {
         // The floor loads with the history that set it (ADR-0024).
         "select to_jsonb(t) from catalog_floor t",
         "select to_jsonb(t) - 'applied_on' from refinery_schema_history t order by version",
-        "select to_jsonb(t) - 'created_at' - 'status' - 'build' - 'build_seg' - 'fuse_rearmed_at' from transform_definitions t order by id",
+        "select to_jsonb(t) - 'created_at' - 'status' - 'build' - 'build_seg' - 'build_xid' - 'fuse_rearmed_at' from transform_definitions t order by id",
     ] {
         let want = rows_json(&raw, sql).await;
         assert!(!want.is_empty(), "{sql} has rows to compare");
@@ -369,7 +369,15 @@ async fn a_dump_loads_as_defined_not_built() {
     // it: the source's builds left it set, so the reset is what clears it.
     let progress = "select count(*) from transform_definitions \
                     where build is not null or build_seg is not null \
-                       or fuse_rearmed_at is not null";
+                       or build_xid is not null or fuse_rearmed_at is not null";
+    // A start's transaction id is the source cluster's: loaded, it could
+    // read as committed before any fence of the loaded ring.
+    let started = "select count(*) from transform_definitions where build_xid is not null";
+    assert_eq!(
+        count(&raw, started).await,
+        count(&raw, "select count(*) from transform_definitions").await,
+        "every source definition recorded its start"
+    );
     assert!(
         count(&raw, progress).await > 0,
         "the source has build progress"
