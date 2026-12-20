@@ -5949,6 +5949,9 @@ async fn end_request(
 /// [`ApplyError::KeyNotHeld`], changing nothing, when the transform holds no
 /// such key. A first lock that waits out the session's `lock_timeout` is
 /// [`ApplyError::ReleaseLockTimeout`], also changing nothing: retryable.
+/// On a group-basis aggregate or an aggregate over a `JOIN`, a recompute
+/// that fails for the data (the cause is still there) holds the key again
+/// and errs with [`ApplyError::ReleaseHeldAgain`] ([`rehold`]).
 /// Returns how many held rows it deleted: 1 for a key with parked changes,
 /// 0 for one only marked poisoned (one more for a key also held
 /// under its other spelling).
@@ -6063,6 +6066,11 @@ async fn release_key_as(
         }
     }
 
+    // Everything from here to the commit is undone if an aggregate's
+    // recompute below fails for the key's own data: the key is then held
+    // again under the locks taken above ([`rehold`]).
+    txn.batch_execute("savepoint release_work").await?;
+
     // A held row of a 1-1 `JOIN`'s `FROM` table is re-derived here, under
     // its `J` lock, before its rows are deleted.
     if let Some(definition) =
@@ -6137,10 +6145,43 @@ async fn release_key_as(
             .collect();
         // On a `JOIN`, the cells of the key's side, carried into `T`
         // under the `J` locks.
-        if !super::group_basis::release(&txn, pool.schema(), definition, &groups, key).await? {
-            super::join::release(&txn, pool.schema(), definition, &names[0], &groups, key).await?;
+        let recomputed = async {
+            if !super::group_basis::release(&txn, pool.schema(), definition, &groups, key).await? {
+                super::join::release(&txn, pool.schema(), definition, &names[0], &groups, key)
+                    .await?;
+            }
+            Ok::<(), ApplyError>(())
+        }
+        .await;
+        if let Err(err) = recomputed {
+            if classify(&err) != FailureClass::Isolate || is_claim_lost(&err) {
+                return Err(err);
+            }
+            rehold(&txn, &names, key, transform_id, retry.is_some(), &err).await?;
+            #[cfg(any(test, feature = "test-util"))]
+            super::interleave::pause_at(
+                &*txn,
+                super::interleave::PausePoint::BeforeReleaseCommit,
+                &names[0],
+            )
+            .await?;
+            txn.commit().await?;
+            crate::instance_log::warn!(
+                transform,
+                src_table = %names[0],
+                key,
+                error = %err,
+                "a released key's groups still fail their recompute; the key is held again"
+            );
+            return Err(ApplyError::ReleaseHeldAgain {
+                transform: transform.to_string(),
+                src_table: src_table.to_string(),
+                key: key.to_string(),
+                error: cap_message(&err.to_string()),
+            });
         }
     }
+    txn.batch_execute("release savepoint release_work").await?;
 
     txn.execute(
         "delete from key_deaths \
@@ -6185,6 +6226,44 @@ async fn release_key_as(
         "released a held key; a recompute re-derives it from its current row"
     );
     Ok(held.len())
+}
+
+/// Holds `key` again after its release's recompute of an aggregate's
+/// groups failed with `err`, a failure of the key's data ([`classify`]'s
+/// isolate class), in the release's transaction: rolls back to the
+/// `release_work` savepoint, which undoes every delete, the staged
+/// `Recompute` and every group the recompute wrote or locked, and stamps the
+/// key's `poison` rows as an eviction would ([`evict_key`]): `poisoned_at`
+/// now, the failure, and the attempt count one higher for the automatic
+/// retry (`retry`), or 0 for an operator's release, whose re-hold restarts
+/// the backoff. The parked row and death counter stay as they were. The
+/// version fence and the definition row, taken before the savepoint, stay
+/// held to the commit, so no page parks for the key or evicts it in between.
+async fn rehold(
+    txn: &Transaction<'_>,
+    names: &[String],
+    key: &str,
+    transform_id: i64,
+    retry: bool,
+    err: &ApplyError,
+) -> Result<(), ApplyError> {
+    txn.batch_execute("rollback to savepoint release_work; release savepoint release_work")
+        .await?;
+    txn.execute(
+        "update poison set poisoned_at = now(), last_error = $4, sqlstate = $5, \
+             retry_attempts = case when $6 then retry_attempts + 1 else 0 end \
+         where transform_id = $3 and src_table = any($1::text[]) and key = $2",
+        &[
+            &names,
+            &key,
+            &transform_id,
+            &cap_message(&err.to_string()),
+            &sqlstate_of(err),
+            &retry,
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Releases the keys the capture pass asked for when it followed a renamed
@@ -6250,8 +6329,13 @@ pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> 
             let key: String = row.get(1);
             match release_key(pool, &transform, &src_table, &key).await {
                 Ok(_) => released += 1,
-                // Released or dropped meanwhile.
-                Err(ApplyError::KeyNotHeld { .. } | ApplyError::TransformNotFound { .. }) => {}
+                // Released or dropped meanwhile, or tried and held again
+                // because its cause is still there (logged by the release).
+                Err(
+                    ApplyError::KeyNotHeld { .. }
+                    | ApplyError::TransformNotFound { .. }
+                    | ApplyError::ReleaseHeldAgain { .. },
+                ) => {}
                 Err(err) => {
                     done = false;
                     crate::instance_log::warn!(
@@ -6425,8 +6509,14 @@ pub(crate) async fn release_upstream_rebuilt_keys(pool: &Pool) -> Result<(), App
             };
             match retry_held_key(pool, &transform, &src_table, &key, poisoned_at).await {
                 Ok(_) => released += 1,
-                // Released, held again since the read, or dropped meanwhile.
-                Err(ApplyError::KeyNotHeld { .. } | ApplyError::TransformNotFound { .. }) => {}
+                // Released, held again since the read, or dropped meanwhile;
+                // or retried and held again because its cause is still there
+                // (logged by the release).
+                Err(
+                    ApplyError::KeyNotHeld { .. }
+                    | ApplyError::TransformNotFound { .. }
+                    | ApplyError::ReleaseHeldAgain { .. },
+                ) => {}
                 Err(err) => {
                     done = false;
                     crate::instance_log::warn!(
@@ -6628,6 +6718,7 @@ pub async fn retry_held_keys(
             .await?
     };
     let mut released = 0;
+    let mut held_again = 0;
     for row in due {
         let transform: String = row.get(0);
         let src_table: String = row.get(1);
@@ -6635,6 +6726,10 @@ pub async fn retry_held_keys(
         let poisoned_at: SystemTime = row.get(3);
         match retry_held_key(pool, &transform, &src_table, &key, poisoned_at).await {
             Ok(_) => released += 1,
+            // Retried, and its cause is still there: held again with its
+            // attempt count one higher, so it backs off further (logged by
+            // the release).
+            Err(ApplyError::ReleaseHeldAgain { .. }) => held_again += 1,
             // Released by an operator, poisoned again since the read above
             // (so not due), or dropped meanwhile.
             Err(ApplyError::KeyNotHeld { .. } | ApplyError::TransformNotFound { .. }) => {}
@@ -6656,8 +6751,10 @@ pub async fn retry_held_keys(
             }
         }
     }
+    if released + held_again > 0 {
+        crate::metrics::increment_held_key_retries((released + held_again) as u64);
+    }
     if released > 0 {
-        crate::metrics::increment_held_key_retries(released as u64);
         crate::instance_log::info!(released, "retried held keys whose backoff was up");
     }
     Ok(RetryPass {

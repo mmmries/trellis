@@ -1457,25 +1457,15 @@ async fn a_raced_seal_backs_off_instead_of_double_sealing() {
         seal::seal_phase1(&mut client_b),
     );
 
-    // The loser backs off with `Raced` when it plans from the same pointer the
-    // winner did. When the winner's whole flip commits between the loser's
-    // statements (READ COMMITTED takes a fresh snapshot per statement) it
-    // sees the winner's new segment instead and backs off with `RingFull` (the
-    // slot is taken) or `SealGateBlocked` (the new segment's predecessor has
-    // no published fence yet). These are the back-off outcomes `seal_phase1`
-    // documents; the invariant is one win and one seal.
+    // The pointer's row lock serializes the two: the loser reads the
+    // winner's flipped pointer, whose predecessor (the segment just sealed)
+    // has no published fence yet, so it backs off with `SealGateBlocked`. The
+    // invariant is one win and one seal.
     let outcomes = [result_a, result_b];
     let wins = outcomes.iter().filter(|r| r.is_ok()).count();
     let backoffs = outcomes
         .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                Err(StagingError::Raced
-                    | StagingError::RingFull { .. }
-                    | StagingError::SealGateBlocked)
-            )
-        })
+        .filter(|r| matches!(r, Err(StagingError::SealGateBlocked)))
         .count();
     assert_eq!(
         wins, 1,

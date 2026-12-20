@@ -97,7 +97,11 @@ What each covers (R8):
   groups, the source's, and those undrained ring changes' images name, old and
   new (a same-type rewrite fires no trigger, so a row can leave the group its
   insert's new image names with no change naming it again); over a partitioned
-  source, one transaction per leaf and one for the rest.
+  source, one transaction per leaf and one for the rest. A rebuild in place
+  and a `JOIN` step read the ring's images, with every hidden row that has no
+  basis, in a statement after the one that reads the source, inside a
+  savepoint they roll back so no slot stays locked
+  (`group_basis::read_ring_groups`).
 - **Release** of a held key, in its own transaction: the groups
   `poison_held.agg_groups` names (all its parked images') and its current row's.
 - **A page's `Recompute`**: step 5's groups, under the page's locks.

@@ -1984,6 +1984,12 @@ impl Trellis {
     /// [`TrellisError::Apply`], [`ErrorCode::Timeout`]), changing nothing:
     /// the key is still held, and retrying the call releases it once the
     /// pages commit.
+    ///
+    /// On a group-basis aggregate or an aggregate over a `JOIN`, the release
+    /// recomputes the key's groups. If that recompute still fails for the
+    /// data, the key is held again, its backoff restarted, and the call
+    /// errs with [`ApplyError::ReleaseHeldAgain`] (wrapped in
+    /// [`TrellisError::Apply`], [`ErrorCode::Validation`]).
     pub async fn release_key(
         &self,
         transform: &str,

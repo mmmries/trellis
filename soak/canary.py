@@ -33,6 +33,10 @@ METRICS_BASE = 59600
 WORKERS = 2
 DRAIN_THREADS = 2
 ACCOUNTS, ORDERS = 20000, 200000
+# After every round the oldest orders go, so the table holds as many as the seed (#2415) and the
+# cluster's size plateaus; at most TRIM_BATCH * TRIM_BATCHES a round, so the first rounds on an
+# instance that grew before this drain its backlog in steps the targets can absorb.
+TRIM_BATCH, TRIM_BATCHES = 10000, 3
 TPS, THREADS = 20, 2  # steady is 20 writes/s, spike 200
 # One round per hour, weighted to idle and trickle; each has a steady segment so the
 # after-idle gate has a baseline. Rounds rotate.
@@ -48,6 +52,9 @@ POLL_SECS = 30  # how often the daemon looks for a bench reservation and beats
 CHURN_EVERY = 86400
 SUMMARY_EVERY = 7 * 86400
 HANDOVER_SECS = 300
+# The canary's WAL cap (#2415), so the cluster's disk stays near its budget. chaos.py's soak and
+# chaos runs keep their 4GB.
+WAL_SETTINGS = {"min_wal_size": "32MB", "max_wal_size": "256MB"}
 MIN_FREE_GB = 20
 # `trellis self-check` (0.5.0 on): exit 0 converged, 1 error or failed job, 2 diverged, 3 inconclusive.
 SELF_CHECK_TIMEOUT_S = 120  # per page of a job, waiting for a target to catch up
@@ -774,7 +781,7 @@ def run_round(c, h, n, schedule):
     start_at = time.time() + 2
     h.timeline = (start_at, segments)
     load_out = os.path.join(round_dir, "load.log")
-    lg = chaos.start_loadgen(h, schedule, TPS, THREADS, "", start_at, load_out)
+    lg = chaos.start_loadgen(h, schedule, TPS, THREADS, "", start_at, load_out, track_orders=True)
     prober = threading.Thread(target=chaos.prober, args=(h, 30), daemon=True)
     prober.start()
     h.event(f"round {n}: {schedule} at {TPS} tps")
@@ -824,7 +831,8 @@ def run_round(c, h, n, schedule):
         return [f"gate: {b}" for b in breaches], lines
 
     detail = f"{n} {schedule}" + (" (yielded to a bench)" if yielded else "")
-    quiet_point(c, h, "round", detail, totals["rows"], gate=gate)
+    rows = totals["rows"] + trim_orders(h)
+    quiet_point(c, h, "round", detail, rows, gate=gate)
 
 
 def perf_record(m, probes, at, n, version, secs):
@@ -859,6 +867,30 @@ def yield_to_bench(c, h):
     c.beat("running")
 
 
+def trim_sql(keep=ORDERS, batch=TRIM_BATCH):
+    """Delete up to `batch` orders older than the newest `keep` ids; prints how many went."""
+    return (
+        "with d as (delete from orders where id in (select id from orders"
+        f" where id <= (select max(id) from orders) - {int(keep)} order by id limit {int(batch)}) returning 1)"
+        " select count(*) from d"
+    )
+
+
+def trim_orders(h, keep=None, batch=TRIM_BATCH, batches=TRIM_BATCHES):
+    """Trim the oldest orders as the application role, in `batch`-row transactions; returns the rows deleted.
+    `keep` defaults to the seed's order count, the window `loadgen.py --track-orders` aims at."""
+    keep = h.cfg["orders"] if keep is None else keep
+    total = 0
+    for _ in range(batches):
+        n = int(h.psql(trim_sql(keep, batch), user=chaos.APP))
+        total += n
+        if n < batch:
+            break
+    if total:
+        h.event(f"trimmed {total} old orders")
+    return total
+
+
 def apply(h, statement):
     r = h.sh([h.bin, "apply", "-d", h.dsn(), statement], check=False, capture_output=True)
     if r.returncode:
@@ -876,7 +908,7 @@ def churn(c, h):
     h.event(f"churn {n}: pause {plan['pause']}, redefine {plan['redefine']}, migration {name}")
     failures = [apply(h, f"PAUSE TRANSFORM {plan['pause']}")]
     load_out = os.path.join(h.run_dir, f"churn-{n:04d}-load.log")
-    chaos.start_loadgen(h, "steady:60", TPS, THREADS, "", time.time() + 1, load_out).wait()
+    chaos.start_loadgen(h, "steady:60", TPS, THREADS, "", time.time() + 1, load_out, track_orders=True).wait()
     rows = chaos.load_totals(load_out)["rows"]
     failures.append(apply(h, f"RESUME TRANSFORM {plan['pause']}"))
     failures.append(apply(h, f"PAUSE TRANSFORM {plan['redefine']}"))  # DROP takes a paused definition
@@ -1001,6 +1033,13 @@ def cmd_provision(args):
     print(f"canary provisioned in {c.cluster} on {c.version(h.bin)}")
 
 
+def cap_wal(h):
+    """Cap the WAL on every daemon start; both settings reload, so a cluster set up with 4GB gets it too."""
+    for name, value in WAL_SETTINGS.items():
+        h.psql(f"alter system set {name} = '{value}'", db="postgres")
+    h.psql("select pg_reload_conf()", db="postgres")
+
+
 def cmd_run(args):
     c = Canary(args.home, args.port)
     if not c.provisioned():
@@ -1011,6 +1050,7 @@ def cmd_run(args):
         h.stop_all()  # whatever an earlier daemon left
         h.aborting.clear()
         h.pg_start()
+        cap_wal(h)
         h.event(f"canary daemon on {c.version(h.bin)}; logs in {h.run_dir}")
         if c.status.get("state") == "failed":
             hold(c, h)

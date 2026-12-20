@@ -358,7 +358,8 @@ pub fn increment_seal_refused() {
     metrics::counter!(SEAL_REFUSED_METRIC, INSTANCE_LABEL => instance()).increment(1);
 }
 
-/// Counts held keys the automatic retry released.
+/// Counts held keys the automatic retry tried: released, or held again by
+/// an aggregate's release whose recompute still fails.
 pub fn increment_held_key_retries(count: u64) {
     ensure_installed();
     metrics::counter!(HELD_KEY_RETRIES_METRIC, INSTANCE_LABEL => instance()).increment(count);

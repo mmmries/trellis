@@ -96,6 +96,7 @@ pub async fn run_convergence_concurrent_sampled<B: ConcurrentBackend>(
     plan: &ConcurrentPlan,
     invariant: Option<InRunInvariant>,
 ) -> Result<ConcurrentRun, RunError> {
+    let _exclusive = InterleaveExclusive::acquire();
     let mut stats = SampleStats::default();
     let mut covered: Vec<usize> = plan.bursts.iter().flat_map(|b| b.ops()).collect();
     covered.sort_unstable();
@@ -567,6 +568,49 @@ fn join1_targets(installed: &[TransformDef]) -> Vec<String> {
         .collect()
 }
 
+static INTERLEAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+thread_local! {
+    static INTERLEAVE_HELD: std::cell::RefCell<(usize, Option<std::sync::MutexGuard<'static, ()>>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
+
+/// Holds the process-wide lock that keeps cases of different properties
+/// from overlapping. The `trellis::dev::interleave` knobs (stalls, re-derived
+/// pages) are process-wide, so a case that sets one slows every other case
+/// draining in the same binary and can time out its settle wait. A case
+/// holds this for its whole run, so each runs under only its own knobs.
+/// Re-entrant on one thread (a star case holds it across its runs); a case
+/// runs on the thread that called it, so the hold is per thread, and the
+/// token is `!Send` to keep it so.
+pub struct InterleaveExclusive(std::marker::PhantomData<*const ()>);
+
+impl InterleaveExclusive {
+    /// Blocks until no other thread's case is running.
+    pub fn acquire() -> Self {
+        INTERLEAVE_HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if held.0 == 0 {
+                held.1 = Some(INTERLEAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+            held.0 += 1;
+        });
+        InterleaveExclusive(std::marker::PhantomData)
+    }
+}
+
+impl Drop for InterleaveExclusive {
+    fn drop(&mut self) {
+        INTERLEAVE_HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            held.0 -= 1;
+            if held.0 == 0 {
+                held.1 = None;
+            }
+        });
+    }
+}
+
 /// Sets a stall (`trellis::dev::interleave::set_stall`) for as long as it
 /// lives.
 struct StallGuard;
@@ -661,5 +705,50 @@ mod tests {
             }]),
         );
         assert_eq!(super::join1_targets(&[two, star]), ["two", "star"]);
+    }
+
+    /// `InterleaveExclusive` is re-entrant on one thread, excludes every
+    /// other thread until the outermost hold drops, and survives a case that
+    /// panicked while holding it.
+    #[test]
+    fn interleave_exclusive_excludes_other_threads_and_reenters() {
+        use super::InterleaveExclusive;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let held = |wait: Duration| {
+            let (tx, rx) = mpsc::channel();
+            let other = std::thread::spawn(move || {
+                let _exclusive = InterleaveExclusive::acquire();
+                tx.send(()).unwrap();
+            });
+            let got = rx.recv_timeout(wait).is_ok();
+            (got, other, rx)
+        };
+
+        let outer = InterleaveExclusive::acquire();
+        let inner = InterleaveExclusive::acquire();
+        let (got, other, rx) = held(Duration::from_millis(200));
+        assert!(!got, "another thread acquired it during a nested hold");
+        drop(inner);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "dropping the inner hold released it"
+        );
+        drop(outer);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the other thread acquires it once the outer hold drops");
+        other.join().unwrap();
+
+        // A panic while holding it poisons the mutex; later holds still work.
+        let panicked = std::thread::spawn(|| {
+            let _exclusive = InterleaveExclusive::acquire();
+            panic!("a failing case");
+        })
+        .join();
+        assert!(panicked.is_err());
+        let (got, other, _rx) = held(Duration::from_secs(10));
+        assert!(got, "a poisoned lock blocked a later case");
+        other.join().unwrap();
     }
 }
