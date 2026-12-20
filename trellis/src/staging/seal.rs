@@ -163,8 +163,9 @@ async fn seal_gate_blocked(
 }
 
 /// Phase 1 of the two-phase seal: one transaction. Checks both guards,
-/// stamps `seal_step1`, fills the predecessor's `seal_step2`, allocates the
-/// next active segment, and flips the pointer last. Does **not** capture the
+/// stamps `seal_step1`, rotates the slots (the sealed slot `retiring`, the
+/// next `active`), allocates the next active segment, and flips the pointer
+/// last. Does **not** capture the
 /// fence — that's [`seal_phase2`], deliberately a separate transaction (the
 /// `xmax` trap: capturing `S_k` before this commits can miss the highest
 /// live xid at commit time).
@@ -213,13 +214,25 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
         return Err(StagingError::Raced);
     }
 
-    // Fill the predecessor's seal_step2 with this flip's xid. Best-effort:
-    // there is no predecessor for the very first segment.
+    // The rotation: the sealed slot goes `retiring`, its `rot_xid` left for
+    // phase 2, and the next slot `active`. The `state = 'free'` guard is the
+    // `RingFull` check again, under the row's lock.
+    let activated = txn
+        .execute(
+            "update ring_slots set state = 'active', rotated_at = null \
+             where slot = $1 and state = 'free'",
+            &[&next_ring_slot],
+        )
+        .await?;
+    if activated == 0 {
+        return Err(StagingError::RingFull {
+            ring_slot: next_ring_slot,
+        });
+    }
     txn.execute(
-        "update segments \
-           set seal_step2 = (select seal_step1 from segments where seg_seq = $1) \
-         where seg_seq = $2",
-        &[&active_seq, &predecessor_seg_seq],
+        "update ring_slots set state = 'retiring', rot_xid = null, rotated_at = now() \
+         where slot = $1",
+        &[&ring_slot],
     )
     .await?;
 
@@ -318,6 +331,10 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
 /// A raced call that does match (a recoverer and a normal completion) sets
 /// the same value twice, which is harmless.
 ///
+/// **The bump is the sealed slot's `rot_xid`** ([`record_rot_xid`]), the
+/// retire bridge: it is assigned after the mirror set, so it is above every
+/// writer of the slot, which is what retire's rule asks of it.
+///
 /// Takes `&Client`, never a `Transaction`, so the xmax fix can't run inside
 /// an open transaction: there the `SELECT` wouldn't commit and
 /// `latestCompletedXid` wouldn't move, silently reintroducing the trap. The
@@ -364,7 +381,11 @@ pub async fn seal_phase2(
         &[&seg_seq],
     )
     .await?;
-    client.query_one("select pg_current_xact_id()", &[]).await?;
+    let bump: String = client
+        .query_one("select pg_current_xact_id()::text", &[])
+        .await?
+        .get(0);
+    record_rot_xid(client, seg_seq, &bump).await?;
     let fence: String = client
         .query_one("select pg_current_snapshot()::text", &[])
         .await?
@@ -389,6 +410,30 @@ pub async fn seal_phase2(
     // (`with_window_plan`) needs no reset.
     let pin = pin_plan.then_some(PIN_PLAN_SQL);
     crate::fence::execute_after(client, pin, &sql, &param_refs).await?;
+    Ok(())
+}
+
+/// The retire bridge (rule 7's step 3 on the two-phase ring): records
+/// phase 2's bump xid, `bump`, as the `rot_xid` of batch `seg_seq`'s slot,
+/// write-once. The bump follows the mirror set, so every writer that landed
+/// in the slot has an xid below it.
+///
+/// Written only while the batch's fence is unpublished. Every publisher
+/// records `rot_xid` first, so once the fence exists the slot already has
+/// it; and until it exists the successor can't seal, so the slot can't have
+/// been truncated and rotated away again. A stalled call that wakes after
+/// that therefore writes nothing, rather than an old xid on a later
+/// rotation of the same slot.
+async fn record_rot_xid(client: &Client, seg_seq: i64, bump: &str) -> Result<(), StagingError> {
+    crate::fence::execute(
+        client,
+        "update ring_slots r set rot_xid = $2::text::xid8 \
+         from segments s \
+         where s.seg_seq = $1 and s.fence_snapshot is null and r.slot = s.ring_slot \
+           and r.state = 'retiring' and r.rot_xid is null",
+        &[&seg_seq, &bump],
+    )
+    .await?;
     Ok(())
 }
 
@@ -469,10 +514,11 @@ fn publish_sql(window: &str, seg_seq_param: usize, channel_param: usize) -> Stri
 ///
 /// - **The idle seal.** The predecessor is `drained` and its slot still holds
 ///   any row (`exists (select 1 from seg_N)`, which stops at the first row).
-///   A drained segment retires only once its successor has sealed and drained
-///   ([`super::retire`]'s conditions 1 and 3), so without this seal an idle
-///   ring keeps its last batch resident and every reader that asks the slot
-///   reads it whole. A straggler in the slot needs no separate scan here: the
+///   The slot retires only once a drained fence is past every writer of it
+///   ([`super::retire`]); a writer still open at the predecessor's fence
+///   needs the successor's, so without this seal an idle ring can keep its
+///   last batch resident and every reader that asks the slot reads it
+///   whole. A straggler in the slot needs no separate scan here: the
 ///   seal's successor read ([`fenced_window`] of the next batch) folds it
 ///   exactly as the straggler seal does. Self-limiting: the next active
 ///   segment's predecessor is the empty segment just sealed, whose slot holds
@@ -623,7 +669,62 @@ pub async fn recover_stuck_seals(
     for &(seg_seq, _) in &stuck {
         seal_phase2(client, seg_seq, wake_channel).await?;
     }
+    recover_rot_xids(client).await?;
     Ok(stuck.into_iter().map(|(seg_seq, _)| seg_seq).collect())
+}
+
+/// Rotation recovery (rule 7): gives each `retiring` slot with no `rot_xid`
+/// one, by running the rotation's last two steps in order: the mirror set,
+/// guarded on the pointer row locked `for update`, then a fresh xid as
+/// `rot_xid`, each committed on its own. Every writer that read the slot
+/// from the mirror did so before the set, so before the xid was assigned.
+/// One transaction can't do both: its row lock would assign its xid before
+/// the set.
+///
+/// A slot whose owner is a seal still between its phases is left to
+/// [`seal_phase2`] or its recovery above, which record `rot_xid` before
+/// they publish the fence. What remains is a crash this recovery itself
+/// left, and any slot a later rotation step leaves without one.
+///
+/// Both statements are guarded on the pointer not having moved since it was
+/// read: a slot can be truncated and rotated away again only after flips,
+/// so the slots read are still the rotations the mirror set closes.
+async fn recover_rot_xids(client: &Client) -> Result<(), StagingError> {
+    let rows = client
+        .query(
+            "select r.slot, p.active_seq from ring_slots r cross join segment_pointer p \
+             where r.state = 'retiring' and r.rot_xid is null \
+               and not exists (select 1 from segments s \
+                               where s.ring_slot = r.slot and s.state = 'sealed' \
+                                 and s.fence_snapshot is null)",
+            &[],
+        )
+        .await?;
+    let Some(active_seq) = rows.first().map(|row| row.get::<_, i64>(1)) else {
+        return Ok(());
+    };
+    let slots: Vec<i16> = rows.iter().map(|row| row.get(0)).collect();
+    let set = crate::fence::execute(
+        client,
+        "with p as materialized ( \
+             select ring_slot from segment_pointer where active_seq = $1 for update \
+         ) \
+         select setval('ring_slot_mirror', ring_slot, true) from p",
+        &[&active_seq],
+    )
+    .await?;
+    if set == 0 {
+        return Ok(());
+    }
+    crate::fence::execute(
+        client,
+        "update ring_slots set rot_xid = pg_current_xact_id() \
+         where slot = any($1) and state = 'retiring' and rot_xid is null \
+           and (select active_seq from segment_pointer) = $2",
+        &[&slots, &active_seq],
+    )
+    .await?;
+    Ok(())
 }
 
 /// The fence window, the **one** definition of a batch

@@ -270,7 +270,7 @@ async fn a_change_applied_and_retired_between_the_statements_is_enumerated() {
     let mut d = unbuilt_join().await;
     d.write("delete from public.a where id = 500").await;
     let deleted = d.seal().await;
-    // A sealed successor, so retire can take the delete's segment once both
+    // A sealed successor, so retire can take the delete's slot once both
     // drain. Sealed before the build: the seal ends the delete's segment's
     // second phase, and retire waits out every transaction older than that.
     d.write("update public.b set y = y where id = 1").await;
@@ -278,12 +278,24 @@ async fn a_change_applied_and_retired_between_the_statements_is_enumerated() {
     let (mut building, _) = join_build_between_statements(&d).await;
     d.drain(deleted, "delete").await;
     d.drain(successor, "successor").await;
+    let deleted_slot: i16 = d
+        .ctl
+        .query_one(
+            &format!(
+                "select ring_slot from {}.segments where seg_seq = $1",
+                trellis::config::DEFAULT_SCHEMA
+            ),
+            &[&deleted],
+        )
+        .await
+        .expect("the delete's slot")
+        .get(0);
     let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
         .await
         .expect("retire");
     assert!(
-        retired.contains(&deleted),
-        "the delete's segment is retired under the build: {retired:?}"
+        retired.contains(&deleted_slot),
+        "the delete's slot is retired under the build: {retired:?}"
     );
     d.release(&mut building, PausePoint::BeforeBuildRingRead)
         .await;

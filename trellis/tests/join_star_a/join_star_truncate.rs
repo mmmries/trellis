@@ -575,7 +575,7 @@ async fn a_truncate_page_of_several_joins_takes_their_definition_rows_in_id_orde
 
 /// A `TRUNCATE` page of the table under test against seal phase 1 sealing
 /// the segment after the truncate's. Phase 1 locks the segment pointer and
-/// then updates the truncate's segment row (its `seal_step2`); the page
+/// then updates the active segment's row and the ring slots' rows; the page
 /// stamps the rebuild's segment under a share lock on the pointer and marks
 /// its segment row drained. The page takes them in phase 1's order, the
 /// pointer first, so it queues on the pointer holding no lock on its row,
@@ -618,12 +618,18 @@ async fn a_truncate_page_takes_the_segment_pointer_before_its_segment_row() {
         );
         txn.execute(
             &format!(
-                "update {DEFAULT_SCHEMA}.segments set seal_step2 = seal_step2 where seg_seq = $1"
+                "update {DEFAULT_SCHEMA}.segments set state = state where seg_seq = $1::int8 + 1"
             ),
             &[&truncate],
         )
         .await
-        .expect("the truncate's segment row, with no deadlock");
+        .expect("the active segment's row, with no deadlock");
+        txn.execute(
+            &format!("update {DEFAULT_SCHEMA}.ring_slots set state = state"),
+            &[],
+        )
+        .await
+        .expect("the ring slots' rows, with no deadlock");
         txn.rollback().await.expect("roll phase 1 back");
         page.finish().await;
         let deadlocks = d.deadlocks_logged();

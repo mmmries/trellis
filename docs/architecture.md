@@ -98,7 +98,7 @@ module mainly writes. Hidden per-definition tables are in the
 
 | Module | Concept | Tables |
 |---|---|---|
-| `staging::retire` | Retiring drained segments; tombstone and zero-group collection. | |
+| `staging::retire` | Retiring ring slots and pruning the registry; tombstone and zero-group collection. | |
 | `staging::quarantine` | Failure classes, key and column fuses, eviction, parking, release. | `poison`, `poison_held`, `key_deaths`, `column_status`, `column_failures`, `column_deaths`, `column_pause_cascades`, `transform_fuse_gate`, `upstream_releases`, `retype_releases`, `resume_requests`, `halting_stops`, `capture_failures`, `retype_causes` |
 | `staging::halt` | What a halting failure pauses. | |
 | `staging::holdup` | Drain holdups. | `drain_holdups` |

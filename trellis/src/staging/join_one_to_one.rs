@@ -1583,8 +1583,8 @@ async fn planted_keep_later_joined(
 /// left to its `RESUME`. The caller holds the definitions' rows and
 /// their lock rows `FOR UPDATE`, and calls this before it locks its
 /// segments' rows to mark them drained: the start's segment stamp takes the
-/// segment pointer `FOR SHARE`, and seal phase 1 locks the pointer before it
-/// updates the sealed segment's predecessor's row.
+/// segment pointer `FOR SHARE`, and seal phase 1 locks the pointer before
+/// any segment's row.
 pub(crate) async fn start_rebuilds(txn: &Transaction<'_>, ids: &[i64]) -> Result<(), ApplyError> {
     // Planted bug: the truncate starts no rebuild. See `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]

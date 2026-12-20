@@ -27,7 +27,7 @@ pub enum StagingError {
     /// returns it from a connect; it surfaces only to callers that open a
     /// `ProducerSession` themselves.
     ProducerAlreadyRunning,
-    /// A seal would lap a ring slot that still holds a live registry row.
+    /// A seal would rotate into a ring slot that isn't retired yet.
     /// A retirement pass is run and the seal retried once (see
     /// `super::seal::seal_if_active_nonempty`, `super::retire::retire_drained_segments`);
     /// this is what's returned if it's still full after that retry.
@@ -130,8 +130,8 @@ impl crate::error_code::Message for StagingError {
             ),
             StagingError::RingFull { ring_slot } => write!(
                 f,
-                "ring slot {ring_slot} still holds a live registry row; sealing into it would \
-                 lap unretired work"
+                "ring slot {ring_slot} is not yet retired; sealing into it would lap \
+                 unretired work"
             ),
             StagingError::SealGateBlocked => write!(
                 f,

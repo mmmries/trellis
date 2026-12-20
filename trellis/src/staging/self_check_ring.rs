@@ -41,6 +41,26 @@ use super::ImageColumns;
 use super::converge::per_ring_table;
 use super::page::{PendingFence, pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
 
+/// SQL, over `poison_held` row `ph`: true when the ring may no longer hold
+/// every row parked for the key, so its parked origin is as good as unknown.
+/// That is when its origin is unknown (`NULL`), or when the slot of a batch
+/// at or after its first park (`seg_seq`) has retired since: it is free, or
+/// a later batch reuses it. Retirement doesn't wait for held keys (a key may
+/// be held indefinitely), and the release re-derives the key from
+/// `poison_held`, not from those rows. A first park pruned from the
+/// registry may have lost its slot too. A build's park
+/// ([`super::quarantine::BUILD_PARK_SEG_SEQ`]) has no batch, so no slot to
+/// lose.
+const HELD_ORIGIN_UNKNOWN_SQL: &str = "\
+    (ph.origin_lsn is null \
+     or ph.seg_seq < (select min(s0.seg_seq) from segments s0) \
+     or exists (select 1 from segments s0 join ring_slots k0 on k0.slot = s0.ring_slot \
+                where s0.seg_seq >= ph.seg_seq \
+                  and (k0.state = 'free' \
+                       or exists (select 1 from segments y0 \
+                                  where y0.ring_slot = s0.ring_slot \
+                                    and y0.seg_seq > s0.seg_seq))))";
+
 /// The weight column of [`Ring::weighted_sql`]'s rows.
 pub(super) const WEIGHT: &str = "__trellis_w";
 
@@ -167,7 +187,7 @@ impl Ring<'_> {
                              else 'uncertain' end as __kind \
                  from {table} r cross join pfx \
                  left join lateral ( \
-                     select ph.origin_lsn is null as unknown, \
+                     select {unknown} as unknown, \
                             ph.origin_lsn is not null and r.origin_lsn >= ph.origin_lsn as parked \
                      from poison_held ph \
                      where ph.transform_id = {id} and ph.src_table = r.src_table \
@@ -177,6 +197,7 @@ impl Ring<'_> {
                    and (coalesce(h.unknown or h.parked, false) or {pending})",
                 range = ring_pending_range_sql(slot, Some(&held_keys), &self.fence),
                 pending = ring_row_pending_sql(slot, None),
+                unknown = HELD_ORIGIN_UNKNOWN_SQL,
             )
         });
         let prefix = pending_prefix_sql();
@@ -229,7 +250,7 @@ impl Ring<'_> {
                    and d.__key not in (select __key from {rows} where __kind <> 'side') \
                    and d.__key not in (select ph.key from poison_held ph \
                                        where ph.transform_id = {id} and ph.src_table = {src} \
-                                         and ph.origin_lsn is null) \
+                                         and {unknown}) \
                    and (l.{basis} is null or not pg_visible_in_snapshot(d.__txid, l.{basis})) \
                    and (l.{applied} is null or d.__lsn > l.{applied}) \
                    and d.__lsn > coalesce( \
@@ -261,6 +282,7 @@ impl Ring<'_> {
             basis = q(ledger_schema::BASIS_COLUMN),
             applied = q(ledger_schema::APPLIED_LSN_COLUMN),
             floor = quote_literal(&ledger.floor_key),
+            unknown = HELD_ORIGIN_UNKNOWN_SQL,
         )
     }
 
@@ -301,13 +323,14 @@ impl Ring<'_> {
         format!(
             "select __key as __k from {rows} where __kind = 'uncertain' \
              union select ph.key from poison_held ph \
-             where ph.transform_id = {id} and ph.src_table = {src} and ph.origin_lsn is null \
+             where ph.transform_id = {id} and ph.src_table = {src} and {unknown} \
              union select __k from {pend} \
              where __unledgered and jsonb_typeof(__i) = 'object'{member}",
             rows = self.cte("rows"),
             pend = self.cte("pend"),
             id = self.transform_id,
             src = quote_literal(self.src_table),
+            unknown = HELD_ORIGIN_UNKNOWN_SQL,
         )
     }
 
@@ -391,7 +414,8 @@ impl Ring<'_> {
         let held = format!(
             "poison_held ph \
              left join lateral unnest(ph.agg_groups) as g on true \
-             where ph.transform_id = {id} and ph.src_table = {src} and ph.origin_lsn is null"
+             where ph.transform_id = {id} and ph.src_table = {src} and {unknown}",
+            unknown = HELD_ORIGIN_UNKNOWN_SQL,
         );
         format!(
             "select i as __i from {rows} \
@@ -436,10 +460,11 @@ impl Ring<'_> {
         format!(
             "exists (select 1 from {rows} where __kind <> 'side') \
              or exists (select 1 from poison_held ph where ph.transform_id = {id} \
-                        and ph.src_table = {src} and ph.origin_lsn is null)",
+                        and ph.src_table = {src} and {unknown})",
             rows = self.cte("rows"),
             id = self.transform_id,
             src = quote_literal(self.src_table),
+            unknown = HELD_ORIGIN_UNKNOWN_SQL,
         )
     }
 }

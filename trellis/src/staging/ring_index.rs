@@ -70,27 +70,17 @@ impl SlotState {
 }
 
 /// Whether every writer that could reach slot `slot` (an SQL expression)
-/// has finished, so a lock on it can queue no writer.
-///
-/// The two-phase form: the slot's batch has a successor whose fence is
-/// published, and the oldest running transaction is at or past that
-/// fence's `xmax`. A writer takes its xid before it reads the mirror, and
-/// phase 2 moves the mirror off the batch's slot before its bump and fence,
-/// so every writer that read this slot has an xid below `xmax(S_k)`, which
-/// is at most the successor's. A slot no registry row owns is free and left
-/// to its flip; the active slot and the mirror's have no fenced successor.
-///
-/// #2197's slot table replaces the body with the `rot_xid` form: the slot
-/// is `retiring` with `rot_xid` set and below
-/// `pg_snapshot_xmin(pg_current_snapshot())`.
+/// has finished, so a lock on it can queue no writer: the slot is
+/// `retiring`, with `rot_xid` set, and passes retire's writer test
+/// ([`super::retire::writers_finished_sql`]). A `free` slot is left to its
+/// flip; the active slot and the mirror's are never `retiring` with a
+/// `rot_xid`.
 pub(crate) fn behind_every_writer_sql(slot: &str) -> String {
     format!(
-        "exists (select 1 from segments k \
-                 join segments n on n.seg_seq = k.seg_seq + 1 \
-                 where k.ring_slot = {slot} \
-                   and n.fence_snapshot is not null \
-                   and pg_snapshot_xmin(pg_current_snapshot()) \
-                       >= pg_snapshot_xmax(n.fence_snapshot))"
+        "exists (select 1 from ring_slots k \
+                 where k.slot = {slot} and k.state = 'retiring' \
+                   and k.rot_xid is not null and {finished})",
+        finished = super::retire::writers_finished_sql("k.rot_xid"),
     )
 }
 
@@ -116,8 +106,8 @@ fn slot_index(present: bool, valid: bool) -> SlotIndex {
     }
 }
 
-/// Every slot's state, slot 0 first: one statement over the catalog and the
-/// registry, read on each housekeeping pass.
+/// Every slot's state, slot 0 first: one statement over the catalog and
+/// `ring_slots`, read on each housekeeping pass.
 pub async fn slot_states(client: &impl GenericClient) -> Result<Vec<SlotState>, StagingError> {
     Ok(client
         .query(&slot_states_sql(), &[])

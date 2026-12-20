@@ -26,6 +26,8 @@
 //!   `P + 1` is the active batch it is the active batch's age once the slot
 //!   it owns holds a row, so a seal held back by an open transaction still
 //!   shows, and 0 while that slot is empty.
+//! - **The reclaim age** is `now() - rotated_at` of the oldest `retiring`
+//!   slot (`ring_slots`), 0 while none is.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -102,7 +104,9 @@ fn sql(sample_pages: u32) -> String {
                 (select extract(epoch from now() - coalesce(s.sealed_at, \
                             case when {active_holds_rows} then s.created_at end))::float8 \
                  from segments s \
-                 where s.state <> 'drained' order by s.seg_seq limit 1) as age \
+                 where s.state <> 'drained' order by s.seg_seq limit 1) as age, \
+                (select extract(epoch from now() - min(k.rotated_at))::float8 \
+                 from ring_slots k where k.state = 'retiring') as reclaim_age \
          from ({slots}) r \
          cross join (select coalesce(array_agg(state), '{{}}') as states, \
                             coalesce(array_agg(n), '{{}}') as counts \
@@ -137,6 +141,7 @@ pub(crate) async fn read_sampling(
     }
     let mut slots: BTreeMap<i32, Slot> = BTreeMap::new();
     let mut age: Option<f64> = None;
+    let mut reclaim_age: Option<f64> = None;
     for row in &rows {
         let (states, counts): (Vec<String>, Vec<i64>) = (row.get(7), row.get(8));
         for (state, count) in states.iter().zip(counts) {
@@ -147,6 +152,7 @@ pub(crate) async fn read_sampling(
             }
         }
         age = row.get(9);
+        reclaim_age = row.get(10);
         let slot = slots.entry(row.get(0)).or_default();
         slot.bytes = row.get(1);
         if let Some(table) = row.get::<_, Option<String>>(3) {
@@ -178,6 +184,7 @@ pub(crate) async fn read_sampling(
         }
     }
     ring.oldest_undrained_age = Duration::from_secs_f64(age.unwrap_or(0.0).max(0.0));
+    ring.reclaim_age = Duration::from_secs_f64(reclaim_age.unwrap_or(0.0).max(0.0));
     Ok(RingReading { segments, ring })
 }
 
@@ -242,6 +249,32 @@ mod tests {
             reading.segments.map(|(_, n)| n),
             [1, 0, 0, 0],
             "the one active segment a migrated ring starts with"
+        );
+    }
+
+    /// The reclaim age is the oldest `retiring` slot's since its rotation,
+    /// 0 while no slot is retiring.
+    #[tokio::test]
+    async fn the_reclaim_age_is_the_oldest_retiring_slots() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let conn = db.pool.get().await.expect("connection");
+        assert_eq!(
+            read(&conn).await.expect("read").ring.reclaim_age,
+            Duration::ZERO
+        );
+        conn.batch_execute(
+            "update ring_slots set state = 'retiring', rotated_at = now() - interval '10 minutes' \
+             where slot = 2; \
+             update ring_slots set state = 'retiring', rotated_at = now() - interval '1 minute' \
+             where slot = 3",
+        )
+        .await
+        .expect("retiring slots");
+        let age = read(&conn).await.expect("read").ring.reclaim_age;
+        assert!(
+            age >= Duration::from_secs(600) && age < Duration::from_secs(660),
+            "{age:?}"
         );
     }
 

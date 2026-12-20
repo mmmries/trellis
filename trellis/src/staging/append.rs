@@ -369,16 +369,16 @@ pub async fn append(txn: &Transaction<'_>, changes: &[StagedChange]) -> Result<(
     Ok(())
 }
 
-/// The `RingFull` predicate: whether `ring_slot` is free to seal into, i.e.
-/// no live `segments` row occupies it. `super::seal::seal_phase1` enforces
-/// it.
+/// The `RingFull` predicate: whether `ring_slot` is free to rotate into
+/// (`ring_slots.state`, which retire sets once it has truncated the slot).
+/// `super::seal::seal_phase1` enforces it.
 pub async fn ring_slot_is_free(
     client: &impl GenericClient,
     ring_slot: i16,
 ) -> Result<bool, StagingError> {
     let row = client
         .query_one(
-            "select not exists (select 1 from segments where ring_slot = $1)",
+            "select coalesce((select state = 'free' from ring_slots where slot = $1), false)",
             &[&ring_slot],
         )
         .await?;

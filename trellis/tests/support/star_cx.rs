@@ -107,8 +107,8 @@ impl Orientation {
 /// each writer in its own batch, either one's page frozen at its commit
 /// while the other queues ([`race_at`]), then `after` in a batch of its own.
 ///
-/// The ring holds two undrained batches at a time (`retire` needs a
-/// segment's successor drained), so a change a family applies out of order
+/// The ring holds two undrained batches at a time, so a change a family
+/// applies out of order
 /// is written uncaptured in `pre` and repaired by a Re-derive in `after`.
 pub async fn family(
     seed: &str,

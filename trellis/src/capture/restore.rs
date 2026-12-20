@@ -85,18 +85,18 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     if recheck && !txn.query_one(STALE_RECORDS, &[]).await?.get::<_, bool>(0) {
         return Ok(false);
     }
-    // The slot tables, before any `segments` row. A retire takes its slot
-    // table `ACCESS EXCLUSIVE` (`NOWAIT`) and then deletes its `segments`
-    // row; the delete from each slot table below would take the same two in
-    // the opposite order once this response holds every row, so each side
-    // would wait on the other (`40P01`). `ROW EXCLUSIVE` is the mode that
+    // The slot tables, before any `segments` or `ring_slots` row. A retire
+    // takes its slot table `ACCESS EXCLUSIVE` (`NOWAIT`) and then frees its
+    // `ring_slots` row; the delete from each slot table below would take the
+    // same two in the opposite order once this response holds every row, so
+    // each side would wait on the other (`40P01`). `ROW EXCLUSIVE` is the mode that
     // delete takes, so this lock adds none of its own. Retire's `NOWAIT`
     // then skips a slot this response holds, and this wait never meets a
     // reader (they take `ACCESS SHARE`, which `ROW EXCLUSIVE` admits): it
     // meets only a retire mid-transaction or a `row_txid` index build
     // (`SHARE`, `staging::ring_index`). Neither waits on a lock this
-    // response holds: a seal, whose rows a retire can wait on, takes the
-    // pointer first, and a build takes no row lock.
+    // response holds: a seal, whose `ring_slots` rows a retire can wait on,
+    // takes the pointer first, and a build takes no row lock.
     txn.batch_execute("lock table seg_0, seg_1, seg_2, seg_3 in row exclusive mode")
         .await?;
     let pauses = definitions.iter().map(|row| {
@@ -143,6 +143,19 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     // not transactional; the value is the pointer's either way).
     txn.execute(
         "select pg_catalog.setval('ring_slot_mirror', ring_slot, true) from segment_pointer",
+        &[],
+    )
+    .await?;
+    // The slot table holds the original cluster's transaction ids. The ring
+    // is emptied below, so every slot but the pointer's is `free`: a seal
+    // needs a free slot to rotate into, and no fence exists yet that could
+    // retire one. A writer that read the mirror before the `setval` above
+    // and lands in another slot after this commits is read whole by the
+    // batch that later owns that slot; every definition is paused anyway.
+    txn.execute(
+        "update ring_slots r set rot_xid = null, rotated_at = null, \
+                state = case when r.slot = p.ring_slot then 'active' else 'free' end \
+         from segment_pointer p",
         &[],
     )
     .await?;
@@ -287,7 +300,8 @@ mod tests {
     /// A seal's phase 1 and a restore's response, interleaved the way that
     /// deadlocked when the seal took the active segment row before the
     /// pointer (#2453): the seal is held mid-transaction after it has written
-    /// the active row, the response then starts, and the seal is released.
+    /// the active row, on the ring slots' rows, the response then starts, and
+    /// the seal is released.
     /// With the pointer first in both, the response queues behind the seal
     /// and both finish; with the seal's pointer last, each waits on the
     /// other (`40P01`).
@@ -319,8 +333,7 @@ mod tests {
                 .expect("pid")
                 .get(0)
         };
-        // A predecessor row whose fence has settled, so the seal gate is open
-        // and the seal's last-but-one write has a row to wait on.
+        // A predecessor row whose fence has settled, so the seal gate is open.
         let mut sealer = connect().await;
         crate::staging::seal::seal_phase1(&mut sealer)
             .await
@@ -333,13 +346,14 @@ mod tests {
             .await
             .expect("settle the fence");
 
-        // Holds the predecessor's row, where the seal's write to it stops.
+        // Holds the ring slots' rows, the seal's writes after the active
+        // segment row's.
         let mut holder = connect().await;
         let holder_pid = pid(&holder).await;
         let hold = crate::fence::begin(&mut holder).await.expect("txn");
-        hold.execute("select 1 from segments where seg_seq = 1 for update", &[])
+        hold.execute("select 1 from ring_slots for update", &[])
             .await
-            .expect("hold the predecessor row");
+            .expect("hold the ring slots' rows");
 
         let sealer_pid = pid(&sealer).await;
         let sealing = tokio::spawn(async move {
@@ -370,7 +384,7 @@ mod tests {
         // The response has queued behind the seal: on the pointer, or, with
         // the seal's pointer last, on the active row.
         assert_eq!(queued_behind(sealer_pid).await, Some(responder_pid));
-        hold.commit().await.expect("release the predecessor row");
+        hold.commit().await.expect("release the ring slots' rows");
 
         let (_, sealed) = sealing.await.expect("seal task");
         let (_, responded) = responding.await.expect("response task");
@@ -382,14 +396,14 @@ mod tests {
     }
 
     /// A retire's slot lock and a restore's response, interleaved the way
-    /// that deadlocked when the response deleted every `segments` row before
-    /// it touched the slot tables (#2463): a retire holds its slot table and
-    /// is about to delete its row; the response starts. With the slot tables
-    /// first the response queues on the table and the retire finishes; with
-    /// the rows first the response holds the retire's row while it queues on
-    /// the table (`40P01`).
+    /// that deadlocked when the response wrote the registry's rows before it
+    /// touched the slot tables (#2463): a retire holds its slot table and is
+    /// about to free its `ring_slots` row; the response starts. With the slot
+    /// tables first the response queues on the table and the retire
+    /// finishes; with the rows first the response holds the retire's row
+    /// while it queues on the table (`40P01`).
     #[tokio::test]
-    async fn a_retire_and_a_restore_response_take_the_slot_table_and_segments_in_one_order() {
+    async fn a_retire_and_a_restore_response_take_the_slot_table_and_ring_slots_in_one_order() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
         let connect = || async {
@@ -418,13 +432,6 @@ mod tests {
             .await
             .expect("slot")
             .get(0);
-        setup
-            .execute(
-                "update segments set state = 'drained' where seg_seq = 1",
-                &[],
-            )
-            .await
-            .expect("drained");
         let table = crate::staging::append::ring_table_name(slot).expect("slot table");
 
         // The retire's two statements (`staging::retire::retire_one`), with
@@ -466,14 +473,15 @@ mod tests {
             .await,
             Some(responder_pid)
         );
-        let deleted = retire
+        let freed = retire
             .execute(
-                "delete from segments where seg_seq = 1 and ring_slot = $1 and state = 'drained'",
+                "update ring_slots set state = 'free', rot_xid = null, rotated_at = null \
+                 where slot = $1 and state = 'retiring'",
                 &[&slot],
             )
             .await
-            .expect("the retire's row delete waits on no one");
-        assert_eq!(deleted, 1);
+            .expect("the retire's row update waits on no one");
+        assert_eq!(freed, 1);
         retire.commit().await.expect("retire commits");
 
         let (_, responded) = responding.await.expect("response task");
