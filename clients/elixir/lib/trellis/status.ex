@@ -70,11 +70,11 @@ defmodule Trellis.Status do
 
   `build_wait_xid` is set while its build waits on something other than its
   own work: the transaction id of a fence. The build's source is another
-  transform's target, and no chunk runs until every Trellis writer of that
-  target with a transaction id below it has ended (one could otherwise
-  commit after a chunk's snapshot without the build seeing its rows). No
-  other transaction holds it, and the wait clears on its own. `nil` when
-  the build waits on nothing.
+  transform's target, and no chunk runs until every Trellis writer of a
+  target with a transaction id below it has ended (a writer of the source
+  could otherwise commit after a chunk's snapshot without the build seeing
+  its rows). No other transaction holds it, and the wait clears on its own.
+  `nil` when the build waits on nothing.
 
   `version_handover` is set while another Trellis version owns the instance
   (a `Trellis.VersionHandover`): this process stands by (it stages, drains

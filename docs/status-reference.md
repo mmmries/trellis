@@ -568,8 +568,9 @@ CLI's `trellis status` prints a line under the definition.
 Set while the definition's Re-derive build waits on something other than its
 own work, and cleared once the wait is over: `BuildWait::Fence { xid }` while
 a build over another transform's target waits on its fence, until every
-Trellis writer of that target with a transaction id below `xid` has ended.
-The definition reads `backfilling` meanwhile. The Elixir and Ruby bindings report the `xid` as `build_wait_xid`.
+Trellis writer of a target with a transaction id below `xid` has ended. The
+definition reads `backfilling` meanwhile. The Elixir and Ruby bindings report
+the `xid` as `build_wait_xid`.
 [Observability — A build's fence on a seam-fed source](observability.md#a-builds-fence-on-a-seam-fed-source)
 explains why it is safe and how to clear it.
 

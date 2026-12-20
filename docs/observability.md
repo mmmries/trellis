@@ -396,8 +396,8 @@ rewrites, so a long transaction elsewhere doesn't hold it, and it holds no long
 snapshot of its own. The one exception is a build that reads another
 transform's target (its source, or a `JOIN`'s joined table), which takes one
 fence, after it starts, before its first chunk or its one-transaction build.
-It waits for the Trellis transactions that were writing that target when the
-build started, and `status().build_wait` names the fence
+It waits for the Trellis transactions that were writing any transform's
+target when the fence was taken, and `status().build_wait` names the fence
 (`BuildWait::Fence { xid }`; the Elixir and Ruby bindings report the `xid` as
 `build_wait_xid`) until they have ended
 ([builds — A seam-fed source takes a fence](staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence)).

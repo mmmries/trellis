@@ -1317,8 +1317,8 @@ async fn tot_and_its_oracle(raw: &Client) -> (Vec<String>, Vec<String>) {
 }
 
 /// A Re-derive build whose source is another definition's target
-/// takes a fence, and no chunk of it is planned until the oldest running
-/// transaction began after the fence.
+/// takes a fence, and no chunk of it is planned until every seam writer
+/// below the fence has ended.
 ///
 /// The upstream's writer is frozen just before its commit, after it decided
 /// (reading the list of applying definitions) that no definition reads `t`:

@@ -17,10 +17,12 @@
 //!
 //! The seam stages only for readers already applying when the writer checks.
 //! A new reader's build waits on a fence for the writers that checked earlier
-//! (docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence). The
-//! check therefore takes the transaction's id first, in a statement of its
-//! own, so its snapshot is taken after the id: a writer that checked before
-//! its first write would otherwise get an id above the fence.
+//! (docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence),
+//! found by their lock on the seam marker. The check therefore first takes
+//! the transaction's id and the marker, in a statement of its own, so its
+//! snapshot is taken after both: a writer that checked before its first
+//! write would otherwise get an id above the fence, and one without the
+//! marker would be invisible to it.
 //!
 //! # The image feed
 //!

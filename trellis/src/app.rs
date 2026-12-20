@@ -2510,14 +2510,15 @@ fn backfill_failure(row: &tokio_postgres::Row) -> Option<BackfillFailure> {
 pub enum BuildWait {
     /// The build's source is another definition's target, fed by the
     /// target-mutation seam, and no chunk of the build runs until every
-    /// Trellis writer of that target that decided its readers before the
-    /// build started has ended: one could otherwise commit after a chunk's
-    /// snapshot without the build seeing its rows. `xid` is the fence's
-    /// transaction id (`pg_current_xact_id()`). The wait is for the
-    /// transactions in this database with a `backend_xid` below `xid` that
-    /// hold a lock on the instance's `seam_marker` sequence (`pg_locks`);
-    /// each is a Trellis worker's apply or build transaction, and no other
-    /// transaction holds the fence. It clears on its own when they end.
+    /// Trellis writer through that seam, of any target, with a transaction
+    /// id below the fence has ended: a writer of the source could otherwise
+    /// commit after a chunk's snapshot without the build seeing its rows.
+    /// `xid` is the fence's transaction id (`pg_current_xact_id()`). The
+    /// wait is for the transactions in this database with a `backend_xid`
+    /// below `xid` that hold a lock on the instance's `seam_marker` sequence
+    /// (`pg_locks`); each is a Trellis worker's apply or build transaction,
+    /// and no other transaction holds the fence. It clears on its own when
+    /// they end.
     Fence {
         /// The fence's transaction id.
         xid: i64,
