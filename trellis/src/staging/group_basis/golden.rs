@@ -162,9 +162,10 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
         "recompute_sql images node",
         &plan.recompute_sql(Some(&images), Some("\"public\".\"s_1\"")),
     );
+    golden.add("own_groups_sql", &plan.own_groups_sql(None));
     golden.add(
-        "rebuild_groups_sql",
-        &plan.rebuild_groups_sql(None, &plan.test_image_columns()),
+        "ring_groups_select",
+        &plan.ring_groups_select(None, &plan.test_image_columns()),
     );
     for read_node in [false, true] {
         let scope = RebuildScope {
@@ -175,8 +176,12 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
             read_node,
         };
         golden.add(
-            &format!("rebuild_groups_sql scope read_node={read_node}"),
-            &plan.rebuild_groups_sql(Some(&scope), &plan.test_image_columns()),
+            &format!("own_groups_sql scope read_node={read_node}"),
+            &plan.own_groups_sql(Some(&scope)),
+        );
+        golden.add(
+            &format!("ring_groups_select scope read_node={read_node}"),
+            &plan.ring_groups_select(Some(&scope), &plan.test_image_columns()),
         );
     }
     golden.add(
