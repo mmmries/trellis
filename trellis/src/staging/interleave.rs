@@ -248,6 +248,12 @@ pub enum PausePoint {
     /// The pass holds no transaction, so the root can be swapped by
     /// renames here.
     BeforeFingerprintRead,
+    /// After the capture pass's trigger check (`capture::triggers`) of a
+    /// partitioned source has read the tree, before it reads the nodes'
+    /// live capture triggers, for the source's unquoted `schema.table`. The
+    /// pass holds no transaction, so a node it read, or a node's triggers,
+    /// can be dropped here.
+    BeforeLiveTriggerRead,
     /// Between the two statements of a group-basis rebuild's or a `JOIN`
     /// build step's enumeration, for the definition's target
     /// (`super::group_basis::rebuild`, `super::group_basis::enumerate_cells`):
