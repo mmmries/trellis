@@ -10,9 +10,11 @@
 #[allow(dead_code, unused_imports)]
 mod support;
 
+mod aggregate_release_rehold;
 mod apply;
 mod apply_entrypoint;
 mod attribution;
+mod build_ring_read;
 mod build_step_probe;
 mod chained_live_hops;
 mod column_quarantine;

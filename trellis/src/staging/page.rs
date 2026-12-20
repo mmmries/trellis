@@ -18,6 +18,7 @@ use crate::pool::{Pool, quote_literal};
 
 use super::apply::{ApplyError, SegmentStep};
 use super::fold::{self, BucketFilter, FoldedChange, PageKey};
+use super::seal::FenceXids;
 
 /// One page of a share: at most the cap's worth of folded records, plus where
 /// the next page starts.
@@ -213,31 +214,83 @@ pub(crate) fn pending_prefix_sql() -> String {
     )
 }
 
+/// `S_P` as read ahead of a pending statement, for
+/// [`ring_pending_range_sql`] to inline as `xid8` literals. Any earlier read
+/// serves: the statement checks it still covers its own `S_P`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PendingFence(Option<FenceXids>);
+
+impl PendingFence {
+    /// Reads `S_P` ([`pending_prefix_sql`]'s `sp`).
+    pub(crate) async fn read(client: &impl GenericClient) -> Result<Self, tokio_postgres::Error> {
+        let row = client
+            .query_one(
+                &format!("select p.sp::text from ({}) p", pending_prefix_sql()),
+                &[],
+            )
+            .await?;
+        Ok(Self(row.get::<_, Option<&str>>(0).map(FenceXids::of)))
+    }
+
+    /// The fence `snapshot` (`None`: none read), as if read ahead.
+    #[cfg(test)]
+    fn of(snapshot: Option<&str>) -> Self {
+        Self(snapshot.map(FenceXids::of))
+    }
+}
+
 /// SQL, over ring row `r` of ring slot `slot`: false for every row
 /// [`ring_row_pending_sql`] could call pending is true, so a reader that
 /// wants pending rows filters on it and reads a shared slot through its
 /// `row_txid` index rather than whole. Needs `pfx`
 /// ([`pending_prefix_sql`]) in scope as a relation.
 ///
-/// A row below `xmin(S_P)` committed before `S_P` was taken, so `S_P` shows
-/// it: applied, unless batch `P + 1` owns `slot`, whose rows `S_P` may show
-/// and `P + 1` still has to apply. That slot, and every slot while there is
-/// no `S_P`, has no lower bound. So has every slot while `whole_when`, an
-/// SQL condition over no row, holds (a reader that counts rows other than
+/// A row `S_P` shows is applied, unless batch `P + 1` owns `slot`, whose
+/// rows `S_P` may show and `P + 1` still has to apply. So the range is the
+/// rows `S_P` doesn't show, in the exact form of a batch window: `row_txid
+/// >= xmax(S_P)` or `row_txid` in `xip(S_P)`, as `fence`'s literals
+/// ([`FenceXids`]). A long transaction holds `xmin(S_P)` back, never
+/// `xmax(S_P)`, so the read stays the size of what is unseen.
+///
+/// `fence` was read before the statement, so the statement uses its
+/// literals only while they cover its own `S_P`: every row `fence` shows,
+/// the statement's `S_P` shows too (its `xmax` is no lower, and none of its
+/// in-progress ids is visible in `fence`). Otherwise the range starts at
+/// `xmin(S_P)`. The slot `P + 1` owns, and every slot while there is no
+/// `S_P`, has no lower bound. So has every slot while `whole_when`, an SQL
+/// condition over no row, holds (a reader that counts rows other than
 /// pending ones there).
 ///
 /// The upper bound is no bound (the largest `xid8`): it makes the filter a
 /// range, which the planner estimates as narrow without statistics (ring
 /// slots have none on `row_txid`), where a lone `>=` would read as a third
 /// of the slot and plan a sequential scan.
-pub(crate) fn ring_pending_range_sql(slot: i16, whole_when: Option<&str>) -> String {
+pub(crate) fn ring_pending_range_sql(
+    slot: i16,
+    whole_when: Option<&str>,
+    fence: &PendingFence,
+) -> String {
     let whole_when = whole_when.map_or(String::new(), |w| format!(" or {w}"));
+    let (covered, in_progress) = fence.0.as_ref().map_or_else(Default::default, |f| {
+        (
+            format!(
+                "when pg_snapshot_xmax(pfx.sp) >= {xmax} \
+                      and not exists (select 1 from pg_snapshot_xip(pfx.sp) x \
+                                      where pg_visible_in_snapshot(x, {text}::pg_snapshot)) \
+                 then {xmax} ",
+                xmax = f.xmax,
+                text = quote_literal(&f.text),
+            ),
+            f.in_progress_arm("r.row_txid"),
+        )
+    });
     format!(
-        "r.row_txid >= (select case when pfx.sp is null \
-                                         or pfx.p1_slot is not distinct from {slot}{whole_when} \
-                                    then '0'::xid8 \
-                                    else pg_snapshot_xmin(pfx.sp) end from pfx) \
-         and r.row_txid <= '{max}'::xid8",
+        "((r.row_txid >= (select case when pfx.sp is null \
+                                          or pfx.p1_slot is not distinct from {slot}{whole_when} \
+                                     then '0'::xid8 \
+                                     {covered}\
+                                     else pg_snapshot_xmin(pfx.sp) end from pfx) \
+           and r.row_txid <= '{max}'::xid8){in_progress})",
         max = u64::MAX,
     )
 }
@@ -362,6 +415,18 @@ mod tests {
         key: &str,
         claim: Option<&ClaimScope<'_>>,
     ) -> (bool, bool) {
+        let fence = PendingFence::read(client).await.expect("read S_P");
+        judge_with(client, slot, key, claim, &fence).await
+    }
+
+    /// [`judge`], with the range's literals from `fence`, read ahead.
+    async fn judge_with(
+        client: &tokio_postgres::Client,
+        slot: i16,
+        key: &str,
+        claim: Option<&ClaimScope<'_>>,
+        fence: &PendingFence,
+    ) -> (bool, bool) {
         let row = client
             .query_one(
                 &format!(
@@ -369,7 +434,7 @@ mod tests {
                      select {pending}, {range} from seg_{slot} r, pfx where r.key = $1",
                     prefix = pending_prefix_sql(),
                     pending = ring_row_pending_sql(slot, claim),
-                    range = ring_pending_range_sql(slot, None),
+                    range = ring_pending_range_sql(slot, None, fence),
                 ),
                 &[&key],
             )
@@ -685,8 +750,8 @@ mod tests {
     }
 
     /// Fence-only batches share a slot: a row is its first fence's, and is
-    /// pending until that batch applies it. Below `xmin(S_P)` it is out of
-    /// the range, and applied.
+    /// pending until that batch applies it. Once `S_P` shows it, it is out
+    /// of the range, and applied.
     #[tokio::test]
     async fn untagged_batches_sharing_a_slot_each_own_their_window() {
         let (_c, _db, client) = hand_built(
@@ -788,8 +853,8 @@ mod tests {
     }
 
     /// A transaction in `S_N`'s in-progress list that then commits is the
-    /// next fence's, not `N`'s: drained `N` doesn't apply it. It is above
-    /// `xmin(S_P)`, so the range keeps it.
+    /// next fence's, not `N`'s: drained `N` doesn't apply it. It is in
+    /// `xip(S_P)`, so the range keeps it.
     #[tokio::test]
     async fn a_row_in_flight_at_a_fence_is_the_next_fences() {
         let (_c, _db, client) = hand_built(
@@ -916,6 +981,7 @@ mod tests {
             )
             .await
             .expect("a stalled ring");
+        let fence = PendingFence::read(&client).await.expect("read S_P");
         let plan: Vec<String> = client
             .query(
                 &format!(
@@ -923,7 +989,7 @@ mod tests {
                      select r.key from seg_0 r cross join pfx \
                      where {range} and {pending}",
                     prefix = pending_prefix_sql(),
-                    range = ring_pending_range_sql(0, None),
+                    range = ring_pending_range_sql(0, None, &fence),
                     pending = ring_row_pending_sql(0, None),
                 ),
                 &[],
@@ -942,6 +1008,118 @@ mod tests {
             plan.contains("segments_fence_xmax_idx"),
             "the owner is found through the fence xmax index:\n{plan}"
         );
+    }
+
+    /// Behind an old transaction in `S_P`'s in-progress list, `xmin(S_P)`
+    /// stays put while `S_P` shows everything written since. A pending read
+    /// reads only what `S_P` doesn't show, through the slot's `row_txid`
+    /// index: of 200,000 rows, the old transaction's 3. Past the first 32-bit
+    /// epoch too, where ids cut to 32 bits would read the whole slot.
+    #[tokio::test]
+    async fn behind_an_old_in_progress_xid_a_pending_read_reads_only_what_s_p_does_not_show() {
+        for epoch in [0_u64, 1 << 32] {
+            let (_c, _db, client) = hand_built(&[], &[]).await;
+            let (old, xmax) = (epoch + 1000, epoch + 60_001);
+            client
+                .batch_execute(&format!(
+                    "insert into segments (seg_seq, ring_slot, state, fence_snapshot) values \
+                         (1, null, 'drained', '{old}:{xmax}:{old}'), (2, null, 'active', null); \
+                     insert into seg_0 (src_table, key, op, hop_gen, row_txid) \
+                     select 'orders', i::text, 'recompute', 0, ({old} + i / 4)::text::xid8 \
+                     from generate_series(1, 200000) i; \
+                     create index seg_0_row_txid_idx on seg_0 (row_txid); \
+                     analyze segments"
+                ))
+                .await
+                .expect("a slot behind an old transaction");
+            let fence = PendingFence::read(&client).await.expect("read S_P");
+            let range = ring_pending_range_sql(0, None, &fence);
+            let pending = ring_row_pending_sql(0, None);
+            let prefix = pending_prefix_sql();
+            let row = client
+                .query_one(
+                    &format!(
+                        "with pfx as materialized ({prefix}) \
+                         select count(*), count(*) filter (where {pending}) \
+                         from seg_0 r cross join pfx where {range}"
+                    ),
+                    &[],
+                )
+                .await
+                .expect("count the range");
+            let (read, pending_rows): (i64, i64) = (row.get(0), row.get(1));
+            assert_eq!(
+                (read, pending_rows),
+                (3, 3),
+                "at epoch {epoch}, the range reads only the rows S_P doesn't show"
+            );
+            let plan: Vec<String> = client
+                .query(
+                    &format!(
+                        "explain (costs off) with pfx as materialized ({prefix}) \
+                         select r.key from seg_0 r cross join pfx where {range} and {pending}"
+                    ),
+                    &[],
+                )
+                .await
+                .expect("explain")
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            let plan = plan.join("\n");
+            assert!(
+                plan.contains("seg_0_row_txid_idx") && !plan.contains("Seq Scan on seg_0"),
+                "the slot is read through its row_txid index:\n{plan}"
+            );
+        }
+    }
+
+    /// The range's literals may come from any earlier read of `S_P`. One
+    /// that still covers the statement's `S_P` bounds the read by its own
+    /// `xmax`; one that doesn't (a later fence, or one whose `xmax` passes an
+    /// id the statement's `S_P` has in progress) falls back to `xmin(S_P)`.
+    /// None drops a pending row.
+    #[tokio::test]
+    async fn a_fence_read_ahead_bounds_the_range_only_while_it_covers_s_p() {
+        let (_c, _db, client) = hand_built(
+            &[
+                batch(1, None, "drained", Some("1010:1010:")),
+                batch(2, None, "drained", Some("1012:1020:1012,1013")),
+                batch(3, None, "sealed", Some("1030:1030:")),
+                batch(4, None, "active", None),
+            ],
+            &[
+                (0, "applied", 1005),
+                (0, "in-flight", 1013),
+                (0, "seen", 1014),
+                (0, "unfenced-by-2", 1025),
+            ],
+        )
+        .await;
+        let keys = ["applied", "in-flight", "seen", "unfenced-by-2"];
+        // (fence read ahead, which of `keys` the range keeps)
+        let cases = [
+            (Some("1012:1020:1012,1013"), [false, true, false, true]),
+            (Some("1010:1010:"), [false, true, true, true]),
+            (Some("1030:1030:"), [false, true, true, true]),
+            (Some("1012:1016:1012"), [false, true, true, true]),
+            (None, [false, true, true, true]),
+        ];
+        for (fence, kept) in cases {
+            let read_ahead = PendingFence::of(fence);
+            for (key, kept) in keys.iter().zip(kept) {
+                let (pending, in_range) = judge_with(&client, 0, key, None, &read_ahead).await;
+                assert_eq!(
+                    in_range, kept,
+                    "{key} under the fence read ahead as {fence:?}"
+                );
+                assert_eq!(
+                    pending,
+                    matches!(*key, "in-flight" | "unfenced-by-2"),
+                    "{key}"
+                );
+            }
+        }
     }
 
     /// `P`'s registry row gone while an older one is live (retire never

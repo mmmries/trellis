@@ -78,18 +78,26 @@ pub struct SealOutcome {
     pub next_ring_slot: i16,
 }
 
-/// Fetches the currently active segment's `(seg_seq, ring_slot)` from the
-/// pointer — a plain read, no lock (see `trellis::staging::append`).
+/// Fetches the active segment's `(seg_seq, ring_slot)` from the pointer
+/// table with the row locked `FOR UPDATE`: phase 1's first statement.
 ///
-/// This reads the `segment_pointer` table, not the `ring_slot_mirror`
-/// sequence ring writers read ([`append::active_ring_slot`]), on purpose:
-/// the seal's own statements run at `READ COMMITTED`, and the table is the
+/// This reads `segment_pointer`, not the `ring_slot_mirror` sequence ring
+/// writers read ([`append::active_ring_slot`]), on purpose: the table is the
 /// registry's authority for `active_seq`. The two disagree between phase 1's
 /// commit and phase 2's mirror set, which the fence argument in
 /// [`seal_phase2`] depends on.
+///
+/// The pointer comes before every `segments` row phase 1 writes, as in a
+/// restore's response (`capture::restore::respond`), which holds the
+/// pointer while it deletes every segment row; a seal that held the active
+/// row while it waited for the pointer would deadlock with it. It also
+/// serializes two sealers.
 async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), StagingError> {
     let row = client
-        .query_typed_one("select active_seq, ring_slot from segment_pointer", &[])
+        .query_typed_one(
+            "select active_seq, ring_slot from segment_pointer for update",
+            &[],
+        )
         .await?;
     Ok((row.get(0), row.get(1)))
 }
@@ -239,7 +247,7 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
     // after this transaction commits.
     super::ring_index::create_before_flip(&*txn, next_ring_slot).await?;
 
-    // Flip the pointer last.
+    // Flip the pointer (locked since the first statement).
     txn.execute(
         "update segment_pointer set active_seq = $1, ring_slot = $2",
         &[&next_seg_seq, &next_ring_slot],
@@ -1042,18 +1050,59 @@ pub(crate) fn literal_window_sql(
     window_sql_spelled(&w, columns, &literal(&w.fence), &s_prev)
 }
 
-/// SQL over ring row `row_txid`: true when the fence `fence` doesn't show
-/// the row, located by `row_txid` literals alone (`xmax` and the
-/// in-progress list), so a slot's `row_txid` index serves it.
-pub(crate) fn unseen_by_fence_sql(fence: &str) -> String {
-    let bounds = Fence::new(fence.to_string()).bounds;
-    let past = format!("row_txid >= {}", xid8_literal(bounds.xmax));
-    if bounds.xip.is_empty() {
-        past
-    } else {
-        let xip: Vec<String> = bounds.xip.iter().map(|&x| xid8_literal(x)).collect();
-        format!("({past} or row_txid in ({}))", xip.join(", "))
+/// A fence's `pg_snapshot` text and the ids that locate the rows it doesn't
+/// show, as `xid8` literals: its `xmax` and its in-progress list. The ids are
+/// read from the text as full 64-bit `xid8`s, never cut to a 32-bit `xid`,
+/// whose wraparound order would misplace a row across an epoch boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FenceXids {
+    /// The fence's text, after the `fence_xid32` plant's rewrite.
+    pub(crate) text: String,
+    /// `xmax(fence)`.
+    pub(crate) xmax: String,
+    /// `xip(fence)`, one literal each.
+    pub(crate) xip: Vec<String>,
+}
+
+impl FenceXids {
+    /// # Panics
+    ///
+    /// On text that isn't a `pg_snapshot`'s (see [`FenceBounds::parse`]).
+    pub(crate) fn of(fence: &str) -> Self {
+        let fence = Fence::new(fence.to_string());
+        FenceXids {
+            xmax: xid8_literal(fence.bounds.xmax),
+            xip: fence.bounds.xip.iter().map(|&x| xid8_literal(x)).collect(),
+            text: fence.text,
+        }
     }
+
+    /// SQL: ` or {column} in (…)` over the in-progress list, or nothing
+    /// when it is empty.
+    pub(crate) fn in_progress_arm(&self, column: &str) -> String {
+        if self.xip.is_empty() {
+            String::new()
+        } else {
+            format!(" or {column} in ({})", self.xip.join(", "))
+        }
+    }
+
+    /// SQL over the `xid8` `column`: true when the fence doesn't show it,
+    /// `column >= xmax` or `column` in the in-progress list, so a slot's
+    /// `row_txid` index serves it.
+    pub(crate) fn unseen_sql(&self, column: &str) -> String {
+        format!(
+            "({column} >= {}{})",
+            self.xmax,
+            self.in_progress_arm(column)
+        )
+    }
+}
+
+/// SQL over ring row `row_txid`: true when the fence `fence` doesn't show
+/// the row ([`FenceXids::unseen_sql`]).
+pub(crate) fn unseen_by_fence_sql(fence: &str) -> String {
+    FenceXids::of(fence).unseen_sql("row_txid")
 }
 
 fn xid8_literal(xid: u64) -> String {

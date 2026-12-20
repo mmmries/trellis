@@ -32,7 +32,8 @@ use super::append::RING_SIZE;
 use super::converge::per_ring_table;
 use super::error::StagingError;
 use super::page::{
-    pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql, shown_by_prefix_sql,
+    PendingFence, pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql,
+    shown_by_prefix_sql,
 };
 use super::session::{OWNER_LEADS_SQL, producer_singleton_lock_key};
 
@@ -150,7 +151,7 @@ pub(crate) fn warning(reading: &Reading, warn_bytes: u64) -> Option<RingWarning>
 /// [`Reading::undrained_batches`], [`Reading::seal_held`] and
 /// [`Reading::staging_leads`]. `$1` is the instance's
 /// [`producer_singleton_lock_key`].
-fn sql() -> String {
+fn sql(fence: &PendingFence) -> String {
     let slots = per_ring_table("\n union all\n", |slot, table| {
         let first = format!("ctid < '({AGE_PAGES},0)'::tid");
         // The age is the oldest row's, as the gauge reads it; the tables are
@@ -178,7 +179,7 @@ fn sql() -> String {
                                    where not exists (select 1 from {table} where {first})) r \
                              cross join pfx \
                              where u.undrained) v) w) o",
-            range = ring_pending_range_sql(slot, None),
+            range = ring_pending_range_sql(slot, None, fence),
             shown = shown_by_prefix_sql(slot, "r"),
             pending = ring_row_pending_sql(slot, None),
         )
@@ -220,7 +221,8 @@ async fn read_reading(client: &mut Client, schema: &str) -> Result<Reading, Stag
     let txn = crate::fence::build(client).read_only(true).start().await?;
     crate::locks::set_local_lock_timeout(&*txn, LOCK_WAIT).await?;
     let key = producer_singleton_lock_key(schema);
-    let rows = txn.query_typed(&sql(), &[(&key, Type::INT8)]).await?;
+    let fence = PendingFence::read(&*txn).await?;
+    let rows = txn.query_typed(&sql(&fence), &[(&key, Type::INT8)]).await?;
     txn.commit().await?;
     let mut reading = Reading::default();
     let mut oldest: Option<(f64, Vec<String>)> = None;
