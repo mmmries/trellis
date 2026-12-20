@@ -219,7 +219,12 @@ pub(super) async fn await_ring_with(
     };
     deadline.ring_waited += started.elapsed();
     if let Some(expiry) = expired {
-        dump_state(raw, Some(token), &expiry_reason(expiry, deadline)).await;
+        dump_state(
+            raw,
+            Some(token),
+            &expiry_reason(TimedOut::Ring(expiry), deadline),
+        )
+        .await;
     }
     result
 }
@@ -245,11 +250,33 @@ pub(super) async fn unbounded_holdups(raw: &tokio_postgres::Client) -> Option<St
     rows.into_iter().next()?.into_iter().next()?
 }
 
-/// The line [`dump_state`] opens with for an expired `deadline`.
-pub(super) fn expiry_reason(expiry: Expiry, deadline: &ProgressDeadline) -> String {
-    let what = match expiry {
-        Expiry::NoProgress => format!("no ring progress for {:?}", deadline.budget.no_progress),
-        Expiry::Cap => format!("cap of {:?} reached", deadline.budget.cap),
+/// Which wait of a quiesce ran out of its [`ProgressDeadline`].
+pub(super) enum TimedOut {
+    /// The ring wait, which watches the ring and restarts its window on
+    /// progress.
+    Ring(Expiry),
+    /// A status or partition wait (`what` names it), which polls without
+    /// watching the ring, so its expiry says nothing about ring progress.
+    Settle {
+        what: &'static str,
+        expiry: Option<Expiry>,
+    },
+}
+
+/// The line [`dump_state`] opens with for a wait that ran out.
+pub(super) fn expiry_reason(timed_out: TimedOut, deadline: &ProgressDeadline) -> String {
+    let what = match timed_out {
+        TimedOut::Ring(Expiry::NoProgress) => {
+            format!("no ring progress for {:?}", deadline.budget.no_progress)
+        }
+        TimedOut::Ring(Expiry::Cap) => format!("cap of {:?} reached", deadline.budget.cap),
+        TimedOut::Settle { what, expiry } => {
+            let limit = match expiry {
+                Some(Expiry::Cap) => format!("the cap of {:?}", deadline.budget.cap),
+                _ => format!("its {:?} window", deadline.window_budget()),
+            };
+            format!("{what} did not settle within {limit}")
+        }
     };
     format!(
         "{what}; quiesce ran {:?}, ring wait {:?}, {} progress restarts",
@@ -539,5 +566,29 @@ mod tests {
         assert_eq!(deadline.window_budget(), secs(10));
         assert_eq!(deadline.expired(t0 + secs(9)), None);
         assert_eq!(deadline.expired(t0 + secs(10)), Some(Expiry::Cap));
+    }
+
+    /// A status wait that runs out its window, the ring never sampled, is
+    /// not labelled as missing ring progress; the ring wait's own expiry is.
+    #[test]
+    fn only_the_ring_wait_reports_missing_ring_progress() {
+        let t0 = Instant::now();
+        let deadline = ProgressDeadline::new(BUDGET, t0);
+        let expiry = deadline.expired(t0 + secs(30));
+        assert_eq!(expiry, Some(Expiry::NoProgress));
+        let settle = expiry_reason(
+            TimedOut::Settle {
+                what: "definition status",
+                expiry,
+            },
+            &deadline,
+        );
+        assert!(
+            settle.starts_with("definition status did not settle within its 30s window;"),
+            "{settle}"
+        );
+        assert!(!settle.contains("ring progress for"), "{settle}");
+        let ring = expiry_reason(TimedOut::Ring(Expiry::NoProgress), &deadline);
+        assert!(ring.starts_with("no ring progress for 30s;"), "{ring}");
     }
 }

@@ -178,15 +178,28 @@ extremes' own basis has applied
 ([ADR-0002](0002-async-data-flow.md#min-and-max-recompute-on-retract)), both
 by the type's `=`.
 
-### The audit query is rendered independently of the write path
+### The audit's query is its own; its leaf and structural helpers are shared
 
-`self_check` renders its recompute query — down to the leaf expression level —
-separately from the rendering code the backfill and apply paths use to *write* target
-rows. If the audit reused the write path's renderer, a rendering bug would agree with
-itself: backfilled, never-modified rows would be re-derived by the same code that
-produced them, and the audit would pass on a wrong answer. Independent rendering is
-what makes "Postgres is the oracle" true rather than nominal. The leaf renderer is
-small; duplicating it is the price of an honest audit.
+`self_check` walks the expression tree and assembles its recompute statement
+itself, apart from the code the backfill and apply paths use to *write* target
+rows. A bug in how the write path walks a tree or shapes a statement does not
+agree with itself: the audit re-derives backfilled, never-modified rows by a
+different route.
+
+The audit shares the write path's helpers below that walk:
+
+- **Leaf helpers:** literal typing and rendering, type keywords, operator
+  symbols, `EXTRACT`, identifier quoting.
+- **Structural helpers:** key encoding, group routing, exact-sum parts, `JOIN`
+  column typing, and an aggregate's field substitution (the expressions it
+  groups and aggregates).
+
+A bug in a shared helper agrees with itself, so `self_check` does not report
+it. The generative suite checks these helpers: `expr_conformance` compares the
+expression leaves with Postgres evaluating the user's own text, and the
+convergence oracle checks the structural ones. Duplicating them would copy the
+same understanding of Postgres into both sides; the independent check is
+Postgres.
 
 ### Quiescence: distinguish "diverged" from "not yet caught up"
 
@@ -318,32 +331,19 @@ of `self_check`, `self_check_groups` and `self_check_joins` say what each part
 needs indexed.
 
 **Cost.** A page of an aggregate or JOIN target reads its page of keys plus the
-undrained ring segments. No index serves the ring slot tables by source, so a page
-reads a slot whole, but a slot whose segment is drained is skipped: the statement
-carries a condition over no row for each slot, evaluated once, that is false when
-every row of the slot is applied, and the slot's scan is not executed. A definition
-that holds keys (`poison_held`) reads every slot, as the keys' parked rows may sit
-in a drained one.
+ring rows the target hasn't applied. A ring row is pending by its owner batch
+([ADR-0002](0002-async-data-flow.md#convergence-and-status)), so a slot is read
+only from the lowest transaction `S_P` doesn't show, through the slot's
+`row_txid` index, and its drained prefix is not scanned. The slot batch `P + 1`
+owns is read whole, as `S_P` may show rows that batch still has to apply. A
+definition that holds keys of the source (`poison_held`) reads every slot whole,
+as the keys' parked rows may sit anywhere in it. The predicate and the pending prefix are read in the page's one
+statement, so a segment that finishes draining mid-statement is read on one
+snapshot.
 
-Drained is not enough on its own. A writer in flight at a segment's fence can leave
-a late row in the segment's slot, which the successor's window takes
-([03](../staging-and-claiming/03-sealing-and-the-fence.md)), so the row stays
-pending after the segment drains. A drained slot is skipped when one of these
-holds:
-
-* its fence had no transaction in flight;
-* the retire pass counted no late row in it (`segments.late_rows`, counted once,
-  after every transaction in the fence has finished);
-* its successor is drained too, or gone.
-
-The decision and the pending predicate are read in the page's one statement, so a
-segment that finishes draining mid-statement is read or skipped on one snapshot.
-The page's ring reads are then bounded by the segment size, not by the rows a ring
-has applied and not yet retired. The convergence wait before each page asks the
-slot itself ([07](../staging-and-claiming/07-convergence-and-await.md), condition
-3), so it still reads a drained slot whole. That cost lasts only while writes keep a
-drained segment resident: an idle ring retires its drained tail
-([06](../staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch)).
+The convergence wait before each page asks one statement per undrained batch,
+then one for the tail, each through the same index
+([07](../staging-and-claiming/07-convergence-and-await.md#making-the-honest-question-cheap)).
 
 ### Scope: every target; aggregate and JOIN targets detect, never repair
 
@@ -397,11 +397,12 @@ on exactly the targets an operator is most likely to be inspecting.
 ### Independence from the generative oracle, verified continuously
 
 `self_check`'s renderer and the generative suite's SQL oracle are independently
-authored; neither imports the other, and neither shares `SELECT`-assembly logic with
-the engine's write path. The generative suite runs both renderers over the same
-definitions and asserts they agree, on every run. This keeps the two implementations
-from drifting and turns the deliberate duplication into a live guarantee rather than a
-standing cost.
+authored: neither imports the other, and the oracle shares no `SELECT`-assembly
+logic with the engine's write path. Both use the shared literal, operator and
+`EXTRACT` helpers, so what is independent of them is `expr_conformance`'s
+comparison with Postgres. The generative suite runs both renderers over the same
+definitions and asserts they agree, on every run, so the two implementations
+cannot drift apart unnoticed.
 
 ## Consequences
 
@@ -418,5 +419,6 @@ standing cost.
 - Trellis gains a shipped, public answer to "is this target correct right now,"
   usable by operators, by a thin CLI wrapper, and as a shared end-of-test
   assertion that turns integration tests into correctness tests.
-- The public audit path is the independently-rendered query in `self_check`; the
-  engine has no evaluator of its own to audit against.
+- The public audit path is the query `self_check` renders itself, over leaf and
+  structural helpers shared with the write path; the engine has no evaluator of
+  its own to audit against.
