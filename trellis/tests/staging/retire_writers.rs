@@ -143,11 +143,9 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
 /// it checks for readers, and the fence waits for the holders of its lock
 /// below the fence (`staging::build`'s `seam_writers_finished_sql`).
 ///
-/// **If this fails on a new Postgres major, do not weaken it, and do not
-/// switch to a marker table or an advisory lock:** a rolled-back savepoint
-/// releases both while the writer's readers decision survives. Fall back to
-/// waiting for `xmin(now) > fence_xid`, which is correct and only waits
-/// longer.
+/// **If this fails on a new Postgres major, do not weaken it.** The fence
+/// would miss seam writers on that major; how to find them there is decided
+/// then.
 #[tokio::test]
 async fn the_seam_marker_read_takes_a_lock_the_build_fence_can_see() {
     pin_the_sequence_lock("seam_marker").await;
