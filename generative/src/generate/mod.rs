@@ -4826,7 +4826,7 @@ mod strategy {
     /// `property_convergence_holds_across_a_mid_stream_client_restart`/
     /// `a_restart_and_a_scale_out_interleaved_mid_stream_still_converge` doc
     /// comments for the confirmed root cause: a seal/append race in
-    /// `staging::seal::seal_if_active_nonempty`, latent regardless
+    /// `staging::seal::seal_if_due`, latent regardless
     /// of restart or `OneToOne` vs. `Aggregate`, that a restart's extra
     /// timing perturbation (and a tiny test program's near-instant drain)
     /// simply made likely to hit. The `OneToOne` restriction here predates

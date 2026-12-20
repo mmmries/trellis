@@ -689,10 +689,7 @@ async fn the_capture_pass_pauses_a_reader_of_a_seam_fed_table() {
 /// role: a bounded stand-in for one drain thread's turn. Returns the drain's
 /// error, if it failed.
 async fn seal_and_drain(raw: &mut Client, pool: &trellis::pool::Pool) -> Result<(), String> {
-    let sealed = seal::seal_phase1_waiting(raw).await;
-    seal::seal_phase2(raw, sealed.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    let sealed = seal::seal(raw, "wake").await.expect("seal");
     drain(pool, sealed.sealed_seg_seq).await
 }
 
@@ -897,10 +894,7 @@ async fn a_refused_read_halts_while_a_key_failure_beside_it_is_held_for_its_defi
         )
         .await
         .expect("write both sources");
-    let sealed = seal::seal_phase1_waiting(&mut it.raw).await;
-    seal::seal_phase2(&it.raw, sealed.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    let sealed = seal::seal(&mut it.raw, "wake").await.expect("seal");
     let mut failures = 0;
     loop {
         match apply::drain_once(
@@ -1981,10 +1975,7 @@ async fn a_revoke_that_lands_mid_statement_never_fails_a_write() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(waiting, "the writer never reached app_wait");
-    let first = seal::seal_phase1_waiting(&mut it.raw).await;
-    seal::seal_phase2(&it.raw, first.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    let first = seal::seal(&mut it.raw, "wake").await.expect("seal");
     // Two round trips: one simple query is one transaction, and the unlock
     // must follow the revoke's commit.
     it.admin

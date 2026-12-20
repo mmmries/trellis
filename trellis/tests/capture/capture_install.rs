@@ -862,12 +862,9 @@ async fn a_bounded_install_reports_who_holds_the_table_then_lands_once_released(
     );
 }
 
-/// Seals both phases and returns the sealed batch.
-async fn seal_both_phases(sealer: &mut Client) -> i64 {
-    let outcome = seal::seal_phase1_waiting(sealer).await;
-    seal::seal_phase2(sealer, outcome.sealed_seg_seq, WAKE)
-        .await
-        .expect("seal phase 2");
+/// Seals and returns the sealed batch.
+async fn seal_batch(sealer: &mut Client) -> i64 {
+    let outcome = seal::seal(sealer, WAKE).await.expect("seal");
     outcome.sealed_seg_seq
 }
 
@@ -934,15 +931,15 @@ async fn a_snapshot_isolation_writer_is_claimed_exactly_once(level: IsolationLev
         .get(0);
     assert_eq!(seen, 0);
 
-    assert_eq!(seal_both_phases(&mut sealer).await, 1);
-    assert_eq!(seal_both_phases(&mut sealer).await, 2);
+    assert_eq!(seal_batch(&mut sealer).await, 1);
+    assert_eq!(seal_batch(&mut sealer).await, 2);
 
     txn.batch_execute("insert into public.t values ('snapshot-writer', 1, 1)")
         .await
         .expect("write through the trigger");
     txn.commit().await.expect("commit writer");
 
-    assert_eq!(seal_both_phases(&mut sealer).await, 3);
+    assert_eq!(seal_batch(&mut sealer).await, 3);
     assert_claimed_exactly_once(&sealer, &[1, 2, 3], "snapshot-writer").await;
 }
 
@@ -1142,7 +1139,7 @@ async fn a_prepared_transaction_straddling_a_seal_is_claimed_once_committed() {
         .expect("prepare a write");
     drop(writer);
 
-    assert_eq!(seal_both_phases(&mut sealer).await, 1);
+    assert_eq!(seal_batch(&mut sealer).await, 1);
 
     let blockers = install::blockers(&sealer, "public.t", &["RowExclusiveLock"])
         .await
@@ -1163,7 +1160,7 @@ async fn a_prepared_transaction_straddling_a_seal_is_claimed_once_committed() {
         .batch_execute("insert into public.t values ('batch-2', 1, 1)")
         .await
         .expect("write");
-    assert_eq!(seal_both_phases(&mut sealer).await, 2);
+    assert_eq!(seal_batch(&mut sealer).await, 2);
     assert_claimed_exactly_once(&sealer, &[1, 2], "prepared").await;
     let rows_2 = seal::fenced_rows(&sealer, 2).await.expect("fenced rows");
     assert!(
@@ -1194,7 +1191,7 @@ async fn a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier() {
         .await
         .expect("an open truncate");
 
-    assert_eq!(seal_both_phases(&mut sealer).await, 1);
+    assert_eq!(seal_batch(&mut sealer).await, 1);
     writer.batch_execute("commit").await.expect("commit");
 
     let rows = MIN_ROWS_TO_SPLIT * 2;
@@ -1205,7 +1202,7 @@ async fn a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier() {
         )
         .await
         .expect("bulk write");
-    assert_eq!(seal_both_phases(&mut sealer).await, 2);
+    assert_eq!(seal_batch(&mut sealer).await, 2);
 
     assert_claimed_exactly_once(&sealer, &[1, 2], TRUNCATE_SENTINEL_KEY).await;
     let decisions = |batch: i64| {
@@ -1510,7 +1507,7 @@ async fn a_new_reader_waits_for_the_rows_staged_before_its_widen_to_drain() {
         .batch_execute("insert into public.sales values (4, 'a', 1000)")
         .await
         .expect("write before the widen");
-    let pre_widen_batch = seal_both_phases(&mut client).await;
+    let pre_widen_batch = seal_batch(&mut client).await;
 
     let definition = install_definition(
         &db.pool,

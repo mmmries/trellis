@@ -31,10 +31,9 @@ const TARGETS: [&str; 5] = ["tone_pass", "per_tone", "kind_v", "by_tone_join", "
 /// drain goes past it. Bounded attempts, not a timed wait.
 async fn drain_past_failures(pool: &trellis::pool::Pool, client: &mut Client) {
     use trellis::staging::{apply, retire_drained_segments, seal};
-    let outcome = seal::seal_phase1_waiting(client).await;
-    seal::seal_phase2(client, outcome.sealed_seg_seq, "capture_type_rename_wake")
+    let outcome = seal::seal(client, "capture_type_rename_wake")
         .await
-        .expect("seal phase 2");
+        .expect("seal");
     let mut drained = false;
     for _ in 0..16 {
         match apply::drain_once(

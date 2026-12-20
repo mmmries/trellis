@@ -271,28 +271,26 @@ pub(crate) fn ring_table_name(ring_slot: i16) -> Result<&'static str, StagingErr
 ///   answers from the transaction's snapshot, which can be any number of
 ///   flips old, and a row written to a slot that stale lands above its
 ///   batch's fence where no batch ever claims it.
-/// - **The writer's xid is assigned before the read.** The fence argument is
-///   "every writer that read the old slot has an xid below `xmax(S_k)`": the
-///   read precedes phase 2's mirror set, which precedes its xid bump. That
-///   only bounds the writer's xid if the xid already exists when it reads;
-///   a writer that read first and took its xid at the `INSERT` could take it
-///   after the bump, sit above `xmax(S_k)`, and slip past the seal gate.
-///   Assigning it here costs nothing: the `INSERT` that follows would assign
-///   it anyway, and `pg_current_xact_id()` returns the existing xid if the
-///   transaction already has one. `CASE` evaluates its condition before its
-///   result, so the order holds within one round trip.
+/// - **The writer's xid is assigned before the read.** Retirement's argument
+///   is "every writer that read the old slot has an xid below the slot's
+///   `rot_xid`": the read precedes rotation's mirror set, which precedes its
+///   `rot_xid`. That only bounds the writer's xid if the xid already exists
+///   when it reads; a writer that read first and took its xid at the
+///   `INSERT` could take it after `rot_xid`, and retire would truncate the
+///   slot under it. Assigning it here costs nothing: the `INSERT` that
+///   follows would assign it anyway, and `pg_current_xact_id()` returns the
+///   existing xid if the transaction already has one. `CASE` evaluates its
+///   condition before its result, so the order holds within one round trip.
 ///
 /// The read takes no lock on `segment_pointer`: that would serialize every
-/// append against every seal. A read one flip stale is what the fence
-/// accounts for. It does take `ROW EXCLUSIVE` on the sequence, which
-/// conflicts with neither, and retire finds the writers in progress by it
-/// (`super::retire::RING_WRITERS_SQL`).
+/// append against every rotation. It does take `ROW EXCLUSIVE` on the
+/// sequence, which conflicts with neither, and retire finds the writers in
+/// progress by it (`super::retire::RING_WRITERS_SQL`).
 ///
 /// `segment_pointer` stays the registry's authority for `active_seq` and for
-/// Trellis's own `READ COMMITTED` readers (the seal's `active_pointer` and
-/// `Raced` check). Between phase 1's commit
-/// and phase 2's mirror set the two disagree by one slot; that gap is part of
-/// the argument above, so don't "unify" the two reads.
+/// Trellis's own `READ COMMITTED` readers. Between rotation's flip and its
+/// mirror set the two disagree by one slot; that gap is part of the
+/// argument above, so don't "unify" the two reads.
 pub async fn active_ring_slot(client: &impl GenericClient) -> Result<i16, StagingError> {
     let ring_slot: Option<i16> = client
         .query_one(
@@ -370,22 +368,6 @@ pub async fn append(txn: &Transaction<'_>, changes: &[StagedChange]) -> Result<(
         txn.execute(sql.as_str(), &params).await?;
     }
     Ok(())
-}
-
-/// The `RingFull` predicate: whether `ring_slot` is free to rotate into
-/// (`ring_slots.state`, which retire sets once it has truncated the slot).
-/// `super::seal::seal_phase1` enforces it.
-pub async fn ring_slot_is_free(
-    client: &impl GenericClient,
-    ring_slot: i16,
-) -> Result<bool, StagingError> {
-    let row = client
-        .query_one(
-            "select coalesce((select state = 'free' from ring_slots where slot = $1), false)",
-            &[&ring_slot],
-        )
-        .await?;
-    Ok(row.get(0))
 }
 
 #[cfg(test)]

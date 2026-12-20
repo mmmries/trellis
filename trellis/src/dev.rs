@@ -125,15 +125,14 @@ pub mod staging {
     /// reconcile interval and steps the passes itself, so a drawn DDL lands
     /// inside one reconcile interval or across a pass as the draw says.
     pub use crate::client::reconcile_pass;
-    /// `seal_phase1`/`seal_phase2` force a seal boundary at a deterministic
-    /// point so two changes land in distinct segments instead of depending on
-    /// a maintenance tick's timing.
-    /// `retire_drained_segments` rides along because a forced seal must
-    /// answer `RingFull` the same way the engine's own seal-on-demand does:
-    /// retire what's retirable, then retry.
-    /// `seal_if_active_nonempty` is the maintenance tick's own seal step, for
-    /// a harness that runs with that tick disabled and seals on demand
-    /// instead: it seals only when there is something to seal.
+    /// `seal` forces a seal boundary at a deterministic point so two changes
+    /// land in distinct batches instead of depending on a maintenance tick's
+    /// timing, and `rotate` forces a rotation the same way.
+    /// `retire_drained_segments` rides along to free slots for rotations.
+    /// `seal_if_due` and `rotate_if_due` are the maintenance tick's own seal
+    /// and rotation steps, for a harness that runs with that tick disabled
+    /// and seals on demand instead: they act only when there is something to
+    /// do.
     /// `converged_through` is the single, non-waiting check behind
     /// `await_converged`, for a harness that must re-check the ring once
     /// without starting another wait.
@@ -177,8 +176,8 @@ pub mod staging {
     /// backend that hasn't freed it yet.
     pub use crate::staging::session::producer_singleton_lock_key;
     pub use crate::staging::{
-        StagingError, await_converged, has_pending, retire_drained_segments,
-        seal_if_active_nonempty, seal_phase1, seal_phase2, watermark_token,
+        Rotation, StagingError, await_converged, has_pending, retire_drained_segments, rotate,
+        rotate_if_due, seal, seal_if_due, watermark_token,
     };
 }
 

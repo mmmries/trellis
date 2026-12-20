@@ -93,10 +93,10 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
         crate::instance_log::warn!(transform_id = id, table = %reason.table(), "definition paused: {reason}");
     }
     // The registry holds the original cluster's fences and transaction ids,
-    // and the seal gate compares them with this cluster's (`staging::seal`),
-    // so it starts again: one empty active segment in the slot writers
-    // already target, numbered above every segment the dump held (a segment
-    // number is never reused).
+    // which mean nothing against this cluster's, so it starts again: one
+    // empty active segment, numbered above every segment the dump held (a
+    // segment number is never reused). It owns no slot, as every segment a
+    // fence-only seal creates.
     let next: i64 = txn
         .query_one(
             "select greatest((select coalesce(max(seg_seq), 0) from segments), \
@@ -107,32 +107,33 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
         .get(0);
     txn.execute("delete from segments", &[]).await?;
     txn.execute(
-        "insert into segments (seg_seq, ring_slot, state) \
-         select $1, ring_slot, 'active' from segment_pointer",
+        "insert into segments (seg_seq, ring_slot, state) values ($1, null, 'active')",
         &[&next],
     )
     .await?;
     txn.execute("update segment_pointer set active_seq = $1", &[&next])
         .await?;
     // Writers resolve their slot from `ring_slot_mirror`, which a dump reads
-    // outside its snapshot: taken during a seal, it names another slot than
-    // the restored pointer, and every write until the next seal would land in
-    // a slot no segment covers. Pointed at the active slot again (`setval` is
-    // not transactional; the value is the pointer's either way).
+    // outside its snapshot: taken during a rotation, it names another slot
+    // than the restored pointer, which is `retiring` below. Pointed at the
+    // active slot again (`setval` is not transactional; the value is the
+    // pointer's either way).
     txn.execute(
         "select pg_catalog.setval('ring_slot_mirror', ring_slot, true) from segment_pointer",
         &[],
     )
     .await?;
-    // The slot table holds the original cluster's transaction ids. The ring
-    // is emptied below, so every slot but the pointer's is `free`: a seal
-    // needs a free slot to rotate into, and no fence exists yet that could
-    // retire one. A writer that read the mirror before the `setval` above
-    // and lands in another slot after this commits is read whole by the
-    // batch that later owns that slot; every definition is paused anyway.
+    // The slot table holds the original cluster's transaction ids. Every
+    // slot but the pointer's is `retiring` with no `rot_xid`, so none
+    // retires until rotation recovery (`staging::seal`) has set the mirror
+    // and taken a `rot_xid` of this cluster's: a writer that read the mirror
+    // before the `setval` above and lands in another slot after this commits
+    // then holds that slot until it ends, and its row until a batch applies
+    // it. Nothing waits on that: a seal needs no free slot.
     txn.execute(
-        "update ring_slots r set rot_xid = null, rotated_at = null, \
-                state = case when r.slot = p.ring_slot then 'active' else 'free' end \
+        "update ring_slots r set rot_xid = null, \
+                state = case when r.slot = p.ring_slot then 'active' else 'retiring' end, \
+                rotated_at = now() \
          from segment_pointer p",
         &[],
     )

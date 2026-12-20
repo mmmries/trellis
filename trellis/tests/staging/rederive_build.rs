@@ -165,7 +165,7 @@ impl Fixture {
     /// Seals and drains the ring until nothing is pending.
     async fn drain(&mut self) {
         for _ in 0..16 {
-            trellis::staging::seal_if_active_nonempty(&mut self.raw, WAKE)
+            trellis::staging::seal_if_due(&mut self.raw, WAKE)
                 .await
                 .expect("seal");
             while let Some(seg) = apply::next_claimable_segment(&self.raw)
@@ -411,7 +411,7 @@ async fn chunks_wait_while_the_ring_has_a_backlog() {
         .batch_execute("update public.src set v = v + 1 where id <= 5")
         .await
         .expect("write");
-    trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
+    trellis::staging::seal_if_due(&mut f.raw, WAKE)
         .await
         .expect("seal");
     assert_eq!(f.step(&tight).await, Step::Planned, "planning isn't held");
@@ -431,14 +431,14 @@ async fn chunks_wait_while_the_ring_has_a_backlog() {
     f.assert_one_oracle().await;
 }
 
-/// The ring's next slot holds a drained segment and nothing seals (#2210):
-/// a chunk is held back only while the seal's retirement pass couldn't free
+/// The ring's next slot holds a drained segment and nothing rotates (#2210):
+/// a chunk is held back only while rotation's retirement pass couldn't free
 /// that slot, and claimed as soon as it could, with no retirement pass run.
 /// A writer of the first segment's slot that was still open at its fence
 /// keeps the slot unretirable: its row is the successor's, so the slot
 /// retires only once the successor has drained too.
 #[tokio::test]
-async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it() {
+async fn a_chunk_waits_on_the_next_slot_only_while_rotation_could_not_retire_it() {
     let mut f = Fixture::new(40, &[ONE]).await;
     f.pass().await;
     f.drain().await;
@@ -450,9 +450,8 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
             .expect("drain_once")
             .expect("the segment drained");
     };
-    // Three seals with no retirement but the seals' own `RingFull` passes
-    // fill every slot but the active one. Only the first is drained, before
-    // the third seal's pass needs it drained to retire its predecessor.
+    // Three seals, each followed by a rotation, fill every slot but the
+    // active one. Only the first batch is drained.
     let mut sealed = Vec::new();
     let mut late = testkit::connect_raw(f.db.dsn()).await;
     for id in 1..=3 {
@@ -466,11 +465,15 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
                 .await
                 .expect("late write");
         }
-        let outcome = trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
+        let outcome = trellis::staging::seal_if_due(&mut f.raw, WAKE)
             .await
             .expect("seal")
             .expect("the seal ran");
         open.commit().await.expect("commit the late writer");
+        assert!(matches!(
+            trellis::staging::rotate(&mut f.raw).await.expect("rotate"),
+            trellis::staging::Rotation::Rotated { .. }
+        ));
         sealed.push(outcome.sealed_seg_seq);
         if id == 1 {
             drain(outcome.sealed_seg_seq).await;
@@ -491,7 +494,7 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
     assert_eq!(
         f.step(&OPTIONS).await,
         Step::Backpressure,
-        "the seal couldn't retire the next slot's segment yet"
+        "rotation couldn't retire the next slot's segment yet"
     );
     let retired = trellis::staging::retire_drained_segments(&mut f.raw)
         .await
@@ -503,7 +506,7 @@ async fn a_chunk_waits_on_the_next_slot_only_while_the_seal_could_not_retire_it(
     assert_eq!(
         f.step(&OPTIONS).await,
         Step::Chunk,
-        "the seal could retire it now, so the chunk doesn't wait for housekeeping"
+        "rotation could retire it now, so the chunk doesn't wait for housekeeping"
     );
     assert_eq!(read_next(&f.raw).await, held, "no retirement pass ran");
     let retired = trellis::staging::retire_drained_segments(&mut f.raw)
@@ -722,7 +725,7 @@ async fn a_live_definition_whose_ledger_is_dropped_is_quarantined_alone() {
     // Each page fails until its keys' retries run out: a bounded number of
     // explicit drains, not a timed wait.
     for _ in 0..16 {
-        trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
+        trellis::staging::seal_if_due(&mut f.raw, WAKE)
             .await
             .expect("seal");
         while let Some(seg) = apply::next_claimable_segment(&f.raw)
@@ -1311,7 +1314,7 @@ async fn a_batch_older_than_the_start_drained_after_it_does_not_revive_a_deleted
     assert_eq!(f.status("agg").await.as_deref(), Some("live"));
     let seal = async |f: &mut Fixture, sql: &str| -> i64 {
         f.raw.batch_execute(sql).await.expect("write");
-        trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
+        trellis::staging::seal_if_due(&mut f.raw, WAKE)
             .await
             .expect("seal")
             .expect("the write made the active segment non-empty")
@@ -1382,7 +1385,7 @@ async fn a_batch_older_than_a_one_to_one_start_drained_after_it_does_not_revive_
     assert_eq!(f.status("one").await.as_deref(), Some("live"));
     let seal = async |f: &mut Fixture, sql: &str| -> i64 {
         f.raw.batch_execute(sql).await.expect("write");
-        trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
+        trellis::staging::seal_if_due(&mut f.raw, WAKE)
             .await
             .expect("seal")
             .expect("the write made the active segment non-empty")
@@ -1434,7 +1437,7 @@ async fn a_batch_older_than_a_one_to_one_start_drained_after_it_does_not_revive_
 /// Seals the active segment after `sql`, returning the batch it sealed.
 async fn write_and_seal(f: &mut Fixture, sql: &str) -> i64 {
     f.raw.batch_execute(sql).await.expect("write");
-    trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
+    trellis::staging::seal_if_due(&mut f.raw, WAKE)
         .await
         .expect("seal")
         .expect("the write made the active segment non-empty")
@@ -2564,7 +2567,7 @@ async fn a_key_quarantined_by_the_build_and_released_mid_build_reaches_the_targe
         .await
         .expect("fix the row");
     // One round of the drain parks the fix behind the held key.
-    trellis::staging::seal_if_active_nonempty(&mut f.raw, WAKE)
+    trellis::staging::seal_if_due(&mut f.raw, WAKE)
         .await
         .expect("seal");
     while let Some(seg) = apply::next_claimable_segment(&f.raw)

@@ -2775,10 +2775,7 @@ async fn a_job_does_not_wait_on_the_drain_worker_it_runs_beside() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(claimed, "no worker claimed the job within 30 s");
-    let outcome = seal::seal_phase1_waiting(&mut raw).await;
-    seal::seal_phase2(&raw, outcome.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    seal::seal(&mut raw, "wake").await.expect("seal");
 
     let mut done = None;
     for _ in 0..600 {

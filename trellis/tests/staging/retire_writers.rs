@@ -5,9 +5,8 @@
 //! states the rule.
 //!
 //! Each writer here does what a production ring writer does: takes its xid,
-//! reads its slot from `ring_slot_mirror`, then inserts. While the seal gate
-//! stands, a transaction open across a seal holds the next one, so each
-//! writer spans one rotation.
+//! reads its slot from `ring_slot_mirror`, then inserts. Each writer spans
+//! one rotation.
 
 use std::time::Duration;
 
@@ -20,10 +19,8 @@ use trellis::staging::{retire, seal};
 const GATE: i64 = 2426;
 
 async fn seal_and_fence(sealer: &mut Client) -> i64 {
-    let outcome = seal::seal_phase1_waiting(sealer).await;
-    seal::seal_phase2(sealer, outcome.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    seal::rotate(sealer).await.expect("rotate");
+    let outcome = seal::seal(sealer, "wake").await.expect("seal");
     outcome.sealed_seg_seq
 }
 
@@ -368,8 +365,8 @@ async fn rows_committed_before_the_lock_hold_the_slot() {
     assert_eq!(rows_in(&sealer, 0).await, 2, "the row (b) saw is kept");
 }
 
-/// Rule 7's order: a writer that reads the mirror between a seal's flip and
-/// its mirror set reads the sealed slot, and its xid is below `rot_xid`,
+/// Rule 7's order: a writer that reads the mirror between a rotation's flip
+/// and its mirror set reads the rotated slot, and its xid is below `rot_xid`,
 /// assigned after the set, so it holds the slot until it ends. With
 /// `rot_xid` taken before the set (`rot_xid_before_mirror_set`), the writer
 /// is younger than the rotation, retire frees the slot, and the writer's
@@ -382,33 +379,23 @@ async fn a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot() {
     let writer = connect_raw(db.dsn()).await;
     let gate = connect_raw(db.dsn()).await;
 
-    let outcome = seal::seal_phase1_waiting(&mut sealer).await; // segment 1, slot 0
     gate.execute("select pg_advisory_lock($1)", &[&GATE])
         .await
         .expect("hold the gate");
     let scope = PauseScope::new();
-    let reached = scope.arm(
-        PausePoint::BeforeMirrorSet,
-        &outcome.sealed_seg_seq.to_string(),
-        GATE,
-    );
-    let (sealed, slot) = tokio::join!(
-        with_scope(
-            scope,
-            seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
-        ),
-        async {
-            reached.await.expect("phase 2 reached the mirror set");
-            writer.batch_execute("begin").await.expect("begin");
-            let (_, slot) = read_mirror(&writer).await;
-            gate.execute("select pg_advisory_unlock($1)", &[&GATE])
-                .await
-                .expect("release the gate");
-            slot
-        },
-    );
-    sealed.expect("seal phase 2");
-    assert_eq!(slot, 0, "the writer read the sealed slot");
+    let reached = scope.arm(PausePoint::BeforeMirrorSet, "seg_0", GATE);
+    let (rotated, slot) = tokio::join!(with_scope(scope, seal::rotate(&mut sealer)), async {
+        reached.await.expect("the rotation reached the mirror set");
+        writer.batch_execute("begin").await.expect("begin");
+        let (_, slot) = read_mirror(&writer).await;
+        gate.execute("select pg_advisory_unlock($1)", &[&GATE])
+            .await
+            .expect("release the gate");
+        slot
+    });
+    rotated.expect("rotate");
+    seal::seal(&mut sealer, "wake").await.expect("seal"); // segment 1
+    assert_eq!(slot, 0, "the writer read the rotated slot");
     let mut batches = vec![drain(&sealer, 1).await];
 
     let retired = retire_pass(&mut sealer).await;

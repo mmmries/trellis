@@ -996,7 +996,7 @@ pub enum Plant {
     /// Pinned by `staging`'s `retire`
     /// `a_late_writers_row_holds_the_slot_until_its_batch_drains`.
     RetireNoXipArm,
-    /// A seal's phase 2 (`staging::seal::seal_phase2`) records `rot_xid`
+    /// A rotation (`staging::seal`'s `finish_rotations`) records `rot_xid`
     /// before the mirror set (rule 7), so a writer that takes its xid in
     /// between reads the old slot with an xid above `rot_xid`, and retire
     /// frees the slot under it.
@@ -1004,6 +1004,13 @@ pub enum Plant {
     /// Pinned by `staging`'s `retire_writers`
     /// `a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot`.
     RotXidBeforeMirrorSet,
+    /// The idle rule (`staging::seal`'s `seal_due`) ignores a tagged active
+    /// row (#2193 rule 17): a row an older release's phase gap left in the
+    /// active batch's slot is shown by the newest fence, so no seal comes,
+    /// and the row is never applied.
+    ///
+    /// Pinned by `staging`'s `ring_decoupling` `idle_untagged`.
+    IdleUntagged,
 }
 
 impl Plant {
@@ -1121,6 +1128,7 @@ impl Plant {
         Plant::RetireNoRowsCheck,
         Plant::RetireNoXipArm,
         Plant::RotXidBeforeMirrorSet,
+        Plant::IdleUntagged,
     ];
 
     /// The name [`PLANT_ENV`] takes.
@@ -1239,6 +1247,7 @@ impl Plant {
             Plant::RetireNoRowsCheck => "retire_no_rows_check",
             Plant::RetireNoXipArm => "retire_no_xip_arm",
             Plant::RotXidBeforeMirrorSet => "rot_xid_before_mirror_set",
+            Plant::IdleUntagged => "idle_untagged",
         }
     }
 
@@ -1272,6 +1281,7 @@ impl Plant {
                 | Plant::RetireNoRowsCheck
                 | Plant::RetireNoXipArm
                 | Plant::RotXidBeforeMirrorSet
+                | Plant::IdleUntagged
         )
     }
 }

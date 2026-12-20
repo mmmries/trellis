@@ -970,30 +970,26 @@ async fn the_truncate_page_waits_for_earlier_pages_and_later_ones_for_it() {
     assert_oracle(&mut d).await;
 }
 
-/// R9: segments are planned in order around a truncate. A seal that stopped
-/// between its phases leaves the truncate's segment unfenced, its
-/// `has_truncate` undecided. The seal gate seals no later segment until its
-/// fence is published, so none can be claimed past it: drained first, a
-/// later segment's post-truncate insert would be wiped by the truncate.
+/// R9: segments are planned in order around a truncate. An older release's
+/// seal that stopped between its phases leaves the truncate's segment
+/// unfenced, its `has_truncate` undecided. The next seal completes it before
+/// it seals anything later, so no later segment can be claimed past it:
+/// drained first, a later segment's post-truncate insert would be wiped by
+/// the truncate.
 #[tokio::test]
-async fn no_segment_is_sealed_past_an_unfenced_one() {
+async fn a_seal_completes_an_unfenced_segment_before_sealing_past_it() {
     let mut d = start().await;
     d.step("insert into public.src values (1, 1, 10)").await;
     d.write("truncate public.src").await;
     d.retire().await;
-    let stuck = trellis::staging::seal::seal_phase1_waiting(&mut d.ctl)
-        .await
-        .sealed_seg_seq;
+    let stuck = crate::support::pipeline::leave_unfenced(&d.ctl).await;
     d.write("insert into public.src values (2, 1, 5)").await;
-    assert_eq!(
-        d.try_seal().await,
-        None,
-        "the seal gate holds the next seal"
-    );
     assert!(claimable(&d).await.is_empty());
-    trellis::staging::seal::seal_phase2(&d.ctl, stuck, drain_driver::WAKE)
-        .await
-        .expect("seal phase 2");
+    assert_eq!(
+        d.seal().await,
+        stuck,
+        "the unfenced segment is completed first"
+    );
     let later = d.seal().await;
     assert_eq!(claimable(&d).await, [stuck]);
     d.drain(stuck, "a").await;

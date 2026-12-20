@@ -168,7 +168,7 @@ async fn backfill_across_a_composite_nullable_group_key_writes_the_null_group_wi
 async fn drain_to_quiescence(pool: &trellis::pool::Pool, dsn: &str) {
     let mut client = connect(dsn).await;
     for _ in 0..16 {
-        trellis::staging::seal_if_active_nonempty(&mut client, "nullable_group_key_wake")
+        trellis::staging::seal_if_due(&mut client, "nullable_group_key_wake")
             .await
             .expect("seal");
         while let Some(seg) = trellis::staging::apply::next_claimable_segment(&client)

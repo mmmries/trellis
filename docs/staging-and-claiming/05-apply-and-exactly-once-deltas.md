@@ -361,8 +361,9 @@ and before every later one (`claimable_segments`; see
 voids its own batch's rows from before it. A batch of other tables may drain
 on either side of it, so a truncate raises only its own table's floors: the
 truncated ledger's, or the truncated side's hidden table's. Segments are
-fenced in order (the seal gate seals none past an unfenced predecessor), so
-no segment past a truncate's is claimable before its tables are decided.
+fenced in order (a seal completes an unfenced predecessor before it seals
+past it), so no segment past a truncate's is claimable before its tables are
+decided.
 
 **Release.** Releasing a quarantined key
 (`staging::release_key`) stages one `Recompute` of it and discards the parked

@@ -1103,10 +1103,7 @@ mod plan_tests {
                     .expect("stage truncate");
             }
 
-            let outcome = seal::seal_phase1_waiting(&mut client).await;
-            seal::seal_phase2(&client, outcome.sealed_seg_seq, "wake")
-                .await
-                .expect("seal phase 2");
+            let outcome = seal::seal(&mut client, "wake").await.expect("seal");
 
             let txn = crate::fence::begin(&mut client).await.expect("begin");
             txn.batch_execute(FOLD_WORK_MEM).await.expect("work_mem");
@@ -1207,10 +1204,7 @@ mod plan_tests {
             )
             .await
             .expect("stage truncate");
-        let outcome = seal::seal_phase1_waiting(&mut client).await;
-        seal::seal_phase2(&client, outcome.sealed_seg_seq, "wake")
-            .await
-            .expect("seal phase 2");
+        let outcome = seal::seal(&mut client, "wake").await.expect("seal");
 
         let txn = crate::fence::begin(&mut client).await.expect("begin");
         let records = materialize_share(&txn, outcome.sealed_seg_seq, &BucketFilter::all(), None)
@@ -1366,10 +1360,7 @@ mod plan_tests {
                  for this test to mean anything"
             );
         }
-        let outcome = seal::seal_phase1_waiting(&mut client).await;
-        seal::seal_phase2(&client, outcome.sealed_seg_seq, "wake")
-            .await
-            .expect("seal phase 2");
+        let outcome = seal::seal(&mut client, "wake").await.expect("seal");
 
         let mut after: Option<PageKey> = None;
         let mut seen: Vec<String> = Vec::new();
@@ -1461,10 +1452,7 @@ mod plan_tests {
             .await
             .expect("refill the slot");
 
-        let outcome = seal::seal_phase1_waiting(&mut client).await;
-        seal::seal_phase2(&client, outcome.sealed_seg_seq, "wake")
-            .await
-            .expect("seal phase 2");
+        let outcome = seal::seal(&mut client, "wake").await.expect("seal");
 
         let txn = crate::fence::begin(&mut client).await.expect("begin");
         txn.batch_execute(FOLD_WORK_MEM).await.expect("work_mem");

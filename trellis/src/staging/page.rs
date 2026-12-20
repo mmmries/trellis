@@ -424,10 +424,7 @@ mod tests {
             [true],
             "the active segment's row"
         );
-        let sealed = seal::seal_phase1_waiting(&mut client).await;
-        seal::seal_phase2(&client, sealed.sealed_seg_seq, WAKE)
-            .await
-            .expect("seal phase 2");
+        let sealed = seal::seal(&mut client, WAKE).await.expect("seal");
         let seg = sealed.sealed_seg_seq;
         // A late writer's row in the sealed segment's slot: the next
         // segment's.
@@ -547,10 +544,7 @@ mod tests {
         assert_eq!(pending(&client, &["a", "late"], None).await, [false, true]);
 
         // The next segment seals with the late row in its window, and drains.
-        let next = seal::seal_phase1_waiting(&mut client).await;
-        seal::seal_phase2(&client, next.sealed_seg_seq, WAKE)
-            .await
-            .expect("seal phase 2");
+        let next = seal::seal(&mut client, WAKE).await.expect("seal");
         assert_eq!(pending(&client, &["late"], None).await, [true]);
         client
             .execute(
@@ -564,10 +558,7 @@ mod tests {
         // The next segment is retired before this slot is (its `nowait`
         // lock was busy), which needs the batch above it drained too: the
         // late row stays applied.
-        let third = seal::seal_phase1_waiting(&mut client).await;
-        seal::seal_phase2(&client, third.sealed_seg_seq, WAKE)
-            .await
-            .expect("seal phase 2");
+        let third = seal::seal(&mut client, WAKE).await.expect("seal");
         client
             .execute(
                 "update segments set state = 'drained' where seg_seq = $1",

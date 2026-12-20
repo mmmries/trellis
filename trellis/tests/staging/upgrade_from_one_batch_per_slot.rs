@@ -13,12 +13,11 @@
 //! new, are each written key exactly once.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use testkit::{TestCluster, connect_raw};
 use tokio_postgres::{Client, Transaction};
 use trellis::Config;
-use trellis::staging::{SealConfig, StagingError, TRUNCATE_SENTINEL_KEY, retire, seal};
+use trellis::staging::{Rotation, TRUNCATE_SENTINEL_KEY, retire, seal};
 
 use super::sealing::assert_pending_is_the_one_segment_read;
 
@@ -464,13 +463,14 @@ fn state(word: &str) -> (String, Option<String>) {
     (word.to_string(), None)
 }
 
-/// This build's seal, both phases.
+/// This build's maintenance step: a rotation when the next slot is free
+/// (forced, whatever the active slot's age), then a fence-only seal.
 async fn new_seal(client: &mut Client) -> i64 {
-    let outcome = seal::seal_phase1(client).await.expect("seal phase 1");
-    seal::seal_phase2(client, outcome.sealed_seg_seq, "wake")
+    seal::rotate(client).await.expect("rotate");
+    seal::seal(client, "wake")
         .await
-        .expect("seal phase 2");
-    outcome.sealed_seg_seq
+        .expect("seal")
+        .sealed_seg_seq
 }
 
 /// The ring in every segment state 0.4.0 leaves, taken over by this build's
@@ -627,15 +627,10 @@ async fn every_segment_state_is_taken_over_without_losing_or_reapplying_a_row() 
     assert_eq!(slots[3].0, "retiring", "slot 3 waits for segment 5");
     assert!(rows_in(&ring.client, 3).await > 0);
 
-    // This build runs the ring round twice.
+    // This build runs the ring round twice, with fence-only seals.
     for round in 0..8 {
         ring.write(&format!("n{round}")).await;
         let sealed = new_seal(&mut ring.client).await;
-        assert_eq!(
-            ring.new_read(sealed).await,
-            ring.old_read(sealed).await,
-            "batch {sealed}"
-        );
         ring.new_drain(sealed).await;
         retire::retire_drained_segments(&mut ring.client)
             .await
@@ -648,10 +643,11 @@ async fn every_segment_state_is_taken_over_without_losing_or_reapplying_a_row() 
 /// A seal 0.4.0 cut between its phases: the flip committed, the mirror
 /// still on the sealed slot, and writers still landing there across the
 /// upgrade. The slot table leaves that slot without a `rot_xid`; this
-/// build's recovery publishes the fence, sized over the both-slots window
-/// with its own slot read whole, which holds the predecessor's phase-gap row
-/// (#2193 section F `boundary_sized`), and records the bump as `rot_xid`
-/// below it. The slot retires only after the batch drains.
+/// build's seal completes the batch first, fencing it with its own
+/// snapshot and sizing it over the both-slots window with its own slot read
+/// whole, which holds the predecessor's phase-gap row (#2193 section F
+/// `boundary_sized`). Rotation recovery then moves the mirror off the slot
+/// and records its `rot_xid`. The slot retires only after the batch drains.
 #[tokio::test]
 async fn a_seal_cut_between_its_phases_is_completed_and_sized_by_the_new_build() {
     let cluster = TestCluster::start();
@@ -688,34 +684,29 @@ async fn a_seal_cut_between_its_phases_is_completed_and_sized_by_the_new_build()
 
     insert(&open, open_slot, "k2-open", "recompute").await;
     ring.write("k2-late").await;
-    let recovered = seal::recover_stuck_seals(
-        &ring.client,
-        &SealConfig {
-            age_gate: Duration::ZERO,
-        },
-        "wake",
-    )
-    .await
-    .expect("recovery");
-    assert_eq!(recovered, vec![2]);
+    let completed = seal::seal(&mut ring.client, "wake")
+        .await
+        .expect("the seal completes the cut batch");
+    assert_eq!(completed.sealed_seg_seq, 2);
+    seal::finish_rotations(&ring.client)
+        .await
+        .expect("rotation recovery");
+    let after: i16 = {
+        let mut prober = connect_raw(db.dsn()).await;
+        let probe = prober.transaction().await.expect("begin");
+        let slot = resolve(&probe).await;
+        probe.rollback().await.expect("rollback");
+        slot
+    };
+    assert_eq!(
+        after, 2,
+        "the recovery moved the mirror to the pointer's slot"
+    );
     open.commit().await.expect("commit");
     ring.written.push("k2-open".into());
-
-    let (rot, xmax): (String, String) = {
-        let row = ring
-            .client
-            .query_one(
-                "select (select rot_xid::text from ring_slots where slot = 1), \
-                        pg_snapshot_xmax(fence_snapshot)::text from segments where seg_seq = 2",
-                &[],
-            )
-            .await
-            .expect("rot_xid and fence");
-        (row.get(0), row.get(1))
-    };
     assert!(
-        rot.parse::<u64>().unwrap() < xmax.parse::<u64>().unwrap(),
-        "rot_xid {rot} is the bump, below the fence's xmax {xmax}"
+        ring_slots(&ring.client).await[1].1.is_some(),
+        "the recovery recorded slot 1's rot_xid"
     );
     let row_count: i64 = ring
         .client
@@ -727,7 +718,7 @@ async fn a_seal_cut_between_its_phases_is_completed_and_sized_by_the_new_build()
     assert_eq!(read, ring.old_read(2).await);
     assert!(read.contains(&"g1".to_string()), "segment 1's phase gap");
     assert_eq!(row_count, read.len() as i64, "sized over the window");
-    // `k2-open` is in flight at the recovered fence: segment 3 reads it.
+    // `k2-open` is in flight at the completed fence: segment 3 reads it.
     assert!(!read.contains(&"k2-open".to_string()));
     assert_pending_is_the_one_segment_read(&ring.client, "after recovery").await;
 
@@ -744,7 +735,6 @@ async fn a_seal_cut_between_its_phases_is_completed_and_sized_by_the_new_build()
     for round in 0..6 {
         ring.write(&format!("n{round}")).await;
         let sealed = new_seal(&mut ring.client).await;
-        assert_eq!(ring.new_read(sealed).await, ring.old_read(sealed).await);
         ring.new_drain(sealed).await;
         retire::retire_drained_segments(&mut ring.client)
             .await
@@ -756,9 +746,9 @@ async fn a_seal_cut_between_its_phases_is_completed_and_sized_by_the_new_build()
 /// A batch that won't drain, taken over with the ring full and a dump in
 /// progress (a Repeatable Read transaction holding every slot's
 /// `ACCESS SHARE` and an old `xmin`). The upgrade doesn't wait on either.
-/// This build's seal finds no free slot (`RingFull`) and its retire frees
-/// nothing while the stuck batch holds the drained prefix: every slot keeps
-/// its rows. Once the batch drains, retire still skips the slots the dump
+/// This build's rotation finds no free slot and is deferred, while its seal
+/// goes on, needing none; its retire frees nothing while the stuck batch
+/// holds the drained prefix: every slot keeps its rows. Once the batch drains, retire still skips the slots the dump
 /// holds; once the dump ends, the ring runs on and every key is applied
 /// exactly once.
 #[tokio::test]
@@ -805,10 +795,15 @@ async fn a_stuck_batch_and_a_dump_hold_the_ring_across_the_upgrade() {
         .await
         .expect("this build's migrate, beside the dump");
 
-    match seal::seal_phase1(&mut ring.client).await {
-        Err(StagingError::RingFull { ring_slot: 0 }) => {}
-        other => panic!("expected RingFull on slot 0, got {other:?}"),
-    }
+    assert_eq!(
+        seal::rotate(&mut ring.client).await.expect("rotate"),
+        Rotation::Deferred { ring_slot: 0 }
+    );
+    let four = seal::seal(&mut ring.client, "wake")
+        .await
+        .expect("a seal needs no free slot");
+    assert_eq!(four.sealed_seg_seq, 4);
+    ring.new_drain(4).await;
     assert!(
         retire::retire_drained_segments(&mut ring.client)
             .await
@@ -843,7 +838,6 @@ async fn a_stuck_batch_and_a_dump_hold_the_ring_across_the_upgrade() {
 
     for round in 0..6 {
         let sealed = new_seal(&mut ring.client).await;
-        assert_eq!(ring.new_read(sealed).await, ring.old_read(sealed).await);
         ring.new_drain(sealed).await;
         retire::retire_drained_segments(&mut ring.client)
             .await

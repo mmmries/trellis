@@ -164,8 +164,7 @@ async fn a_pending_truncate_leaves_every_key_uncertain() {
 
 /// A 1-1 page reads the ring through the helper the group and `JOIN` pages
 /// share: every slot through its `row_txid` index, from the drained
-/// prefix's fence up, never by a sequential scan; the slot the active
-/// segment owns is read whole.
+/// prefix's fence up, never by a sequential scan, the active slot too.
 #[tokio::test]
 async fn a_one_to_one_page_reads_the_ring_by_its_row_txid_index() {
     let mut d = start().await;
@@ -175,7 +174,7 @@ async fn a_one_to_one_page_reads_the_ring_by_its_row_txid_index() {
     assert_eq!(states.last().map(String::as_str), Some("(active)"));
     assert_eq!(states[0], "(drained)");
     let slots: Vec<String> = d
-        .rows("select 'seg_' || ring_slot from segments order by seg_seq")
+        .rows("select 'seg_' || slot from ring_slots where state <> 'free' order by slot")
         .await
         .into_iter()
         .map(|t| t.trim_matches(|c| c == '(' || c == ')').to_string())
@@ -197,7 +196,12 @@ async fn a_one_to_one_page_reads_the_ring_by_its_row_txid_index() {
             "{slot} is not read through its row_txid index:\n{plan}"
         );
     }
-    let active = scans(slots.last().unwrap());
+    let pointer = d
+        .rows("select 'seg_' || ring_slot from segment_pointer")
+        .await[0]
+        .trim_matches(|c| c == '(' || c == ')')
+        .to_string();
+    let active = scans(&pointer);
     assert!(
         active.iter().all(|l| !l.contains("(never executed)")),
         "the active slot:\n{plan}"

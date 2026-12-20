@@ -1055,7 +1055,7 @@ async fn a_one_to_one_join_pauses_resumes_revalidates_and_drops_with_its_hidden_
 async fn drain(raw: &mut Client, pool: &trellis::pool::Pool) {
     const WAKE: &str = "one_to_one_join_wake";
     for _ in 0..16 {
-        trellis::staging::seal_if_active_nonempty(raw, WAKE)
+        trellis::staging::seal_if_due(raw, WAKE)
             .await
             .expect("seal");
         while let Some(seg) = trellis::staging::apply::next_claimable_segment(raw)
