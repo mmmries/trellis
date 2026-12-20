@@ -2179,6 +2179,8 @@ fn min_max_not_gated() -> Vec<(&'static str, &'static str)> {
     out.extend(not_on_path(
         &[PlantPath::Retire],
         generative::plant_sweep::NO_RETIRE,
+    ));
+    out.extend(not_on_path(
         &[PlantPath::BuildStart],
         generative::plant_sweep::NO_BUILD_START,
     ));
