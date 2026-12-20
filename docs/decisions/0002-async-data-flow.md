@@ -303,8 +303,7 @@ writer is the application, at whatever isolation level it chose.
   The lock is undocumented Postgres behaviour, pinned by a test on every
   supported major; the seam marker
   ([builds](#a-build-is-re-derive-over-chunks-and-applies-from-its-first-chunk))
-  relies on the same behaviour. If a major changes it, the fallback is an explicit marker
-  lock taken in capture, at about 1% of capture throughput.
+  relies on the same behaviour.
 - **Must:** the truncate barrier decides `has_truncate` over the whole
   fenced window, every slot, in the sealing statement.
 - **Must:** a quiet ring seals while a committed ring row is visible in no
