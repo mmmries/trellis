@@ -77,7 +77,8 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
             &[],
         )
         .await?;
-    // Two passes responding at once take turns, and a seal waits.
+    // Two passes responding at once take turns, and a seal waits. A seal,
+    // like this response, takes the pointer before any `segments` row.
     txn.execute("select 1 from segment_pointer for update", &[])
         .await?;
     if recheck && !txn.query_one(STALE_RECORDS, &[]).await?.get::<_, bool>(0) {
@@ -261,5 +262,102 @@ mod tests {
             .expect("status")
             .get(0);
         assert_eq!(status, "paused");
+    }
+
+    /// A seal's phase 1 and a restore's response, interleaved the way that
+    /// deadlocked when the seal took the active segment row before the
+    /// pointer (#2453): the seal is held mid-transaction after it has written
+    /// the active row, the response then starts, and the seal is released.
+    /// With the pointer first in both, the response queues behind the seal
+    /// and both finish; with the seal's pointer last, each waits on the
+    /// other (`40P01`).
+    #[tokio::test]
+    async fn a_seal_and_a_restore_response_take_the_pointer_and_segments_in_one_order() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let connect = || async {
+            let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .batch_execute(&format!(
+                    "set search_path to {}, public; \
+                     set lock_timeout = '20s'; set deadlock_timeout = '100ms'",
+                    crate::config::DEFAULT_SCHEMA
+                ))
+                .await
+                .expect("session settings");
+            client
+        };
+        let pid = async |client: &tokio_postgres::Client| -> i32 {
+            client
+                .query_one("select pg_backend_pid()", &[])
+                .await
+                .expect("pid")
+                .get(0)
+        };
+        // A predecessor row whose fence has settled, so the seal gate is open
+        // and the seal's last-but-one write has a row to wait on.
+        let mut sealer = connect().await;
+        crate::staging::seal::seal_phase1(&mut sealer)
+            .await
+            .expect("first seal");
+        sealer
+            .execute(
+                "update segments set fence_snapshot = pg_current_snapshot() where seg_seq = 1",
+                &[],
+            )
+            .await
+            .expect("settle the fence");
+
+        // Holds the predecessor's row, where the seal's write to it stops.
+        let mut holder = connect().await;
+        let holder_pid = pid(&holder).await;
+        let hold = crate::fence::begin(&mut holder).await.expect("txn");
+        hold.execute("select 1 from segments where seg_seq = 1 for update", &[])
+            .await
+            .expect("hold the predecessor row");
+
+        let sealer_pid = pid(&sealer).await;
+        let sealing = tokio::spawn(async move {
+            let sealed = crate::staging::seal::seal_phase1(&mut sealer).await;
+            (sealer, sealed)
+        });
+        let watcher = connect().await;
+        // A lock state each side reaches once, not a convergence; a side
+        // that never queues fails the wait rather than hanging the test.
+        let queued_behind = async |blocker: i32| {
+            testkit::wait_blocked_behind(
+                &watcher,
+                blocker,
+                std::time::Duration::from_secs(60),
+                || false,
+            )
+            .await
+        };
+        // The seal has written the active row and queued on the held one.
+        assert_eq!(queued_behind(holder_pid).await, Some(sealer_pid));
+
+        let mut responder = connect().await;
+        let responder_pid = pid(&responder).await;
+        let responding = tokio::spawn(async move {
+            let responded = super::respond(&mut responder, false).await;
+            (responder, responded)
+        });
+        // The response has queued behind the seal: on the pointer, or, with
+        // the seal's pointer last, on the active row.
+        assert_eq!(queued_behind(sealer_pid).await, Some(responder_pid));
+        hold.commit().await.expect("release the predecessor row");
+
+        let (_, sealed) = sealing.await.expect("seal task");
+        let (_, responded) = responding.await.expect("response task");
+        sealed.expect("the seal finishes");
+        assert!(
+            responded.expect("the response finishes"),
+            "the response ran"
+        );
     }
 }
