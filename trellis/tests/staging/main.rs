@@ -33,6 +33,7 @@ mod quarantine_recompute_null_group_key;
 mod rederive_build;
 mod release_held_key;
 mod retire;
+mod retire_writers;
 mod ring_index;
 mod sealing;
 mod staging_ring;

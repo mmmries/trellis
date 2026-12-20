@@ -150,6 +150,13 @@ pub enum PlantPath {
     /// tier gates these: every tier lists them in its `not_gated` with
     /// [`NO_BUILD_START`], and the pins each plant names gate it.
     BuildStart,
+    /// Retire's writer test and its applied-rows check
+    /// (`staging::retire`), and the rotation's `rot_xid` (rule 7). A plant
+    /// here goes wrong only when a writer stays open across a rotation,
+    /// which no sweep tier draws yet, so every tier lists them in its
+    /// `not_gated` with [`NO_RETIRE`]; `trellis`'s `retire` and
+    /// `retire_writers` interleavings pin them.
+    Retire,
 }
 
 /// Why no sweep tier gates a [`PlantPath::DrainOrder`] plant.
@@ -159,6 +166,9 @@ pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncat
 /// Why no sweep tier gates a [`PlantPath::BuildStart`] plant.
 pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build start on purpose; \
      trellis's one_to_one_build_start and join_star_truncate pins gate it";
+/// Why no sweep tier gates a [`PlantPath::Retire`] plant.
+pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation; staging's \
+     retire and retire_writers interleavings pin them";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
 pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \
@@ -279,6 +289,12 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         Plant::PredateNever | Plant::PredateNewestFence | Plant::DefinitionsBeforeClaim => {
             PlantPath::BuildStart
         }
+        Plant::RetireNoWriterTest
+        | Plant::RetireXid32
+        | Plant::RetireRowsBeforeLock
+        | Plant::RetireNoRowsCheck
+        | Plant::RetireNoXipArm
+        | Plant::RotXidBeforeMirrorSet => PlantPath::Retire,
     }
 }
 
@@ -301,7 +317,9 @@ pub fn plant_reaches(plant: &str, key_space: &KeySpace) -> bool {
         // of any kind.
         PlantPath::Chain | PlantPath::Capture | PlantPath::Isolation | PlantPath::SourceKey => true,
         // Every target drains through the fenced read and holds claims.
-        PlantPath::DbAdmin | PlantPath::SourceDdl | PlantPath::DrainOrder => true,
+        PlantPath::DbAdmin | PlantPath::SourceDdl | PlantPath::DrainOrder | PlantPath::Retire => {
+            true
+        }
         // A 1-1 target or a 1-1 `JOIN`'s page predates a build.
         PlantPath::BuildStart => !aggregate && !join,
     }
@@ -1090,6 +1108,7 @@ mod tests {
                 | PlantPath::DbAdmin
                 | PlantPath::SourceDdl
                 | PlantPath::DrainOrder
+                | PlantPath::Retire
                 | PlantPath::SourceKey => {
                     assert!(plant_reaches(name, &one_to_one), "{name}");
                     assert!(plant_reaches(name, &group_by), "{name}");
