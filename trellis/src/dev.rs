@@ -124,7 +124,7 @@ pub mod staging {
     /// for the generative source-DDL tier, which runs the engine with a long
     /// reconcile interval and steps the passes itself, so a drawn DDL lands
     /// inside one reconcile interval or across a pass as the draw says.
-    pub use crate::client::reconcile_pass;
+    pub use crate::client::{leader_reconcile_passes, reconcile_pass};
     /// `seal_phase1`/`seal_phase2` force a seal boundary at a deterministic
     /// point so two changes land in distinct segments instead of depending on
     /// a maintenance tick's timing.

@@ -304,6 +304,24 @@ impl PassStepper {
         })
     }
 
+    /// Returns once the engine's own maintenance loop has finished its
+    /// first reconcile pass, which it runs at once on its first tick, however
+    /// late that comes under load. A run that steps the passes itself
+    /// (the engine's interval is longer than the case) starts after it: a
+    /// pass of the engine's overlapping an event reads a table before the
+    /// event and installs capture after it, repairing what the event did.
+    pub async fn await_leaders_first_pass(&self) -> Result<(), String> {
+        let database: String = self.query("select current_database()::text", &[]).await?[0].get(0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while trellis::dev::staging::leader_reconcile_passes(&database, &self.schema) == 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the engine's maintenance loop never finished a reconcile pass".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
     /// One reconcile pass, as the maintenance loop runs it.
     pub async fn step(&self) -> Result<(), String> {
         let mut client = self.client.lock().await;
