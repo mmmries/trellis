@@ -192,8 +192,7 @@ async fn a_one_to_one_page_reads_the_ring_by_its_row_txid_index() {
         let read = scans(slot);
         assert!(!read.is_empty(), "{slot}:\n{plan}");
         assert!(
-            read.iter()
-                .all(|l| l.contains(&format!("using {slot}_row_txid_idx on {slot} "))),
+            crate::support::plans::slot_reads_by_row_txid_index(&plan).contains_key(slot),
             "{slot} is not read through its row_txid index:\n{plan}"
         );
     }

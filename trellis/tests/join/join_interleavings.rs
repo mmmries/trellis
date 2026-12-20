@@ -4787,6 +4787,55 @@ async fn a_killed_join_build_resumes_after_the_last_committed_step() {
     );
 }
 
+/// A step of a fresh build over a partitioned `FROM` side's leaf holds no
+/// ring slot at any of its pause points: it reads the ring's images in a
+/// savepoint it rolls back. The joined side's whole step runs first.
+#[tokio::test]
+async fn a_join_build_leaf_step_holds_no_slot() {
+    let mut lab = seeded_in(
+        &partitioned_ddl(true, false),
+        Key::Pair,
+        &[L],
+        PARTITIONED_SEED,
+    )
+    .await;
+    lab.write("update public.a set x = x + 1 where id = 1")
+        .await;
+    lab.run_steps("plan", 1).await;
+    let points = [
+        PausePoint::BeforeBuildRingRead,
+        PausePoint::AfterJoinLock,
+        PausePoint::BetweenRebuildStructures,
+    ];
+    let mut building = lab.build_frozen("plan", &points).await;
+    let mut blocked = Vec::new();
+    for point in points {
+        building.reached(point).await;
+        let mut refused = Vec::new();
+        for slot in 0..4i16 {
+            if lab
+                .d
+                .user()
+                .await
+                .batch_execute(&format!(
+                    "begin; lock table seg_{slot} in access exclusive mode nowait; rollback"
+                ))
+                .await
+                .is_err()
+            {
+                refused.push(slot);
+            }
+        }
+        blocked.push((point, refused));
+        lab.d.release(&mut building, point).await;
+    }
+    building.finish().await;
+    assert!(blocked.iter().all(|(_, b)| b.is_empty()), "{blocked:?}");
+    lab.d.settle().await;
+    lab.assert_built("a leaf step's ring read").await;
+    lab.check("a leaf step's ring read").await;
+}
+
 /// A page between two leaves' transactions of a rebuild in place: one that
 /// committed before the rebuild (undrained) is refused by the rebuilt cell's
 /// basis, counted once; one committed after applies as a delta; a leaf not

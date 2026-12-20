@@ -70,6 +70,7 @@ use crate::pool::{Pool, quote_ident};
 
 use super::ImageColumns;
 use super::one_to_one_ledger::LedgerRef;
+use super::page::PendingFence;
 use super::self_check::{ComparePass, Divergence, Page, SelfCheckError, SelfCheckScope, diff_page};
 use super::self_check_groups::Uncertain;
 use super::self_check_joins::{joined_alias, render};
@@ -220,6 +221,8 @@ struct Side {
     image: ImageColumns,
     /// What a key object is read as: `pk`'s columns.
     key_image: ImageColumns,
+    /// `S_P`, read ahead of the page ([`Ring::fence`]).
+    fence: PendingFence,
 }
 
 impl Side {
@@ -231,6 +234,7 @@ impl Side {
             transform_id: id,
             tag: &self.tag,
             columns: self.image.clone(),
+            fence: self.fence.clone(),
         }
     }
 
@@ -790,6 +794,7 @@ async fn build<'a>(
         key: spec::join_key(&def.def, name),
         image: ImageColumns::default(),
         key_image: ImageColumns::default(),
+        fence: PendingFence::default(),
     };
     let mut a = side(
         JoinSide::From,
@@ -816,7 +821,9 @@ async fn build<'a>(
     }
     {
         let client = pool.get().await?;
+        let fence = PendingFence::read(&**client).await?;
         for side in std::iter::once(&mut a).chain(joined.iter_mut().map(|j| &mut j.side)) {
+            side.fence = fence.clone();
             side.image = ImageColumns::read(
                 &**client,
                 &side.ident,
