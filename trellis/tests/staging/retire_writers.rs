@@ -119,12 +119,8 @@ fn gid(db: &TestDatabase, what: &str) -> String {
 /// exception block; it stays until the transaction ends; it shows for a
 /// prepared transaction; and it is taken before the read.
 ///
-/// **If this fails on a new Postgres major, do not weaken it.** Switch to
-/// ADR-0002's fallback, an explicit marker lock taken in capture. Take it
-/// with every ring write, not once per transaction: a rolled-back savepoint
-/// releases a table or advisory lock while the transaction stays open, so a
-/// once-only lock can vanish under a later write. Until that marker exists,
-/// waiting for `xmin(now) > rot_xid` is correct and only waits longer.
+/// **If this fails on a new Postgres major, do not weaken it.** Retire would
+/// miss ring writers on that major; how to find them there is decided then.
 #[tokio::test]
 async fn the_mirror_read_takes_a_lock_retire_can_see() {
     let cluster = TestCluster::start();
