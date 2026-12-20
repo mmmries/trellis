@@ -180,8 +180,9 @@ const BUILD_CHUNK_LOCK_TIMEOUTS_METRIC: &str = "trellis_build_chunk_lock_timeout
 
 /// Rotations deferred because the next ring slot was not yet retired,
 /// after the retirement the rotation answers that with
-/// (`staging::rotate_if_due`).
-const SEAL_REFUSED_METRIC: &str = "trellis_seal_refused_total";
+/// (`staging::rotate_if_due`). The name predates the fence-only seal and is
+/// kept: dashboards and alerts read it.
+const ROTATION_DEFERRED_METRIC: &str = "trellis_seal_refused_total";
 
 /// Held keys the staging worker released on its own, and the retries
 /// that came out of quarantine (applied cleanly, so the key left it).
@@ -354,9 +355,9 @@ pub fn increment_capture_auto_rebuilds(source_table: &str, cause: CaptureRebuild
 }
 
 /// Counts a deferred rotation.
-pub fn increment_seal_refused() {
+pub fn increment_rotation_deferred() {
     ensure_installed();
-    metrics::counter!(SEAL_REFUSED_METRIC, INSTANCE_LABEL => instance()).increment(1);
+    metrics::counter!(ROTATION_DEFERRED_METRIC, INSTANCE_LABEL => instance()).increment(1);
 }
 
 /// Counts held keys the automatic retry released.
@@ -467,7 +468,7 @@ fn describe_metrics() {
          source_table and cause (value_rewrite/column_changed/generated_expression)."
     );
     metrics::describe_counter!(
-        SEAL_REFUSED_METRIC,
+        ROTATION_DEFERRED_METRIC,
         "Count of seals refused because the staging ring had no free slot."
     );
     metrics::describe_counter!(
@@ -1200,7 +1201,7 @@ mod tests {
         record_build_chunk(Duration::from_millis(1), 1);
         increment_build_chunk_lock_timeouts();
         increment_column_pause_lock_timeouts("pause");
-        increment_seal_refused();
+        increment_rotation_deferred();
         increment_capture_auto_rebuilds("public.t", CaptureRebuildCause::ValueRewrite);
         increment_held_key_retries(1);
         increment_held_key_retries_succeeded(1);
@@ -1561,7 +1562,7 @@ mod tests {
                 BUILD_ROWS_METRIC,
                 BUILD_CHUNK_LOCK_TIMEOUTS_METRIC,
                 COLUMN_PAUSE_LOCK_TIMEOUTS_METRIC,
-                SEAL_REFUSED_METRIC,
+                ROTATION_DEFERRED_METRIC,
                 CAPTURE_AUTO_REBUILDS_METRIC,
                 HELD_KEY_RETRIES_METRIC,
                 HELD_KEY_RETRIES_SUCCEEDED_METRIC,

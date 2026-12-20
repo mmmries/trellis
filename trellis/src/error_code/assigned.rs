@@ -192,9 +192,9 @@ const ASSIGNED: &[&str] = &[
     "T0183 StagingError::InvalidRingSlot",
     "T0184 StagingError::ProducerAlreadyRunning",
     "T0185 StagingError::RingFull",
-    "T0186 StagingError::SealGateBlocked",
+    "T0186 retired: StagingError::SealGateBlocked, removed with the seal gate",
     "T0187 StagingError::Raced",
-    "T0188 StagingError::UnfencedSealedSegment",
+    "T0188 retired: StagingError::UnfencedSealedSegment; a seal completes an unfenced batch first",
     "T0189 StagingError::ConvergenceTimeout",
     "T0190 StagingError::Db",
     "T0191 retired: SelfCheckError::TargetNotFound reports T0148",
@@ -264,7 +264,7 @@ const ASSIGNED: &[&str] = &[
     "T0255 SharedCondition::CaptureRefreshRefused",
     "T0256 Error::TakeoverTimeout",
     "T0257 Error::RollbackTarget",
-    "T0258 StagingError::MissingPredecessor",
+    "T0258 StagingError::MissingFence",
 ];
 
 /// Every `.rs` file under `src/` but this one, as (path, text): read at test

@@ -493,20 +493,20 @@ async fn a_missing_predecessor_with_an_older_row_live_fails_loud() {
         .await
         .expect("drop batch 2's registry row");
     match seal::fenced_rows(&sealer, 3).await {
-        Err(err @ StagingError::MissingPredecessor { .. }) => {
+        Err(err @ StagingError::MissingFence { .. }) => {
             assert!(
                 matches!(
                     err,
-                    StagingError::MissingPredecessor {
+                    StagingError::MissingFence {
                         seg_seq: 3,
-                        below: 1
+                        missing: 2
                     }
                 ),
                 "{err:?}"
             );
             assert!(err.to_string().starts_with("T0258"), "{err}");
         }
-        other => panic!("expected MissingPredecessor, got {other:?}"),
+        other => panic!("expected MissingFence, got {other:?}"),
     }
 
     // As a retire leaves them: registry rows gone, their slots empty.
@@ -846,10 +846,11 @@ async fn a_sealed_but_unfenced_segment_fails_loud_rather_than_guessing() {
     let unfenced = leave_unfenced(&sealer).await;
 
     match seal::fenced_rows(&sealer, unfenced).await {
-        Err(StagingError::UnfencedSealedSegment { seg_seq }) => {
-            assert_eq!(seg_seq, unfenced);
+        Err(err @ StagingError::MissingFence { seg_seq, missing }) => {
+            assert_eq!((seg_seq, missing), (unfenced, unfenced));
+            assert!(err.to_string().starts_with("T0258"), "{err}");
         }
-        other => panic!("expected UnfencedSealedSegment, got {other:?}"),
+        other => panic!("expected MissingFence, got {other:?}"),
     }
 }
 

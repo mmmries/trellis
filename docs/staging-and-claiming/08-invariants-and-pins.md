@@ -86,7 +86,7 @@ R1 and R2 are I1 and I2 per group, R4 is I4, and R7 is I5.
 | [R6](../decisions/0002-async-data-flow.md#absolute-group-writes-lock-first-and-cover-every-group-they-could-owe) | A recompute is never one unlocked `UPDATE … FROM (GROUP BY)` | [absolute writes](group-basis.md#absolute-writes) | `recompute_groups` | - | - |
 | [R7](../decisions/0002-async-data-flow.md#invariants) | Pages lock groups in one order (I5 per group) | [a page](group-basis.md#a-page) | `lock_groups` | `r7_concurrent_pages_over_shared_groups_never_deadlock` | - |
 | [R8](../decisions/0002-async-data-flow.md#absolute-group-writes-lock-first-and-cover-every-group-they-could-owe) | Each producer covers every group it could owe | [absolute writes](group-basis.md#absolute-writes) | `enumerate_cells`, `rebuild` | `an_image_less_change_recomputes_the_groups_it_names`, `a_release_recomputes_every_group_the_held_key_moved_through` | - |
-| [R9](../decisions/0002-async-data-flow.md#truncate-ddl-drop) | A truncate is a barrier on both sides, per table; it raises only its own table's floors | [truncate propagation](truncate-propagation-spec.md#the-ordering-hazard) | `claimable_segments`, `next_claimable_segments`, `seal_phase1`, `seal_phase2` | `the_truncate_page_waits_for_earlier_pages_and_later_ones_for_it`, `no_segment_is_sealed_past_an_unfenced_one`, `a_batch_of_other_tables_passes_an_undrained_truncate`, `batches_with_no_recorded_tables_serialize_fully`, `forward_a_batch_of_the_joined_tables_drains_before_an_earlier_truncate`, `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`, `reverse_a_one_to_one_from_side_batch_drains_while_the_rebuild_runs`, `a_truncate_raises_only_its_own_tables_floors` | `drain_barrier_off`, `join1_truncate_keeps_later_joined`, `join_truncate_raises_from_floor` |
+| [R9](../decisions/0002-async-data-flow.md#truncate-ddl-drop) | A truncate is a barrier on both sides, per table; it raises only its own table's floors | [truncate propagation](truncate-propagation-spec.md#the-ordering-hazard) | `claimable_segments`, `next_claimable_segments`, `seal` | `the_truncate_page_waits_for_earlier_pages_and_later_ones_for_it`, `a_seal_completes_an_unfenced_segment_before_sealing_past_it`, `a_batch_of_other_tables_passes_an_undrained_truncate`, `batches_with_no_recorded_tables_serialize_fully`, `forward_a_batch_of_the_joined_tables_drains_before_an_earlier_truncate`, `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`, `reverse_a_one_to_one_from_side_batch_drains_while_the_rebuild_runs`, `a_truncate_raises_only_its_own_tables_floors` | `drain_barrier_off`, `join1_truncate_keeps_later_joined`, `join_truncate_raises_from_floor` |
 | [W1](../decisions/0028-locking-and-writing.md#w1-a-bulk-write-writes-each-row-once) | A bulk write writes each row once | [absolute writes](group-basis.md#absolute-writes) | `write_once_sql`, `rebuild` | `a_group_only_the_hidden_table_names_goes_to_zero`, `a_group_only_an_old_image_names`, `the_null_group_of_the_target_and_the_source_is_one_group`, `target_rows_of_groups_the_source_lost_are_removed`, `a_page_waits_on_a_straggler_the_first_statement_locked` | `gb_build_no_hidden_branch`, `gb_build_no_target_branch`, `gb_build_no_ring_branch`, `gb_build_null_key_by_equality`, `gb_build_straggler_unlocked` |
 | [W2](../decisions/0028-locking-and-writing.md#w2-a-bulk-write-writes-in-the-destinations-order) | A bulk write writes in the destination's order | [absolute writes](group-basis.md#absolute-writes) | `rebuild` | `a_build_updates_the_hidden_rows_in_their_stored_order` | - |
 | [W3](../decisions/0028-locking-and-writing.md#w3-where-a-page-can-write-the-same-rows-the-one-write-is-a-sorted-upsert-and-it-is-the-lock) | Where a page can write the same rows, one sorted upsert is the lock | [builds](builds.md#an-aggregates-or-a-joins-build) | `upsert_join_build_groups` | `a_page_racing_the_build_on_a_shared_t_group_lands_once` | - |
@@ -152,15 +152,16 @@ ordinary end-to-end tests pass against every one of these bugs.
 
 - **The straddler.** Hold a writer's transaction open across a seal; assert its
       row is applied exactly once.
-- **The phase-gap writer.** Resolve the pointer in the window between the
-      flip's commit and the snapshot capture; assert exactly once.
+- **The mirror-gap writer.** Read the mirror between a rotation's flip and its
+      mirror set; assert exactly once.
 - **The high-xid writer.** A writer that is the highest live transaction id
-      when the snapshot is captured — the `xmax` case in
-      [03](03-sealing-and-the-fence.md).
-- **Two-phase batches keep their read.** On a ring of two-phase seals, each
-      batch's window over every slot holds exactly the rows of the both-slots
-      read, through all three writers above, Repeatable Read writers and slot
-      reuse (`the_window_over_every_slot_is_the_both_slots_read_on_a_wrapping_ring`).
+      when a fence is captured — the `xmax` arm of the idle rule in
+      [03](03-sealing-and-the-fence.md#who-seals-and-when).
+- **A writer open across a full wrap** holds no seal, and the ring recovers
+      when it ends (`ring_decoupling.rs`).
+- **Tagged batches keep their read.** Batches an older release sealed drain
+      through the upgrade with no row lost or applied twice
+      (`upgrade_from_one_batch_per_slot.rs`).
 - **Buckets partition the batch exactly once** — assert the union of
       per-bucket folds equals the whole-batch fold, as a set identity.
 - **Claim lost mid-drain.** Reclaim a worker's claim while it computes; assert
@@ -182,8 +183,8 @@ ordinary end-to-end tests pass against every one of these bugs.
       `rot_xid_before_mirror_set`.
 - **The `row_txid` index is built where no writer can reach the slot.** The
       flip, retire and the behind-every-writer pass each build it; the pass
-      never builds or waits on the active slot, the mirror's, a phase-gap
-      slot, a slot an older transaction may still write, or a locked one, and
+      never builds or waits on the active slot, the mirror's, a slot a
+      rotation has not finished, a slot an older transaction may still write, or a locked one, and
       leaves an `INVALID` index to the next truncate (`ring_index.rs`). The
       window then reads a large slot through it, also with a long in-progress
       list (`the_window_reads_a_large_slot_through_the_index`), and the seal's
@@ -191,8 +192,8 @@ ordinary end-to-end tests pass against every one of these bugs.
       (`the_seals_sizing_runs_pinned_only_with_an_in_progress_list`).
 - **Quarantine release preserves the origin position**, so the predicate never
       reports converged across a parked key.
-- **Crash in the seal's phase gap** wedges, and the age-gated recovery unwedges
-      it without stomping a healthy in-flight seal.
+- **A rotation cut between its steps** is finished by the next one, and its
+      writer is claimed exactly once.
 - **A Re-derive build interleaved with live Apply pages** converges to a
       from-scratch oracle after the last chunk and drain.
       (`rederive_build.rs`, `one_to_one_build_interleavings.rs`)

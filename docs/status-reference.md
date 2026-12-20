@@ -625,15 +625,17 @@ same reading without a definition. Each call reads it from the database, so it
 is right with no Trellis process running; it is unset when the ring can't be
 read, or a ring slot stays locked `ACCESS EXCLUSIVE` for a second.
 
-`warning` is set when `bytes` is over `warn_bytes` or the oldest undrained
-change is more than 5 minutes old, and names the likely cause:
+`warning` is set when `bytes` is over `warn_bytes`, the oldest undrained
+change is more than 5 minutes old, or rotation has waited more than 5 minutes
+on reclaim, and names the likely cause:
 
-- `DrainBehind { tables }`: a sealed batch is still to drain, or nothing seals
-  (no staging worker leads). `tables` are the source tables of the oldest
-  changes still pending.
-- `ReclaimWaiting`: a staging worker leads, every sealed batch has drained, and
-  the next rotation waits for a slot to be reclaimed: a dump holds it, or a
-  ring writer open since before its rotation.
+- `DrainBehind { tables }`: a change has waited more than 5 minutes: a batch
+  is still to drain, or nothing seals (no staging worker leads). `tables` are
+  the source tables of the oldest changes still pending.
+- `ReclaimWaiting`: no change waits, a staging worker leads, and rotation is
+  deferred behind a ring slot not reclaimed for more than 5 minutes
+  (`ring_reclaim_age_seconds`): a dump holds it, or a ring writer open since
+  before it rotated. The active slot grows meanwhile.
 - `OverBound`: the ring is over its bound, and its oldest change is young.
 
 It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)

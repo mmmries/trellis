@@ -82,14 +82,14 @@ Two more messages describe a paused definition's state rather than a reason:
 | A column `paused`, with a `last_error`, in `Trellis::quarantined()` (`quarantine_status("<target>.<column>")`, the `trellis.column_status` table) on a `live` definition | One field failed for too many rows (Postgres couldn't compute it: an overflow, a division by zero, a constant Postgres fails while planning), so its column fuse tripped. Rows already written keep their last value of it, new rows get `NULL` for it, and its other fields keep updating | Fix the cause `sample_quarantined("<target>.<column>")` shows, then `RESUME TRANSFORM <target>.<column>`, which rebuilds that column |
 | `held_keys` | Keys that keep failing to apply are held, with their target rows frozen | Fix the cause, then [release them](#releasing-held-keys) |
 | `drain_failure` | A page that fails in a way no key can be charged for is held back, and every watermark token taken since waits on it | Fix what the error names; the next pass commits the page ([A page that fails only for several definitions together](#a-page-that-fails-only-for-several-definitions-together)) |
-| A [`ring`](status-reference.md#ring) `warning` (`warning: ring is ...` under `trellis status`'s `Ring:` line) | The ring is over `ring_warn_bytes` or its oldest change has waited more than 5 minutes. Nothing is paused; the ring keeps growing on the database's disk until the cause ends | `DrainBehind`: check `drain_failure`, and that a staging worker and drain workers run (`has_live_staging_worker`, `has_live_drain_workers`). `ReclaimWaiting`: find the dump, the old transaction, or a transaction that wrote a captured table and is still open (in `pg_stat_activity`, or `pg_prepared_xacts` if prepared), and let it finish or end it. `OverBound`: let a load drain; if capture keeps outrunning the drain, add drain threads, and [size the disk](recommendations.md#ring-sizing) |
+| A [`ring`](status-reference.md#ring) `warning` (`warning: ring is ...` under `trellis status`'s `Ring:` line) | The ring is over `ring_warn_bytes`, its oldest change has waited more than 5 minutes, or rotation has waited that long on reclaim. Nothing is paused; the ring keeps growing on the database's disk until the cause ends | `DrainBehind`: check `drain_failure`, and that a staging worker and drain workers run (`has_live_staging_worker`, `has_live_drain_workers`). `ReclaimWaiting`: find the dump, the old transaction, or a transaction that wrote a captured table and is still open (in `pg_stat_activity`, or `pg_prepared_xacts` if prepared), and let it finish or end it. `OverBound`: let a load drain; if capture keeps outrunning the drain, add drain threads, and [size the disk](recommendations.md#ring-sizing) |
 | `backfill_failure` on a definition that isn't paused | A build or correction chunk keeps failing | Fix what the error names; it retries |
 | `capture_wait` | Installing or widening capture is waiting for a table lock | Wait for the lock holder it names |
 | A `self_check` report with divergences | The target differs from a recompute of it | Find the gap in [known correctness gaps](known-correctness-gaps.md) and use its repair |
 | `version_handover`, and state-changing calls refused with the `version_handover` code | Another Trellis version owns the instance: it claimed last. This version's background processes stand by and its changes refuse ([version handover](decisions/0023-version-handover.md)) | Run `migrate` with the version that should run the instance; it claims at once ([upgrading](upgrading.md#upgrading)). Without it, `claims_at` says when this version's worker claims by itself: a newer version's at once unless `by_rollback`, any version's once the owner's has had no live process for the grace period (10 minutes) |
 | `migrations_pending` with `cannot_run`, or `status()` refused with the `version_handover` code naming pending migrations | This version's migrations (or, naming none, its takeover work) haven't run: another version owns the instance, or this process's claim was refused (`cannot_run` says why). Its background processes (`trellis run` included) stand by, checking every 5 seconds | Run `migrate` with this version; for a refusal, fix its cause: run Trellis as the [one Trellis role](recommendations.md#one-trellis-role) ([upgrading](upgrading.md#upgrading)) |
 | `maintenance_refusals` on any definition, in the `status()` of the process that runs the staging worker (`trellis status` runs none: read that worker's log) | The staging worker's role is refused a ring or maintenance step, such as `TRUNCATE` on a ring segment to retire it, or re-creating a source's out-of-date capture functions ([T0255](errors.md#t0255-capturerefreshrefused)). Each entry names the step, the role, the table and the privileges it lacks. Nothing is paused: no definition's correctness waits on these steps, the ring just isn't housekept. The worker logs it once a minute per step and table, tries the step again every 5 seconds, and clears the entry itself once a pass succeeds | Grant what it names to the [Trellis role](recommendations.md#one-trellis-role); for T0255, follow [its remedy](errors.md#t0255-capturerefreshrefused) |
-| `Ring slots without their row_txid index` in `trellis status`, or `ring_slot_unindexed` at 1 | Batch reads of that ring slot are sequential scans until the staging worker builds its index, which it does only once no application writer can reach the slot. After a release that predates the index hands over, each slot holding rows gets it within a few seconds of its batch rotating away; on a full ring, the slot writers are in keeps waiting until the stall clears. Slower reads, never wrong ones | Nothing; if a slot stays listed, clear what stalls the ring ([T0185](errors.md#t0185-ringfull)), and run the staging worker as the [Trellis role](recommendations.md#one-trellis-role): only the ring's owner may build the index |
+| `Ring slots without their row_txid index` in `trellis status`, or `ring_slot_unindexed` at 1 | Batch reads of that ring slot are sequential scans until the staging worker builds its index, which it does only once no application writer can reach the slot. After a release that predates the index hands over, each slot holding rows gets it within a few seconds of rotating away; while rotation is deferred, the active slot keeps waiting. Slower reads, never wrong ones | Nothing; if a slot stays listed, clear what holds reclaim ([T0185](errors.md#t0185-ringfull)), and run the staging worker as the [Trellis role](recommendations.md#one-trellis-role): only the ring's owner may build the index |
 | `below_catalog_floor`, and `migrate` and state-changing calls refused with the `version_floor` code | The catalog floor, the oldest Trellis version that can read the catalog, is above this version: a later release migrated the database ([ADR-0024](decisions/0024-compatibility-floors-and-rollback.md)). This version's background processes stand by meanwhile | Run the version the message names, or a later one ([the catalog floor](upgrading.md#the-catalog-floor)) |
 
 ## Repair tools
@@ -315,10 +315,9 @@ the key. When the change fails in combinations no one definition is in every
 one of (two separate pairs, `a` with `b` and `c` with `d`, or any two of
 three), leaving any one out still leaves a failing combination, so it's
 charged to nobody. The page is a drain holdup: the drain fails on it every
-pass, and every target reading the page's tables stops short of it. Once the
-ring's other slots drain, the ring fills, so every target in the instance
-stops, along with every watermark token taken since, and the ring grows
-behind it. `drain_failure` and
+pass, and every target reading the page's tables stops short of it, along
+with every watermark token taken since. No ring slot retires past it, so the
+ring grows on disk until it drains. `drain_failure` and
 `self_check` report it ([ADR-0003](decisions/0003-quarantine-storage-and-api.md#retry-policy)).
 A page that fails for one definition's share alone pauses that definition
 instead ([T0247](errors.md#t0247-definitionfailsalone)).
@@ -574,14 +573,15 @@ so it doesn't fail an application transaction.
     affected transforms paused, dropped and defined again, or the whole
     database restored from one backup.
 * **A logical dump (`pg_dump`) that includes Trellis's schema** holds `ACCESS
-  SHARE` on the ring slots for its whole run, so no slot can be recycled.
-  Once the other slots drain, draining stops (`seal_refused_total` climbs,
-  a [T0185](errors.md#t0185-ringfull) `WARN` follows once the ring has
-  stayed full for a minute, and after 5 minutes the
-  [`ring`](status-reference.md#ring) warning reads `ReclaimWaiting`), and
-  every target lags by up to the dump's duration. It catches up by itself once the dump ends, with
-  no wrong data. Schedule logical dumps for when that lag is acceptable, or
-  take a physical backup, which takes no table locks.
+  SHARE` on the ring slots for its whole run, so no slot can be truncated.
+  Seals and drains go on and targets don't lag, but once rotation reaches a
+  held slot it defers: `seal_refused_total` climbs, a
+  [T0185](errors.md#t0185-ringfull) `WARN` follows after a minute, and after
+  5 minutes the [`ring`](status-reference.md#ring) warning reads
+  `ReclaimWaiting`. The active slot grows with every captured change until
+  the dump ends, then retires. Size the disk for it
+  ([ring sizing](recommendations.md#ring-sizing)), or take a physical backup,
+  which takes no table locks.
 * **Moving an instance's definitions to another database** (a staging copy, a
   fresh test database, another cluster), without its data:
   1. `trellis dump --out dump.sql` against the database. It runs `pg_dump

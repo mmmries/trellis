@@ -820,7 +820,7 @@ async fn an_oversized_segment_drains_alone_and_small_ones_coalesce_after_it() {
 /// whose fence isn't published yet (one an older release's seal left
 /// between its phases): `CLAIM_SQL`'s `sealed -> draining` flip would
 /// commit, and the seal completes only a segment still `sealed`, so the
-/// segment would never be fenced, and never drain. The drain refuses the
+/// segment would never be fenced, and never drain. The drain stops at the
 /// unfenced segment without claiming it, and drains it once a seal
 /// completes it.
 #[tokio::test]
@@ -837,12 +837,7 @@ async fn a_drain_never_claims_a_segment_before_its_fence_is_published() {
 
     let result = drain(&db.pool, seg, "worker", 1000, &mut DrainHooks::default()).await;
     assert!(
-        matches!(
-            result,
-            Err(ApplyError::Staging(
-                trellis::staging::StagingError::UnfencedSealedSegment { .. }
-            ))
-        ),
+        matches!(result, Ok(None)),
         "an unfenced segment can't drain yet: {result:?}"
     );
     let (state, _) = segment_state(&client, seg).await;

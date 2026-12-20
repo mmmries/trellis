@@ -1528,24 +1528,18 @@ Another process holds the staging worker's lock; this one stands by
 ### T0185 RingFull
 
 Rotation can't move writers to the next ring slot: it isn't retired yet.
-Nothing is refused: seals go on, and the active slot grows meanwhile. If it
-persists, check that drain workers are live
+Nothing is refused: seals and drains go on, and the active slot grows
+meanwhile. The staging worker warns once it persists. The slot waits on a
+batch still to drain, a transaction that wrote the ring before the slot
+rotated and is still open, or a lock on the slot such as a dump's. Check that
+drain workers are live
 ([`has_live_drain_workers`](embedding.md#detecting-it-has_live_drain_workers-and-has_live_staging_worker)),
-and watch free disk ([ring sizing](recommendations.md#ring-sizing)).
-
-### T0186 SealGateBlocked
-
-No longer raised: the seal has no gate.
+look in `pg_stat_activity` (or `pg_prepared_xacts`) for the transaction or the
+dump, and watch free disk ([ring sizing](recommendations.md#ring-sizing)).
 
 ### T0187 Raced
 
 Another worker advanced the ring first.
-
-### T0188 UnfencedSealedSegment
-
-A sealed segment has no fence yet: an older release crashed between its
-seal's two steps. The drain skips it until the staging worker's next seal
-fences it.
 
 ## Internal errors
 
@@ -1581,10 +1575,11 @@ A staged truncate has no WAL position.
 
 The ring pointer names a slot outside the ring.
 
-### T0258 MissingPredecessor
+### T0258 MissingFence
 
-A batch's predecessor registry row is gone while an older row is still live,
-so its window can't be read. The drain stalls on that batch.
+A batch's window needs a fence that isn't there: its own, its predecessor's,
+or a predecessor registry row gone while an older row is still live. The drain
+stalls on that batch.
 
 ## Database errors
 
@@ -1645,6 +1640,8 @@ A retired code is no longer reported; the condition reports another code.
 | T0176 | [T0148](#t0148-transformnotfound) |
 | T0180 | [T0158](#t0158-columnpauselocktimeout) |
 | T0181 | The refusal's own code |
+| T0186 | None: the seal has no gate |
+| T0188 | None: a seal fences an unfenced batch first |
 | T0191 | [T0148](#t0148-transformnotfound) |
 | T0209 | [T0126](#t0126-sourcetablenotfound) |
 | T0217 | [T0148](#t0148-transformnotfound) |
