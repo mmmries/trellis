@@ -1465,3 +1465,41 @@ mod publish_plan_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::{Rotation, flip};
+
+    /// Rule 7: a flip is refused while a slot is `retiring` with no
+    /// `rot_xid`. Every public caller finishes such a rotation first, so
+    /// only a concurrent flip reaches this; the flip is called directly.
+    #[tokio::test]
+    async fn a_flip_is_refused_while_a_rotation_is_unfinished() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut client = testkit::connect_raw(db.dsn()).await;
+        client
+            .batch_execute(
+                "update ring_slots set state = 'retiring', rot_xid = null, rotated_at = now() \
+                 where slot = 3",
+            )
+            .await
+            .expect("an unfinished rotation");
+        assert_eq!(
+            flip(&mut client, None).await.expect("flip"),
+            Rotation::NotDue
+        );
+        let (pointer, next): (i16, String) = {
+            let row = client
+                .query_one(
+                    "select p.ring_slot, n.state from segment_pointer p \
+                     join ring_slots n on n.slot = 1",
+                    &[],
+                )
+                .await
+                .expect("pointer");
+            (row.get(0), row.get(1))
+        };
+        assert_eq!((pointer, next.as_str()), (0, "free"), "nothing moved");
+    }
+}

@@ -723,6 +723,57 @@ async fn a_raced_seal_seals_in_turn_instead_of_double_sealing() {
     assert_claimed_exactly_once(&client_a, &[1, 2], "raced").await;
 }
 
+/// A seal queued on the pointer row behind another sealer reads the pointer
+/// that sealer left, not the one its own statement first saw, and seals the
+/// next batch rather than reporting `Raced`. The first sealer is played by
+/// hand so it holds the pointer until the second has queued.
+#[tokio::test]
+async fn a_seal_queued_behind_another_seals_the_next_batch() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut first = connect_raw(db.dsn()).await;
+    let mut second = connect_raw(db.dsn()).await;
+    let observer = connect_raw(db.dsn()).await;
+    insert_recompute(&first, "seg_0", "before").await;
+
+    let held = first.transaction().await.expect("begin");
+    let pid: i32 = held
+        .query_one(
+            "select pg_backend_pid() from segment_pointer for update",
+            &[],
+        )
+        .await
+        .expect("hold the pointer")
+        .get(0);
+    let queued = tokio::spawn(async move {
+        let outcome = seal::seal(&mut second, "wake").await;
+        (second, outcome)
+    });
+    testkit::wait_blocked_behind(&observer, pid, Duration::from_secs(60), || {
+        queued.is_finished()
+    })
+    .await
+    .expect("the second seal queues on the pointer");
+    held.batch_execute(
+        "update segments set state = 'sealed', sealed_at = now(), \
+                fence_snapshot = pg_current_snapshot(), row_count = 1, bucket_count = 1, \
+                src_tables = '{}', truncated_tables = '{}' \
+          where seg_seq = 1; \
+         insert into segments (seg_seq, ring_slot, state) values (2, null, 'active'); \
+         update segment_pointer set active_seq = 2",
+    )
+    .await
+    .expect("the first seal");
+    held.commit().await.expect("commit the first seal");
+    let (_, outcome) = queued.await.expect("the second seal's task");
+    assert_eq!(
+        outcome.expect("the second seal").sealed_seg_seq,
+        2,
+        "the queued seal fenced the batch the first one left active"
+    );
+    assert_eq!(active_pointer(&observer).await, (3, 0));
+}
+
 async fn mark_drained(client: &Client, seg_seq: i64) {
     client
         .execute(

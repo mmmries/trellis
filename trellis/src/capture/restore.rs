@@ -129,9 +129,11 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     // and taken a `rot_xid` of this cluster's: a writer that read the mirror
     // before the `setval` above and lands in another slot after this commits
     // then holds that slot until it ends, and its row until a batch applies
-    // it. Nothing waits on that: a seal needs no free slot.
+    // it. Nothing waits on that: a seal needs no free slot. The ring is
+    // emptied below, so no retired lifetime has truncated a row a batch of
+    // this registry holds (`retired_rot_xid`, read by self-check).
     txn.execute(
-        "update ring_slots r set rot_xid = null, \
+        "update ring_slots r set rot_xid = null, retired_rot_xid = null, \
                 state = case when r.slot = p.ring_slot then 'active' else 'retiring' end, \
                 rotated_at = now() \
          from segment_pointer p",
@@ -272,5 +274,79 @@ mod tests {
             .expect("status")
             .get(0);
         assert_eq!(status, "paused");
+    }
+
+    /// Rule 20's restored ring is never wedged: every slot but the pointer's
+    /// is `retiring` with no `rot_xid` and no retired lifetime, and a seal
+    /// goes through at once. Rotation takes a `rot_xid` of this cluster's
+    /// for every slot but defers until a batch has drained (retire proves
+    /// nothing without `S_P`); then it retires the next slot and moves
+    /// writers onto it.
+    #[tokio::test]
+    async fn a_restored_ring_seals_at_once_and_rotates_once_a_batch_drains() {
+        use crate::staging::Rotation;
+        use crate::staging::seal;
+
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut client = testkit::connect_raw(db.dsn()).await;
+        client
+            .batch_execute(
+                "update ring_slots set retired_rot_xid = '4000000000'::xid8; \
+                 insert into seg_1 (src_table, key, op, hop_gen) \
+                 values ('t', 'gone', 'recompute', 0)",
+            )
+            .await
+            .expect("the original cluster's slot state");
+        assert!(super::respond(&mut client, false).await.expect("respond"));
+        let slots: Vec<(i16, String, bool, bool)> = client
+            .query(
+                "select slot, state, rot_xid is null, retired_rot_xid is null \
+                 from ring_slots order by slot",
+                &[],
+            )
+            .await
+            .expect("slots")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                (0, "active".to_string(), true, true),
+                (1, "retiring".to_string(), true, true),
+                (2, "retiring".to_string(), true, true),
+                (3, "retiring".to_string(), true, true),
+            ]
+        );
+        let sealed = seal::seal(&mut client, "wake")
+            .await
+            .expect("a seal needs no free slot")
+            .sealed_seg_seq;
+        assert_eq!(
+            seal::rotate(&mut client).await.expect("rotate"),
+            Rotation::Deferred { ring_slot: 1 },
+            "no batch has drained"
+        );
+        client
+            .execute(
+                "update segments set state = 'drained' where seg_seq = $1",
+                &[&sealed],
+            )
+            .await
+            .expect("drain the batch");
+        assert_eq!(
+            seal::rotate(&mut client).await.expect("rotate"),
+            Rotation::Rotated { from: 0, to: 1 }
+        );
+        let held: i64 = client
+            .query_one(
+                "select count(*) from ring_slots where state = 'retiring' and rot_xid is null",
+                &[],
+            )
+            .await
+            .expect("unfinished slots")
+            .get(0);
+        assert_eq!(held, 0, "rotation recovery took a rot_xid for every slot");
     }
 }
