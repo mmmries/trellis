@@ -255,6 +255,18 @@ class Daemon(unittest.TestCase):
                 canary.cmd_run(args)
             self.assertEqual(order, ["quiet_point", "adopt", "round"])
 
+    def test_cap_wal_sets_and_reloads_as_the_admin_role(self):
+        h = mock.Mock()
+        canary.cap_wal(h)
+        self.assertEqual(
+            [c.args[0] for c in h.psql.call_args_list],
+            [
+                "alter system set min_wal_size = '32MB'",
+                "alter system set max_wal_size = '256MB'",
+                "select pg_reload_conf()",
+            ],
+        )
+
     def test_upgrade_sees_a_040_claim(self):
         """0.4.0 logs "claimed the instance", not "taking over"; the upgrade must still see it."""
         with tempfile.TemporaryDirectory() as d:

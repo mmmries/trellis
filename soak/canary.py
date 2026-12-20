@@ -52,6 +52,9 @@ POLL_SECS = 30  # how often the daemon looks for a bench reservation and beats
 CHURN_EVERY = 86400
 SUMMARY_EVERY = 7 * 86400
 HANDOVER_SECS = 300
+# The canary's WAL cap (#2415), so the cluster's disk stays near its budget. chaos.py's soak and
+# chaos runs keep their 4GB.
+WAL_SETTINGS = {"min_wal_size": "32MB", "max_wal_size": "256MB"}
 MIN_FREE_GB = 20
 # `trellis self-check` (0.5.0 on): exit 0 converged, 1 error or failed job, 2 diverged, 3 inconclusive.
 SELF_CHECK_TIMEOUT_S = 120  # per page of a job, waiting for a target to catch up
@@ -1030,6 +1033,13 @@ def cmd_provision(args):
     print(f"canary provisioned in {c.cluster} on {c.version(h.bin)}")
 
 
+def cap_wal(h):
+    """Cap the WAL on every daemon start; both settings reload, so a cluster set up with 4GB gets it too."""
+    for name, value in WAL_SETTINGS.items():
+        h.psql(f"alter system set {name} = '{value}'", db="postgres")
+    h.psql("select pg_reload_conf()", db="postgres")
+
+
 def cmd_run(args):
     c = Canary(args.home, args.port)
     if not c.provisioned():
@@ -1040,6 +1050,7 @@ def cmd_run(args):
         h.stop_all()  # whatever an earlier daemon left
         h.aborting.clear()
         h.pg_start()
+        cap_wal(h)
         h.event(f"canary daemon on {c.version(h.bin)}; logs in {h.run_dir}")
         if c.status.get("state") == "failed":
             hold(c, h)

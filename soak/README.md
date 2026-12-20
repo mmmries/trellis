@@ -117,8 +117,9 @@ soak/canary.py status                                       # status.json and th
   and deletes at the newest ids (`loadgen.py --track-orders`). Autovacuum reuses the freed pages.
   The churn returns the files to the live size: the weekly `vacuum full orders` compacts the
   source, and a redefine rebuilds a target and its hidden tables (`order_view`, the one that grows
-  with `orders`, every five days). `pg_wal` is outside this: Postgres keeps recycled segments, up
-  to `max_wal_size` (4 GB).
+  with `orders`, every five days). `pg_wal` is outside this: the daemon caps it at every start
+  (`min_wal_size` 32 MB, `max_wal_size` 256 MB, through `ALTER SYSTEM`), where soak and chaos runs
+  keep 4 GB. The extra checkpoints step the WAL-rate and latency series in `perf.jsonl` at that change.
 - **Quiet points.** After every round, churn and upgrade (each a line in `history.tsv`). A quiet
   point holds only on correctness or a fault that doesn't recover:
   - every definition `live` and the oracle at no differences within 15 minutes;
