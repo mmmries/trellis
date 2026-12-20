@@ -78,18 +78,26 @@ pub struct SealOutcome {
     pub next_ring_slot: i16,
 }
 
-/// Fetches the currently active segment's `(seg_seq, ring_slot)` from the
-/// pointer — a plain read, no lock (see `trellis::staging::append`).
+/// Fetches the active segment's `(seg_seq, ring_slot)` from the pointer
+/// table with the row locked `FOR UPDATE`: phase 1's first statement.
 ///
-/// This reads the `segment_pointer` table, not the `ring_slot_mirror`
-/// sequence ring writers read ([`append::active_ring_slot`]), on purpose:
-/// the seal's own statements run at `READ COMMITTED`, and the table is the
+/// This reads `segment_pointer`, not the `ring_slot_mirror` sequence ring
+/// writers read ([`append::active_ring_slot`]), on purpose: the table is the
 /// registry's authority for `active_seq`. The two disagree between phase 1's
 /// commit and phase 2's mirror set, which the fence argument in
 /// [`seal_phase2`] depends on.
+///
+/// The pointer comes before every `segments` row phase 1 writes, as in a
+/// restore's response (`capture::restore::respond`), which holds the
+/// pointer while it deletes every segment row; a seal that held the active
+/// row while it waited for the pointer would deadlock with it. It also
+/// serializes two sealers.
 async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), StagingError> {
     let row = client
-        .query_typed_one("select active_seq, ring_slot from segment_pointer", &[])
+        .query_typed_one(
+            "select active_seq, ring_slot from segment_pointer for update",
+            &[],
+        )
         .await?;
     Ok((row.get(0), row.get(1)))
 }
@@ -226,7 +234,7 @@ pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingErro
     // after this transaction commits.
     super::ring_index::create_before_flip(&*txn, next_ring_slot).await?;
 
-    // Flip the pointer last.
+    // Flip the pointer (locked since the first statement).
     txn.execute(
         "update segment_pointer set active_seq = $1, ring_slot = $2",
         &[&next_seg_seq, &next_ring_slot],

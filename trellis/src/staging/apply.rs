@@ -4545,6 +4545,11 @@ pub(crate) async fn apply_page(
     plan.retries_succeeded
         .store(retried, std::sync::atomic::Ordering::Relaxed);
 
+    // 4c. The rebuilds a `TRUNCATE` of a 1-1 `JOIN`'s `b` starts, before
+    // the segment rows step 5 locks: the start's segment stamp takes the
+    // segment pointer, which seal phase 1 locks before a segment's row.
+    super::join_one_to_one::start_rebuilds(txn, &join1_rebuilds).await?;
+
     // 5. Completion, one statement per segment (each has its own
     // `seg_claims` rows and `drained_mask`). A page that isn't its buckets'
     // last instead checks the claim and advances their cursor. See
@@ -4556,11 +4561,6 @@ pub(crate) async fn apply_page(
         super::holdup::clear(txn, step).await?;
         segments_drained.push((step.seg_seq, batch_drained));
     }
-
-    // 5b. The rebuilds a `TRUNCATE` of a 1-1 `JOIN`'s `b` starts, after the
-    // segment rows step 5 locked: the start's segment stamp takes the
-    // segment pointer, which seal phase 1 updates after a segment's row.
-    super::join_one_to_one::start_rebuilds(txn, &join1_rebuilds).await?;
 
     // 6. Wake anything awaiting convergence.
     txn.execute("select pg_notify($1, '')", &[&wake_channel])
