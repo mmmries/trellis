@@ -47,8 +47,8 @@
 //! now carries the same invariant, or delete the plant if the invariant is
 //! gone.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// The environment variable that arms a plant, by its [`Plant::name`].
 /// Unset or empty arms nothing.
@@ -939,6 +939,29 @@ pub enum Plant {
     /// `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`
     /// and `a_truncate_raises_only_its_own_tables_floors`.
     JoinTruncateRaisesFromFloor,
+    /// #2193 rule 29: no page predates a build
+    /// (`staging::ledger::page_may_predate_build` answers no), so a page
+    /// below the start applies a change whose later change a page drained
+    /// before the start, unapplied, and a chunk can't find the deleted key.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_below_the_start_re_derives_a_key_deleted_before_it`.
+    PredateNever,
+    /// #2193 rule 29: the predate test reads the newest fence instead of
+    /// `S_{first-1}`, so a page below the start drained after a later seal
+    /// sees the start and applies a stale change.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_below_the_start_re_derives_after_later_seals`.
+    PredateNewestFence,
+    /// #2193 rule 32: a page applies the definition list it read before its
+    /// claim (`staging::apply`'s `drain_segments`), so a start that commits
+    /// between the two leaves the page applying none of a definition whose
+    /// later pages, above a fence that shows the start, apply.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_reads_its_definitions_after_it_claims`.
+    DefinitionsBeforeClaim,
 }
 
 impl Plant {
@@ -1047,6 +1070,9 @@ impl Plant {
         Plant::DrainBarrierOff,
         Plant::Join1TruncateKeepsLaterJoined,
         Plant::JoinTruncateRaisesFromFloor,
+        Plant::PredateNever,
+        Plant::PredateNewestFence,
+        Plant::DefinitionsBeforeClaim,
     ];
 
     /// The name [`PLANT_ENV`] takes.
@@ -1156,6 +1182,9 @@ impl Plant {
             Plant::DrainBarrierOff => "drain_barrier_off",
             Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
             Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",
+            Plant::PredateNever => "predate_never",
+            Plant::PredateNewestFence => "predate_newest_fence",
+            Plant::DefinitionsBeforeClaim => "definitions_before_claim",
         }
     }
 
@@ -1181,6 +1210,8 @@ impl Plant {
                 | Plant::CaptureSkipNestedReread
                 | Plant::DrainBarrierOff
                 | Plant::Join1TruncateKeepsLaterJoined
+                | Plant::PredateNewestFence
+                | Plant::DefinitionsBeforeClaim
         )
     }
 }
@@ -1266,6 +1297,34 @@ fn snapshot_ids(snapshot: &str) -> impl Iterator<Item = u64> + '_ {
         .split([':', ','])
         .filter(|id| !id.is_empty())
         .map(|id| id.parse::<u64>().expect("a snapshot id"))
+}
+
+/// [`Plant::DefinitionsBeforeClaim`]'s lists: the applying definitions each
+/// drain read before its claim, by the task it runs in, so drains of
+/// concurrent tests in one process keep their own.
+static EARLY_DEFINITIONS: Mutex<Vec<(Option<tokio::task::Id>, Vec<i64>)>> = Mutex::new(Vec::new());
+
+/// Records `ids` as the definitions the running task's drain read before
+/// its claim ([`Plant::DefinitionsBeforeClaim`]).
+pub(crate) fn set_early_definitions(ids: Vec<i64>) {
+    let task = tokio::task::try_id();
+    let mut lists = EARLY_DEFINITIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    lists.retain(|(t, _)| *t != task);
+    lists.push((task, ids));
+}
+
+/// The list [`set_early_definitions`] recorded for the running task, if
+/// any.
+pub(crate) fn early_definitions() -> Option<Vec<i64>> {
+    let task = tokio::task::try_id();
+    EARLY_DEFINITIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(t, _)| *t == task)
+        .map(|(_, ids)| ids.clone())
 }
 
 /// The hook of a site whose precondition costs a query the correct path

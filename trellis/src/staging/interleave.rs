@@ -296,6 +296,12 @@ pub enum PausePoint {
     /// before anything else. The target is as for
     /// [`PausePoint::BeforeCallFence`].
     AfterCallFence,
+    /// At the start of a drain call (`super::apply`'s `drain_segments`),
+    /// before its claim, for the target `drain`. Waits as
+    /// [`pause_between_transactions`] does, holding no snapshot, so batches
+    /// seal and builds start here; the batch the drain names need only be
+    /// fenced by the time it is released.
+    BeforeDrainClaim,
 }
 
 /// What a frozen worker reports when it reaches its armed point.
@@ -666,6 +672,12 @@ async fn stall(point: PausePoint) {
 
 tokio::task_local! {
     static SCOPE: Arc<PauseScope>;
+}
+
+/// Whether the running task runs inside a [`PauseScope`], so that a caller
+/// can skip the work a pause needs (a pooled session) outside one.
+pub(crate) fn in_scope() -> bool {
+    SCOPE.try_with(|_| ()).is_ok()
 }
 
 /// Runs `drain` with `scope`'s points armed for it alone.

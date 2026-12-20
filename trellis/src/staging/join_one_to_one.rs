@@ -1581,10 +1581,7 @@ async fn planted_keep_later_joined(
 /// the build's chunks, not the page, rewrite the target rows. A definition
 /// that doesn't apply any more (paused since the page read the catalog) is
 /// left to its `RESUME`. The caller holds the definitions' rows and
-/// their lock rows `FOR UPDATE`, and calls this before it locks its
-/// segments' rows to mark them drained: the start's segment stamp takes the
-/// segment pointer `FOR SHARE`, and seal phase 1 locks the pointer before
-/// any segment's row.
+/// their lock rows `FOR UPDATE`.
 pub(crate) async fn start_rebuilds(txn: &Transaction<'_>, ids: &[i64]) -> Result<(), ApplyError> {
     // Planted bug: the truncate starts no rebuild. See `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]

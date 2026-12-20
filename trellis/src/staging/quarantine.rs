@@ -3823,8 +3823,8 @@ pub(crate) async fn resume_pairs(
         }
         // A 1-1 `JOIN` has no field build: it is rebuilt in place, which
         // writes every field that isn't paused, under the definition row
-        // taken above and then its lock row ([`super::build::BuildStarts::stamp`],
-        // last), as a rebuild's start takes them.
+        // taken above and then its lock row ([`super::build::BuildStarts::stamp`]),
+        // as a rebuild's start takes them.
         if join1 && !unbuilt {
             let started = super::build::start_rebuilds(&*txn, vec![def.id]).await?;
             started.stamp(&*txn).await?;
