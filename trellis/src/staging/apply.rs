@@ -261,6 +261,19 @@ pub enum ApplyError {
         src_table: String,
         key: String,
     },
+    /// `super::quarantine::release_key` (or the automatic retry's release)
+    /// of a key of a group-basis aggregate or an aggregate over a `JOIN`,
+    /// whose recompute of the key's groups failed for the data again
+    /// (`error`): the cause is still there. The recompute was rolled back
+    /// whole and the key is held again, with a new `poisoned_at` and the
+    /// failure recorded, as an eviction holds it; its parked changes stay
+    /// parked. Fix the cause, then release it again.
+    ReleaseHeldAgain {
+        transform: String,
+        src_table: String,
+        key: String,
+        error: String,
+    },
     /// A column pause, resume, fuse trip or cascade pair, or a build's
     /// release of capture-widen pauses, waited for the column-pause lock
     /// (`crate::locks::lock_column_pauses`) past its transaction's
@@ -358,6 +371,8 @@ impl ApplyError {
             // A wait that ran out, not a fault: the release changed nothing
             // and the same call succeeds once the table's pages commit.
             ApplyError::ReleaseLockTimeout { .. } => ErrorCode::Timeout,
+            // The data still fails, as the eviction's did.
+            ApplyError::ReleaseHeldAgain { .. } => ErrorCode::Validation,
             // The same kind of wait, on the column-pause lock.
             ApplyError::ColumnPauseLockTimeout(_) => ErrorCode::Timeout,
             // The schema blocks the request, as define's own refusal does.
@@ -395,6 +410,7 @@ impl ApplyError {
             ApplyError::TransformNotPaused { .. } => ErrorId(177),
             ApplyError::KeyNotHeld { .. } => ErrorId(178),
             ApplyError::ReleaseLockTimeout { .. } => ErrorId(179),
+            ApplyError::ReleaseHeldAgain { .. } => ErrorId(259),
             ApplyError::ColumnPauseLockTimeout(err) => err.error_id(),
             ApplyError::ResumeRefused { reason, .. } => reason.error_id(),
             ApplyError::TruncateWithoutLsn { .. } => ErrorId(182),
@@ -524,6 +540,16 @@ impl crate::error_code::Message for ApplyError {
                  alter or column build on it, which hold its version fence); nothing changed \
                  and the key is still held: retry the release"
             ),
+            ApplyError::ReleaseHeldAgain {
+                transform,
+                src_table,
+                key,
+                error,
+            } => write!(
+                f,
+                "key {key:?} of '{src_table}' still fails for '{transform}' ({error}); it is \
+                 held again: fix the cause, then release it again"
+            ),
             ApplyError::ColumnPauseLockTimeout(err) => write!(f, "{err}"),
             ApplyError::ResumeRefused {
                 transform,
@@ -597,6 +623,7 @@ impl std::error::Error for ApplyError {
             | ApplyError::TransformNotPaused { .. }
             | ApplyError::KeyNotHeld { .. }
             | ApplyError::ReleaseLockTimeout { .. }
+            | ApplyError::ReleaseHeldAgain { .. }
             | ApplyError::TruncateWithoutLsn { .. }
             | ApplyError::DefinitionFailsAlone { .. } => None,
         }
