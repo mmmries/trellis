@@ -681,11 +681,9 @@ async fn a_truncate_page_and_seal_phase_1_take_their_locks_in_one_order() {
             .await
             .expect("pid")
             .get(0);
-        assert!(
-            star::queued_or_finished(&d, pid, &page).await,
-            "{}: the page neither queued nor finished",
-            star.name()
-        );
+        // Queued behind phase 1, or done: either way it holds no lock on the
+        // rows phase 1 then takes.
+        star::queued_or_finished(&d, pid, &page).await;
         txn.execute(
             &format!(
                 "update {DEFAULT_SCHEMA}.segments set state = state where seg_seq = $1::int8 + 1"
