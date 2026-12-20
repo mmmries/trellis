@@ -17,4 +17,4 @@
 -- Declares no catalog floor: V28 already raised it to 0.5.0, so no older
 -- release reads a registry row without a slot.
 alter table segments alter column ring_slot drop not null;
-alter table ring_slots add column retired_rot_xid xid8;
+alter table ring_slots add column if not exists retired_rot_xid xid8;
