@@ -265,6 +265,7 @@ const ASSIGNED: &[&str] = &[
     "T0256 Error::TakeoverTimeout",
     "T0257 Error::RollbackTarget",
     "T0258 StagingError::MissingFence",
+    "T0259 ApplyError::ReleaseHeldAgain",
 ];
 
 /// Every `.rs` file under `src/` but this one, as (path, text): read at test

@@ -83,7 +83,9 @@ work is gone. Drop the skip instead and both batches claim it.
 
 The seal is **one transaction**:
 
-1. lock the pointer row, so two sealers take turns;
+1. lock the pointer row `FOR UPDATE`, so two sealers take turns. The pointer
+   comes first, before any `segments` row, as a restore's response takes it
+   ([lock order](05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap));
 2. fence the active row with the statement's own snapshot `S_k`, and size the
    batch over that window **in the same statement** (below);
 3. insert the next active row, untagged;

@@ -289,6 +289,7 @@ pub async fn run_convergence_with_source_ddl_allowing(
             &model.defs,
             op_index,
             &unindexed,
+            event.map(|e| e.table.as_str()),
             |def| allowed_for(event, &model.defs, def, &gaps),
         )
         .await?;
@@ -1017,8 +1018,5 @@ mod tests {
         assert_eq!(allowed_for(Some(&event), &defs, &defs[0], &gaps), gaps);
         assert_eq!(allowed_for(Some(&event), &defs, &defs[1], &gaps), gaps);
         assert!(allowed_for(Some(&event), &defs, &defs[2], &gaps).is_empty());
-        // The chain's head is where the repair backfills.
-        assert_eq!(super::super::judge::root_source(&defs, &defs[1]), "s");
-        assert_eq!(super::super::judge::root_source(&defs, &defs[2]), "other");
     }
 }

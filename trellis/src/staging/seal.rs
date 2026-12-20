@@ -903,18 +903,59 @@ pub(crate) fn literal_window_sql(
     window_sql_spelled(&w, columns, &literal(&w.fence), &s_prev)
 }
 
-/// SQL over ring row `row_txid`: true when the fence `fence` doesn't show
-/// the row, located by `row_txid` literals alone (`xmax` and the
-/// in-progress list), so a slot's `row_txid` index serves it.
-pub(crate) fn unseen_by_fence_sql(fence: &str) -> String {
-    let bounds = Fence::new(fence.to_string()).bounds;
-    let past = format!("row_txid >= {}", xid8_literal(bounds.xmax));
-    if bounds.xip.is_empty() {
-        past
-    } else {
-        let xip: Vec<String> = bounds.xip.iter().map(|&x| xid8_literal(x)).collect();
-        format!("({past} or row_txid in ({}))", xip.join(", "))
+/// A fence's `pg_snapshot` text and the ids that locate the rows it doesn't
+/// show, as `xid8` literals: its `xmax` and its in-progress list. The ids are
+/// read from the text as full 64-bit `xid8`s, never cut to a 32-bit `xid`,
+/// whose wraparound order would misplace a row across an epoch boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FenceXids {
+    /// The fence's text, after the `fence_xid32` plant's rewrite.
+    pub(crate) text: String,
+    /// `xmax(fence)`.
+    pub(crate) xmax: String,
+    /// `xip(fence)`, one literal each.
+    pub(crate) xip: Vec<String>,
+}
+
+impl FenceXids {
+    /// # Panics
+    ///
+    /// On text that isn't a `pg_snapshot`'s (see [`FenceBounds::parse`]).
+    pub(crate) fn of(fence: &str) -> Self {
+        let fence = Fence::new(fence.to_string());
+        FenceXids {
+            xmax: xid8_literal(fence.bounds.xmax),
+            xip: fence.bounds.xip.iter().map(|&x| xid8_literal(x)).collect(),
+            text: fence.text,
+        }
     }
+
+    /// SQL: ` or {column} in (…)` over the in-progress list, or nothing
+    /// when it is empty.
+    pub(crate) fn in_progress_arm(&self, column: &str) -> String {
+        if self.xip.is_empty() {
+            String::new()
+        } else {
+            format!(" or {column} in ({})", self.xip.join(", "))
+        }
+    }
+
+    /// SQL over the `xid8` `column`: true when the fence doesn't show it,
+    /// `column >= xmax` or `column` in the in-progress list, so a slot's
+    /// `row_txid` index serves it.
+    pub(crate) fn unseen_sql(&self, column: &str) -> String {
+        format!(
+            "({column} >= {}{})",
+            self.xmax,
+            self.in_progress_arm(column)
+        )
+    }
+}
+
+/// SQL over ring row `row_txid`: true when the fence `fence` doesn't show
+/// the row ([`FenceXids::unseen_sql`]).
+pub(crate) fn unseen_by_fence_sql(fence: &str) -> String {
+    FenceXids::of(fence).unseen_sql("row_txid")
 }
 
 fn xid8_literal(xid: u64) -> String {

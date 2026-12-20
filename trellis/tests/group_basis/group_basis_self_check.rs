@@ -668,28 +668,7 @@ async fn ring_reads(d: &Driver) -> std::collections::BTreeMap<String, u64> {
     let plan = trellis::staging::self_check::explain_page_executed(d.pool(), "agg", None, 10)
         .await
         .expect("explain the page as run");
-    let mut reads = std::collections::BTreeMap::new();
-    for line in plan.lines().filter(|l| l.contains(" on seg_")) {
-        let table = line
-            .split(" on ")
-            .nth(1)
-            .and_then(|t| t.split_whitespace().next())
-            .expect("a table")
-            .to_string();
-        assert!(
-            line.contains(&format!("using {table}_row_txid_idx on {table}")),
-            "{table} is not read through its row_txid index: {line}\n{plan}"
-        );
-        // Postgres 18 prints `rows=` with two decimals, earlier versions as
-        // an integer.
-        let rows = line
-            .split("rows=")
-            .nth(1)
-            .and_then(|r| r.split([' ', ')']).next())
-            .and_then(|r| r.parse::<f64>().ok())
-            .expect("the rows the read returned");
-        *reads.entry(table).or_default() += rows.round() as u64;
-    }
+    let reads = crate::support::plans::slot_reads_by_row_txid_index(&plan);
     assert_eq!(reads.len(), 4, "every ring slot is read: {plan}");
     reads
 }

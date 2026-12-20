@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use testkit::TestCluster;
 use tokio_postgres::Client;
 use trellis::capture::install::{self, Installed, Progress, SINGLE_TRANSACTION_TABLES};
-use trellis::capture::sql::{CaptureSpec, drop_node_trigger_statements};
+use trellis::capture::sql::{CaptureSpec, drop_quoted_node_trigger_statements};
 use trellis::config::DEFAULT_SCHEMA;
 
 use crate::support::pipeline;
@@ -272,9 +272,7 @@ async fn a_tree_of_one_hundred_tables_installs_in_one_transaction_and_reinstalls
     // restores only that node.
     client
         .batch_execute(
-            &drop_node_trigger_statements(DEFAULT_SCHEMA, "public.r_7")
-                .unwrap()
-                .join(";"),
+            &drop_quoted_node_trigger_statements(DEFAULT_SCHEMA, "\"public\".\"r_7\"").join(";"),
         )
         .await
         .expect("drop one node's triggers");
@@ -533,9 +531,7 @@ async fn a_leaf_detached_stripped_and_reattached_gets_its_triggers_back() {
         .expect("detach");
     client
         .batch_execute(
-            &drop_node_trigger_statements(DEFAULT_SCHEMA, "public.r_2")
-                .unwrap()
-                .join(";"),
+            &drop_quoted_node_trigger_statements(DEFAULT_SCHEMA, "\"public\".\"r_2\"").join(";"),
         )
         .await
         .expect("strip");
@@ -714,6 +710,85 @@ async fn uninstalling_a_root_drops_the_triggers_of_a_leaf_detached_since() {
             .expect("uninstall")
     ));
     assert!(trigger_map(&client).await.is_empty());
+}
+
+/// A captured tree of `leaves` leaves, changed by `ddl` after its install,
+/// uninstalls and leaves no capture trigger behind (#2390).
+async fn uninstall_after(leaves: usize, ddl: &str) {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect(db.dsn()).await;
+    client.batch_execute(&flat(leaves)).await.expect("tree");
+    landed(
+        install::install(&mut client, DEFAULT_SCHEMA, &spec("public.r"), None)
+            .await
+            .expect("install"),
+    );
+    client.batch_execute(ddl).await.expect("ddl");
+    assert!(landed(
+        install::uninstall(&mut client, DEFAULT_SCHEMA, "public.r", None)
+            .await
+            .expect("uninstall names every node quoted")
+    ));
+    assert!(trigger_map(&client).await.is_empty());
+}
+
+/// A captured leaf renamed to a name holding a `.` (or a `"`) still carries
+/// its triggers.
+async fn uninstall_after_renaming_a_leaf(leaves: usize, new_name: &str, detach: bool) {
+    let quoted = format!("\"{}\"", new_name.replace('"', "\"\""));
+    let mut ddl = format!("alter table public.r_2 rename to {quoted}");
+    if detach {
+        ddl.push_str(&format!(
+            "; alter table public.r detach partition public.{quoted}"
+        ));
+    }
+    uninstall_after(leaves, &ddl).await;
+}
+
+#[tokio::test]
+async fn uninstall_drops_the_triggers_of_a_captured_leaf_renamed_to_a_dotted_name() {
+    uninstall_after_renaming_a_leaf(4, "items.p3", false).await;
+}
+
+#[tokio::test]
+async fn uninstall_drops_the_triggers_of_a_captured_leaf_renamed_to_a_quoted_name() {
+    uninstall_after_renaming_a_leaf(4, "it\"ems", false).await;
+}
+
+#[tokio::test]
+async fn uninstall_drops_the_triggers_of_a_detached_leaf_with_a_dotted_name() {
+    uninstall_after_renaming_a_leaf(4, "items.p3", true).await;
+}
+
+#[tokio::test]
+async fn node_by_node_uninstall_drops_the_triggers_of_a_leaf_renamed_to_a_dotted_name() {
+    uninstall_after_renaming_a_leaf(SINGLE_TRANSACTION_TABLES + 1, "items.p3", false).await;
+}
+
+/// `"public"."x.y"` and `"public.x"."y"` read the same as unquoted text.
+const TWO_LEAVES_ONE_TEXT: &str = "alter table public.r_2 rename to \"x.y\"; \
+     create schema \"public.x\"; \
+     alter table public.r_3 set schema \"public.x\"; \
+     alter table \"public.x\".r_3 rename to y";
+
+#[tokio::test]
+async fn uninstall_drops_the_triggers_of_two_leaves_whose_unquoted_names_collide() {
+    uninstall_after(4, TWO_LEAVES_ONE_TEXT).await;
+}
+
+#[tokio::test]
+async fn node_by_node_uninstall_drops_the_triggers_of_two_leaves_whose_unquoted_names_collide() {
+    uninstall_after(SINGLE_TRANSACTION_TABLES + 1, TWO_LEAVES_ONE_TEXT).await;
+}
+
+#[tokio::test]
+async fn node_by_node_uninstall_drops_the_triggers_of_a_leaf_moved_to_a_dotted_schema() {
+    uninstall_after(
+        SINGLE_TRANSACTION_TABLES + 1,
+        "create schema \"my.s\"; alter table public.r_2 set schema \"my.s\"",
+    )
+    .await;
 }
 
 /// A writer that names a leaf locks only the leaf, but a one-transaction
