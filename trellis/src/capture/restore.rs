@@ -93,8 +93,10 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     // delete takes, so this lock adds none of its own. Retire's `NOWAIT`
     // then skips a slot this response holds, and this wait never meets a
     // reader (they take `ACCESS SHARE`, which `ROW EXCLUSIVE` admits): it
-    // meets only a retire mid-transaction, which waits on no lock this
-    // response holds, because a seal takes the pointer first.
+    // meets only a retire mid-transaction or a `row_txid` index build
+    // (`SHARE`, `staging::ring_index`). Neither waits on a lock this
+    // response holds: a seal, whose rows a retire can wait on, takes the
+    // pointer first, and a build takes no row lock.
     txn.batch_execute("lock table seg_0, seg_1, seg_2, seg_3 in row exclusive mode")
         .await?;
     let pauses = definitions.iter().map(|row| {
@@ -120,6 +122,11 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
         )
         .await?
         .get(0);
+    // In `seg_seq` order, as a page's completion takes them: a bare delete
+    // takes them in heap order, a newer row before an older one held by a
+    // page that then waits on the newer (`40P01`).
+    txn.execute("select 1 from segments order by seg_seq for update", &[])
+        .await?;
     txn.execute("delete from segments", &[]).await?;
     txn.execute(
         "insert into segments (seg_seq, ring_slot, state) \
@@ -468,6 +475,107 @@ mod tests {
             .expect("the retire's row delete waits on no one");
         assert_eq!(deleted, 1);
         retire.commit().await.expect("retire commits");
+
+        let (_, responded) = responding.await.expect("response task");
+        assert!(
+            responded.expect("the response finishes"),
+            "the response ran"
+        );
+    }
+
+    /// A multi-segment page's completion and a restore's response: the page
+    /// takes each segment's row `FOR NO KEY UPDATE`, ascending `seg_seq`, one
+    /// statement per segment, and holds them to its commit. The response
+    /// takes every row; in heap order, a newer row stored before an older
+    /// one is taken first, and the two wait on each other (`40P01`). Taken
+    /// in `seg_seq` order, the response queues on the older row holding no
+    /// row the page still needs.
+    #[tokio::test]
+    async fn a_page_completion_and_a_restore_response_take_segments_in_one_order() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let connect = || async {
+            let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .batch_execute(&format!(
+                    "set search_path to {}, public; \
+                     set lock_timeout = '20s'; set deadlock_timeout = '100ms'",
+                    crate::config::DEFAULT_SCHEMA
+                ))
+                .await
+                .expect("session settings");
+            client
+        };
+        let mut setup = connect().await;
+        crate::staging::seal::seal_phase1(&mut setup)
+            .await
+            .expect("seal");
+        // Rewrites segment 1's row so it is stored after segment 2's: a heap
+        // scan meets 2 first.
+        setup
+            .execute("update segments set state = state where seg_seq = 1", &[])
+            .await
+            .expect("move segment 1's row");
+        let heap_order: Vec<i64> = setup
+            .query("select seg_seq from segments", &[])
+            .await
+            .expect("heap order")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(heap_order, [2, 1], "the scan meets the newer row first");
+
+        // The page's completion, segment by segment
+        // (`staging::apply::end_segment_step`'s row lock), paused between
+        // its two segments.
+        let mut pager = connect().await;
+        let pager_pid: i32 = pager
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .expect("pid")
+            .get(0);
+        let page = crate::fence::begin(&mut pager).await.expect("txn");
+        page.execute(
+            "select bucket_count from segments where seg_seq = 1 for no key update",
+            &[],
+        )
+        .await
+        .expect("the page's first segment");
+
+        let mut responder = connect().await;
+        let responder_pid: i32 = responder
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .expect("pid")
+            .get(0);
+        let responding = tokio::spawn(async move {
+            let responded = super::respond(&mut responder, false).await;
+            (responder, responded)
+        });
+        let watcher = connect().await;
+        // A lock state the response reaches once, not a convergence.
+        assert_eq!(
+            testkit::wait_blocked_behind(
+                &watcher,
+                pager_pid,
+                std::time::Duration::from_secs(60),
+                || false,
+            )
+            .await,
+            Some(responder_pid)
+        );
+        page.execute(
+            "select bucket_count from segments where seg_seq = 2 for no key update",
+            &[],
+        )
+        .await
+        .expect("the page's second segment waits on no one");
+        page.commit().await.expect("page commits");
 
         let (_, responded) = responding.await.expect("response task");
         assert!(
