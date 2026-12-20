@@ -2162,8 +2162,7 @@ fn housekeeping_interval(configured: Duration, reclaim_ttl: Duration) -> Duratio
     configured.min(reclaim_ttl / 6)
 }
 
-/// When [`maintenance_loop`] next runs its housekeeping: recovery of
-/// stuck seals, the four reclaims, retirement, tombstone collection and the
+/// When [`maintenance_loop`] next runs its housekeeping: the four reclaims, retirement, tombstone collection and the
 /// segment gauge. Pure over an injected `now`, so the schedule is tested
 /// without a database or a clock.
 ///

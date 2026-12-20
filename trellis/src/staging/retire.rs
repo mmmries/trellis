@@ -11,7 +11,7 @@
 //! prefix alone ([`prune_registry`]).
 //!
 //! [`retire_drained_segments`] is the retirement pass, run by
-//! [`crate::client`]'s maintenance loop and as `seal_if_due`'s
+//! [`crate::client`]'s maintenance loop and as `rotate_if_due`'s
 //! one `RingFull` retry
 //! (docs/staging-and-claiming/06-cleanup-and-reclaim.md#who-runs-the-sweeps).
 //!

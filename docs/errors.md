@@ -1527,16 +1527,15 @@ Another process holds the staging worker's lock; this one stands by
 
 ### T0185 RingFull
 
-The staging ring has no free slot to seal into: drains are behind
-([backpressure](staging-and-claiming/02-the-staging-ring.md#ring-size-and-backpressure)).
-Capture keeps appending to the active segment meanwhile. If it persists,
-check that drain workers are live
+Rotation can't move writers to the next ring slot: it isn't retired yet.
+Nothing is refused: seals go on, and the active slot grows meanwhile. If it
+persists, check that drain workers are live
 ([`has_live_drain_workers`](embedding.md#detecting-it-has_live_drain_workers-and-has_live_staging_worker)),
 and watch free disk ([ring sizing](recommendations.md#ring-sizing)).
 
 ### T0186 SealGateBlocked
 
-A seal waited for its predecessor's writers.
+No longer raised: the seal has no gate.
 
 ### T0187 Raced
 
@@ -1544,8 +1543,9 @@ Another worker advanced the ring first.
 
 ### T0188 UnfencedSealedSegment
 
-A sealed segment has no fence yet: a crash between the seal's two steps. The
-drain skips it until the staging worker's recovery pass fences it.
+A sealed segment has no fence yet: an older release crashed between its
+seal's two steps. The drain skips it until the staging worker's next seal
+fences it.
 
 ## Internal errors
 

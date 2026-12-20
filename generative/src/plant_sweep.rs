@@ -156,7 +156,8 @@ pub enum PlantPath {
     /// writer stays open across a rotation, or on a ring an older release
     /// left mid-batch, neither of which a sweep tier draws, so every tier
     /// lists them in its `not_gated` with [`NO_RETIRE`]; `trellis`'s
-    /// `retire`, `retire_writers` and `sealing` interleavings pin them.
+    /// `retire`, `retire_writers`, `sealing` and `ring_decoupling`
+    /// interleavings pin them.
     Retire,
 }
 
@@ -169,8 +170,8 @@ pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build st
      trellis's one_to_one_build_start and join_star_truncate pins gate it";
 /// Why no sweep tier gates a [`PlantPath::Retire`] plant.
 pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation or starts \
-     from an older release's ring; staging's retire, retire_writers and sealing interleavings \
-     pin them";
+     from an older release's ring; staging's retire, retire_writers, sealing and \
+     ring_decoupling interleavings pin them";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
 pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \

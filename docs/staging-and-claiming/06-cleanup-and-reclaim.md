@@ -251,8 +251,9 @@ them:
 
 - **A logical restore.** When a `pg_restore` of the database is detected,
   one transaction pauses every definition and deletes every ring row, drained
-  or not, with the segment registry, and frees every slot but the pointer's
-  (`capture::restore`). The rows carry the
+  or not, with the segment registry, and marks every slot but the pointer's
+  `retiring` with no `rot_xid`, so rotation recovery takes one of this
+  cluster's before any retires (`capture::restore`). The rows carry the
   original cluster's positions and transaction ids, and the restored sources
   already hold their changes, which every definition rebuilds from on
   `RESUME`. That `RESUME` first resets the ordering state the dump carried: a
