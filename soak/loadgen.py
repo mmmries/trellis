@@ -57,11 +57,14 @@ def parse_mix(text):
     return weights
 
 
-def params(accounts, orders):
-    # Ids range 20% past the seed so some writes miss and some inserts are new keys.
+def params(accounts, orders, hi=0):
+    # Ids range 20% past the seed so some writes miss and some inserts are new keys. With `hi`
+    # (the newest order id, --track-orders) the range is the `orders` newest ids and 20% past
+    # them, so updates and deletes keep landing on the rows a cleanup leaves.
+    lo, top = (max(1, hi - orders + 1), hi + int(orders * 0.2)) if hi else (1, int(orders * 1.2))
     return {
         "aid": random.randint(1, int(accounts * 1.2)),
-        "oid": random.randint(1, int(orders * 1.2)),
+        "oid": random.randint(lo, top),
         "amt": random.randint(1, 50000),
         "reg": random.randint(1, 50),
         "flag": random.random() < 0.5,
@@ -174,6 +177,30 @@ class Counters:
 
 
 IDLE_PING_SECS = 2.0
+NEWEST_ORDER_SECS = 30  # how stale --track-orders' newest order id may get
+
+
+class NewestOrder:
+    """The newest order id, re-read at most every NEWEST_ORDER_SECS by whichever worker finds it stale."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.hi, self.at = 0, 0.0
+
+    def get(self, conn):
+        with self.lock:
+            if time.time() - self.at < NEWEST_ORDER_SECS:
+                return self.hi
+            self.at = time.time()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("select coalesce(max(id), 0) from orders")
+                hi = cur.fetchone()[0]
+            with self.lock:
+                self.hi = hi
+        except Exception:  # keep the last id; the write itself reports a broken connection
+            pass
+        return self.hi
 
 
 def revive(conn):
@@ -193,7 +220,7 @@ def revive(conn):
         return None
 
 
-def worker(args, weights, pacer, counters):
+def worker(args, weights, pacer, counters, newest=None):
     names, cum = list(weights), list(weights.values())
     conn = None
     last_used = 0.0
@@ -212,8 +239,9 @@ def worker(args, weights, pacer, counters):
                 conn = psycopg2.connect(args.dsn, connect_timeout=5)
                 conn.autocommit = True
             name = random.choices(names, weights=cum)[0]
+            hi = newest.get(conn) if newest else 0
             with conn.cursor() as cur:
-                cur.execute(OPS[name][1], params(args.accounts, args.orders))
+                cur.execute(OPS[name][1], params(args.accounts, args.orders, hi))
                 affected = max(cur.rowcount, 0)
             last_used = time.time()
             with counters.lock:
@@ -244,13 +272,20 @@ def main():
     ap.add_argument(
         "--mix", default="", help="op=weight,…; ops: " + ", ".join(f"{n} ({w})" for n, (w, _) in OPS.items())
     )
+    ap.add_argument(
+        "--track-orders",
+        action="store_true",
+        help="aim order updates and deletes at the --orders newest ids, for a table a cleanup trims from the old end",
+    )
     args = ap.parse_args()
     weights = parse_mix(args.mix)
     segments = parse_schedule(args.schedule or f"steady:{args.secs}", args.tps)
     pacer = Pacer(segments, args.start_at or time.time())
     counters = Counters(len(segments))
+    newest = NewestOrder() if args.track_orders else None
     threads = [
-        threading.Thread(target=worker, args=(args, weights, pacer, counters), daemon=True) for _ in range(args.threads)
+        threading.Thread(target=worker, args=(args, weights, pacer, counters, newest), daemon=True)
+        for _ in range(args.threads)
     ]
     for t in threads:
         t.start()

@@ -43,6 +43,78 @@ class Rounds(unittest.TestCase):
         self.assertEqual(canary.pick_round(len(canary.ROUNDS) + 1), canary.ROUNDS[1])
 
 
+class Trim(unittest.TestCase):
+    def test_sql_keeps_the_newest_ids_and_counts_the_deletes(self):
+        sql = canary.trim_sql(200000, 10000)
+        self.assertIn("id <= (select max(id) from orders) - 200000", sql)
+        self.assertIn("order by id limit 10000", sql)
+        self.assertTrue(sql.endswith("select count(*) from d"))
+
+    def test_trims_batches_until_a_short_one_or_the_cap(self):
+        h = mock.Mock()
+        h.psql.side_effect = ["10", "10", "4"]
+        self.assertEqual(canary.trim_orders(h, 100, 10, 5), 24)
+        self.assertEqual(h.psql.call_count, 3)
+        h.psql.reset_mock(side_effect=True)
+        h.psql.return_value = "10"
+        self.assertEqual(canary.trim_orders(h, 100, 10, 3), 30)  # a backlog drains over rounds
+        self.assertEqual(canary.trim_orders(mock.Mock(psql=mock.Mock(return_value="0")), 100, 10, 3), 0)
+
+    def test_keeps_the_seeds_order_count_by_default(self):
+        """The load aims at the seed's count of newest ids (chaos.start_loadgen), so the trim keeps as many."""
+        h = mock.Mock(cfg={"orders": 1234})
+        h.psql.return_value = "0"
+        canary.trim_orders(h)
+        self.assertIn("max(id) from orders) - 1234 ", h.psql.call_args.args[0])
+
+    def test_a_round_trims_before_its_quiet_point(self):
+        """The trim's deletes must reach the targets before the oracle looks."""
+        order = []
+        with tempfile.TemporaryDirectory() as d:
+            c = canary.Canary(d)
+            h = mock.Mock(run_dir=d)
+            h.worker_names.return_value = []
+            lg = mock.Mock()
+            with (
+                mock.patch.object(canary.chaos, "start_loadgen", return_value=lg) as start,
+                mock.patch.object(canary.chaos, "load_totals", return_value={"rows": 7, "segments": []}),
+                mock.patch.object(canary.chaos, "monitor"),
+                mock.patch.object(canary.chaos, "prober"),
+                mock.patch.object(canary, "bench_active", return_value=False),
+                mock.patch.object(canary.Canary, "beat"),
+                mock.patch.object(canary, "trim_orders", side_effect=lambda h: order.append("trim") or 5),
+                mock.patch.object(canary, "quiet_point", side_effect=lambda *a, **k: order.append(a[4])),
+            ):
+                canary.run_round(c, h, 0, "idle:1")
+            self.assertTrue(start.call_args.kwargs["track_orders"])
+        self.assertEqual(order, ["trim", 12])
+
+
+class OrderWindow(unittest.TestCase):
+    def test_default_ids_are_the_seed_and_20_percent_past(self):
+        ids = {loadgen.params(10, 100)["oid"] for _ in range(2000)}
+        self.assertEqual((min(ids), max(ids)), (1, 120))
+
+    def test_tracked_ids_follow_the_newest_order(self):
+        ids = {loadgen.params(10, 100, hi=5000)["oid"] for _ in range(4000)}
+        self.assertEqual((min(ids), max(ids)), (4901, 5020))
+        self.assertEqual(min(loadgen.params(10, 100, hi=30)["oid"] for _ in range(2000)), 1)
+
+    def test_newest_order_is_read_at_most_every_interval(self):
+        conn = mock.MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = (42,)
+        w = loadgen.NewestOrder()
+        self.assertEqual(w.get(conn), 42)
+        cur.fetchone.return_value = (43,)
+        self.assertEqual(w.get(conn), 42)  # fresh
+        w.at -= loadgen.NEWEST_ORDER_SECS + 1
+        self.assertEqual(w.get(conn), 43)
+        cur.execute.side_effect = RuntimeError("gone")
+        w.at -= loadgen.NEWEST_ORDER_SECS + 1
+        self.assertEqual(w.get(conn), 43)  # keeps the last id
+
+
 class Churn(unittest.TestCase):
     def test_pause_and_redefine_differ_and_exist(self):
         for targets in (list(canary.all_defs()), ["acct_names", "region_totals", "order_view", "region_order_totals"]):
@@ -182,6 +254,18 @@ class Daemon(unittest.TestCase):
             ):
                 canary.cmd_run(args)
             self.assertEqual(order, ["quiet_point", "adopt", "round"])
+
+    def test_cap_wal_sets_and_reloads_as_the_admin_role(self):
+        h = mock.Mock()
+        canary.cap_wal(h)
+        self.assertEqual(
+            [c.args[0] for c in h.psql.call_args_list],
+            [
+                "alter system set min_wal_size = '32MB'",
+                "alter system set max_wal_size = '256MB'",
+                "select pg_reload_conf()",
+            ],
+        )
 
     def test_upgrade_sees_a_040_claim(self):
         """0.4.0 logs "claimed the instance", not "taking over"; the upgrade must still see it."""
