@@ -745,10 +745,32 @@ pub(crate) async fn check(
     }
     let functions = live_functions(&*client, schema, table).await?;
     let found = if partitioned {
-        let tree = super::install::tree_nodes(&*client, table).await?;
+        let mut tree = super::install::tree_nodes(&*client, table).await?;
         let oids: Vec<u32> = tree.iter().map(|(oid, _)| *oid).collect();
+        #[cfg(any(test, feature = "test-util"))]
+        crate::staging::interleave::pause_between_transactions(
+            &*client,
+            crate::staging::interleave::PausePoint::BeforeLiveTriggerRead,
+            table,
+        )
+        .await?;
         let live = live_triggers(&*client, schema, &oids).await?;
-        let report = tree_findings(&tree, &recorded, &live, &functions);
+        let mut report = tree_findings(&tree, &recorded, &live, &functions);
+        // A node dropped after the tree was read reads as a recorded node
+        // whose triggers are gone. The tree read again after the triggers
+        // tells them apart: a node still in it existed, without its
+        // triggers, when they were read (oids aren't reused), and one that
+        // left departed. Reading both in one snapshot instead would hide a
+        // trigger dropped after the snapshot from this pass, whose install
+        // then puts it back.
+        if !report.found.is_empty() {
+            let after = super::install::tree_nodes(&*client, table).await?;
+            let before = tree.len();
+            tree.retain(|(oid, _)| after.iter().any(|(n, _)| n == oid));
+            if tree.len() < before {
+                report = tree_findings(&tree, &recorded, &live, &functions);
+            }
+        }
         let records = report.found.is_empty() && !report.unrecorded.is_empty();
         if !report.departed.is_empty() || records {
             let txn = fenced_transaction(client).await?;
