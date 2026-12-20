@@ -62,6 +62,7 @@ use super::capture_audit::{self, CaptureFault};
 use super::converge;
 use super::error::StagingError;
 use super::holdup::{self, DrainFailure};
+use super::page::PendingFence;
 use super::quarantine::{self, HeldKeys};
 use super::self_check_keyset::Keyset;
 use super::self_check_ring::Ring;
@@ -1099,7 +1100,8 @@ async fn compare_once(
     let mut keyset = Keyset::resolve(&client, pk).await?;
     keyset.set_cursor(scope.after.as_deref())?;
     let columns = image_columns(&client, def, pk).await?;
-    let sql = page_sql(def, pk, &keyset, &comparable, columns)?;
+    let fence = PendingFence::read(&**client).await?;
+    let sql = page_sql(def, pk, &keyset, &comparable, columns, fence)?;
     let rows = client.query(sql.as_str(), &[&scope.limit]).await?;
 
     let mut recomputed = Page::new();
@@ -1167,6 +1169,7 @@ fn page_sql(
     keyset: &Keyset,
     comparable: &[&FieldDef],
     columns: ImageColumns,
+    fence: PendingFence,
 ) -> Result<String, SelfCheckError> {
     // The key text is the key's identity, which a divergence is reported by;
     // the page is ordered and bounded by the raw columns.
@@ -1208,6 +1211,7 @@ fn page_sql(
         transform_id: def.id,
         tag: "s",
         columns,
+        fence,
     };
     let pend = ring.pend_cte();
     let expected = format!(
@@ -1341,7 +1345,8 @@ async fn explain_page_with(
     let mut keyset = Keyset::resolve(&client, &pk).await?;
     keyset.set_cursor(after)?;
     let columns = image_columns(&client, &def, &pk).await?;
-    let sql = page_sql(&def, &pk, &keyset, &comparable, columns)?;
+    let fence = PendingFence::read(&**client).await?;
+    let sql = page_sql(&def, &pk, &keyset, &comparable, columns, fence)?;
     let txn = client.transaction().await?;
     txn.batch_execute("set local enable_seqscan to off").await?;
     let rows = txn

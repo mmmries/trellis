@@ -25,7 +25,7 @@ use tokio_postgres::{Client, GenericClient, SimpleQueryMessage, SimpleQueryRow};
 
 use super::append::{RING_SIZE, ring_table_name};
 use super::error::StagingError;
-use super::page::{pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
+use super::page::{PendingFence, pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
 
 /// Builds one fragment per ring slot (`seg_0..seg_3`) via `f(ring_slot,
 /// table_name)`, then joins them with `sep`: the one unroll of `RING_SIZE`
@@ -344,12 +344,13 @@ fn is(rows: &[SimpleQueryRow], value: &str) -> bool {
 pub async fn has_pending(client: &impl GenericClient) -> Result<bool, StagingError> {
     // A parked `poison_held` row is pending too (excluded from the active
     // batch until release replays it). So is a 1-1 `JOIN`'s pending fan-out.
+    let fence = PendingFence::read(client).await?;
     let prefix = pending_prefix_sql();
     let sql = format!(
         "with pfx as materialized ({prefix}) \
          select exists ({rows} union all select 1 from poison_held \
          union all select 1 from join1_fan_out)",
-        rows = pending_rows_sql("1", ""),
+        rows = pending_rows_sql("1", "", &fence),
     );
     let row = client.query_one(&sql, &[]).await?;
     Ok(row.get(0))
@@ -361,13 +362,14 @@ pub async fn has_pending(client: &impl GenericClient) -> Result<bool, StagingErr
 /// number.
 #[cfg(any(test, feature = "internals"))]
 pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingError> {
+    let fence = PendingFence::read(client).await?;
     let prefix = pending_prefix_sql();
     let sql = format!(
         "with pfx as materialized ({prefix}) \
          select (select count(*) from ({rows}) p) \
               + (select count(*) from poison_held) \
               + (select count(*) from join1_fan_out)",
-        rows = pending_rows_sql("1", ""),
+        rows = pending_rows_sql("1", "", &fence),
     );
     let row = client.query_one(&sql, &[]).await?;
     Ok(row.get(0))
@@ -382,12 +384,13 @@ pub async fn pending_count(client: &impl GenericClient) -> Result<i64, StagingEr
 pub async fn ring_rows_pending(
     client: &impl GenericClient,
 ) -> Result<Vec<(String, bool, bool)>, StagingError> {
+    let fence = PendingFence::read(client).await?;
     let arms = per_ring_table(" union all ", |slot, table| {
         format!(
             "select r.tableoid::text || ':' || r.ctid::text, {pending}, {range} \
              from {table} r cross join pfx",
             pending = ring_row_pending_sql(slot, None),
-            range = ring_pending_range_sql(slot, None),
+            range = ring_pending_range_sql(slot, None, &fence),
         )
     });
     let prefix = pending_prefix_sql();
@@ -402,14 +405,14 @@ pub async fn ring_rows_pending(
 
 /// Every slot's pending ring rows `r` ([`super::page::ring_row_pending_sql`],
 /// over `pfx`), as `select {columns}`, `filter` (` and …`, or nothing)
-/// restricting them: one `union all` arm per slot, each read from
-/// `xmin(S_P)` up ([`super::page::ring_pending_range_sql`]).
-fn pending_rows_sql(columns: &str, filter: &str) -> String {
+/// restricting them: one `union all` arm per slot, each reading only the
+/// rows `S_P` doesn't show ([`super::page::ring_pending_range_sql`]).
+fn pending_rows_sql(columns: &str, filter: &str, fence: &PendingFence) -> String {
     per_ring_table(" union all ", |slot, table| {
         format!(
             "select {columns} from {table} r cross join pfx \
              where {range}{filter} and {pending}",
-            range = ring_pending_range_sql(slot, None),
+            range = ring_pending_range_sql(slot, None, fence),
             pending = ring_row_pending_sql(slot, None),
         )
     })
@@ -434,8 +437,8 @@ fn pending_rows_sql(columns: &str, filter: &str) -> String {
 /// deletes the resumed definition's held keys. A gate that waited on
 /// one would hold a definition on another definition's quarantine.
 ///
-/// Reads each slot from `xmin(S_P)` up for `table`'s rows: no index serves
-/// `src_table`. It runs once per reconcile pass, and only for a gated table.
+/// Reads each slot's rows `S_P` doesn't show, then filters for `table`'s:
+/// no index serves `src_table`. It runs once per reconcile pass, and only for a gated table.
 pub async fn table_changes_pending_through(
     client: &impl GenericClient,
     table: &str,
@@ -471,9 +474,11 @@ async fn pending_through(
     gate: PgLsn,
     ops: &str,
 ) -> Result<bool, StagingError> {
+    let fence = PendingFence::read(client).await?;
     let rows = pending_rows_sql(
         "1",
         &format!(" and r.src_table = $1{ops} and (r.origin_lsn is null or r.origin_lsn <= $2)"),
+        &fence,
     );
     let prefix = pending_prefix_sql();
     let sql = format!("with pfx as materialized ({prefix}) select exists ({rows})");
