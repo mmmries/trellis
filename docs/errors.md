@@ -1176,6 +1176,12 @@ A key release waited out `lock_timeout` for the drain pages on its table.
 Retry, or set a longer `lock_timeout`
 ([releasing held keys](operations.md#releasing-held-keys)).
 
+### T0259 ReleaseHeldAgain
+
+A release of an aggregate's key whose groups still fail their recompute. The
+key is held again, its backoff restarted (or, for the automatic retry, grown).
+Fix the cause the message names, then release it again.
+
 ### T0210 TableNotCaptured
 
 `request_backfill` of a table no definition reads. Name a source table.

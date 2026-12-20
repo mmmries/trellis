@@ -174,20 +174,28 @@ pub(crate) async fn forget(
     Ok(())
 }
 
-/// Forgets the trigger record of `node`, one table of `table`'s tree: its
-/// triggers are uninstalled.
+/// Forgets the trigger record of `node` (its quoted identifier), one table
+/// of `table`'s tree: its triggers are uninstalled.
 pub(crate) async fn forget_node(
     client: &impl GenericClient,
     table: &str,
     node: &str,
 ) -> Result<(), CaptureError> {
-    if let Some(oid) = oid_of(client, node).await? {
+    let oid: Option<u32> = client
+        .query_typed(
+            "select pg_catalog.to_regclass($1)::oid",
+            &[(&node, Type::TEXT)],
+        )
+        .await?
+        .first()
+        .and_then(|row| row.get(0));
+    if let Some(oid) = oid {
         forget_nodes(client, table, &[oid]).await?;
     }
     Ok(())
 }
 
-/// Forgets the trigger record of each of `nodes` (`schema.table` texts) as a
+/// Forgets the trigger record of each of `nodes` (quoted identifiers) as a
 /// node of whichever partitioned root's tree recorded it: an uninstall is
 /// dropping their triggers. A leaf the pass found in its root's tree, and
 /// that was detached again before the pass's uninstall dropped its triggers,
@@ -198,16 +206,12 @@ pub(crate) async fn forget_as_nodes(
     client: &impl GenericClient,
     nodes: &[String],
 ) -> Result<(), tokio_postgres::Error> {
-    let names: Vec<String> = nodes
-        .iter()
-        .map(|node| crate::defs::ddl::regclass_arg(node))
-        .collect();
     client
         .execute_typed(
             "delete from capture_triggers where node_oid <> 0 and node_oid in ( \
                  select pg_catalog.to_regclass(n)::oid \
                  from pg_catalog.unnest($1::text[]) n)",
-            &[(&names, Type::TEXT_ARRAY)],
+            &[(&nodes, Type::TEXT_ARRAY)],
         )
         .await?;
     Ok(())

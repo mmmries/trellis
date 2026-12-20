@@ -254,6 +254,13 @@ pub enum PausePoint {
     /// pass holds no transaction, so a node it read, or a node's triggers,
     /// can be dropped here.
     BeforeLiveTriggerRead,
+    /// Between the two statements of a group-basis rebuild's or a `JOIN`
+    /// build step's enumeration, for the definition's target
+    /// (`super::group_basis::rebuild`, `super::group_basis::enumerate_cells`):
+    /// the first has read the hidden table, the visible target and the source
+    /// (or leaf, or side) and holds the source's lock; the ring is not read
+    /// yet. A `JOIN` build reaches it at each side it enumerates.
+    BeforeBuildRingRead,
     /// After a group-basis build or rebuild has enumerated the groups it
     /// covers, before the statement that locks them, for the definition's
     /// target (`super::group_basis::rebuild`). No group is locked
