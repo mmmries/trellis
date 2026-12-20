@@ -1277,19 +1277,8 @@ async fn a_join_page_reads_the_ring_by_its_row_txid_index() {
         )
         .await
         .expect("explain the page as run");
-        let scans: Vec<&str> = plan.lines().filter(|l| l.contains(" on seg_")).collect();
-        assert!(!scans.is_empty(), "{part}: {plan}");
-        for scan in scans {
-            let table = scan
-                .split(" on ")
-                .nth(1)
-                .and_then(|t| t.split_whitespace().next())
-                .expect("a table");
-            assert!(
-                scan.contains(&format!("using {table}_row_txid_idx on {table}")),
-                "{part}: {scan}\n{plan}"
-            );
-        }
+        let reads = crate::support::plans::slot_reads_by_row_txid_index(&plan);
+        assert!(!reads.is_empty(), "{part}: {plan}");
     }
     assert_eq!(walk(&d, "public.l", 3).await.0, []);
 }

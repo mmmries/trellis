@@ -645,13 +645,14 @@ async fn a_truncate_page_of_several_joins_takes_their_definition_rows_in_id_orde
 }
 
 /// A `TRUNCATE` page of the table under test against seal phase 1 sealing
-/// the segment after the truncate's. Phase 1 updates the active segment's
-/// row and the ring slots' rows, then the segment pointer; the page marks
-/// its segment row drained and starts the rebuild, which takes no lock on
-/// the pointer, so phase 1 goes on.
-/// Phase 1 is played by hand, once the page has claimed its segment.
+/// the segment after the truncate's. Phase 1 locks the segment pointer and
+/// then updates the active segment's row and the ring slots' rows; the page
+/// marks its segment row drained and starts the rebuild, which takes no lock
+/// on the pointer, so the page doesn't wait on phase 1's pointer and phase 1
+/// goes on. Phase 1 is played by hand, once the page has claimed its
+/// segment.
 #[tokio::test]
-async fn a_truncate_page_takes_its_segment_row_before_the_segment_pointer() {
+async fn a_truncate_page_and_seal_phase_1_take_their_locks_in_one_order() {
     for shape in SHAPES {
         let star = shape.stars()[0];
         let target = star.target();
@@ -669,34 +670,36 @@ async fn a_truncate_page_takes_its_segment_row_before_the_segment_pointer() {
         let mut seal = d.user().await;
         let txn = seal.transaction().await.expect("begin");
         txn.execute(
-            &format!(
-                "update {DEFAULT_SCHEMA}.segments set state = state where seg_seq = $1::int8 + 1"
-            ),
-            &[&truncate],
-        )
-        .await
-        .expect("the active segment's row");
-        txn.execute(
-            &format!("update {DEFAULT_SCHEMA}.ring_slots set state = state"),
+            &format!("select 1 from {DEFAULT_SCHEMA}.segment_pointer for update"),
             &[],
         )
         .await
-        .expect("the ring slots' rows");
+        .expect("the segment pointer");
         d.release(&mut page, PausePoint::BeforeJoin1Recompute).await;
         let pid: i32 = txn
             .query_one("select pg_backend_pid()", &[])
             .await
             .expect("pid")
             .get(0);
-        // Queued behind phase 1's rows, or done: either way it holds no
-        // lock on the pointer that phase 1 then waits for.
-        star::queued_or_finished(&d, pid, &page).await;
+        assert!(
+            star::queued_or_finished(&d, pid, &page).await,
+            "{}: the page neither queued nor finished",
+            star.name()
+        );
         txn.execute(
-            &format!("update {DEFAULT_SCHEMA}.segment_pointer set active_seq = active_seq"),
+            &format!(
+                "update {DEFAULT_SCHEMA}.segments set state = state where seg_seq = $1::int8 + 1"
+            ),
+            &[&truncate],
+        )
+        .await
+        .expect("the active segment's row, with no deadlock");
+        txn.execute(
+            &format!("update {DEFAULT_SCHEMA}.ring_slots set state = state"),
             &[],
         )
         .await
-        .expect("the segment pointer, with no deadlock");
+        .expect("the ring slots' rows, with no deadlock");
         txn.rollback().await.expect("roll phase 1 back");
         page.finish().await;
         let deadlocks = d.deadlocks_logged();

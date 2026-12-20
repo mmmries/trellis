@@ -52,3 +52,57 @@ pub fn assert_read_once(explained: &str, cte: &str) {
         );
     }
 }
+
+/// Asserts every ring slot table (`seg_N`) the plan reads is read through its
+/// `row_txid` index and never by a sequential scan, whether as an Index Scan
+/// or as a Bitmap Heap Scan fed by Bitmap Index Scans (the exact window form
+/// `row_txid >= xmax or row_txid in (xip)` plans as a BitmapOr). Returns the
+/// rows each slot's scan returned, counted once per slot at the node that
+/// fetches the rows (not at the bitmap index nodes beneath it).
+pub fn slot_reads_by_row_txid_index(plan: &str) -> std::collections::BTreeMap<String, u64> {
+    let mut rows = std::collections::BTreeMap::<String, u64>::new();
+    let mut indexed = std::collections::BTreeSet::<String>::new();
+    for line in plan.lines().filter(|l| l.contains(" on seg_")) {
+        let table = line
+            .split(" on ")
+            .nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .expect("a table")
+            .to_string();
+        assert!(
+            !line.contains("Seq Scan"),
+            "{table} is seq-scanned: {line}\n{plan}"
+        );
+        if line.contains("Bitmap Index Scan") {
+            let slot = table
+                .strip_suffix("_row_txid_idx")
+                .unwrap_or_else(|| panic!("{table} is read through another index: {line}\n{plan}"));
+            indexed.insert(slot.to_string());
+            continue;
+        }
+        if line.contains(&format!("using {table}_row_txid_idx on {table}")) {
+            indexed.insert(table.clone());
+        } else {
+            assert!(
+                line.contains("Bitmap Heap Scan"),
+                "{table} is not read through its row_txid index: {line}\n{plan}"
+            );
+        }
+        // Postgres 18 prints `rows=` with two decimals, earlier versions as
+        // an integer; a node that never ran has none.
+        let n = line
+            .split("rows=")
+            .nth(1)
+            .and_then(|r| r.split([' ', ')']).next())
+            .and_then(|r| r.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        *rows.entry(table).or_default() += n.round() as u64;
+    }
+    for table in rows.keys() {
+        assert!(
+            indexed.contains(table),
+            "{table} is not read through its row_txid index:\n{plan}"
+        );
+    }
+    rows
+}

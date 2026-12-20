@@ -170,12 +170,16 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
 /// `S_P` and every row above it are kept: batch `P + 1`'s window and every
 /// pending read need `S_P`. Nothing ties a row's deletion to its slot's
 /// truncation: a slot holds rows of any batch its writers' commits fell in.
+/// The rows are locked in `seg_seq` order, as a page's completion and a
+/// restore's response take them, so a prune never deadlocks against either.
 async fn prune_registry(client: &Client) -> Result<(), StagingError> {
     crate::fence::execute(
         client,
         &format!(
-            "with pfx as materialized ({prefix}) \
-             delete from segments where seg_seq < (select base from pfx)",
+            "with pfx as materialized ({prefix}), \
+             doomed as materialized (select seg_seq from segments \
+               where seg_seq < (select base from pfx) order by seg_seq for update) \
+             delete from segments where seg_seq in (select seg_seq from doomed)",
             prefix = super::page::pending_prefix_sql(),
         ),
         &[],
