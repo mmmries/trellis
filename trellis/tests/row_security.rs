@@ -1919,9 +1919,9 @@ async fn an_ownership_change_never_fails_a_write_and_halts_the_readers() {
 /// writer's transaction, and the writer's backend takes it in only when it
 /// next newly takes a lock. Here a statement's nested update has staged its
 /// rows, after an earlier statement took every other lock capture takes,
-/// when the ring moves to its next segment and the Trellis role loses the
+/// when the ring rotates to its next slot and the Trellis role loses the
 /// owner's membership; the statement's own capture then re-reads into that
-/// segment, its first lock on it. The capture's check must take
+/// slot, its first lock on it. The capture's check must take
 /// that lock before it reads the catalog, or it reads the role as
 /// privileged and the re-read is refused outside the trap, failing the
 /// write. The write succeeds, and the readers halt and resume exact.
@@ -1975,6 +1975,11 @@ async fn a_revoke_that_lands_mid_statement_never_fails_a_write() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(waiting, "the writer never reached app_wait");
+    // Rotation, not the seal, moves writers to the next slot.
+    assert!(matches!(
+        trellis::staging::rotate(&mut it.raw).await.expect("rotate"),
+        trellis::staging::Rotation::Rotated { .. }
+    ));
     let first = seal::seal(&mut it.raw, "wake").await.expect("seal");
     // Two round trips: one simple query is one transaction, and the unlock
     // must follow the revoke's commit.

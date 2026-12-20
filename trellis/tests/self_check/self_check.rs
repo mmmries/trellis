@@ -1851,7 +1851,7 @@ fn seq_scans(explained: &str) -> Vec<&str> {
         .lines()
         .filter(|line| line.contains("Seq Scan"))
         .filter(|line| {
-            !["seg_", "segments", "poison_held"]
+            !["seg_", "segments", "ring_slots", "poison_held"]
                 .iter()
                 .any(|ring| line.contains(&format!("Seq Scan on {ring}")))
         })
