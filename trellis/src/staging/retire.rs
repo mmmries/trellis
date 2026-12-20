@@ -30,17 +30,23 @@ use super::error::StagingError;
 use crate::defs::join_one_to_one::HiddenTable;
 use crate::pool::quote_ident;
 
-/// The ring writers in progress, as one `xid8` column `xid`: each other
-/// transaction in this database that holds a lock on `ring_slot_mirror` and
-/// has an xid. Retire's check (a) asks it ([`writers_finished_sql`]).
+/// The sequence whose lock names a ring writer ([`lock_writers_sql`]).
+pub(crate) const RING_MIRROR: &str = "ring_slot_mirror";
+
+/// The writers in progress that hold a lock on sequence `relation`, as one
+/// `xid8` column `xid`: each other transaction in this database that holds
+/// such a lock and has an xid. Retire's check (a) asks it of
+/// [`RING_MIRROR`] ([`writers_finished_sql`]); a seam-fed build's fence of
+/// `super::target_mutations::SEAM_MARKER`.
 ///
 /// **Why the lock names a writer.** Every ring writer takes its xid, then
 /// reads the mirror with `pg_sequence_last_value`
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror).
-/// That call takes `ROW EXCLUSIVE` on the sequence before it reads, owned by
-/// the top-level transaction until it ends: through a rolled-back savepoint
-/// and into `PREPARE TRANSACTION`. Postgres doesn't document this;
-/// `retire_writers`'s `the_mirror_read_takes_a_lock_retire_can_see` pins it.
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror),
+/// and every seam writer reads the marker the same way. That call takes
+/// `ROW EXCLUSIVE` on the sequence before it reads, owned by the top-level
+/// transaction until it ends: through a rolled-back savepoint and into
+/// `PREPARE TRANSACTION`. Postgres doesn't document this;
+/// `retire_writers`'s pin tests hold it for both sequences.
 ///
 /// `pg_locks` gives a holder's xid in 32 bits, as the `transactionid` row
 /// of the same `virtualtransaction`. It is matched against the in-progress
@@ -48,35 +54,47 @@ use crate::pool::quote_ident;
 /// and never compared by itself. A holder with no xid is no writer, and
 /// this transaction's own xid is never in its own list. The list holds only
 /// xids below the snapshot's `xmax`; every writer below a committed xid,
-/// such as `rot_xid`, is.
-pub(crate) const RING_WRITERS_SQL: &str = "\
-    select x.xid from pg_catalog.pg_locks l \
-    join pg_catalog.pg_locks t \
-      on t.locktype = 'transactionid' and t.mode = 'ExclusiveLock' and t.granted \
-     and t.virtualtransaction = l.virtualtransaction \
-    join pg_catalog.pg_snapshot_xip(pg_catalog.pg_current_snapshot()) x (xid) \
-      on x.xid::text::bigint % 4294967296 = t.transactionid::text::bigint \
-    where l.locktype = 'relation' and l.relation = 'ring_slot_mirror'::regclass \
-      and l.database = (select oid from pg_catalog.pg_database \
-                        where datname = pg_catalog.current_database())";
+/// such as `rot_xid` or a build's fence, is.
+pub(crate) fn lock_writers_sql(relation: &str) -> String {
+    format!(
+        "select x.xid from pg_catalog.pg_locks l \
+         join pg_catalog.pg_locks t \
+           on t.locktype = 'transactionid' and t.mode = 'ExclusiveLock' and t.granted \
+          and t.virtualtransaction = l.virtualtransaction \
+         join pg_catalog.pg_snapshot_xip(pg_catalog.pg_current_snapshot()) x (xid) \
+           on x.xid::text::bigint % 4294967296 = t.transactionid::text::bigint \
+         where l.locktype = 'relation' and l.relation = '{relation}'::regclass \
+           and l.database = (select oid from pg_catalog.pg_database \
+                             where datname = pg_catalog.current_database())"
+    )
+}
+
+/// No writer holding a lock on sequence `relation` ([`lock_writers_sql`])
+/// with an xid below `below` (an SQL `xid8` expression, of a committed
+/// transaction) is in progress. When nothing older than `below` is in
+/// progress at all, the test passes without reading `pg_locks`. Its
+/// statement must start after `below`'s transaction committed.
+pub(crate) fn lock_writers_finished_sql(relation: &str, below: &str) -> String {
+    format!(
+        "(case when pg_snapshot_xmin(pg_current_snapshot()) > {below} then true \
+               else not exists (select 1 from ({writers}) w \
+                                where w.xid < {below}) end)",
+        writers = lock_writers_sql(relation),
+    )
+}
 
 /// Retire's check (a), over a `retiring` slot's `rot_xid` (an SQL
 /// expression): no writer of the slot is in progress. A writer takes its
 /// xid before it reads the mirror, and `rot_xid` was assigned after the
 /// rotation's mirror set, so a writer that read the old slot has an xid
-/// below `rot_xid` and holds the mirror's lock ([`RING_WRITERS_SQL`]). One
+/// below `rot_xid` and holds the mirror's lock ([`lock_writers_sql`]). One
 /// whose xid is below it but that hadn't read the mirror by the set reads
-/// the new slot. When nothing older than `rot_xid` is in progress at all,
-/// the test passes without reading `pg_locks`.
+/// the new slot.
 ///
 /// The one writer test: the `row_txid` index's behind-every-writer arm
 /// (`super::ring_index`) asks it too.
 pub(crate) fn writers_finished_sql(rot_xid: &str) -> String {
-    format!(
-        "(case when pg_snapshot_xmin(pg_current_snapshot()) > {rot_xid} then true \
-               else not exists (select 1 from ({RING_WRITERS_SQL}) w \
-                                where w.xid < {rot_xid}) end)"
-    )
+    lock_writers_finished_sql(RING_MIRROR, rot_xid)
 }
 
 /// Retire's check (b), over ring slot `slot` and its `rot_xid` (SQL
@@ -175,7 +193,7 @@ fn retire_candidates_sql() -> String {
         if fires(Plant::RetireNoWriterTest, true) {
             a = "true".to_string();
         } else if fires(Plant::RetireXid32, true) {
-            a = planted_writers_finished_32_sql("r.rot_xid");
+            a = planted_lock_writers_finished_32_sql(RING_MIRROR, "r.rot_xid");
         }
         if fires(Plant::RetireRowsBeforeLock, true) {
             b = format!(" and {}", rows_applied_sql("r.slot", "r.rot_xid"));
@@ -196,24 +214,24 @@ fn retire_candidates_sql() -> String {
     )
 }
 
-/// Planted bug `retire_xid32` (`crate::plant`): check (a) comparing the
-/// 32-bit xid `pg_locks` gives against `rot_xid`'s low 32 bits, so a writer
-/// whose xid is below an epoch boundary that `rot_xid` is past reads as
-/// younger than the rotation.
+/// Planted bugs `retire_xid32` and `seam_fence_xid32` (`crate::plant`):
+/// [`lock_writers_finished_sql`] comparing the 32-bit xid `pg_locks` gives
+/// against `below`'s low 32 bits, so a writer whose xid is below an epoch
+/// boundary that `below` is past reads as younger than it.
 #[cfg(any(test, feature = "test-util"))]
-fn planted_writers_finished_32_sql(rot_xid: &str) -> String {
+pub(crate) fn planted_lock_writers_finished_32_sql(relation: &str, below: &str) -> String {
     format!(
-        "(case when pg_snapshot_xmin(pg_current_snapshot()) > {rot_xid} then true \
+        "(case when pg_snapshot_xmin(pg_current_snapshot()) > {below} then true \
                else not exists ( \
                    select 1 from pg_catalog.pg_locks l \
                    join pg_catalog.pg_locks t \
                      on t.locktype = 'transactionid' and t.mode = 'ExclusiveLock' \
                     and t.granted and t.virtualtransaction = l.virtualtransaction \
                    where l.locktype = 'relation' \
-                     and l.relation = 'ring_slot_mirror'::regclass \
+                     and l.relation = '{relation}'::regclass \
                      and l.pid is distinct from pg_backend_pid() \
                      and t.transactionid::text::bigint \
-                         < {rot_xid}::text::bigint % 4294967296) end)"
+                         < {below}::text::bigint % 4294967296) end)"
     )
 }
 
@@ -323,13 +341,17 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
     Ok(true)
 }
 
-/// The ring writers in progress ([`RING_WRITERS_SQL`]), as `xid8` text,
-/// for a test of what the writer test sees from `client`'s session.
+/// The writers in progress that hold a lock on sequence `relation`
+/// ([`lock_writers_sql`]), as `xid8` text, for a test of what the writer
+/// test sees from `client`'s session.
 #[cfg(any(test, feature = "internals"))]
-pub async fn ring_writers(client: &Client) -> Result<Vec<String>, StagingError> {
+pub async fn lock_writers(client: &Client, relation: &str) -> Result<Vec<String>, StagingError> {
     Ok(client
         .query(
-            &format!("select w.xid::text from ({RING_WRITERS_SQL}) w order by 1"),
+            &format!(
+                "select w.xid::text from ({}) w order by 1",
+                lock_writers_sql(relation)
+            ),
             &[],
         )
         .await?

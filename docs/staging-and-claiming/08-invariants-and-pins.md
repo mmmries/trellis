@@ -179,6 +179,14 @@ ordinary end-to-end tests pass against every one of these bugs.
       Plants: `retire_no_writer_test`, `retire_xid32`,
       `retire_rows_before_lock`, `retire_no_rows_check`, `retire_no_xip_arm`,
       `rot_xid_before_mirror_set`.
+- **A seam-fed build waits for seam writers, not every old transaction.** A
+      writer that checked for readers before the build started holds its fence,
+      also when the check ran in a rolled-back savepoint or just before the
+      fence; foreign transactions, `pg_dump` and idle readers of the
+      definitions don't ([builds](builds.md#a-seam-fed-source-takes-a-fence);
+      `target_mutation_seam.rs`, and `retire_writers.rs` pins the marker's
+      lock). Plants: `seam_fence_no_wait`, `seam_fence_on_definitions`,
+      `seam_fence_xid32`, `seam_marker_after_check`.
 - **The `row_txid` index is built where no writer can reach the slot.** The
       flip, retire and the behind-every-writer pass each build it; the pass
       never builds or waits on the active slot, the mirror's, a phase-gap

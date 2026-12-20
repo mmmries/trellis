@@ -1405,6 +1405,10 @@ fn extremes_tamper_sweep_tier() -> SweepTier {
         &[PlantPath::Retire],
         generative::plant_sweep::NO_RETIRE,
     ));
+    not_gated.extend(not_on_path(
+        &[PlantPath::BuildFence],
+        generative::plant_sweep::NO_BUILD_FENCE,
+    ));
     SweepTier {
         name: baseline_quarantine::EXTREMES_TAMPER_TIER,
         known_misses: &[],

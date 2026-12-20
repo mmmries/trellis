@@ -151,6 +151,13 @@ pub enum PlantPath {
     /// `not_gated` with [`NO_RETIRE`]; `trellis`'s `retire` and
     /// `retire_writers` interleavings pin them.
     Retire,
+    /// A seam-fed build's fence (`staging::build`'s `fence_settled`) and the
+    /// seam marker its writers take. A plant here goes wrong only when a
+    /// seam writer checks for readers before a build starts and commits
+    /// after it reads, which no sweep tier draws, so every tier lists them
+    /// in its `not_gated` with [`NO_BUILD_FENCE`]; `trellis`'s
+    /// `target_mutation_seam` interleavings pin them.
+    BuildFence,
 }
 
 /// Why no sweep tier gates a [`PlantPath::DrainOrder`] plant.
@@ -160,6 +167,10 @@ pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncat
 /// Why no sweep tier gates a [`PlantPath::Retire`] plant.
 pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation; staging's \
      retire and retire_writers interleavings pin them";
+
+/// Why no sweep tier gates a [`PlantPath::BuildFence`] plant.
+pub const NO_BUILD_FENCE: &str = "no sweep tier starts a build while a seam writer that checked \
+     before it is open; staging's target_mutation_seam interleavings pin them";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
 pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \
@@ -283,6 +294,10 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         | Plant::RetireNoRowsCheck
         | Plant::RetireNoXipArm
         | Plant::RotXidBeforeMirrorSet => PlantPath::Retire,
+        Plant::SeamFenceNoWait
+        | Plant::SeamFenceOnDefinitions
+        | Plant::SeamFenceXid32
+        | Plant::SeamMarkerAfterCheck => PlantPath::BuildFence,
     }
 }
 
@@ -305,9 +320,11 @@ pub fn plant_reaches(plant: &str, key_space: &KeySpace) -> bool {
         // of any kind.
         PlantPath::Chain | PlantPath::Capture | PlantPath::Isolation | PlantPath::SourceKey => true,
         // Every target drains through the fenced read and holds claims.
-        PlantPath::DbAdmin | PlantPath::SourceDdl | PlantPath::DrainOrder | PlantPath::Retire => {
-            true
-        }
+        PlantPath::DbAdmin
+        | PlantPath::SourceDdl
+        | PlantPath::DrainOrder
+        | PlantPath::Retire
+        | PlantPath::BuildFence => true,
     }
 }
 
@@ -1095,6 +1112,7 @@ mod tests {
                 | PlantPath::SourceDdl
                 | PlantPath::DrainOrder
                 | PlantPath::Retire
+                | PlantPath::BuildFence
                 | PlantPath::SourceKey => {
                     assert!(plant_reaches(name, &one_to_one), "{name}");
                     assert!(plant_reaches(name, &group_by), "{name}");

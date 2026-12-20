@@ -286,7 +286,7 @@ pub(crate) fn ring_table_name(ring_slot: i16) -> Result<&'static str, StagingErr
 /// append against every seal. A read one flip stale is what the fence
 /// accounts for. It does take `ROW EXCLUSIVE` on the sequence, which
 /// conflicts with neither, and retire finds the writers in progress by it
-/// (`super::retire::RING_WRITERS_SQL`).
+/// (`super::retire::lock_writers_sql`).
 ///
 /// `segment_pointer` stays the registry's authority for `active_seq` and for
 /// Trellis's own `READ COMMITTED` readers (the seal's `active_pointer` and

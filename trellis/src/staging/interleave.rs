@@ -297,6 +297,10 @@ pub enum PausePoint {
     /// set, for the sealed batch's `seg_seq` as text: writers still read
     /// the sealed slot, and `rot_xid` isn't assigned yet.
     BeforeMirrorSet,
+    /// In a seam writer (`super::target_mutations`), after its first check
+    /// of the definitions that read a target, for the target, before it
+    /// records the answer: it holds its xid and the seam marker.
+    AfterSeamCheck,
 }
 
 /// What a frozen worker reports when it reaches its armed point.
