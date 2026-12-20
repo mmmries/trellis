@@ -451,6 +451,10 @@ fails, so isolation would charge nothing and the page would fail forever.
   the hold, and stages a `Recompute` as well. A `b` change on its key that
   drained before the `Recompute` would otherwise read the `R` entry the hold
   left, and hold the row again.
+- A `b` key whose own change fails with an error outside class 22 is held
+  as a plain 1-1 key is, and parks only its own changes. `M` stays at its
+  last applied state, the `a` rows on the key keep applying against it, and
+  its release recomputes `b` and fans out to every row on the key.
 - A pause of a field, by hand or by its fuse, and its resume bump every
   table's version fence, since the pages of any table write the fields.
   A 1-1 `JOIN` has no field build, so the resume rebuilds the target in

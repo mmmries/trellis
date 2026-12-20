@@ -1181,7 +1181,8 @@ mod tests {
             .expect("definitions stored before the migration");
         let row_before: String = client
             .query_one(
-                "select row_to_json(d)::text from transform_definitions d where target_table = 'public.v'",
+                "select (to_jsonb(d) - 'build_xid')::text from transform_definitions d \
+                 where target_table = 'public.v'",
                 &[],
             )
             .await
@@ -1194,12 +1195,14 @@ mod tests {
 
         let row_after: String = client
             .query_one(
-                "select row_to_json(d)::text from transform_definitions d where target_table = 'public.v'",
+                "select (to_jsonb(d) - 'build_xid')::text from transform_definitions d \
+                 where target_table = 'public.v'",
                 &[],
             )
             .await
             .expect("row")
             .get(0);
+        // A later migration's new column aside (V29's `build_xid`).
         assert_eq!(row_after, row_before, "the definition row is unchanged");
         let ids: Vec<i64> = client
             .query("select id from transform_definitions order by id", &[])
