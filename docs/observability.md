@@ -115,10 +115,10 @@ below, and the histograms above, also carries the `trellis_instance` label
   readers. Watch it to see how often these are detected: a steady rate means
   routine DDL keeps meeting a detector, which costs a rebuild each time.
 * `held_key_retries_total` and `held_key_retries_succeeded_total` — held keys the
-  staging worker released on its own ([the automatic retry](decisions/0003-quarantine-storage-and-api.md#retry-policy),
+  staging worker retried on its own ([the automatic retry](decisions/0003-quarantine-storage-and-api.md#retry-policy),
   off unless `TrellisOptions::held_key_retry` is set), and the retries whose key then applied
   cleanly and left quarantine. The difference is the retries that were poisoned again, or
-  have not drained yet. The first counts a pass's releases; the second counts on the page that
+  have not drained yet. The first counts a pass's attempts; the second counts on the page that
   clears the key, in whichever process drains it.
 * `seal_refused_total` — seals refused because the staging ring had no free slot,
   after the retirement the seal answers that with. A steady rate means capture

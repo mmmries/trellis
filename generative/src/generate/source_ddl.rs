@@ -196,16 +196,17 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
         })
         .collect();
     placed.sort_by_key(|(op, _)| *op);
-    // The tables a wiring's foreign key references (#2181): the wiring is
-    // a function of the program.
+    // The tables a wiring's foreign key touches (#2181): the referenced
+    // table, and the shadow table its `ON DELETE` action deletes from. The
+    // wiring is a function of the program.
     let wiring = match menu {
         Menu::Privilege => with_wiring(ConcurrentPlan::default(), program).wiring,
         Menu::Maintenance => Vec::new(),
     };
     let referenced: Vec<&str> = wiring
         .iter()
-        .filter(|w| w.shadow.as_ref().is_some_and(|s| s.fk.is_some()))
-        .map(|w| w.table.as_str())
+        .filter_map(|w| w.shadow.as_ref().filter(|s| s.fk.is_some()).map(|s| (w, s)))
+        .flat_map(|(w, s)| [w.table.as_str(), s.table.as_str()])
         .collect();
     // Each re-typed column's type as the plan's earlier events left it.
     let mut retyped: Vec<((String, String), SqlType)> = Vec::new();

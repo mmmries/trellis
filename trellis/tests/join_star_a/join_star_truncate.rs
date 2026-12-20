@@ -574,15 +574,15 @@ async fn a_truncate_page_of_several_joins_takes_their_definition_rows_in_id_orde
 }
 
 /// A `TRUNCATE` page of the table under test against seal phase 1 sealing
-/// the segment after the truncate's. Phase 1 updates the truncate's segment
-/// row (its `seal_step2`) and then the segment pointer; the page marks its
-/// segment row drained and stamps the rebuild's segment under a share lock
-/// on the pointer. The page takes them in phase 1's order, its segment row
-/// first, so it queues on the row holding no lock on the pointer, and phase
-/// 1 goes on. Phase 1 is played by hand, once the page has claimed its
-/// segment.
+/// the segment after the truncate's. Phase 1 locks the segment pointer and
+/// then updates the truncate's segment row (its `seal_step2`); the page
+/// stamps the rebuild's segment under a share lock on the pointer and marks
+/// its segment row drained. The page takes them in phase 1's order, the
+/// pointer first, so it queues on the pointer holding no lock on its row,
+/// and phase 1 goes on. Phase 1 is played by hand, once the page has claimed
+/// its segment.
 #[tokio::test]
-async fn a_truncate_page_takes_its_segment_row_before_the_segment_pointer() {
+async fn a_truncate_page_takes_the_segment_pointer_before_its_segment_row() {
     for shape in SHAPES {
         let star = shape.stars()[0];
         let target = star.target();
@@ -600,13 +600,11 @@ async fn a_truncate_page_takes_its_segment_row_before_the_segment_pointer() {
         let mut seal = d.user().await;
         let txn = seal.transaction().await.expect("begin");
         txn.execute(
-            &format!(
-                "update {DEFAULT_SCHEMA}.segments set seal_step2 = seal_step2 where seg_seq = $1"
-            ),
-            &[&truncate],
+            &format!("select 1 from {DEFAULT_SCHEMA}.segment_pointer for update"),
+            &[],
         )
         .await
-        .expect("the truncate's segment row");
+        .expect("the segment pointer");
         d.release(&mut page, PausePoint::BeforeJoin1Recompute).await;
         let pid: i32 = txn
             .query_one("select pg_backend_pid()", &[])
@@ -615,15 +613,17 @@ async fn a_truncate_page_takes_its_segment_row_before_the_segment_pointer() {
             .get(0);
         assert!(
             star::queued_or_finished(&d, pid, &page).await,
-            "{}: the page didn't queue on its segment row",
+            "{}: the page didn't queue on the segment pointer",
             star.name()
         );
         txn.execute(
-            &format!("update {DEFAULT_SCHEMA}.segment_pointer set active_seq = active_seq"),
-            &[],
+            &format!(
+                "update {DEFAULT_SCHEMA}.segments set seal_step2 = seal_step2 where seg_seq = $1"
+            ),
+            &[&truncate],
         )
         .await
-        .expect("the segment pointer, with no deadlock");
+        .expect("the truncate's segment row, with no deadlock");
         txn.rollback().await.expect("roll phase 1 back");
         page.finish().await;
         let deadlocks = d.deadlocks_logged();

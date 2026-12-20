@@ -1552,6 +1552,7 @@ async fn a_source_index_no_change_dropped_fails_the_judgement() {
         .await
         .expect("drop the index");
     let swap = |_: &trellis::dev::defs::ast::TransformDef| vec![Gap::ColumnNameSwap];
+    let changed = table.clone();
     let refused = judge(
         &mut backend,
         &passes,
@@ -1560,6 +1561,7 @@ async fn a_source_index_no_change_dropped_fails_the_judgement() {
         &program.defs,
         0,
         &[],
+        Some(&changed),
         swap,
     )
     .await;
@@ -1575,6 +1577,7 @@ async fn a_source_index_no_change_dropped_fails_the_judgement() {
         &program.defs,
         0,
         &[(table, grain)],
+        Some(&changed),
         swap,
     )
     .await

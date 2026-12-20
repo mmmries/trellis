@@ -1314,7 +1314,7 @@ def build_cli():
     subprocess.run(["cargo", "build", "--release", "-p", "trellis-cli", "--bin", "trellis"], cwd=REPO, check=True)
 
 
-def start_loadgen(h, schedule, tps, threads, mix, start_at, out_path):
+def start_loadgen(h, schedule, tps, threads, mix, start_at, out_path, track_orders=False):
     """Start loadgen.py on `schedule` as the application role; its pid goes in loadgen.pid."""
     lg = subprocess.Popen(
         [
@@ -1336,6 +1336,7 @@ def start_loadgen(h, schedule, tps, threads, mix, start_at, out_path):
             str(h.cfg["orders"]),
             "--mix",
             mix,
+            *(["--track-orders"] if track_orders else []),
         ],
         stdout=open(out_path, "w"),
         stderr=subprocess.STDOUT,
