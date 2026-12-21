@@ -825,6 +825,17 @@ pub fn reads(def: &TransformDef, table: &str) -> bool {
     def.source == table || joined(def).any(|j| j.right == table)
 }
 
+/// Whether `def` reads `target`, directly or through the target of a
+/// definition among `defs` that does (a chained reader's upstream).
+pub fn upstream_of(defs: &[TransformDef], def: &TransformDef, target: &str) -> bool {
+    reads(def, target)
+        || defs.iter().any(|upstream| {
+            upstream.target != def.target
+                && reads(def, &upstream.target)
+                && upstream_of(defs, upstream, target)
+        })
+}
+
 /// The tables `def` joins, none for a definition without a `JOIN`.
 fn joined(def: &TransformDef) -> impl Iterator<Item = &JoinedTable> {
     match &def.key_space {
