@@ -271,6 +271,7 @@ pub struct PassStepper {
     client: Arc<Mutex<tokio_postgres::Client>>,
     pool: Pool,
     schema: String,
+    database: String,
 }
 
 /// How often [`PassStepper::settle`] runs a pass while it waits, standing
@@ -296,12 +297,42 @@ impl PassStepper {
             ))
             .await
             .map_err(|e| e.to_string())?;
+        let database: String = client
+            .query_one("select current_database()::text", &[])
+            .await
+            .map_err(|e| e.to_string())?
+            .get(0);
         let pool = Pool::new(&config).map_err(|e| e.to_string())?;
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
             pool,
             schema: config.schema().to_string(),
+            database,
         })
+    }
+
+    /// The reconcile passes the engine's leaders have finished in this
+    /// process, for [`Self::await_leaders_pass_after`].
+    pub fn leaders_passes(&self) -> u64 {
+        trellis::dev::staging::leader_reconcile_passes(&self.database, &self.schema)
+    }
+
+    /// Returns once an engine leader has finished a reconcile pass beyond
+    /// the `seen` [`Self::leaders_passes`]. A new leader runs one at once on
+    /// its first tick, however late that comes under load. A run that steps
+    /// the passes itself (the engine's interval is longer than the case)
+    /// goes on only after it: a pass of the engine's overlapping an event
+    /// reads a table before the event and installs capture after it,
+    /// repairing what the event did.
+    pub async fn await_leaders_pass_after(&self, seen: u64) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        while self.leaders_passes() <= seen {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the engine's maintenance loop never finished a reconcile pass".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
     }
 
     /// One reconcile pass, as the maintenance loop runs it.

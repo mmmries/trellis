@@ -1975,6 +1975,13 @@ impl Leader {
                 self.refused_refreshes(c, refreshes).await;
             }
             self.next_reconcile = crate::clock::now() + self.config.reconcile_interval;
+            #[cfg(any(test, feature = "test-util"))]
+            if let Ok(row) = c
+                .query_one("select pg_catalog.current_database()::text", &[])
+                .await
+            {
+                leader_passes::finished(&row.get::<_, String>(0), &self.config.schema);
+            }
         }
         failed
     }
@@ -2107,6 +2114,45 @@ impl LockSchedule {
             .unwrap_or_else(standby_poll);
         self.next = now + delay;
     }
+}
+
+/// How many reconcile passes the maintenance loops' leaders have finished,
+/// per instance, for a harness that steps the passes itself and must not
+/// start before the leader's first one (due at once on its first tick) is
+/// over: a pass of its own overlapping that one reads the table before a
+/// change and installs after it.
+#[cfg(any(test, feature = "test-util"))]
+mod leader_passes {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    static FINISHED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+    pub(super) fn finished(database: &str, schema: &str) {
+        *FINISHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .entry(crate::capture::reconcile::instance_key(database, schema))
+            .or_default() += 1;
+    }
+
+    pub(super) fn count(database: &str, schema: &str) -> u64 {
+        FINISHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|m| m.get(&crate::capture::reconcile::instance_key(database, schema)))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// The reconcile passes the maintenance loop's leader of the instance in
+/// `database` and `schema` has finished in this process.
+#[cfg(any(test, feature = "test-util"))]
+pub fn leader_reconcile_passes(database: &str, schema: &str) -> u64 {
+    leader_passes::count(database, schema)
 }
 
 /// One staging-worker reconcile pass, exactly as the maintenance loop runs it
