@@ -10,26 +10,42 @@ gated on a proof that nobody can still need it.
 
 ## Retiring a batch
 
-A slot is truncated once every writer that could have landed in it has finished
-and every batch holding its rows has drained. Batches are fence windows, so a
-slot's rows can belong to several batches, and retire asks about the slot, not
-about one batch.
+A slot is truncated once no writer that could land in it is in progress and
+every row it holds is applied. Batches are fence windows, so a slot's rows can
+belong to several batches, and retire asks about the slot, not about one batch.
+A long transaction that never wrote the ring holds no slot back.
 
 The rotation marks the old slot `retiring` and gives it a `rot_xid`: an xid
 assigned after the mirror moved off the slot, so above every writer that read
 it ([03](03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror)).
 That xid is the seal's phase-2 bump. A `retiring` slot with `rot_xid` set
-is truncated in three steps, each its own statement, in this order:
+is truncated in three steps, each its own Read Committed statement, in this
+order:
 
-1. **(a) No writer is in progress:** `xmin(now) > rot_xid`.
+1. **(a) No writer is in progress.** No other in-progress transaction in the
+   database holds a lock on `ring_slot_mirror` with an xid below `rot_xid`.
+   Every writer reads the mirror after taking its xid, and that read takes a
+   lock held to the end of its top-level transaction, so the lock names the
+   writer. `pg_locks` gives the holder's xid in 32 bits; it is matched against
+   the in-progress list of a fresh snapshot, never compared directly. When
+   `xmin(now) > rot_xid`, (a) passes without reading `pg_locks`.
 2. **(c) Lock:** `ACCESS EXCLUSIVE NOWAIT` on the slot. If the lock is held,
    the pass **skips** the slot and retries next pass: a blocking cleanup pass
    turns a slow drain into a stalled fleet.
-3. **(b) Every row is applied:** `xmin(S_P) > rot_xid`, where `S_P` is the fence
-   of the contiguous drained prefix `P`. Every writer of the slot then committed
-   before `S_P` was taken, so `S_P` shows its rows and their batches are drained.
-   The slot batch `P + 1` owns by its tag is excluded
+3. **(b) Every row is applied.** No row of the slot has a `row_txid` at or past
+   `xmax(S_P)`, or in `xip(S_P)` below `rot_xid`, where `S_P` is the fence of
+   the contiguous drained prefix `P`. Every other row is visible in `S_P`, so
+   its batch is drained. The slot's `row_txid` index answers both probes. The
+   slot batch `P + 1` owns by its tag is excluded
    ([03](03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about)).
+
+(b) never runs on a snapshot taken before (a) passed or (c) was granted: that
+snapshot hides a writer still in progress, which could then commit and pass
+(a). One statement that reads `pg_locks` and the slot together is wrong.
+
+The lock that (a) reads is undocumented Postgres behaviour, pinned on every
+supported major by `retire_writers`'s
+`the_mirror_read_takes_a_lock_retire_can_see`.
 
 Then, in the same transaction: mark the slot `free`, `TRUNCATE` it, and create
 its [`row_txid` index](02-the-staging-ring.md#the-objects) if it has none. The

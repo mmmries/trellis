@@ -211,14 +211,13 @@ async fn forced_seals_lap_the_ring_without_a_maintenance_tick() {
     }
 }
 
-/// A straggler row in a drained segment's slot gates convergence until the
-/// segment is retired (`converged_through`'s condition 3), and with the
-/// engine's housekeeping off nothing retires it while the ring isn't full: an
-/// idle seal reaches back one segment only. With the straggler's segment two
-/// behind an empty active segment, a plain quiesce never converges (#2135);
-/// one that retires drained segments does.
+/// A straggler row that landed in a drained segment's slot after its fence
+/// is pending until a later batch claims it. With the engine's housekeeping
+/// off and the active segment empty, nothing seals, so a plain quiesce never
+/// converges (#2135). A quiesce that retires drained slots doesn't either:
+/// retire never truncates an unapplied row.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_straggler_in_a_long_drained_segment_needs_retirement_to_converge() {
+async fn a_straggler_in_a_long_drained_segment_is_never_retired_away() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
 
@@ -319,11 +318,20 @@ async fn a_straggler_in_a_long_drained_segment_needs_retirement_to_converge() {
         "a plain quiesce must hang on the straggler: {plain:?}"
     );
 
+    // Nor does a retiring one: the row is unapplied, so retire's check (b)
+    // keeps it and its slot.
     backend.set_retire_during_quiesce(true);
-    tokio::time::timeout(std::time::Duration::from_secs(20), backend.quiesce())
+    let retiring = tokio::time::timeout(std::time::Duration::from_secs(3), backend.quiesce()).await;
+    assert!(
+        retiring.is_err(),
+        "retire must not truncate an unapplied row: {retiring:?}"
+    );
+    let kept: i64 = side
+        .query_one(&format!("select count(*) from seg_{slot}"), &[])
         .await
-        .expect("the retiring quiesce must converge, not time out")
-        .expect("quiesce");
+        .expect("count the slot")
+        .get(0);
+    assert_eq!(kept, 1, "the straggler is still in its slot");
 }
 
 /// A [`CaseDatabase`] runs each role as `docs/recommendations.md` ("Roles

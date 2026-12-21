@@ -189,8 +189,8 @@ async fn rot_xid_is_assigned_after_the_mirror_set() {
 }
 
 /// Retire compares full `xid8`s: past the 32-bit epoch boundary a slot
-/// whose batch hasn't drained still waits, where a `rot_xid` cut to 32 bits
-/// would sit below every fence and free it.
+/// holding a row of a batch that hasn't drained still waits, where ids cut
+/// to 32 bits would put the row below `S_1` and free it.
 #[tokio::test]
 async fn retire_holds_an_undrained_slot_past_the_epoch_boundary() {
     let cluster = TestCluster::start();
@@ -202,6 +202,7 @@ async fn retire_holds_an_undrained_slot_past_the_epoch_boundary() {
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
     mark_drained(&sealer, 1).await;
     seal_and_fence(&mut sealer).await; // segment 2, slot 1: `P + 1`'s, excluded
+    stage_row(&sealer, 2).await;
     seal_and_fence(&mut sealer).await; // segment 3, slot 2: sealed, not drained
     let epoch: i64 = sealer
         .query_one(
@@ -328,8 +329,8 @@ async fn a_stuck_older_batch_holds_the_slots_after_it() {
 }
 
 /// A `retiring` slot with no `rot_xid` never retires. The rotation recovery
-/// gives it a fresh one, after the mirror set, so it then waits for a fence
-/// taken after that.
+/// gives it a fresh one, after the mirror set; a row that landed in the slot
+/// after `S_1` then holds it until a later batch claims the row and drains.
 #[tokio::test]
 async fn a_slot_without_rot_xid_waits_for_the_rotation_recovery() {
     let cluster = TestCluster::start();
@@ -342,6 +343,7 @@ async fn a_slot_without_rot_xid_waits_for_the_rotation_recovery() {
         .execute("update ring_slots set rot_xid = null where slot = 0", &[])
         .await
         .expect("lose the rot_xid");
+    stage_row(&sealer, 0).await;
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
         .expect("retire");
@@ -362,10 +364,7 @@ async fn a_slot_without_rot_xid_waits_for_the_rotation_recovery() {
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
         .expect("retire");
-    assert!(
-        retired.is_empty(),
-        "S_1 predates the new rot_xid: {retired:?}"
-    );
+    assert!(retired.is_empty(), "S_1 doesn't show the row: {retired:?}");
 
     stage_row(&sealer, 1).await;
     seal_and_fence(&mut sealer).await; // segment 2, slot 1
@@ -394,9 +393,13 @@ async fn a_locked_slot_is_skipped_not_errored() {
         .await
         .expect("lock seg_0");
 
-    let retired = retire::retire_drained_segments(&mut sealer)
-        .await
-        .expect("retire must not error on lock contention");
+    let retired = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        retire::retire_drained_segments(&mut sealer),
+    )
+    .await
+    .expect("retire skips a locked slot, never waits on it")
+    .expect("retire must not error on lock contention");
     assert!(retired.is_empty(), "{retired:?}");
     assert_eq!(slot_state(&sealer, 0).await, "retiring");
 

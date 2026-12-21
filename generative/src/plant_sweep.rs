@@ -144,6 +144,13 @@ pub enum PlantPath {
     /// every tier lists them in its `not_gated` with [`NO_DRAIN_ORDER`]. The
     /// GitHub nightly runs that property at a case count that catches each.
     DrainOrder,
+    /// Retire's writer test and its applied-rows check
+    /// (`staging::retire`), and the rotation's `rot_xid` (rule 7). A plant
+    /// here goes wrong only when a writer stays open across a rotation,
+    /// which no sweep tier draws yet, so every tier lists them in its
+    /// `not_gated` with [`NO_RETIRE`]; `trellis`'s `retire` and
+    /// `retire_writers` interleavings pin them.
+    Retire,
     /// The build start's predate test (#2193 rules 29 and 32): a page below a
     /// start, drained after it, re-derives, and a page reads its definitions
     /// after it claims. No sweep tier holds a drain across a start, so no
@@ -156,6 +163,9 @@ pub enum PlantPath {
 pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncate; trellis's \
      join truncate_barrier property does (the GitHub nightly runs it), and its pins gate it";
 
+/// Why no sweep tier gates a [`PlantPath::Retire`] plant.
+pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation; staging's \
+     retire and retire_writers interleavings pin them";
 /// Why no sweep tier gates a [`PlantPath::BuildStart`] plant.
 pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build start on purpose; \
      trellis's one_to_one_build_start and join_star_truncate pins gate it";
@@ -276,6 +286,12 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         Plant::DrainBarrierOff
         | Plant::Join1TruncateKeepsLaterJoined
         | Plant::JoinTruncateRaisesFromFloor => PlantPath::DrainOrder,
+        Plant::RetireNoWriterTest
+        | Plant::RetireXid32
+        | Plant::RetireRowsBeforeLock
+        | Plant::RetireNoRowsCheck
+        | Plant::RetireNoXipArm
+        | Plant::RotXidBeforeMirrorSet => PlantPath::Retire,
         Plant::PredateNever | Plant::PredateNewestFence | Plant::DefinitionsBeforeClaim => {
             PlantPath::BuildStart
         }
@@ -301,7 +317,9 @@ pub fn plant_reaches(plant: &str, key_space: &KeySpace) -> bool {
         // of any kind.
         PlantPath::Chain | PlantPath::Capture | PlantPath::Isolation | PlantPath::SourceKey => true,
         // Every target drains through the fenced read and holds claims.
-        PlantPath::DbAdmin | PlantPath::SourceDdl | PlantPath::DrainOrder => true,
+        PlantPath::DbAdmin | PlantPath::SourceDdl | PlantPath::DrainOrder | PlantPath::Retire => {
+            true
+        }
         // A 1-1 target or a 1-1 `JOIN`'s page predates a build.
         PlantPath::BuildStart => !aggregate && !join,
     }
@@ -1090,6 +1108,7 @@ mod tests {
                 | PlantPath::DbAdmin
                 | PlantPath::SourceDdl
                 | PlantPath::DrainOrder
+                | PlantPath::Retire
                 | PlantPath::SourceKey => {
                     assert!(plant_reaches(name, &one_to_one), "{name}");
                     assert!(plant_reaches(name, &group_by), "{name}");

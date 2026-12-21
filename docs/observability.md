@@ -173,7 +173,8 @@ below, and the histograms above, also carries the `trellis_instance` label
     0 while it holds none. Between two reads the gauge holds its last value.
   * `ring_reclaim_age_seconds` is how long the oldest `retiring` ring slot has
     waited to be truncated since its rotation, and 0 while none is. It grows
-    while an open transaction or an undrained batch holds the slot
+    while a ring writer still open from before the rotation, or a row not
+    yet applied, holds the slot
     ([06](staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch)).
   * `ring_undrained_bytes{source_table}` is the bytes of the ring rows not
     yet applied, split by the table each row belongs to. A sampled row counts

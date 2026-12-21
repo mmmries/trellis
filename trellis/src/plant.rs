@@ -939,6 +939,48 @@ pub enum Plant {
     /// `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`
     /// and `a_truncate_raises_only_its_own_tables_floors`.
     JoinTruncateRaisesFromFloor,
+    /// Retire's check (a) passes always (`staging::retire`'s candidate
+    /// scan): a slot is truncated while a writer that read it from the
+    /// mirror is still open, and the writer's row lands in a `free` slot.
+    ///
+    /// Pinned by `staging`'s `retire`
+    /// `an_open_writer_of_the_slot_holds_it_though_every_sealed_batch_drained`.
+    RetireNoWriterTest,
+    /// Retire's check (a) compares `pg_locks`' 32-bit xid against
+    /// `rot_xid`'s low 32 bits, so a writer below an epoch boundary that
+    /// `rot_xid` is past reads as younger than the rotation.
+    ///
+    /// Pinned by `staging`'s `retire_writers`
+    /// `writers_on_both_sides_of_the_epoch_boundary_hold_their_slot`.
+    RetireXid32,
+    /// Retire reads its check (b) in check (a)'s statement, before (c)'s
+    /// lock (rule 8a): a row (a) cannot see that commits before the lock is
+    /// truncated.
+    ///
+    /// Pinned by `staging`'s `retire_writers`
+    /// `rows_committed_before_the_lock_hold_the_slot`.
+    RetireRowsBeforeLock,
+    /// Retire on check (a) alone: a slot is truncated once its writers have
+    /// finished, though a batch holding their rows hasn't drained.
+    ///
+    /// Pinned by `staging`'s `retire`
+    /// `a_late_writers_row_holds_the_slot_until_its_batch_drains`.
+    RetireNoRowsCheck,
+    /// Retire's check (b) without its `xip(S_P)` probe: a writer in
+    /// progress at `S_P` that committed after it is batch `P + 1`'s or
+    /// later, and its row is truncated before that batch applies it.
+    ///
+    /// Pinned by `staging`'s `retire`
+    /// `a_late_writers_row_holds_the_slot_until_its_batch_drains`.
+    RetireNoXipArm,
+    /// A seal's phase 2 (`staging::seal::seal_phase2`) records `rot_xid`
+    /// before the mirror set (rule 7), so a writer that takes its xid in
+    /// between reads the old slot with an xid above `rot_xid`, and retire
+    /// frees the slot under it.
+    ///
+    /// Pinned by `staging`'s `retire_writers`
+    /// `a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot`.
+    RotXidBeforeMirrorSet,
     /// #2193 rule 29: no page predates a build
     /// (`staging::ledger::page_may_predate_build` answers no), so a page
     /// below the start applies a change whose later change a page drained
@@ -1070,6 +1112,12 @@ impl Plant {
         Plant::DrainBarrierOff,
         Plant::Join1TruncateKeepsLaterJoined,
         Plant::JoinTruncateRaisesFromFloor,
+        Plant::RetireNoWriterTest,
+        Plant::RetireXid32,
+        Plant::RetireRowsBeforeLock,
+        Plant::RetireNoRowsCheck,
+        Plant::RetireNoXipArm,
+        Plant::RotXidBeforeMirrorSet,
         Plant::PredateNever,
         Plant::PredateNewestFence,
         Plant::DefinitionsBeforeClaim,
@@ -1182,6 +1230,12 @@ impl Plant {
             Plant::DrainBarrierOff => "drain_barrier_off",
             Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
             Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",
+            Plant::RetireNoWriterTest => "retire_no_writer_test",
+            Plant::RetireXid32 => "retire_xid32",
+            Plant::RetireRowsBeforeLock => "retire_rows_before_lock",
+            Plant::RetireNoRowsCheck => "retire_no_rows_check",
+            Plant::RetireNoXipArm => "retire_no_xip_arm",
+            Plant::RotXidBeforeMirrorSet => "rot_xid_before_mirror_set",
             Plant::PredateNever => "predate_never",
             Plant::PredateNewestFence => "predate_newest_fence",
             Plant::DefinitionsBeforeClaim => "definitions_before_claim",
@@ -1210,6 +1264,12 @@ impl Plant {
                 | Plant::CaptureSkipNestedReread
                 | Plant::DrainBarrierOff
                 | Plant::Join1TruncateKeepsLaterJoined
+                | Plant::RetireNoWriterTest
+                | Plant::RetireXid32
+                | Plant::RetireRowsBeforeLock
+                | Plant::RetireNoRowsCheck
+                | Plant::RetireNoXipArm
+                | Plant::RotXidBeforeMirrorSet
                 | Plant::PredateNewestFence
                 | Plant::DefinitionsBeforeClaim
         )
