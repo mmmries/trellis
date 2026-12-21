@@ -940,7 +940,7 @@ pub enum Plant {
     /// and `a_truncate_raises_only_its_own_tables_floors`.
     JoinTruncateRaisesFromFloor,
     /// ADR-0002 I2 for long transactions (#2193 `a4`): a batch's window
-    /// (`staging::seal`'s `window_sql`) locates the rows of a slot other
+    /// (`staging::seal`'s `window_arms`) locates the rows of a slot other
     /// than its own by `[xmax(S_{k-1}), xmax(S_k))` alone, without the
     /// `xip(S_{k-1})` arm, so a writer in flight at the predecessor's fence
     /// is in no batch and its rows are never applied. Fires on each window
