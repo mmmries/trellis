@@ -1318,8 +1318,8 @@ async fn tot_and_its_oracle(raw: &Client) -> (Vec<String>, Vec<String>) {
 }
 
 /// A Re-derive build whose source is another definition's target
-/// takes a fence, and no chunk of it is planned until the oldest running
-/// transaction began after the fence.
+/// takes a fence, and no chunk of it is planned until every seam writer
+/// below the fence has ended.
 ///
 /// The upstream's writer is frozen just before its commit, after it decided
 /// (reading the list of applying definitions) that no definition reads `t`:
@@ -1740,31 +1740,10 @@ async fn a_captured_sources_build_takes_no_fence_and_waits_for_no_transaction() 
     open.rollback().await.expect("end the old transaction");
 }
 
-/// A seam writer's check for readers comes after its transaction
-/// has an id, so a build fenced after the check waits for the writer.
-///
-/// The fence holds a build until every transaction with an id below it has
-/// ended, and a writer that checked before the build's start committed
-/// stages nothing for it. A writer whose first write comes after its check
-/// (one that checks first and then reads before it deletes) would otherwise
-/// take its id after the fence, and the build
-/// would run past it. Here the writer has written nothing when it checks,
-/// and nothing reads `t` yet; `tot` is then registered and started, and its
-/// plan job must wait for the writer.
-#[tokio::test]
-async fn a_writer_that_checked_for_readers_before_a_seam_fed_build_holds_its_fence() {
-    let mut d = fenced_upstream().await;
+/// Registers `tot`, the aggregate over `t`, starts its build, and runs its
+/// plan job's first step. Returns `tot`'s definition id.
+async fn start_tot(d: &mut drain_driver::Driver) -> i64 {
     let (_, t_columns) = fenced_columns();
-
-    let mut writer = d.pool().get().await.expect("pool");
-    let txn = writer.transaction().await.expect("begin the writer");
-    let mut mutations = trellis::staging::TargetMutations::new();
-    let image = mutations
-        .image_sql(&txn, "public.t", "t")
-        .await
-        .expect("check for readers");
-    assert!(image.is_none(), "nothing reads t yet");
-
     trellis::defs::install_definition(
         d.pool(),
         "TRANSFORM tot FROM public.t GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(dbl) AS total, COUNT(*) AS n",
@@ -1784,10 +1763,353 @@ async fn a_writer_that_checked_for_readers_before_a_seam_fed_build_holds_its_fen
             .expect("the plan job's first step"),
         Step::Planned
     );
+    id
+}
+
+/// Asserts `tot`'s plan job (definition `id`) is waiting on its fence:
+/// nothing planned, `tot` still `backfilling`.
+async fn assert_fence_holds(d: &drain_driver::Driver, id: i64, why: &str) {
+    assert_eq!(planned_chunks(&d.ctl, id).await, 0, "{why}");
+    assert_eq!(stored(&d.ctl, "tot").await, "backfilling", "{why}");
+}
+
+/// Makes the deferred plan job claimable, runs the builds to their end and
+/// drains, then asserts `tot` holds what `t` holds, `expected`.
+async fn finish_tot(d: &mut drain_driver::Driver, expected: &[&str]) {
+    d.ctl
+        .execute(
+            "update backfill_chunks set next_attempt_at = null where kind = 'plan'",
+            &[],
+        )
+        .await
+        .expect("make the plan job claimable");
+    build::settle_builds(&d.pool().clone()).await;
+    assert_eq!(stored(&d.ctl, "tot").await, "live");
+    d.settle().await;
+    let (actual, oracle) = tot_and_its_oracle(&d.ctl).await;
+    assert_eq!(oracle, expected, "the oracle counts the writer's row");
     assert_eq!(
-        planned_chunks(&d.ctl, id).await,
-        0,
-        "the plan job waits for the writer that checked before the build started"
+        actual, oracle,
+        "tot holds what t holds, the writer's row once"
     );
+}
+
+/// A seam writer of `t` (a [`trellis::staging::TargetMutations`] on its
+/// own transaction) that checks for readers, finds none, and stays open;
+/// with `savepoint`, its first check runs inside a savepoint that rolls
+/// back, as the 1-1 `JOIN` fan-out's data-exception path does. `tot` is then
+/// started, and its plan job must wait for the writer. The writer then
+/// writes `t`'s row, staging nothing for `tot`, and commits; the build reads
+/// the row once.
+async fn a_writer_that_checked_holds_the_fence(savepoint: bool) {
+    let mut d = fenced_upstream().await;
+    let mut writer = d.pool().get().await.expect("pool");
+    let mut txn = writer.transaction().await.expect("begin the writer");
+    let mut mutations = trellis::staging::TargetMutations::new();
+    if savepoint {
+        let sp = txn.savepoint("seam_check").await.expect("the savepoint");
+        let image = mutations
+            .image_sql(&sp, "public.t", "t")
+            .await
+            .expect("check for readers");
+        assert!(image.is_none(), "nothing reads t yet");
+        sp.rollback().await.expect("roll the savepoint back");
+    } else {
+        let image = mutations
+            .image_sql(&txn, "public.t", "t")
+            .await
+            .expect("check for readers");
+        assert!(image.is_none(), "nothing reads t yet");
+    }
+
+    let id = start_tot(&mut d).await;
+    assert_fence_holds(
+        &d,
+        id,
+        "the plan job waits for the writer that checked before the build started",
+    )
+    .await;
+
+    txn.execute("insert into public.t (id, g, dbl) values (4, 1, 20)", &[])
+        .await
+        .expect("the writer's row");
+    mutations
+        .flush(&txn)
+        .await
+        .expect("stage for the readers it found: none");
+    txn.commit().await.expect("commit the writer");
+    finish_tot(&mut d, &["(1,26,3)", "(2,6,1)"]).await;
+}
+
+/// A seam writer's check for readers comes after its transaction has an id
+/// and the seam marker, so a build fenced after the check waits for the
+/// writer, and reads its row once. A writer that checks first and writes
+/// later would otherwise take its id after the fence.
+///
+/// Fails with `seam_fence_no_wait`.
+#[tokio::test]
+async fn a_writer_that_checked_for_readers_before_a_seam_fed_build_holds_its_fence() {
+    a_writer_that_checked_holds_the_fence(false).await;
+}
+
+/// The same, with the writer's first check inside a savepoint that rolls
+/// back. The rollback releases every table lock the check took, but not the
+/// seam marker's, and the writer keeps its decision that nothing reads `t`.
+///
+/// Fails with `seam_fence_on_definitions` (and `seam_fence_no_wait`).
+#[tokio::test]
+async fn a_writer_whose_seam_check_rolled_back_with_a_savepoint_holds_its_fence() {
+    a_writer_that_checked_holds_the_fence(true).await;
+}
+
+/// A real drain page of `t`, frozen right after its check for readers and
+/// before it writes, holds a build started meanwhile: it took the seam
+/// marker before the check. The page then writes `t`'s row, staging nothing
+/// for `tot`, and the build reads the row once.
+///
+/// Fails with `seam_marker_after_check`: the fence's census runs while the
+/// page holds no marker yet.
+#[tokio::test]
+async fn a_writer_frozen_after_its_seam_check_holds_the_build() {
+    let mut d = fenced_upstream().await;
+    d.ctl
+        .execute("insert into public.src values (4, 1, 10)", &[])
+        .await
+        .expect("insert the source row");
+    let batch = d.seal().await;
+    let mut writer = d
+        .drain_frozen(batch, "writer", &[(PausePoint::AfterSeamCheck, "public.t")])
+        .await;
+    writer.reached(PausePoint::AfterSeamCheck).await;
+
+    let id = start_tot(&mut d).await;
+    assert_fence_holds(&d, id, "the page checked before the build started").await;
+
+    d.release(&mut writer, PausePoint::AfterSeamCheck).await;
+    writer.finish().await;
+    finish_tot(&mut d, &["(1,26,3)", "(2,6,1)"]).await;
+}
+
+/// The fence matches `pg_locks`' 32-bit xids against full ones. A seam
+/// writer that checked below the epoch boundary holds a fence taken past
+/// it.
+///
+/// Fails with `seam_fence_xid32`: the writer's 32-bit xid is above the
+/// fence's low 32 bits.
+#[tokio::test]
+async fn a_seam_writer_below_the_epoch_boundary_holds_a_fence_past_it() {
+    let (src_columns, _) = fenced_columns();
+    let mut d = drain_driver::Driver::start_at_epoch_edge(
+        testkit::XID_PAGE,
+        "create table public.src (id integer primary key, g integer, v integer); \
+         insert into public.src values (1, 1, 1), (2, 1, 2), (3, 2, 3)",
+        &src_columns,
+        &["TRANSFORM t FROM public.src SELECT g AS g, v + v AS dbl"],
+        &["public.src"],
+    )
+    .await;
+    const EPOCH: u64 = 1 << 32;
+    let epoch = |xid: u64| xid / EPOCH;
+
+    let mut writer = d.pool().get().await.expect("pool");
+    let txn = writer.transaction().await.expect("begin the writer");
+    let mut mutations = trellis::staging::TargetMutations::new();
+    assert!(
+        mutations
+            .image_sql(&txn, "public.t", "t")
+            .await
+            .expect("check for readers")
+            .is_none()
+    );
+    let xid: u64 = txn
+        .query_one("select pg_current_xact_id()::text", &[])
+        .await
+        .expect("the writer's xid")
+        .get::<_, String>(0)
+        .parse()
+        .expect("an xid8");
+    let next = d.cluster.next_xid();
+    assert_eq!(epoch(next), epoch(xid), "setup stayed below the boundary");
+    d.cluster
+        .burn_xids(u32::try_from(EPOCH - next % EPOCH + 16).expect("within one page"));
+
+    let id = start_tot(&mut d).await;
+    assert_fence_holds(&d, id, "the writer below the boundary holds the fence").await;
+    let fence: u64 = d
+        .ctl
+        .query_one(
+            "select fence_xid::text from backfill_chunks where definition_id = $1 and kind = 'plan'",
+            &[&id],
+        )
+        .await
+        .expect("the fence")
+        .get::<_, String>(0)
+        .parse()
+        .expect("an xid8");
+    assert!(
+        epoch(fence) > epoch(xid),
+        "the fence {fence} is past the writer's {xid}"
+    );
+
     txn.rollback().await.expect("end the writer");
+    finish_tot(&mut d, &["(1,6,2)", "(2,6,1)"]).await;
+}
+
+/// Transactions that never checked the seam don't hold a seam-fed build,
+/// however old: an open write, in this database and in another of the
+/// cluster, a prepared transaction, a session idle after `SELECT … FOR
+/// UPDATE`, one idle after reading `transform_definitions` (given an xid),
+/// and a running `pg_dump`. A seam writer frozen before its commit holds
+/// the build, and `status` names the fence exactly while it is open.
+///
+/// Fails against waiting for every older transaction, and with
+/// `seam_fence_on_definitions` (the idle reader of the definitions).
+#[tokio::test]
+async fn transactions_that_never_checked_the_seam_do_not_hold_its_build() {
+    let mut d = fenced_upstream().await;
+    let trellis = trellis::Trellis::connect(
+        trellis::Config::from_dsn(d.db.dsn().to_string()).expect("valid dsn"),
+        trellis::TrellisOptions::default(),
+    )
+    .await
+    .expect("connect a define-only Trellis");
+    d.ctl
+        .batch_execute(
+            "create table public.unrelated (v int primary key); \
+             insert into public.unrelated values (0); \
+             create table public.dumped_last (v int)",
+        )
+        .await
+        .expect("the unrelated tables");
+
+    // A seam writer: a page that has written `t`'s row, frozen before it
+    // commits.
+    d.ctl
+        .execute("insert into public.src values (4, 1, 10)", &[])
+        .await
+        .expect("insert the source row");
+    let batch = d.seal().await;
+    let mut writer = d
+        .drain_frozen(batch, "writer", &[(PausePoint::BeforeCommit, "public.t")])
+        .await;
+    writer.reached(PausePoint::BeforeCommit).await;
+
+    // The foreign transactions, each with an xid below the fence.
+    let write = d.user().await;
+    write
+        .batch_execute("begin; insert into public.unrelated values (1)")
+        .await
+        .expect("an unrelated write");
+    let other_db = d.cluster.create_isolated_database().await;
+    let other = connect_raw(other_db.dsn()).await;
+    other
+        .batch_execute("create table o (v int); begin; insert into o values (1)")
+        .await
+        .expect("a write in another database");
+    let prepared = format!("{}_seam_fence", d.db.name());
+    let preparer = d.user().await;
+    preparer
+        .batch_execute(&format!(
+            "begin; insert into public.unrelated values (2); prepare transaction '{prepared}'"
+        ))
+        .await
+        .expect("a prepared transaction");
+    let for_update = d.user().await;
+    for_update
+        .batch_execute("begin; select * from public.unrelated where v = 0 for update")
+        .await
+        .expect("an idle row lock");
+    let reader = connect_raw(d.db.dsn()).await;
+    reader
+        .batch_execute("begin; select * from transform_definitions; select pg_current_xact_id()")
+        .await
+        .expect("an idle reader of the definitions");
+    // `pg_dump` queues on a table it locks after the catalog's, holding its
+    // locks on those for as long as the blocker stays.
+    let mut blocker = connect_raw(d.db.dsn()).await;
+    let block = blocker.transaction().await.expect("begin");
+    block
+        .batch_execute("lock table public.dumped_last in access exclusive mode")
+        .await
+        .expect("block pg_dump");
+    let mut dump = std::process::Command::new("pg_dump")
+        .arg("-f")
+        .arg(d.cluster.root().join("seam_fence.sql"))
+        .arg(d.db.dsn())
+        .spawn()
+        .expect("start pg_dump");
+    testkit::wait_until(
+        "pg_dump queues on the blocked table",
+        Duration::from_secs(30),
+        async || {
+            d.ctl
+                .query_one(
+                    "select exists (select 1 from pg_locks l \
+                     join pg_stat_activity a on a.pid = l.pid \
+                     where a.application_name = 'pg_dump' and not l.granted \
+                       and l.relation = 'public.dumped_last'::regclass)",
+                    &[],
+                )
+                .await
+                .expect("read pg_locks")
+                .get(0)
+        },
+    )
+    .await;
+
+    let id = start_tot(&mut d).await;
+    assert_fence_holds(&d, id, "the seam writer holds the fence").await;
+    let status = async || {
+        trellis
+            .status("tot")
+            .await
+            .expect("read the status")
+            .expect("tot is defined")
+            .build_wait
+    };
+    assert!(
+        matches!(status().await, Some(trellis::BuildWait::Fence { .. })),
+        "the status names the fence while the seam writer is open"
+    );
+
+    d.release(&mut writer, PausePoint::BeforeCommit).await;
+    writer.finish().await;
+    assert_eq!(
+        status().await,
+        None,
+        "no seam writer below the fence is open, whatever else is"
+    );
+    d.ctl
+        .execute(
+            "update backfill_chunks set next_attempt_at = null where kind = 'plan'",
+            &[],
+        )
+        .await
+        .expect("make the plan job claimable");
+    assert_eq!(
+        build::work_once(&d.pool().clone(), "worker", &BUILD_OPTIONS)
+            .await
+            .expect("the plan job"),
+        Step::Planned
+    );
+    assert_eq!(
+        stored(&d.ctl, "tot").await,
+        "live",
+        "the plan job, the whole build, ran past every foreign transaction"
+    );
+
+    block.commit().await.expect("let pg_dump go");
+    assert!(dump.wait().expect("pg_dump ran").success());
+    reader
+        .batch_execute("rollback")
+        .await
+        .expect("end the reader");
+    for_update.batch_execute("rollback").await.expect("end");
+    preparer
+        .batch_execute(&format!("rollback prepared '{prepared}'"))
+        .await
+        .expect("end the prepared transaction");
+    other.batch_execute("rollback").await.expect("end");
+    write.batch_execute("rollback").await.expect("end");
+    finish_tot(&mut d, &["(1,26,3)", "(2,6,1)"]).await;
 }

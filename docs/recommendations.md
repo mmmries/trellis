@@ -116,9 +116,9 @@ At 10,000 changes per second of 300 B each, a one-hour outage needs about
   the drain, and while every Trellis process is down nothing drains it. The
   database's own disk alerts are the only guard. Alert on free disk.
 * A transaction that writes a captured table and stays open, or is left
-  prepared, keeps every slot rotated since its first write from
-  being reclaimed until it ends. A long transaction that writes no captured
-  table holds no slot.
+  prepared, keeps every slot rotated since its first write from being
+  reclaimed until it ends, and the ring grows meanwhile. Changes keep
+  draining. A long transaction that writes no captured table holds no slot.
 * `ring_warn_bytes` (1 GiB by default) only reports: past it, `status()`
   and `self_check` warn, naming the likely cause
   ([status reference — `ring`](status-reference.md#ring)). A long `pg_dump`
@@ -130,11 +130,6 @@ At 10,000 changes per second of 300 B each, a one-hour outage needs about
   Trellis's schema. `ring_undrained_bytes` splits what is still to drain by
   source table, and `ring_oldest_undrained_age_seconds` says how far behind
   the drain is.
-* A write transaction left open anywhere on the server, another database
-  included, holds every target back until it ends: the next seal waits for it
-  ([sealing](staging-and-claiming/03-sealing-and-the-fence.md)). The
-  ring grows and `ring_oldest_undrained_age_seconds` climbs while it is open,
-  and both fall once it ends.
 
 ## Connect directly or through a session-mode pooler
 
@@ -405,15 +400,14 @@ A fresh build, a `RESUME` and a rebuild in place of an **unpartitioned** source
 run as one absolute write per structure, in one transaction. A `JOIN` whose
 sides are both unpartitioned writes both of its structures in one transaction.
 The transaction locks the groups it writes and holds its snapshot until it
-commits, so its lock window, its hold on `xmin` and the stall in retiring ring
-segments grow with the source. On a `JOIN` over an unpartitioned
+commits, so its lock window, its hold on `xmin` and the ring's growth behind
+it grow with the source. On a `JOIN` over an unpartitioned
 100-million-row fact table, a fresh build held `xmin` for 23 seconds grouped by
 a dimension attribute, and for 932 seconds, writing 15.9 GB of WAL, grouped by
 day and attribute. For that
 whole window the source's drain waits on the groups the build holds, and on a
-`JOIN` so do the other side's pages on the same keys. No ring segment retires
-until the build commits, so once the ring's slots fill, every source's drain
-waits for it too. During a rebuild in place, readers of the target see the old
+`JOIN` so do the other side's pages on the same keys. No ring slot retires
+until the build commits, so the ring grows on disk meanwhile. During a rebuild in place, readers of the target see the old
 values until the commit, then the new ones
 ([ADR-0002](decisions/0002-async-data-flow.md#an-aggregates-build-is-one-absolute-write-per-structure),
 [ADR-0019](decisions/0019-join-transforms.md#a-build-fills-p-and-m-from-each-source-and-t-from-them)).

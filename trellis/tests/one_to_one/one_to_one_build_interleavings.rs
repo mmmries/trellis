@@ -1819,9 +1819,8 @@ async fn the_gc_collects_between_a_chunks_placeholders_and_its_lock() {
     d.write("delete from public.src where id = 2").await;
     let batch = d.seal().await;
     d.drain(batch, "delete").await;
-    // The tombstone's stamp is two batches on (R5). The second seal must
-    // come after the placeholders, which hold an xid the seal gate then
-    // waits on, so the first comes before them.
+    // The tombstone's stamp is two batches on (R5): one empty batch drains
+    // before the chunk inserts its placeholders, one after.
     drain_one_empty_batch(&mut d).await;
     d.release(&mut running, PausePoint::AfterChunkKeyRead).await;
     running.reached(PausePoint::AfterPlaceholders).await;

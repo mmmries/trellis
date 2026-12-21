@@ -933,9 +933,8 @@ async fn a_nested_rewrite_of_the_same_key_lands_in_the_right_group() {
 /// Each round drains every claimable segment, as a drain worker does, not
 /// only the one it just sealed: a test that ran a `Client` first can inherit
 /// a segment that client's maintenance loop sealed just before `shutdown`,
-/// which its drain worker never claimed. Nothing newer retires past an
-/// undrained segment, so draining only its own seals would leave each round
-/// taking a fresh ring slot until a seal is refused `RingFull`.
+/// which its drain worker never claimed. Draining only its own seals would
+/// leave that segment pending for good.
 async fn drain_to_quiescence(pool: &trellis::pool::Pool, client: &mut Client) {
     use trellis::staging::{apply, has_pending, retire_drained_segments, seal};
     for _ in 0..16 {
@@ -976,8 +975,8 @@ async fn drain_to_quiescence(pool: &trellis::pool::Pool, client: &mut Client) {
 /// `Client`'s maintenance loop can seal one just before `shutdown` lands,
 /// after its drain worker's last claim (as happened in
 /// `an_alter_adding_a_field_on_a_new_source_column_waits_for_the_widen`).
-/// Left sealed, it keeps every newer segment from retiring, so the helper's
-/// own seals fill the ring and the next one is refused `RingFull`.
+/// Left sealed, it stays pending, so the helper's rounds never reach
+/// quiescence.
 #[tokio::test]
 async fn drain_to_quiescence_drains_a_segment_sealed_before_it_ran() {
     use trellis::staging::seal;

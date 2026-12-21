@@ -4169,7 +4169,7 @@ pub(super) async fn clear_target(
 /// 2. **Truncate clears**, one plain `DELETE FROM <target>` per
 ///    [`ApplyPlan::clears`] entry, run *before* that target's own ordered
 ///    pre-lock + upsert/delete below: a truncate-bearing batch always seals
-///    with `bucket_count = 1` (`seal::seal_phase2`) and is drained under
+///    with `bucket_count = 1` (`seal::seal`) and is drained under
 ///    [`claimable_segments`]' per-table barrier (no segment holding the
 ///    truncated table drains beside it; a `JOIN`'s other table is held off
 ///    by its lock row), so "clear, then write" is what makes a same-batch
@@ -5169,13 +5169,14 @@ async fn drain_segments(
         let mut held: Vec<HeldShare> = Vec::with_capacity(seg_seqs.len());
         let mut estimated: i64 = 0;
         for &seg_seq in seg_seqs {
-            // Never commit a claim on a segment whose fence isn't published
-            // yet (seal phase 1 done, phase 2 not): `CLAIM_SQL`'s `sealed ->
-            // draining` flip would then commit, and phase 2 (and the stuck-seal
-            // recovery) only ever fence a segment still `sealed`, so it would
-            // stay unfenced, and undrainable, for good. The claim commits
-            // before the fold reads the window, so this check comes before
-            // the flip. A fence only ever goes from absent to present, so a segment fenced
+            // Never commit a claim on a segment with no fence (one an older
+            // release's seal left between its phases): `CLAIM_SQL`'s `sealed
+            // -> draining` flip would then commit, and a seal completes only a
+            // segment still `sealed`, so it would stay unfenced, and
+            // undrainable, for good. The claim commits before the fold reads
+            // the window, so this check comes before the flip; the drain stops
+            // here and a later call takes the segment once a seal fences it. A
+            // fence only ever goes from absent to present, so a segment fenced
             // here stays fenced.
             let fenced: bool = txn
                 .query_one(
@@ -5185,9 +5186,6 @@ async fn drain_segments(
                 .await?
                 .get(0);
             if !fenced {
-                if held.is_empty() {
-                    return Err(StagingError::UnfencedSealedSegment { seg_seq }.into());
-                }
                 break;
             }
             claim::claim(&txn, seg_seq, claimed_by, live_workers).await?;
@@ -6088,13 +6086,13 @@ struct HaltRetry {
 /// don't depend on that side's history
 /// (`docs/decisions/0019-join-transforms.md#truncate-of-either-side-excludes-writers-of-both-behind-a-two-sided-barrier`).
 /// The table sets are `segments.src_tables` and `truncated_tables`, decided
-/// with the fence (`seal::seal_phase2`); `NULL`, a batch an older release
+/// with the fence (`seal::seal`); `NULL`, a batch an older release
 /// sealed, means every table.
 ///
 /// Sealed segments are fenced strictly in order (the barrier needs them
-/// planned in order): the seal gate (`seal::seal_phase1`) refuses to seal a
-/// segment while its predecessor's fence is unpublished, so every segment
-/// below a fenced one has its tables decided.
+/// planned in order): a seal completes an unfenced segment before it fences
+/// the next (`seal::seal`), so every segment below a fenced one has its
+/// tables decided.
 #[cfg(any(test, feature = "internals"))]
 pub async fn next_claimable_segment(
     client: &impl GenericClient,

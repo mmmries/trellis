@@ -604,8 +604,7 @@ async fn nested_same_key_one_to_one() {
 /// worker, which must queue behind the frozen chunk (I1) and then apply
 /// exactly the changes chunk 2's read didn't see.
 ///
-/// Both chunks are sealed before W_in writes, because a writer may straddle
-/// only one seal (the seal gate).
+/// Both chunks are sealed before W_in writes.
 ///
 /// It fails if a Re-derive marks as seen a change it didn't see:
 ///

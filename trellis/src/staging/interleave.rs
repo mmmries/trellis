@@ -322,6 +322,10 @@ pub enum PausePoint {
     /// seal and builds start here; the batch the drain names need only be
     /// fenced by the time it is released.
     BeforeDrainClaim,
+    /// In a seam writer (`super::target_mutations`), after its first check
+    /// of the definitions that read a target, for the target, before it
+    /// records the answer: it holds its xid and the seam marker.
+    AfterSeamCheck,
 }
 
 /// What a frozen worker reports when it reaches its armed point.

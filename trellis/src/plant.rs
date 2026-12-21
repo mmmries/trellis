@@ -1117,6 +1117,36 @@ pub enum Plant {
     /// Pinned by `one_to_one`'s `one_to_one_build_start`
     /// `a_page_reads_its_definitions_after_it_claims`.
     DefinitionsBeforeClaim,
+    /// A seam-fed build's fence (`staging::build`'s `fence_settled`) settles
+    /// at once: a seam writer that checked for readers before the build
+    /// started commits after the build read its source, and its row never
+    /// reaches the build.
+    ///
+    /// Pinned by `staging`'s `target_mutation_seam`
+    /// `a_writer_that_checked_for_readers_before_a_seam_fed_build_holds_its_fence`.
+    SeamFenceNoWait,
+    /// A seam-fed build's fence waits for the holders of a lock on
+    /// `transform_definitions` instead of the seam marker: a writer whose
+    /// check ran inside a savepoint that rolled back holds no such lock,
+    /// and an idle reader of the table holds the build.
+    ///
+    /// Pinned by `staging`'s `target_mutation_seam`
+    /// `a_writer_whose_seam_check_rolled_back_with_a_savepoint_holds_its_fence`.
+    SeamFenceOnDefinitions,
+    /// A seam-fed build's fence compares `pg_locks`' 32-bit xid against the
+    /// fence's low 32 bits, so a writer below an epoch boundary that the
+    /// fence is past reads as younger than it.
+    ///
+    /// Pinned by `staging`'s `target_mutation_seam`
+    /// `a_seam_writer_below_the_epoch_boundary_holds_a_fence_past_it`.
+    SeamFenceXid32,
+    /// A seam writer (`staging::target_mutations`) takes the seam marker
+    /// after its check for readers, so a build whose fence is taken in
+    /// between does not wait for it.
+    ///
+    /// Pinned by `staging`'s `target_mutation_seam`
+    /// `a_writer_frozen_after_its_seam_check_holds_the_build`.
+    SeamMarkerAfterCheck,
 }
 
 impl Plant {
@@ -1244,6 +1274,10 @@ impl Plant {
         Plant::PredateNever,
         Plant::PredateNewestFence,
         Plant::DefinitionsBeforeClaim,
+        Plant::SeamFenceNoWait,
+        Plant::SeamFenceOnDefinitions,
+        Plant::SeamFenceXid32,
+        Plant::SeamMarkerAfterCheck,
     ];
 
     /// The name [`PLANT_ENV`] takes.
@@ -1372,6 +1406,10 @@ impl Plant {
             Plant::PredateNever => "predate_never",
             Plant::PredateNewestFence => "predate_newest_fence",
             Plant::DefinitionsBeforeClaim => "definitions_before_claim",
+            Plant::SeamFenceNoWait => "seam_fence_no_wait",
+            Plant::SeamFenceOnDefinitions => "seam_fence_on_definitions",
+            Plant::SeamFenceXid32 => "seam_fence_xid32",
+            Plant::SeamMarkerAfterCheck => "seam_marker_after_check",
         }
     }
 
@@ -1412,6 +1450,10 @@ impl Plant {
                 | Plant::SealStampPlus0
                 | Plant::PredateNewestFence
                 | Plant::DefinitionsBeforeClaim
+                | Plant::SeamFenceNoWait
+                | Plant::SeamFenceOnDefinitions
+                | Plant::SeamFenceXid32
+                | Plant::SeamMarkerAfterCheck
         )
     }
 }

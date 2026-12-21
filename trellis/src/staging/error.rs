@@ -31,25 +31,16 @@ pub enum StagingError {
     /// one retirement pass (`super::seal::rotate_if_due`). Nothing is
     /// refused; the maintenance loop reports it once it persists.
     RingFull { ring_slot: i16 },
-    /// No longer raised: the seal has no gate. Kept until its code's removal,
-    /// a breaking change.
-    SealGateBlocked,
     /// Another worker's `state = 'active'` update won the race; this
     /// worker's matched zero rows. Back off — the ring already advanced.
     Raced,
-    /// A batch's `super::seal::fenced_rows` read found `state = 'sealed'`
-    /// with no `fence_snapshot` — the crash window between the seal's two
-    /// phases. Failing loud here (rather than admitting or excluding every
-    /// row) is what turns that window into a stall instead of a silent
-    /// double-apply or data loss; see
-    /// docs/staging-and-claiming/03-sealing-and-the-fence.md#a-deliberately-skipped-case.
-    UnfencedSealedSegment { seg_seq: i64 },
-    /// A batch's window read found its predecessor's registry row gone while
-    /// an older row (`below`) is still live, so `S_{k-1}` can't be read.
-    /// Guessing the empty snapshot would apply rows a lower batch already
-    /// applied; failing loud stalls the batch instead. See
+    /// A window read of batch `seg_seq` needs batch `missing`'s fence, and it
+    /// isn't there: the batch itself is unfenced, its predecessor is, or the
+    /// predecessor's registry row is gone while an older row is still live.
+    /// Guessing admit-all or the empty snapshot would apply rows twice or
+    /// never; failing loud stalls the batch instead. See
     /// docs/staging-and-claiming/03-sealing-and-the-fence.md#the-fence.
-    MissingPredecessor { seg_seq: i64, below: i64 },
+    MissingFence { seg_seq: i64, missing: i64 },
     /// `super::converge::await_converged` exhausted its timeout budget
     /// without `converged_through(token)` ever returning true. Named rather
     /// than a generic "values not stabilizing" message
@@ -75,8 +66,8 @@ impl StagingError {
     /// expiring -> [`ErrorCode::Timeout`], an expected, retryable outcome a
     /// host must be able to tell apart from a bug. Everything
     /// else here is either an internal ring-mechanics condition (a race
-    /// lost, a full slot, a blocked seal gate, an unfenced segment, an
-    /// invalid slot index) that a caller can't act on any differently than
+    /// lost, a deferred rotation, a missing fence, an invalid slot
+    /// index) that a caller can't act on any differently than
     /// "internal failure, maybe retry", or a Postgres error classified
     /// generically.
     pub fn code(&self) -> ErrorCode {
@@ -84,10 +75,8 @@ impl StagingError {
             StagingError::ProducerAlreadyRunning => ErrorCode::Conflict,
             StagingError::InvalidRingSlot(_)
             | StagingError::RingFull { .. }
-            | StagingError::SealGateBlocked
             | StagingError::Raced
-            | StagingError::UnfencedSealedSegment { .. }
-            | StagingError::MissingPredecessor { .. } => ErrorCode::Internal,
+            | StagingError::MissingFence { .. } => ErrorCode::Internal,
             StagingError::ConvergenceTimeout { .. } => ErrorCode::Timeout,
             StagingError::Config(err) => err.code(),
             StagingError::Db(err) => error_code::classify_pg_error(err),
@@ -102,13 +91,11 @@ impl StagingError {
             StagingError::InvalidRingSlot(..) => ErrorId(183),
             StagingError::ProducerAlreadyRunning => ErrorId(184),
             StagingError::RingFull { .. } => ErrorId(185),
-            StagingError::SealGateBlocked => ErrorId(186),
             StagingError::Raced => ErrorId(187),
-            StagingError::UnfencedSealedSegment { .. } => ErrorId(188),
             StagingError::ConvergenceTimeout { .. } => ErrorId(189),
             StagingError::Config(err) => err.error_id(),
             StagingError::Db(..) => ErrorId(190),
-            StagingError::MissingPredecessor { .. } => ErrorId(258),
+            StagingError::MissingFence { .. } => ErrorId(258),
         }
     }
 }
@@ -130,24 +117,14 @@ impl crate::error_code::Message for StagingError {
                 "ring slot {ring_slot} is not yet retired; rotation into it waits, and the \
                  active slot grows meanwhile"
             ),
-            StagingError::SealGateBlocked => write!(
-                f,
-                "the seal gate is blocked: a writer targeting the predecessor segment's slot \
-                 has not yet settled"
-            ),
             StagingError::Raced => write!(
                 f,
                 "another worker sealed this active segment first; back off and retry"
             ),
-            StagingError::UnfencedSealedSegment { seg_seq } => write!(
+            StagingError::MissingFence { seg_seq, missing } => write!(
                 f,
-                "segment {seg_seq} is sealed but has no fence_snapshot; refusing to claim it \
-                 rather than guess"
-            ),
-            StagingError::MissingPredecessor { seg_seq, below } => write!(
-                f,
-                "segment {seg_seq}'s predecessor is gone while segment {below} is still live; \
-                 refusing to read its window rather than guess"
+                "segment {seg_seq}'s window needs segment {missing}'s fence, which is not \
+                 there; refusing to read it rather than guess"
             ),
             StagingError::ConvergenceTimeout { token, waited } => write!(
                 f,

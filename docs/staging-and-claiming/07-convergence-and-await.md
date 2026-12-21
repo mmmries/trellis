@@ -74,8 +74,8 @@ snapshots either order loses one. The registry read supplies only literals, and
 its staleness only widens the tail: a row written after it is not visible in
 `S_N`. Never one snapshot across the statements: `TRUNCATE` is not MVCC-safe, so a
 snapshot older than a retire reads the retired slot empty. A listed batch whose
-predecessor row is gone while an older one is live fails loud
-([T0258](../errors.md#t0258-missingpredecessor)). A row of unknown origin
+predecessor fence is missing fails loud
+([T0258](../errors.md#t0258-missingfence)). A row of unknown origin
 (`NULL`) gates every token, in every statement.
 
 `origin_lsn` is the **oldest un-reflected trigger position** carried by a pending
@@ -97,19 +97,13 @@ made outside a drain) stay `NULL`.
 
 The ring keeps no per-batch summary of origin positions (a `min_origin_lsn`,
 `max_lsn` pair). A predicate built on one is the obvious optimization — one indexed
-comparison per batch instead of a scan — and it is **wrong**. A band aggregated in
-the seal's phase-1 flip would run *inside* the flip transaction, so it would describe
-the rows *that transaction* could see, not the slot. Two writers land outside it:
-
-- a **straddler** — invisible in `S_k`, claimed by batch *k+1*
-  ([03](03-sealing-and-the-fence.md));
-- a **phase-gap writer** — commits between the flip's commit and the later snapshot
-  capture, so it *is* visible in `S_k` and batch *k* claims it.
-
-Each would surface as a false `converged`. The poll **asks the batch's rows**, so
-it needs no band and cannot disagree with the other pending readers. A band finalized
-at snapshot capture would not be honest either: a snapshot-time aggregate still can't
-see a straddler, so it would sit *beside* a straddler term — the shape that leaks.
+comparison per batch instead of a scan — and it is **wrong**. A band the seal
+aggregates describes the rows its fence shows. A **straddler**, a writer still
+open at the fence, is in no band taken so far: a later batch claims it
+([03](03-sealing-and-the-fence.md#the-fence)). It would surface as a false
+`converged`, and a straddler term beside the band is the shape that leaks. The
+poll **asks the batch's rows**, so it needs no band and cannot disagree with the
+other pending readers.
 
 **"Narrowing the question" is a recurring, unsound temptation** — drained-only,
 straddler-only, band-only all admit a false `converged`. Buy the honest question back

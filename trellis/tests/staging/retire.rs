@@ -122,11 +122,11 @@ async fn a_drained_batch_retires_its_slot_without_waiting_for_its_successor() {
     assert_eq!(live_seg_seqs(&sealer).await, vec![1, 2, 3]);
 }
 
-/// The retire bridge: phase 2 records its bump as the sealed slot's
-/// `rot_xid`, below the fence it then publishes, and the next slot is the
+/// The retire bridge: a rotation records the slot it leaves as `retiring`
+/// with a `rot_xid` below the next seal's fence, and the next slot is the
 /// active one.
 #[tokio::test]
-async fn the_seal_records_the_rotated_slots_rot_xid_below_its_fence() {
+async fn a_rotation_records_the_slots_rot_xid_below_the_next_fence() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
