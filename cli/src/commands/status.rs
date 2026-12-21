@@ -291,9 +291,9 @@ pub fn ring_warning(ring: &RingStatus) -> Option<String> {
              runs, or a page is stuck; see drain_failure",
             tables.join(", ")
         ),
-        RingWarning::ReclaimWaiting => "rotation has waited over 5 minutes for a ring slot \
-             to be reclaimed, and the active slot grows: a dump, or a transaction that wrote \
-             the ring before the slot rotated, holds it; see pg_stat_activity"
+        RingWarning::ReclaimWaiting => "rotation waits on a ring slot unreclaimed for over 5 \
+             minutes, and the active slot grows: a dump, or a transaction that wrote the ring \
+             before the slot rotated, holds it; see pg_stat_activity"
             .to_string(),
         RingWarning::OverBound => {
             "no change has waited 5 minutes: capture is outrunning the drain, a large \
@@ -825,9 +825,9 @@ mod tests {
         let line = ring_warning(&ring(40 << 20, None, Some(RingWarning::ReclaimWaiting))).unwrap();
         assert_eq!(
             line,
-            "ring is 40 MB: rotation has waited over 5 minutes for a ring slot to be \
-             reclaimed, and the active slot grows: a dump, or a transaction that wrote the \
-             ring before the slot rotated, holds it; see pg_stat_activity"
+            "ring is 40 MB: rotation waits on a ring slot unreclaimed for over 5 minutes, \
+             and the active slot grows: a dump, or a transaction that wrote the ring before \
+             the slot rotated, holds it; see pg_stat_activity"
         );
         let line = ring_warning(&ring(gb, Some(2), Some(RingWarning::OverBound))).unwrap();
         assert_eq!(

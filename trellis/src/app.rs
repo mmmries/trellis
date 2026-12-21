@@ -214,7 +214,8 @@ pub struct TrellisOptions {
     /// [`Trellis::ring_status`] and a `self_check` report warn of a backlog
     /// ([`RingStatus::warning`]). Default 1 GiB. `0` checks no size; a ring
     /// whose oldest undrained change is more than 5 minutes old, or whose
-    /// rotation has waited that long on reclaim, warns whatever its size. Report-only: nothing is paused, dropped or slowed.
+    /// rotation waits on a slot unreclaimed for that long, warns whatever its
+    /// size. Report-only: nothing is paused, dropped or slowed.
     /// Only the handle that reads the status uses it, so set it on the handle
     /// your health check or `trellis status` runs with.
     pub ring_warn_bytes: u64,
@@ -2067,8 +2068,8 @@ impl Trellis {
     /// The staging ring as it is now: its bytes, the age of its oldest
     /// undrained change, and, when the ring is over
     /// [`TrellisOptions::ring_warn_bytes`], that change is more than 5
-    /// minutes old, or rotation has waited 5 minutes on reclaim, a backlog
-    /// warning that names the likely cause
+    /// minutes old, or rotation waits on a slot unreclaimed for 5 minutes, a
+    /// backlog warning that names the likely cause
     /// ([`RingWarning`](crate::RingWarning)). One cheap statement over the
     /// catalog and the ring slots' sizes, read from the database, so it is
     /// right while no Trellis process runs; [`DefinitionStatus::ring`]

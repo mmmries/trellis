@@ -73,8 +73,8 @@ pub struct RingStatus {
     /// ([`crate::TrellisOptions::ring_warn_bytes`]); `0` checks none.
     pub warn_bytes: u64,
     /// Set when the ring is over [`Self::warn_bytes`], its oldest undrained
-    /// change is more than 5 minutes old, or rotation has waited more than 5
-    /// minutes on reclaim. Report-only: nothing is paused, dropped or
+    /// change is more than 5 minutes old, or rotation waits on a slot
+    /// unreclaimed for more than 5 minutes. Report-only: nothing is paused, dropped or
     /// slowed.
     pub warning: Option<RingWarning>,
 }
