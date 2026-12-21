@@ -244,6 +244,23 @@ async fn original(cluster: &TestCluster) -> Original {
     .await
     .expect("stale copies");
     assert!(count(&raw, &format!("select count(*) from seg_{slot}")).await >= 6);
+    // A slot waiting on one of the original cluster's xids, as a rotation
+    // leaves it (an empty one, so the original retires it harmlessly).
+    raw.execute(
+        "update ring_slots set state = 'retiring', rot_xid = '3', rotated_at = now() \
+         where slot = ($1::smallint + 3) % 4 and state = 'free'",
+        &[&slot],
+    )
+    .await
+    .expect("a retiring slot");
+    assert!(
+        count(
+            &raw,
+            "select count(*) from ring_slots where state = 'retiring'"
+        )
+        .await
+            > 0
+    );
 
     let dump = cluster.root().join("original.dump");
     run(Command::new("pg_dump")
@@ -286,6 +303,20 @@ async fn assert_paused_by_the_restore(raw: &Client, trellis: &Trellis) {
         ring_rows(raw).await,
         0,
         "no ring row survives the detection"
+    );
+    // The slot table held the original cluster's xids: every slot but the
+    // pointer's is free, so the next seal rotates without a retire.
+    assert_eq!(
+        rows(
+            raw,
+            "select r.state, r.rot_xid::text from ring_slots r cross join segment_pointer p \
+             order by r.slot <> p.ring_slot, r.slot"
+        )
+        .await,
+        ["active", "free", "free", "free"]
+            .map(|state| vec![Some(state.to_string()), None])
+            .to_vec(),
+        "the restored slot table"
     );
 }
 

@@ -939,6 +939,29 @@ pub enum Plant {
     /// `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`
     /// and `a_truncate_raises_only_its_own_tables_floors`.
     JoinTruncateRaisesFromFloor,
+    /// #2193 rule 29: no page predates a build
+    /// (`staging::ledger::page_may_predate_build` answers no), so a page
+    /// below the start applies a change whose later change a page drained
+    /// before the start, unapplied, and a chunk can't find the deleted key.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_below_the_start_re_derives_a_key_deleted_before_it`.
+    PredateNever,
+    /// #2193 rule 29: the predate test reads the newest fence instead of
+    /// `S_{first-1}`, so a page below the start drained after a later seal
+    /// sees the start and applies a stale change.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_below_the_start_re_derives_after_later_seals`.
+    PredateNewestFence,
+    /// #2193 rule 32: a page applies the definition list it read before its
+    /// claim (`staging::apply`'s `drain_segments`), so a start that commits
+    /// between the two leaves the page applying none of a definition whose
+    /// later pages, above a fence that shows the start, apply.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_reads_its_definitions_after_it_claims`.
+    DefinitionsBeforeClaim,
     /// Retire's check (a) passes always (`staging::retire`'s candidate
     /// scan): a slot is truncated while a writer that read it from the
     /// mirror is still open, and the writer's row lands in a `free` slot.
@@ -1112,6 +1135,9 @@ impl Plant {
         Plant::DrainBarrierOff,
         Plant::Join1TruncateKeepsLaterJoined,
         Plant::JoinTruncateRaisesFromFloor,
+        Plant::PredateNever,
+        Plant::PredateNewestFence,
+        Plant::DefinitionsBeforeClaim,
         Plant::RetireNoWriterTest,
         Plant::RetireXid32,
         Plant::RetireRowsBeforeLock,
@@ -1230,6 +1256,9 @@ impl Plant {
             Plant::DrainBarrierOff => "drain_barrier_off",
             Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
             Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",
+            Plant::PredateNever => "predate_never",
+            Plant::PredateNewestFence => "predate_newest_fence",
+            Plant::DefinitionsBeforeClaim => "definitions_before_claim",
             Plant::RetireNoWriterTest => "retire_no_writer_test",
             Plant::RetireXid32 => "retire_xid32",
             Plant::RetireRowsBeforeLock => "retire_rows_before_lock",
@@ -1264,6 +1293,8 @@ impl Plant {
                 | Plant::CaptureSkipNestedReread
                 | Plant::DrainBarrierOff
                 | Plant::Join1TruncateKeepsLaterJoined
+                | Plant::PredateNewestFence
+                | Plant::DefinitionsBeforeClaim
                 | Plant::RetireNoWriterTest
                 | Plant::RetireXid32
                 | Plant::RetireRowsBeforeLock
