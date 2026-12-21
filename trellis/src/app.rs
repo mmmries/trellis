@@ -2072,8 +2072,9 @@ impl Trellis {
     /// minutes old, or rotation waits on a slot unreclaimed for 5 minutes, a
     /// backlog warning that names the likely cause
     /// ([`RingWarning`](crate::RingWarning)). One cheap statement over the
-    /// catalog and the ring slots' sizes, read from the database, so it is
-    /// right while no Trellis process runs; [`DefinitionStatus::ring`]
+    /// catalog and the ring slots' sizes, and for a `ReclaimWaiting` one
+    /// over `pg_locks` naming what holds the slot, read from the database,
+    /// so it is right while no Trellis process runs; [`DefinitionStatus::ring`]
     /// carries the same reading.
     /// Report-only: nothing is paused, dropped or slowed.
     pub async fn ring_status(&self) -> Result<RingStatus, TrellisError> {
@@ -2522,10 +2523,12 @@ pub enum BuildWait {
     /// id below the fence has ended: a writer of the source could otherwise
     /// commit after a chunk's snapshot without the build seeing its rows.
     /// `xid` is the fence's transaction id (`pg_current_xact_id()`). The
-    /// wait is for the transactions in this database with a `backend_xid`
-    /// below `xid` that hold a lock on the instance's `seam_marker` sequence
-    /// (`pg_locks`); each is a Trellis transaction that writes a target, and
-    /// no other transaction holds the fence. It clears on its own when
+    /// wait is for the transactions in this database with a full
+    /// transaction id below `xid` that hold a lock on the instance's
+    /// `seam_marker` sequence (`pg_locks`, whose `transactionid`, like
+    /// `backend_xid`, is only the low 32 bits); each is a Trellis
+    /// transaction that writes a target, and no other transaction holds the
+    /// fence. It clears on its own when
     /// they end.
     Fence {
         /// The fence's transaction id.

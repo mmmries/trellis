@@ -291,10 +291,23 @@ pub fn ring_warning(ring: &RingStatus) -> Option<String> {
              runs, or a page is stuck; see drain_failure",
             tables.join(", ")
         ),
-        RingWarning::ReclaimWaiting => "rotation waits on a ring slot unreclaimed for over 5 \
-             minutes, and the active slot grows: a dump, or a transaction that wrote the ring \
-             before the slot rotated, holds it; see pg_stat_activity"
-            .to_string(),
+        RingWarning::ReclaimWaiting { writers, lockers } => {
+            let mut cause = "rotation waits on a ring slot unreclaimed for over 5 minutes, and \
+                             the active slot grows"
+                .to_string();
+            if !writers.is_empty() {
+                cause.push_str("; ring writers open since before it rotated: ");
+                cause.push_str(&writers.join("; "));
+            }
+            if !lockers.is_empty() {
+                cause.push_str("; sessions locking the slot: ");
+                cause.push_str(&lockers.join("; "));
+            }
+            if writers.is_empty() && lockers.is_empty() {
+                cause.push_str("; whatever held it has let go since");
+            }
+            cause
+        }
         RingWarning::OverBound => {
             "no change has waited 5 minutes: capture is outrunning the drain, a large \
              write just landed, or a stall began less than 5 minutes ago"
@@ -822,12 +835,27 @@ mod tests {
         // Under the bound, warned for its age: no bound named.
         let line = ring_warning(&ring(40 << 20, Some(540), Some(behind))).unwrap();
         assert!(line.starts_with("ring is 40 MB: oldest"), "{line}");
-        let line = ring_warning(&ring(40 << 20, None, Some(RingWarning::ReclaimWaiting))).unwrap();
+        let waiting = |writers: &[&str], lockers: &[&str]| {
+            let warning = RingWarning::ReclaimWaiting {
+                writers: writers.iter().map(|line| line.to_string()).collect(),
+                lockers: lockers.iter().map(|line| line.to_string()).collect(),
+            };
+            ring_warning(&ring(40 << 20, None, Some(warning))).unwrap()
+        };
         assert_eq!(
-            line,
+            waiting(&[], &[]),
             "ring is 40 MB: rotation waits on a ring slot unreclaimed for over 5 minutes, \
-             and the active slot grows: a dump, or a transaction that wrote the ring before \
-             the slot rotated, holds it; see pg_stat_activity"
+             and the active slot grows; whatever held it has let go since"
+        );
+        assert_eq!(
+            waiting(
+                &["pid 7 (client backend, xid 4294967300, open for 400s): update orders"],
+                &["pid 9 (client backend, holds AccessShareLock for 401.0s): copy seg_1"]
+            ),
+            "ring is 40 MB: rotation waits on a ring slot unreclaimed for over 5 minutes, \
+             and the active slot grows; ring writers open since before it rotated: pid 7 \
+             (client backend, xid 4294967300, open for 400s): update orders; sessions locking \
+             the slot: pid 9 (client backend, holds AccessShareLock for 401.0s): copy seg_1"
         );
         let line = ring_warning(&ring(gb, Some(2), Some(RingWarning::OverBound))).unwrap();
         assert_eq!(

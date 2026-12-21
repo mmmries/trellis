@@ -1539,9 +1539,10 @@ meanwhile. The staging worker warns once it persists. The slot waits on a
 batch still to drain, a transaction that wrote the ring before the slot
 rotated and is still open, or a lock on the slot such as a dump's. Check that
 drain workers are live
-([`has_live_drain_workers`](embedding.md#detecting-it-has_live_drain_workers-and-has_live_staging_worker)),
-look in `pg_stat_activity` (or `pg_prepared_xacts`) for the transaction or the
-dump, and watch free disk ([ring sizing](recommendations.md#ring-sizing)).
+([`has_live_drain_workers`](embedding.md#detecting-it-has_live_drain_workers-and-has_live_staging_worker))
+and watch free disk ([ring sizing](recommendations.md#ring-sizing)). After 5
+minutes the [`ring`](status-reference.md#ring) warning's `ReclaimWaiting`
+names the transaction or the dump holding the slot.
 
 ### T0187 Raced
 

@@ -123,7 +123,8 @@ below, and the histograms above, also carries the `trellis_instance` label
 * `seal_refused_total` — rotations deferred because the next ring slot was not
   yet retired, after the retirement the rotation answers that with. Seals go
   on; the active slot grows meanwhile. A steady rate means something holds a
-  slot (a dump, a stuck batch, an old ring writer); see
+  slot (a dump, a stuck batch, an old ring writer), which the
+  [`ring`](status-reference.md#ring) warning names after 5 minutes; see
   [recommendations](recommendations.md) for the ring's disk growth.
 * `build_statement_seconds{class}` — worker time a Re-derive build spends in each
   class of statement: `chunk_setup` (the chunk's catalog reads, pooled
@@ -404,8 +405,11 @@ target when the fence was taken, and `status().build_wait` names the fence
 `build_wait_xid`) until they have ended
 ([builds — A seam-fed source takes a fence](staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence)).
 Each holder is a Trellis transaction in this database that writes a target,
-with a `backend_xid` below `xid` and a lock on the instance's `seam_marker`
-sequence in `pg_locks`. No other transaction holds the fence.
+with a lock on the instance's `seam_marker` sequence in `pg_locks` and a full
+transaction id below `xid`. `backend_xid` and `pg_locks` give only its low 32
+bits: compare full ids, as `pg_snapshot_xip(pg_current_snapshot())` lists
+them, and find prepared ones in `pg_prepared_xacts`. No other transaction
+holds the fence.
 
 This wait is **safe, not a fault**: the apply loop and every `live` transform are
 unaffected, and the new definition applies from its start. So we deliberately

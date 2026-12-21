@@ -22,7 +22,8 @@
 //! `status` for the call's whole budget.
 //!
 //! The warning is report-only: nothing reads it but `status` and
-//! `self_check`. [`warning`] decides it from the reading alone.
+//! `self_check`. [`warning`] decides it from the reading alone; a
+//! `ReclaimWaiting` then names what holds the slot ([`holders`]).
 
 use std::time::Duration;
 
@@ -94,9 +95,22 @@ pub enum RingWarning {
     },
     /// No change has waited 5 minutes, a staging worker runs, and rotation
     /// is deferred behind a ring slot that has waited more than 5 minutes to
-    /// be reclaimed: a dump holds it, or a ring writer open since before its
-    /// rotation (see `pg_stat_activity`). The active slot grows meanwhile.
-    ReclaimWaiting,
+    /// be reclaimed. The active slot grows meanwhile. What holds the slot is
+    /// read with the warning; both lists empty means it let go since.
+    ReclaimWaiting {
+        /// One line per ring writer open since before the slot rotated,
+        /// oldest first: its pid (or prepared transaction gid), backend
+        /// type, `application_name`, full transaction id (`xid8`), how long
+        /// it has been open, and the start of its query. A role without
+        /// `pg_read_all_stats` sees another role's pid and xid but not its
+        /// query or start.
+        writers: Vec<String>,
+        /// One line per other session holding or queued for a lock on the
+        /// slot's table (a dump, a build), as in
+        /// [`crate::CaptureWait::blockers`]. A writer listed above is not
+        /// repeated here.
+        lockers: Vec<String>,
+    },
     /// The ring is over its bound and its oldest change is young: capture is
     /// outrunning the drain, a large write just landed, or a stall began less
     /// than 5 minutes ago.
@@ -116,6 +130,8 @@ pub(crate) struct Reading {
     /// Whether rotation is deferred: the active slot holds a row and the
     /// next slot isn't retired yet ([`super::seal::rotate_if_due`]).
     pub(crate) rotation_deferred: bool,
+    /// The slot rotation would move to next: the one it waits on.
+    pub(crate) next_slot: i16,
     /// Whether a staging worker of the owner's version leads
     /// ([`super::session::owner_leads`]): with none, nothing seals or
     /// reclaims, whatever holds the slots.
@@ -141,7 +157,10 @@ pub(crate) fn warning(reading: &Reading, warn_bytes: u64) -> Option<RingWarning>
         Some((_, tables)) => Some(RingWarning::DrainBehind {
             tables: tables.clone(),
         }),
-        None if reclaim_waits => Some(RingWarning::ReclaimWaiting),
+        None if reclaim_waits => Some(RingWarning::ReclaimWaiting {
+            writers: Vec::new(),
+            lockers: Vec::new(),
+        }),
         None if over => Some(RingWarning::OverBound),
         None => None,
     }
@@ -208,12 +227,44 @@ pub(crate) async fn read(
     warn_bytes: u64,
 ) -> Result<RingStatus, StagingError> {
     let reading = read_reading(client, schema).await?;
+    let mut warning = warning(&reading, warn_bytes);
+    if let Some(RingWarning::ReclaimWaiting { writers, lockers }) = &mut warning {
+        (*writers, *lockers) = holders(client, reading.next_slot).await?;
+    }
     Ok(RingStatus {
         bytes: reading.bytes,
         oldest_undrained_age: reading.oldest.as_ref().map(|(age, _)| *age),
         warn_bytes,
-        warning: warning(&reading, warn_bytes),
+        warning,
     })
+}
+
+/// What holds ring slot `slot` from retire, one line each: the ring writers
+/// open below its `rot_xid`, and the other sessions holding or queued for a
+/// lock on its table, less those writers. Read outside a transaction, so the
+/// writer test's snapshot sees every writer below `rot_xid`.
+async fn holders(client: &Client, slot: i16) -> Result<(Vec<String>, Vec<String>), StagingError> {
+    let writers = super::retire::ring_writers_below(client, slot).await?;
+    let table = super::append::ring_table_name(slot)?;
+    let at: std::time::SystemTime = client
+        .query_one("select pg_catalog.clock_timestamp()", &[])
+        .await?
+        .get(0);
+    let lockers = crate::capture::install::table_lockers(client, table)
+        .await?
+        .into_iter()
+        .filter(|locker| {
+            !writers.iter().any(|writer| {
+                (locker.pid.is_some() && locker.pid == writer.pid)
+                    || (locker.prepared_gid.is_some() && locker.prepared_gid == writer.prepared_gid)
+            })
+        })
+        .map(|locker| locker.describe(at))
+        .collect();
+    Ok((
+        writers.iter().map(|writer| writer.describe()).collect(),
+        lockers,
+    ))
 }
 
 async fn read_reading(client: &mut Client, schema: &str) -> Result<Reading, StagingError> {
@@ -232,6 +283,7 @@ async fn read_reading(client: &mut Client, schema: &str) -> Result<Reading, Stag
         if slot == active_slot {
             reading.rotation_deferred = holds_row && next_taken;
         }
+        reading.next_slot = (active_slot + 1) % RING_SIZE;
         reading.reclaim_age = row
             .get::<_, Option<f64>>(7)
             .map(|age| Duration::from_secs_f64(age.max(0.0)));
@@ -269,8 +321,16 @@ mod tests {
             oldest: age.map(|age| (age, vec!["public.orders".to_string()])),
             reclaim_age: reclaim,
             rotation_deferred,
+            next_slot: 1,
             staging_leads: true,
         }
+    }
+
+    fn reclaim_waiting() -> Option<RingWarning> {
+        Some(RingWarning::ReclaimWaiting {
+            writers: Vec::new(),
+            lockers: Vec::new(),
+        })
     }
 
     fn drain_behind() -> Option<RingWarning> {
@@ -326,11 +386,11 @@ mod tests {
     fn rotation_deferred_behind_a_slot_held_past_five_minutes_waits_on_reclaim() {
         assert_eq!(
             warning(&reading(2000, None, Some(10 * MIN), true), 1000),
-            Some(RingWarning::ReclaimWaiting)
+            reclaim_waiting()
         );
         assert_eq!(
             warning(&reading(100, Some(MIN), Some(10 * MIN), true), 0),
-            Some(RingWarning::ReclaimWaiting)
+            reclaim_waiting()
         );
         // Held exactly 5 minutes is not past them.
         assert_eq!(warning(&reading(100, None, Some(AGE_HINT), true), 0), None);
@@ -589,7 +649,23 @@ mod tests {
         assert!(retired.is_empty(), "{retired:?}");
         let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert_eq!(status.oldest_undrained_age, None, "{status:?}");
-        assert_eq!(status.warning, Some(RingWarning::ReclaimWaiting));
+        // The dump is named as a locker of the slot rotation waits on, not
+        // as a ring writer: it holds no xid.
+        let dump_pid: i32 = dump
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .expect("pid")
+            .get(0);
+        let Some(RingWarning::ReclaimWaiting { writers, lockers }) = &status.warning else {
+            panic!("{status:?}");
+        };
+        assert!(writers.is_empty(), "{writers:?}");
+        assert_eq!(lockers.len(), 1, "{lockers:?}");
+        assert!(
+            lockers[0].starts_with(&format!("pid {dump_pid} (client backend, "))
+                && lockers[0].contains("holds AccessShareLock for "),
+            "{lockers:?}"
+        );
 
         dump.batch_execute("commit").await.expect("end the dump");
         let retired = crate::staging::retire_drained_segments(&mut conn)
@@ -598,6 +674,84 @@ mod tests {
         assert_eq!(retired, vec![1, 2, 3]);
         let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert_eq!(status.warning, None, "{status:?}");
+    }
+
+    /// Hand-stepped: ring writers open since before the slot rotation waits
+    /// on rotated are named with their full xids, a prepared one by its gid,
+    /// and not again as lockers of the slot; a write transaction that never
+    /// read the mirror is not named.
+    #[tokio::test]
+    async fn ring_writers_open_before_the_rotation_are_named() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = db.pool.get().await.expect("connection");
+        let leader = db.pool.get().await.expect("connection");
+        lead(&leader).await;
+        conn.batch_execute("create table public.unrelated (v int)")
+            .await
+            .expect("an unrelated table");
+
+        // As a ring writer does: takes its xid, reads the mirror, inserts.
+        let writer = db.pool.get().await.expect("connection");
+        writer.batch_execute("begin").await.expect("begin");
+        let row = writer
+            .query_one(
+                "select pg_current_xact_id()::text, pg_backend_pid(), \
+                        pg_sequence_last_value('ring_slot_mirror')",
+                &[],
+            )
+            .await
+            .expect("take an xid and read the mirror");
+        let (writer_xid, writer_pid): (String, i32) = (row.get(0), row.get(1));
+        writer
+            .batch_execute(
+                "insert into seg_1 (src_table, key, op, hop_gen) \
+                 values ('public.orders', '1', 'recompute', 0)",
+            )
+            .await
+            .expect("the writer's ring row");
+        let prepared_gid = format!("{}_ring_writer", db.name());
+        let preparer = db.pool.get().await.expect("connection");
+        preparer
+            .batch_execute(&format!(
+                "begin; select pg_current_xact_id(), pg_sequence_last_value('ring_slot_mirror'); \
+                 prepare transaction '{prepared_gid}'"
+            ))
+            .await
+            .expect("a prepared ring writer");
+        let unrelated = db.pool.get().await.expect("connection");
+        unrelated
+            .batch_execute("begin; insert into public.unrelated values (1)")
+            .await
+            .expect("an unrelated writer");
+        park(&conn).await;
+
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
+        let Some(RingWarning::ReclaimWaiting { writers, lockers }) = &status.warning else {
+            panic!("{status:?}");
+        };
+        assert_eq!(writers.len(), 2, "{writers:?}");
+        assert!(
+            writers[0].starts_with(&format!("pid {writer_pid} (client backend, "))
+                && writers[0].contains(&format!(", xid {writer_xid}, open for ")),
+            "{writers:?}"
+        );
+        assert!(
+            writers[1].starts_with(&format!(
+                "prepared transaction {prepared_gid:?} (prepared transaction, xid "
+            )),
+            "{writers:?}"
+        );
+        assert!(lockers.is_empty(), "{lockers:?}");
+
+        preparer
+            .batch_execute(&format!("rollback prepared '{prepared_gid}'"))
+            .await
+            .expect("rollback prepared");
+        writer.batch_execute("rollback").await.expect("rollback");
+        unrelated.batch_execute("rollback").await.expect("rollback");
+        let status = read(&mut conn, SCHEMA, 0).await.expect("read");
+        assert_eq!(status.warning, reclaim_waiting(), "{status:?}");
     }
 
     /// Hand-stepped: a write transaction older than the last batch's fence
@@ -663,7 +817,7 @@ mod tests {
         lead(&leader).await;
         assert_eq!(
             read(&mut conn, SCHEMA, 0).await.expect("read").warning,
-            Some(RingWarning::ReclaimWaiting)
+            reclaim_waiting()
         );
         leader
             .batch_execute("select pg_advisory_unlock_all()")
@@ -714,7 +868,7 @@ mod tests {
         .expect("fence the active slot's rows");
         assert_eq!(
             read(&mut conn, SCHEMA, 0).await.expect("read").warning,
-            Some(RingWarning::ReclaimWaiting)
+            reclaim_waiting()
         );
 
         // Slot 1, the next, free; slot 2 still waits.

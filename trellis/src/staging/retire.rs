@@ -33,9 +33,10 @@ use crate::pool::quote_ident;
 /// The sequence whose lock names a ring writer ([`lock_writers_sql`]).
 pub(crate) const RING_MIRROR: &str = "ring_slot_mirror";
 
-/// The writers in progress that hold a lock on sequence `relation`, as one
-/// `xid8` column `xid`: each other transaction in this database that holds
-/// such a lock and has an xid. Retire's check (a) asks it of
+/// The writers in progress that hold a lock on sequence `relation`, as an
+/// `xid8` column `xid` (with the holder's `pid`, null for a prepared
+/// transaction, and its 32-bit `transactionid`): each other transaction in
+/// this database that holds such a lock and has an xid. Retire's check (a) asks it of
 /// [`RING_MIRROR`] ([`writers_finished_sql`]); a seam-fed build's fence of
 /// `super::target_mutations::SEAM_MARKER`.
 ///
@@ -57,7 +58,7 @@ pub(crate) const RING_MIRROR: &str = "ring_slot_mirror";
 /// such as `rot_xid` or a build's fence, is.
 pub(crate) fn lock_writers_sql(relation: &str) -> String {
     format!(
-        "select x.xid from pg_catalog.pg_locks l \
+        "select x.xid, l.pid, t.transactionid from pg_catalog.pg_locks l \
          join pg_catalog.pg_locks t \
            on t.locktype = 'transactionid' and t.mode = 'ExclusiveLock' and t.granted \
           and t.virtualtransaction = l.virtualtransaction \
@@ -81,6 +82,99 @@ pub(crate) fn lock_writers_finished_sql(relation: &str, below: &str) -> String {
                                 where w.xid < {below}) end)",
         writers = lock_writers_sql(relation),
     )
+}
+
+/// How much of a writer's query [`ring_writers_below`] reads.
+const WRITER_QUERY_CHARS: i32 = 200;
+
+/// One ring writer still in progress below a slot's `rot_xid`: one that
+/// keeps check (a) from passing for it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RingWriter {
+    /// Its full transaction id (`xid8`), as text.
+    pub(crate) xid: String,
+    /// `None` for a prepared transaction.
+    pub(crate) pid: Option<i32>,
+    pub(crate) prepared_gid: Option<String>,
+    /// `pg_stat_activity.backend_type`; `prepared transaction` for one;
+    /// `unknown` for a backend this role may not see.
+    pub(crate) backend_type: String,
+    pub(crate) application_name: String,
+    /// Since its transaction began, or it was prepared; `None` where this
+    /// role may not see it.
+    pub(crate) open_for: Option<std::time::Duration>,
+    /// The start of its current query, as far as this role may see it.
+    pub(crate) query: String,
+}
+
+impl RingWriter {
+    /// One line for a status.
+    pub(crate) fn describe(&self) -> String {
+        let who = match (self.pid, &self.prepared_gid) {
+            (Some(pid), _) => format!("pid {pid}"),
+            (None, Some(gid)) => format!("prepared transaction {gid:?}"),
+            (None, None) => "no pid".to_string(),
+        };
+        let mut detail = vec![self.backend_type.clone()];
+        if !self.application_name.is_empty() {
+            detail.push(format!("{:?}", self.application_name));
+        }
+        detail.push(format!("xid {}", self.xid));
+        if let Some(open) = self.open_for {
+            detail.push(format!("open for {}s", open.as_secs()));
+        }
+        let mut line = format!("{who} ({})", detail.join(", "));
+        if !self.query.is_empty() {
+            line.push_str(": ");
+            line.push_str(&self.query);
+        }
+        line
+    }
+}
+
+/// The ring writers in progress with an xid below ring slot `slot`'s
+/// `rot_xid`, oldest first: those check (a) waits for. None while the slot
+/// isn't `retiring`. Run outside a transaction that holds an xid, so the
+/// snapshot's in-progress list holds every writer below `rot_xid`.
+pub(crate) async fn ring_writers_below(
+    client: &impl tokio_postgres::GenericClient,
+    slot: i16,
+) -> Result<Vec<RingWriter>, StagingError> {
+    // A prepared transaction's mirror lock has no pid; `pg_prepared_xacts`
+    // lists its gid under the 32-bit xid its `transactionid` lock names, an
+    // exact match while it is in progress.
+    let sql = format!(
+        "select distinct on (w.xid) w.xid::text, w.pid, p.gid, \
+                case when w.pid is null then 'prepared transaction' \
+                     else coalesce(a.backend_type, 'unknown') end, \
+                coalesce(a.application_name, ''), \
+                extract(epoch from pg_catalog.clock_timestamp() \
+                        - case when w.pid is null then p.prepared else a.xact_start end)::float8, \
+                coalesce(pg_catalog.left(a.query, $2), '') \
+         from ({writers}) w \
+         left join pg_catalog.pg_stat_activity a on a.pid = w.pid \
+         left join pg_catalog.pg_prepared_xacts p \
+           on w.pid is null and p.transaction = w.transactionid \
+         where w.xid < (select r.rot_xid from ring_slots r where r.slot = $1) \
+         order by w.xid",
+        writers = lock_writers_sql(RING_MIRROR),
+    );
+    Ok(client
+        .query(&sql, &[&slot, &WRITER_QUERY_CHARS])
+        .await?
+        .into_iter()
+        .map(|row| RingWriter {
+            xid: row.get(0),
+            pid: row.get(1),
+            prepared_gid: row.get(2),
+            backend_type: row.get(3),
+            application_name: row.get(4),
+            open_for: row
+                .get::<_, Option<f64>>(5)
+                .map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0))),
+            query: row.get(6),
+        })
+        .collect())
 }
 
 /// Retire's check (a), over a `retiring` slot's `rot_xid` (an SQL

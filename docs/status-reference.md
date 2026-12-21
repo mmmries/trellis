@@ -633,10 +633,16 @@ for more than 5 minutes, and names the likely cause:
 - `DrainBehind { tables }`: a change has waited more than 5 minutes: a batch
   is still to drain, or nothing seals (no staging worker leads). `tables` are
   the source tables of the oldest changes still pending.
-- `ReclaimWaiting`: no change has waited 5 minutes, a staging worker leads, and rotation is
-  deferred behind a ring slot not reclaimed for more than 5 minutes
-  (`ring_reclaim_age_seconds`): a dump holds it, or a ring writer open since
-  before it rotated. The active slot grows meanwhile.
+- `ReclaimWaiting { writers, lockers }`: no change has waited 5 minutes, a
+  staging worker leads, and rotation is deferred behind a ring slot not
+  reclaimed for more than 5 minutes (`ring_reclaim_age_seconds`). The active
+  slot grows meanwhile. `writers` names each ring writer open since before the
+  slot rotated: pid or prepared transaction gid, full `xid8`, how long it has
+  been open, and its query. `lockers` names each other session holding or
+  queued for a lock on the slot's table, such as a dump, as `capture_wait`
+  names its blockers. Both empty means the holder let go since the read. A
+  role without `pg_read_all_stats` sees another role's pid and xid, but not
+  its query or start.
 - `OverBound`: the ring is over its bound, and its oldest change is young.
 
 It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)
