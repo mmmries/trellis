@@ -151,12 +151,6 @@ pub enum PlantPath {
     /// batches drain; every other tier lists these in its `not_gated` with
     /// [`NO_RING_STALL`].
     RingStall,
-    /// The build start's predate test (#2193 rules 29 and 32): a page below a
-    /// start, drained after it, re-derives, and a page reads its definitions
-    /// after it claims. No sweep tier holds a drain across a start, so no
-    /// tier gates these: every tier lists them in its `not_gated` with
-    /// [`NO_BUILD_START`], and the pins each plant names gate it.
-    BuildStart,
     /// Retire's writer test and its applied-rows check
     /// (`staging::retire`), and the rotation's `rot_xid` (rule 7). A plant
     /// here goes wrong only when a writer stays open across a rotation,
@@ -182,9 +176,6 @@ pub const NO_RING_STALL: &str = "it needs a writer held open across seals or a p
 pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncate; trellis's \
      join truncate_barrier property does (the GitHub nightly runs it), and its pins gate it";
 
-/// Why no sweep tier gates a [`PlantPath::BuildStart`] plant.
-pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build start on purpose; \
-     trellis's one_to_one_build_start and join_star_truncate pins gate it";
 /// Why no sweep tier gates a [`PlantPath::Retire`] plant.
 pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation; staging's \
      retire and retire_writers interleavings pin them";
@@ -313,9 +304,6 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         | Plant::I2NoLsn
         | Plant::ConvHighest
         | Plant::PendingWithoutTail => PlantPath::RingStall,
-        Plant::PredateNever | Plant::PredateNewestFence | Plant::DefinitionsBeforeClaim => {
-            PlantPath::BuildStart
-        }
         Plant::RetireNoWriterTest
         | Plant::RetireXid32
         | Plant::RetireRowsBeforeLock

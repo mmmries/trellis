@@ -303,12 +303,6 @@ pub enum PausePoint {
     /// before anything else. The target is as for
     /// [`PausePoint::BeforeCallFence`].
     AfterCallFence,
-    /// At the start of a drain call (`super::apply`'s `drain_segments`),
-    /// before its claim, for the target `drain`. Waits as
-    /// [`pause_between_transactions`] does, holding no snapshot, so batches
-    /// seal and builds start here; the batch the drain names need only be
-    /// fenced by the time it is released.
-    BeforeDrainClaim,
     /// In a slot's retire transaction (`super::retire`), after the candidate
     /// scan's check (a) passed and before (c)'s lock, for the slot's table
     /// (`seg_<n>`): nothing is locked yet.
