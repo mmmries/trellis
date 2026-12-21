@@ -116,7 +116,7 @@ pub async fn run_convergence_with_source_ddl_allowing(
         .await
         .map_err(RunError::Install)?;
     passes
-        .await_leaders_first_pass()
+        .await_leaders_pass_after(0)
         .await
         .map_err(RunError::Install)?;
     let server = passes.server().await.map_err(RunError::Install)?;
@@ -271,10 +271,17 @@ pub async fn run_convergence_with_source_ddl_allowing(
                     .map_err(|e| fired(format!("write as the application again: {e:?}")))?;
             }
             if event.action.holds_drain() {
+                let seen = passes.leaders_passes();
                 backend
                     .start_engine()
                     .await
                     .map_err(|e| fired(format!("release the drain: {e:?}")))?;
+                // The new leader's first pass, due at once, must not race
+                // the next event.
+                passes
+                    .await_leaders_pass_after(seen)
+                    .await
+                    .map_err(|e| fired(format!("release the drain: {e}")))?;
             }
             op_index = event.last_op();
         }
