@@ -1168,14 +1168,17 @@ async fn unsettled_definitions(
     defs: &[TransformDef],
 ) -> Result<Vec<String>, tokio_postgres::Error> {
     let mut unsettled = Vec::new();
-    // Each definition's stored status, whether a `RESUME` of it waits, and
+    // Each definition's stored status, whether a `RESUME` of it waits,
+    // whether a pass resumes it once its cause is `live` (`caused_by`), and
     // its held-key count; `None` for one with no catalog row.
-    let mut seen: Vec<Option<(StoredStatus, bool, i64)>> = Vec::with_capacity(defs.len());
+    let mut seen: Vec<Option<(StoredStatus, bool, bool, i64)>> = Vec::with_capacity(defs.len());
     for def in defs {
         let row = raw
             .query_opt(
-                "select d.status, exists (select 1 from resume_requests r \
-                                          where r.transform_id = d.id), \
+                "select d.status, \
+                        exists (select 1 from resume_requests r where r.transform_id = d.id), \
+                        exists (select 1 from capture_failures f \
+                                where f.transform_id = d.id and f.caused_by is not null), \
                         (select count(*) from poison p where p.transform_id = d.id) \
                  from transform_definitions d \
                  where split_part(d.target_table, '.', 2) = $1",
@@ -1185,27 +1188,33 @@ async fn unsettled_definitions(
         seen.push(row.map(|row| {
             let status_text: String = row.get(0);
             let status = StoredStatus::from_persisted(&status_text).expect("a stored status");
-            (status, row.get(1), row.get(2))
+            (status, row.get(1), row.get(2), row.get(3))
         }));
     }
     for (def, entry) in defs.iter().zip(&seen) {
-        let Some((status, resuming, held)) = *entry else {
+        let Some((status, resuming, _, held)) = *entry else {
             unsettled.push(def.target.clone());
             continue;
         };
         // A `RESUME` that waits for an upstream to be `live` leaves its
         // definition paused with a resume request, which the capture pass
-        // completes: still on its way back, so not settled. Unless the
-        // upstream is itself stuck (paused or quarantined, its own `RESUME`
-        // refused, say): the request then waits for good (ADR-0014), and
-        // the judge ends the definition as paused.
+        // completes: still on its way back, so not settled. Unless an
+        // upstream is stuck: paused or quarantined with no `RESUME` waiting
+        // (its own refused, say) and no cause a pass resumes it after. The
+        // request then waits for good (ADR-0014), and the judge ends the
+        // definition as paused.
         let held_up = resuming
             && defs.iter().zip(&seen).any(|(upstream, entry)| {
                 upstream.target != def.target
                     && crate::model::upstream_of(defs, def, &upstream.target)
                     && matches!(
                         entry,
-                        Some((StoredStatus::Paused | StoredStatus::Quarantined, false, _))
+                        Some((
+                            StoredStatus::Paused | StoredStatus::Quarantined,
+                            false,
+                            false,
+                            _
+                        ))
                     )
             });
         let fuse_due = status == StoredStatus::Live && held >= crate::run::TRANSFORM_FUSE as i64;
@@ -2718,8 +2727,9 @@ mod tests {
     }
 
     /// A `RESUME` queued behind a reader's upstream is unsettled while the
-    /// upstream can still come back, and settled (left paused) once the
-    /// upstream is paused with no `RESUME` of its own waiting.
+    /// upstream can still come back (a pass resumes it after its cause, or
+    /// its own `RESUME` waits), and settled (left paused) once the upstream
+    /// is paused with neither.
     #[tokio::test]
     async fn a_resume_behind_a_stuck_upstream_is_settled() {
         let cluster = testkit::TestCluster::start();
@@ -2745,8 +2755,20 @@ mod tests {
                 .expect("read")
                 .is_empty()
         );
+        raw.batch_execute(&format!(
+            "insert into capture_failures (transform_id, source_table, columns, error, caused_by) \
+                 select id, '{SOURCE}', '{{}}', 'paused by its upstream', id \
+                 from transform_definitions where target_table = 'public.t'"
+        ))
+        .await
+        .expect("the upstream waits on its cause");
+        assert_eq!(
+            unsettled_definitions(&raw, &defs).await.expect("read"),
+            vec!["v".to_string()]
+        );
         raw.batch_execute(
-            "insert into resume_requests (transform_id) \
+            "delete from capture_failures; \
+             insert into resume_requests (transform_id) \
              select id from transform_definitions where target_table = 'public.t'",
         )
         .await
