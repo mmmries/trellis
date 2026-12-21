@@ -121,8 +121,8 @@ pub fn is_lock_not_available(err: &(dyn std::error::Error + 'static)) -> bool {
 
 /// What a lock wait [`is_lock_not_available`] accepts waited on, as
 /// Postgres's `CONTEXT` line names it (`while updating tuple (0,1) in
-/// relation "orders"` for a row lock); `None` for a table lock, which
-/// Postgres names nowhere in the error.
+/// relation "orders"` for a row lock, in the server's `lc_messages`);
+/// `None` where Postgres names nothing, as for a table or advisory lock.
 pub(crate) fn lock_wait_context(err: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut link = Some(err);
     while let Some(err) = link {

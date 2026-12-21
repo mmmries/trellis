@@ -242,8 +242,20 @@ pub(crate) async fn read(
 /// What holds ring slot `slot` from retire, one line each: the ring writers
 /// open below its `rot_xid`, and the other sessions holding or queued for a
 /// lock on its table, less those writers. Read outside a transaction, so the
-/// writer test's snapshot sees every writer below `rot_xid`.
+/// writer test's snapshot sees every writer below `rot_xid`. Nothing once
+/// the slot is no longer `retiring`: a rotation since the reading made it
+/// the active slot, whose lockers are live ring writers, not holders.
 async fn holders(client: &Client, slot: i16) -> Result<(Vec<String>, Vec<String>), StagingError> {
+    let retiring: bool = client
+        .query_one(
+            "select exists (select 1 from ring_slots where slot = $1 and state = 'retiring')",
+            &[&slot],
+        )
+        .await?
+        .get(0);
+    if !retiring {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let writers = super::retire::ring_writers_below(client, slot).await?;
     let table = super::append::ring_table_name(slot)?;
     let at: std::time::SystemTime = client
@@ -743,6 +755,24 @@ mod tests {
             "{writers:?}"
         );
         assert!(lockers.is_empty(), "{lockers:?}");
+        // A rotation between the reading and the holders' read makes the
+        // slot active: its writers then are live, not holders.
+        conn.batch_execute(
+            "create temp table rotated as select rot_xid from ring_slots where slot = 1; \
+             update ring_slots set state = 'active', rot_xid = null where slot = 1",
+        )
+        .await
+        .expect("as if rotated into");
+        assert_eq!(
+            holders(&conn, 1).await.expect("holders"),
+            (Vec::new(), Vec::new())
+        );
+        conn.batch_execute(
+            "update ring_slots set state = 'retiring', rot_xid = (select rot_xid from rotated) \
+             where slot = 1",
+        )
+        .await
+        .expect("back to retiring");
 
         preparer
             .batch_execute(&format!("rollback prepared '{prepared_gid}'"))
