@@ -152,11 +152,13 @@ pub enum PlantPath {
     /// [`NO_RING_STALL`].
     RingStall,
     /// Retire's writer test and its applied-rows check
-    /// (`staging::retire`), and the rotation's `rot_xid` (rule 7). A plant
-    /// here goes wrong only when a writer stays open across a rotation,
-    /// which no sweep tier draws yet, so every tier lists them in its
-    /// `not_gated` with [`NO_RETIRE`]; `trellis`'s `retire` and
-    /// `retire_writers` interleavings pin them.
+    /// (`staging::retire`), the rotation's `rot_xid` (rule 7), and the idle
+    /// rule's tagged arm (rule 17). A plant here goes wrong only when a
+    /// writer stays open across a rotation, or on a ring an older release
+    /// left mid-batch, neither of which a sweep tier draws, so every tier
+    /// lists them in its `not_gated` with [`NO_RETIRE`]; `trellis`'s
+    /// `retire`, `retire_writers`, `sealing` and `ring_decoupling`
+    /// interleavings pin them.
     Retire,
     /// The build start's predate test (#2193 rules 29 and 32): a page below a
     /// start, drained after it, re-derives, and a page reads its definitions
@@ -177,8 +179,9 @@ pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncat
      join truncate_barrier property does (the GitHub nightly runs it), and its pins gate it";
 
 /// Why no sweep tier gates a [`PlantPath::Retire`] plant.
-pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation; staging's \
-     retire and retire_writers interleavings pin them";
+pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation or starts \
+     from an older release's ring; staging's retire, retire_writers, sealing and \
+     ring_decoupling interleavings pin them";
 /// Why no sweep tier gates a [`PlantPath::BuildStart`] plant.
 pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build start on purpose; \
      trellis's one_to_one_build_start and join_star_truncate pins gate it";
@@ -309,7 +312,8 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         | Plant::RetireRowsBeforeLock
         | Plant::RetireNoRowsCheck
         | Plant::RetireNoXipArm
-        | Plant::RotXidBeforeMirrorSet => PlantPath::Retire,
+        | Plant::RotXidBeforeMirrorSet
+        | Plant::IdleUntagged => PlantPath::Retire,
         Plant::PredateNever | Plant::PredateNewestFence | Plant::DefinitionsBeforeClaim => {
             PlantPath::BuildStart
         }

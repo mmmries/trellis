@@ -33,10 +33,9 @@ const SCHEMA: &str = "trellis";
 /// quarantined key's held rows keep the ring from quiescence.
 async fn drain_past_failures(pool: &trellis::pool::Pool, client: &mut Client) {
     use trellis::staging::{apply, retire_drained_segments, seal};
-    let outcome = seal::seal_phase1_waiting(client).await;
-    seal::seal_phase2(client, outcome.sealed_seg_seq, "capture_key_retype_wake")
+    let outcome = seal::seal(client, "capture_key_retype_wake")
         .await
-        .expect("seal phase 2");
+        .expect("seal");
     let mut drained = false;
     for _ in 0..16 {
         match apply::drain_once(

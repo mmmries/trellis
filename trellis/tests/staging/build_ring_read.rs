@@ -269,6 +269,20 @@ async fn join_build_between_statements(d: &Driver) -> (drain_driver::Running<()>
 async fn a_change_applied_and_retired_between_the_statements_is_enumerated() {
     let mut d = unbuilt_join().await;
     d.write("delete from public.a where id = 500").await;
+    // The slot the delete landed in: the pointer's, until the seal's
+    // rotation moves it.
+    let deleted_slot: i16 = d
+        .ctl
+        .query_one(
+            &format!(
+                "select ring_slot from {}.segment_pointer",
+                trellis::config::DEFAULT_SCHEMA
+            ),
+            &[],
+        )
+        .await
+        .expect("the delete's slot")
+        .get(0);
     let deleted = d.seal().await;
     // A sealed successor, so retire can take the delete's slot once both
     // drain. Sealed before the build: the seal ends the delete's segment's
@@ -278,18 +292,6 @@ async fn a_change_applied_and_retired_between_the_statements_is_enumerated() {
     let (mut building, _) = join_build_between_statements(&d).await;
     d.drain(deleted, "delete").await;
     d.drain(successor, "successor").await;
-    let deleted_slot: i16 = d
-        .ctl
-        .query_one(
-            &format!(
-                "select ring_slot from {}.segments where seg_seq = $1",
-                trellis::config::DEFAULT_SCHEMA
-            ),
-            &[&deleted],
-        )
-        .await
-        .expect("the delete's slot")
-        .get(0);
     let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
         .await
         .expect("retire");

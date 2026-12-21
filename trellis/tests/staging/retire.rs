@@ -10,13 +10,13 @@
 use testkit::TestCluster;
 use testkit::connect_raw;
 use tokio_postgres::Client;
-use trellis::staging::{SealConfig, StagingError, recover_stuck_seals, retire, seal};
+use trellis::staging::{Rotation, retire, seal};
 
+/// A forced rotation, then a seal: the batch sealed holds every row the
+/// rotated slot's finished writers left.
 async fn seal_and_fence(sealer: &mut Client) -> i64 {
-    let outcome = seal::seal_phase1_waiting(sealer).await;
-    seal::seal_phase2(sealer, outcome.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    seal::rotate(sealer).await.expect("rotate");
+    let outcome = seal::seal(sealer, "wake").await.expect("seal");
     outcome.sealed_seg_seq
 }
 
@@ -108,6 +108,7 @@ async fn a_drained_batch_retires_its_slot_without_waiting_for_its_successor() {
 
     stage_row(&sealer, 0).await;
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    stage_row(&sealer, 1).await;
     seal_and_fence(&mut sealer).await; // segment 2, slot 1: sealed, not drained
     assert_eq!(slot_state(&sealer, 0).await, "retiring");
     mark_drained(&sealer, 1).await;
@@ -162,8 +163,8 @@ async fn rot_xid_follows_the_mirror_set(client: &Client) -> bool {
         .get(0)
 }
 
-/// Rule 7's order: `rot_xid` is assigned after the mirror set, by the seal's
-/// phase 2 and by the rotation recovery alike. Assigned before it, a writer
+/// Rule 7's order: `rot_xid` is assigned after the mirror set, by the
+/// rotation and by its recovery alike. Assigned before it, a writer
 /// that takes its xid in between still reads the old slot, with an xid
 /// above `rot_xid`, and retire frees the slot under it.
 #[tokio::test]
@@ -172,16 +173,17 @@ async fn rot_xid_is_assigned_after_the_mirror_set() {
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
-    seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    assert!(rot_xid_follows_the_mirror_set(&sealer).await, "phase 2");
+    seal::rotate(&mut sealer).await.expect("rotate"); // slot 0 retiring
+    assert!(
+        rot_xid_follows_the_mirror_set(&sealer).await,
+        "the rotation"
+    );
 
     sealer
         .execute("update ring_slots set rot_xid = null where slot = 0", &[])
         .await
         .expect("lose the rot_xid");
-    recover_stuck_seals(&sealer, &SealConfig::default(), "wake")
-        .await
-        .expect("recover");
+    seal::finish_rotations(&sealer).await.expect("recover");
     assert!(
         rot_xid_follows_the_mirror_set(&sealer).await,
         "the rotation recovery"
@@ -218,7 +220,11 @@ async fn retire_holds_an_undrained_slot_past_the_epoch_boundary() {
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
         .expect("retire");
-    assert_eq!(retired, vec![0], "batches 2 and 3 haven't drained");
+    assert_eq!(
+        retired,
+        vec![0, 1],
+        "slot 2's row is in batch 3, not drained"
+    );
 }
 
 /// Retire waits for the writers: one that read slot 0 from the mirror
@@ -286,14 +292,14 @@ async fn a_late_writers_row_holds_the_slot_until_its_batch_drains() {
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
         .expect("retire");
-    assert!(retired.is_empty(), "batch 2 hasn't drained: {retired:?}");
+    assert_eq!(retired, vec![1], "slot 1 is empty; batch 2 hasn't drained");
     assert_eq!(rows_in(&sealer, 0).await, 1);
 
     mark_drained(&sealer, 2).await;
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
         .expect("retire");
-    assert_eq!(retired, vec![0, 1], "slot 0, and batch 2's own");
+    assert_eq!(retired, vec![0]);
 }
 
 /// A stuck batch holds every slot whose rows may be in it or after it,
@@ -349,9 +355,7 @@ async fn a_slot_without_rot_xid_waits_for_the_rotation_recovery() {
         .expect("retire");
     assert!(retired.is_empty(), "{retired:?}");
 
-    recover_stuck_seals(&sealer, &SealConfig::default(), "wake")
-        .await
-        .expect("recover");
+    seal::finish_rotations(&sealer).await.expect("recover");
     let recovered: bool = sealer
         .query_one(
             "select rot_xid is not null from ring_slots where slot = 0",
@@ -439,33 +443,34 @@ async fn two_concurrent_retirement_passes_never_double_retire() {
     assert_eq!(slot_state(&sealer, 0).await, "free");
 }
 
-/// The liveness unblock: three seals with nothing drained fill the ring;
-/// once the oldest batches drain, `seal_if_active_nonempty`'s one
-/// retirement pass frees slot 0 and the retried seal takes it.
+/// The liveness unblock: three rotations with nothing drained leave no free
+/// slot, so the next rotation is deferred (seals go on); once the oldest
+/// batch drains, the rotation's one retirement pass frees slot 0 and the
+/// retried flip takes it.
 #[tokio::test]
-async fn ring_full_self_heals_once_the_oldest_slot_is_retirable() {
+async fn a_deferred_rotation_self_heals_once_the_oldest_slot_is_retirable() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
     seal_and_fence(&mut sealer).await; // segment 2, slot 1
-    seal_and_fence(&mut sealer).await; // segment 3, slot 2: segment 4 active, slot 3
+    seal_and_fence(&mut sealer).await; // segment 3, slot 2: slot 3 active
 
-    match seal::seal_phase1(&mut sealer).await {
-        Err(StagingError::RingFull { ring_slot: 0 }) => {}
-        other => panic!("expected RingFull{{ring_slot: 0}}, got {other:?}"),
-    }
+    assert_eq!(
+        seal::rotate(&mut sealer).await.expect("rotate"),
+        Rotation::Deferred { ring_slot: 0 }
+    );
+    let sealed = seal::seal(&mut sealer, "wake")
+        .await
+        .expect("a seal needs no free slot");
+    assert_eq!(sealed.sealed_seg_seq, 4);
 
     mark_drained(&sealer, 1).await;
-    stage_row(&sealer, 3).await;
-
-    let outcome = seal::seal_if_active_nonempty(&mut sealer, "wake")
-        .await
-        .expect("seal_if_active_nonempty retires slot 0 and retries")
-        .expect("segment 4 is non-empty and must seal");
-    assert_eq!(outcome.sealed_seg_seq, 4);
-    assert_eq!(outcome.next_ring_slot, 0);
+    assert_eq!(
+        seal::rotate(&mut sealer).await.expect("rotate"),
+        Rotation::Rotated { from: 3, to: 0 }
+    );
 }
 
 // -------------------------------------------------- tombstone GC

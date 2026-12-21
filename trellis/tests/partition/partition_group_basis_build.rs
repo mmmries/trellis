@@ -435,6 +435,17 @@ async fn a_change_applied_and_retired_between_a_leafs_statements_is_enumerated()
     assert!(!retired.is_empty(), "the seed's slot is retired");
     define(&d, columns()).await;
     d.write("delete from public.items where id = 31").await;
+    // The slot the delete landed in: the pointer's, until the seal's
+    // rotation moves it.
+    let deleted_slot: i16 = d
+        .ctl
+        .query_one(
+            &format!("select ring_slot from {}.segment_pointer", DEFAULT_SCHEMA),
+            &[],
+        )
+        .await
+        .expect("the delete's slot")
+        .get(0);
     let deleted = d.seal().await;
     // Sealed before the build: the successor's seal ends the delete's
     // segment's second phase, which retire waits on transactions older than.
@@ -444,18 +455,6 @@ async fn a_change_applied_and_retired_between_a_leafs_statements_is_enumerated()
     building.reached(PausePoint::BeforeBuildRingRead).await;
     d.drain(deleted, "delete").await;
     d.drain(successor, "successor").await;
-    let deleted_slot: i16 = d
-        .ctl
-        .query_one(
-            &format!(
-                "select ring_slot from {}.segments where seg_seq = $1",
-                DEFAULT_SCHEMA
-            ),
-            &[&deleted],
-        )
-        .await
-        .expect("the delete's slot")
-        .get(0);
     let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
         .await
         .expect("retire");

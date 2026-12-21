@@ -1246,7 +1246,8 @@ async fn run_driver(seed0: u64, cases: u64, chunk_rows: i64, t: &mut Tally) {
                 continue;
             }
             if roll < 32 {
-                if held < 4 && d.try_seal().await.is_some() {
+                if held < 4 {
+                    d.seal().await;
                     t.hop_seals += 1;
                     log.push("hop seal".into());
                 }

@@ -1,7 +1,7 @@
 //! A `TRUNCATE` of any table of a star 1-1 `JOIN` (#1776, #1460 sub-step
 //! 3.10; #1375's T families, #1464's PP-T, PX4 to PX7, CX F5a/F5e and F5d,
 //! PS3 and XT1), and the lock order of a truncate's page against a rebuild
-//! start of several definitions and against seal phase 1.
+//! start of several definitions and against a seal.
 //!
 //! A truncate's page takes the transform's lock row `FOR UPDATE`, so every
 //! other page of the star, at any position, queues on it; it empties the
@@ -644,15 +644,14 @@ async fn a_truncate_page_of_several_joins_takes_their_definition_rows_in_id_orde
     }
 }
 
-/// A `TRUNCATE` page of the table under test against seal phase 1 sealing
-/// the segment after the truncate's. Phase 1 locks the segment pointer and
-/// then updates the active segment's row and the ring slots' rows; the page
-/// marks its segment row drained and starts the rebuild, which takes no lock
-/// on the pointer, so the page doesn't wait on phase 1's pointer and phase 1
-/// goes on. Phase 1 is played by hand, once the page has claimed its
-/// segment.
+/// A `TRUNCATE` page of the table under test against a seal of the segment
+/// after the truncate's. The seal locks the segment pointer and then fences
+/// the active segment's row; the page marks its segment row drained and
+/// starts the rebuild, which takes no lock on the pointer, so the page
+/// doesn't wait on the seal's pointer and the seal goes on. The seal is
+/// played by hand, once the page has claimed its segment.
 #[tokio::test]
-async fn a_truncate_page_and_seal_phase_1_take_their_locks_in_one_order() {
+async fn a_truncate_page_and_a_seal_take_their_locks_in_one_order() {
     for shape in SHAPES {
         let star = shape.stars()[0];
         let target = star.target();
@@ -681,8 +680,8 @@ async fn a_truncate_page_and_seal_phase_1_take_their_locks_in_one_order() {
             .await
             .expect("pid")
             .get(0);
-        // Queued behind phase 1, or done: either way it holds no lock on the
-        // rows phase 1 then takes.
+        // Queued behind the seal, or done: either way it holds no lock on
+        // the row the seal then takes.
         star::queued_or_finished(&d, pid, &page).await;
         txn.execute(
             &format!(
@@ -692,13 +691,7 @@ async fn a_truncate_page_and_seal_phase_1_take_their_locks_in_one_order() {
         )
         .await
         .expect("the active segment's row, with no deadlock");
-        txn.execute(
-            &format!("update {DEFAULT_SCHEMA}.ring_slots set state = state"),
-            &[],
-        )
-        .await
-        .expect("the ring slots' rows, with no deadlock");
-        txn.rollback().await.expect("roll phase 1 back");
+        txn.rollback().await.expect("roll the seal back");
         page.finish().await;
         let deadlocks = d.deadlocks_logged();
         assert!(deadlocks.is_empty(), "{deadlocks:?}");

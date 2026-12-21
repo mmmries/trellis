@@ -1,4 +1,5 @@
-//! A transaction split across two batches by the two-phase seal (#2439).
+//! A transaction split across two batches by an older release's two-phase
+//! seal (#2439).
 //! Its nested write (an application `AFTER ROW` trigger rewriting the row
 //! its statement wrote) captures before the seal's mirror set, and its outer
 //! statement after, and it commits before the fence. The nested row lands in
@@ -12,6 +13,7 @@
 use std::time::Duration;
 
 use crate::support::drain_driver;
+use crate::support::pipeline::leave_unfenced;
 
 use drain_driver::{Driver, int4};
 use trellis::staging::one_to_one_join_snapshot::hidden_snapshot;
@@ -163,7 +165,11 @@ async fn target(d: &Driver, id: i32) -> Vec<String> {
 }
 
 /// Runs `update` so its nested capture lands before the mirror set and its
-/// outer capture after, committing before the fence; returns batch `k`.
+/// outer capture after, committing before the fence; returns batch `k`. The
+/// ring is the one an older release's two-phase seal of `k` leaves when cut
+/// after its mirror set (#2193 rule 18): `k` owns the slot the nested row
+/// is in, `k + 1` the next, and `k` is sealed with no fence until
+/// [`seal_api::seal`] completes it.
 async fn straddle(d: &mut Driver, update: &str) -> i64 {
     retire_drained_segments(&mut d.ctl).await.expect("retire");
     let holder = d.user().await;
@@ -180,21 +186,20 @@ async fn straddle(d: &mut Driver, update: &str) -> i64 {
     let write = tokio::spawn(async move { writer.batch_execute(&sql).await });
     // The writer has run its nested update and its capture, and waits.
     d.wait_blocked_behind(holder_pid).await;
-    let k = seal_api::seal_phase1(&mut d.ctl)
-        .await
-        .expect("seal phase 1")
-        .sealed_seg_seq;
-    // Phase 2's first statement alone: the mirror set.
+    let seal_api::Rotation::Rotated { from, to } =
+        seal_api::rotate(&mut d.ctl).await.expect("rotate")
+    else {
+        panic!("the mirror moves to the next slot");
+    };
+    let k = leave_unfenced(&d.ctl).await;
     d.ctl
         .execute(
-            "with successor as materialized ( \
-                 select ring_slot from segment_pointer \
-                 where active_seq = $1::bigint + 1 for update) \
-             select setval('ring_slot_mirror', ring_slot, true) from successor",
-            &[&k],
+            "update segments set ring_slot = case seg_seq when $1::bigint then $2::smallint else $3::smallint end \
+             where seg_seq in ($1::bigint, $1::bigint + 1)",
+            &[&k, &from, &to],
         )
         .await
-        .expect("mirror set");
+        .expect("tag batches k and k + 1");
     holder
         .execute("select pg_catalog.pg_advisory_unlock($1)", &[&LOCK])
         .await
@@ -204,11 +209,12 @@ async fn straddle(d: &mut Driver, update: &str) -> i64 {
         .expect("the writer finishes")
         .expect("join")
         .expect("the update commits");
-    // The rest of phase 2: the xid bump and the fence, which sees the
-    // writer committed.
-    seal_api::seal_phase2(&d.ctl, k, drain_driver::WAKE)
+    // Batch k's fence, which sees the writer committed.
+    let sealed = seal_api::seal(&mut d.ctl, drain_driver::WAKE)
         .await
-        .expect("seal phase 2");
+        .expect("complete batch k")
+        .sealed_seg_seq;
+    assert_eq!(sealed, k);
     let rows = ring_rows(d, "40").await;
     assert_eq!(rows.len(), 2, "the nested and the outer capture: {rows:?}");
     assert_eq!(rows[0].1, rows[1].1, "one transaction: {rows:?}");

@@ -1304,11 +1304,11 @@ pub async fn work_probe(pool: &Pool) -> Result<WorkProbe, ChunkQueueError> {
 
 /// Whether a drain worker may claim a build chunk now: the
 /// sealed, undrained rows are under twice `drain_batch_cap`, and the next
-/// seal has a slot: the ring's next slot is `free`, or one the seal's own
-/// retirement pass would retire before it takes the slot
-/// (`super::seal::seal_if_active_nonempty`). A chunk claimed past either
-/// would compete with the drains the backlog is waiting on, or hold off the
-/// seal.
+/// rotation has a slot: the ring's next slot is `free`, or one rotation's
+/// own retirement pass would retire before it takes the slot
+/// (`super::seal::rotate_if_due`). A chunk claimed past either
+/// would compete with the drains the backlog is waiting on, or grow the
+/// active slot while rotation is deferred.
 pub async fn chunk_allowed(
     client: &impl GenericClient,
     drain_batch_cap: usize,
@@ -1317,7 +1317,7 @@ pub async fn chunk_allowed(
         .unwrap_or(i64::MAX / 2)
         .saturating_mul(2);
     // A retirable slot counts as free without being retired here: on a
-    // quiet ring nothing seals, so nothing would retire it until the next
+    // quiet ring nothing rotates, so nothing would retire it until the next
     // housekeeping pass, and a build would wait that long for nothing.
     Ok(client
         .query_typed_one(

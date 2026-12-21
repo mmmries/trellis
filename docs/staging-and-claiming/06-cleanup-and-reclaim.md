@@ -257,8 +257,10 @@ them:
 
 - **A logical restore.** When a `pg_restore` of the database is detected,
   one transaction pauses every definition and deletes every ring row, drained
-  or not, with the segment registry, and frees every slot but the pointer's
-  (`capture::restore`), locking the slot tables before the registry rows
+  or not, with the segment registry, and marks every slot but the pointer's
+  `retiring` with no `rot_xid`, so rotation recovery takes one of this
+  cluster's before any retires (`capture::restore`). It locks the slot tables
+  before the registry rows
   ([lock order](05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap)).
   The rows carry the original cluster's positions and transaction ids, and
   the restored sources already hold their changes, which every definition

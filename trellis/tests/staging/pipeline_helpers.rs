@@ -1,15 +1,10 @@
 //! Tests of `support/pipeline.rs`, the hand-stepped pipeline the other
 //! suites drive: a settle leaves nothing pending and the target matching
-//! its source, and a seal waits out the seal gate with a hard deadline and
-//! a failure naming the transaction that held it.
+//! its source, and a seal never waits on an open transaction.
 
 use crate::support::pipeline;
 
-use std::time::Duration;
-
-use pipeline::{
-    capture_pass, connect, definer, reconcile_pass, seal, seal_within, settle, try_seal,
-};
+use pipeline::{capture_pass, connect, definer, reconcile_pass, seal, settle};
 use testkit::TestCluster;
 use trellis::defs::TransformStatus;
 
@@ -92,8 +87,10 @@ async fn seal_returns_successive_batches() {
     assert!(second > first, "{second} follows {first}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_seal_held_by_an_open_transaction_names_it_and_proceeds_once_it_ends() {
+/// A transaction open across a seal holds no later seal: the next batch's
+/// window takes its rows whenever it commits.
+#[tokio::test]
+async fn an_open_transaction_holds_no_seal() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut raw = connect(db.dsn()).await;
@@ -102,25 +99,11 @@ async fn a_seal_held_by_an_open_transaction_names_it_and_proceeds_once_it_ends()
         .batch_execute("begin; select pg_current_xact_id()")
         .await
         .expect("hold an xid open");
-    let holder_pid: i32 = holder
-        .query_one("select pg_backend_pid()", &[])
-        .await
-        .expect("pid")
-        .get(0);
-    // The first seal fences with the holder in flight, so the next one's
-    // gate holds until the holder ends.
-    seal(&mut raw).await;
-    assert_eq!(try_seal(&mut raw).await, None, "the gate holds");
-    let held = seal_within(&mut raw, Duration::from_millis(200))
-        .await
-        .expect_err("the gate holds for the whole wait");
-    assert!(
-        held.contains("the seal gate stayed blocked") && held.contains(&holder_pid.to_string()),
-        "names the gate and the holder: {held}"
-    );
+    let first = seal(&mut raw).await;
+    let second = seal(&mut raw).await;
+    assert!(second > first, "{second} follows {first}");
     holder
         .batch_execute("commit")
         .await
         .expect("end the holder");
-    seal(&mut raw).await;
 }

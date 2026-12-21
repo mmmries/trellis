@@ -940,7 +940,7 @@ pub enum Plant {
     /// and `a_truncate_raises_only_its_own_tables_floors`.
     JoinTruncateRaisesFromFloor,
     /// ADR-0002 I2 for long transactions (#2193 `a4`): a batch's window
-    /// (`staging::seal`'s `window_sql`) locates the rows of a slot other
+    /// (`staging::seal`'s `window_arms`) locates the rows of a slot other
     /// than its own by `[xmax(S_{k-1}), xmax(S_k))` alone, without the
     /// `xip(S_{k-1})` arm, so a writer in flight at the predecessor's fence
     /// is in no batch and its rows are never applied. Fires on each window
@@ -951,11 +951,11 @@ pub enum Plant {
     /// writers straddle seals).
     WindowWithoutXip,
     /// R9 (#2193 `a3b`): the seal decides a batch's `has_truncate` and
-    /// `truncated_tables` (`staging::seal`'s `publish_sql`) from the rows in
-    /// the batch's own slot only, so a `TRUNCATE` whose transaction was in
-    /// flight at the predecessor's fence, staged in an older slot, raises no
-    /// barrier and doesn't keep the batch in one bucket. Fires when the
-    /// window holds such a truncate row.
+    /// `truncated_tables` (`staging::seal`'s `publish_sql`) without the
+    /// rows its window holds through the straddler half (`row_txid <
+    /// xmax(S_{k-1})`), so a `TRUNCATE` whose transaction was in flight at
+    /// the predecessor's fence raises no barrier and doesn't keep the batch
+    /// in one bucket. Fires when the window holds such a truncate row.
     ///
     /// Pinned by `capture_install`'s
     /// `a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier`.
@@ -1026,7 +1026,7 @@ pub enum Plant {
     /// Pinned by `staging`'s `retire`
     /// `a_late_writers_row_holds_the_slot_until_its_batch_drains`.
     RetireNoXipArm,
-    /// A seal's phase 2 (`staging::seal::seal_phase2`) records `rot_xid`
+    /// A rotation (`staging::seal`'s `finish_rotations`) records `rot_xid`
     /// before the mirror set (rule 7), so a writer that takes its xid in
     /// between reads the old slot with an xid above `rot_xid`, and retire
     /// frees the slot under it.
@@ -1034,6 +1034,13 @@ pub enum Plant {
     /// Pinned by `staging`'s `retire_writers`
     /// `a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot`.
     RotXidBeforeMirrorSet,
+    /// The idle rule (`staging::seal`'s `seal_due`) ignores a tagged active
+    /// row (#2193 rule 17): a row an older release's phase gap left in the
+    /// active batch's slot is shown by the newest fence, so no seal comes,
+    /// and the row is never applied.
+    ///
+    /// Pinned by `staging`'s `ring_decoupling` `idle_untagged`.
+    IdleUntagged,
     /// #2193 rule 29: no page predates a build
     /// (`staging::ledger::page_may_predate_build` answers no), so a page
     /// below the start applies a change whose later change a page drained
@@ -1176,6 +1183,7 @@ impl Plant {
         Plant::RetireNoRowsCheck,
         Plant::RetireNoXipArm,
         Plant::RotXidBeforeMirrorSet,
+        Plant::IdleUntagged,
         Plant::PredateNever,
         Plant::PredateNewestFence,
         Plant::DefinitionsBeforeClaim,
@@ -1299,6 +1307,7 @@ impl Plant {
             Plant::RetireNoRowsCheck => "retire_no_rows_check",
             Plant::RetireNoXipArm => "retire_no_xip_arm",
             Plant::RotXidBeforeMirrorSet => "rot_xid_before_mirror_set",
+            Plant::IdleUntagged => "idle_untagged",
             Plant::PredateNever => "predate_never",
             Plant::PredateNewestFence => "predate_newest_fence",
             Plant::DefinitionsBeforeClaim => "definitions_before_claim",
@@ -1335,6 +1344,7 @@ impl Plant {
                 | Plant::RetireNoRowsCheck
                 | Plant::RetireNoXipArm
                 | Plant::RotXidBeforeMirrorSet
+                | Plant::IdleUntagged
                 | Plant::PredateNewestFence
                 | Plant::DefinitionsBeforeClaim
         )

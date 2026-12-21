@@ -94,8 +94,8 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
     // reader (they take `ACCESS SHARE`, which `ROW EXCLUSIVE` admits): it
     // meets only a retire mid-transaction or a `row_txid` index build
     // (`SHARE`, `staging::ring_index`). Neither waits on a lock this
-    // response holds: a seal, whose `ring_slots` rows a retire can wait on,
-    // takes the pointer first, and a build takes no row lock.
+    // response holds: a rotation, whose `ring_slots` rows a retire can wait
+    // on, takes the pointer first, and a build takes no row lock.
     txn.batch_execute("lock table seg_0, seg_1, seg_2, seg_3 in row exclusive mode")
         .await?;
     let pauses = definitions.iter().map(|row| {
@@ -109,10 +109,10 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
         crate::instance_log::warn!(transform_id = id, table = %reason.table(), "definition paused: {reason}");
     }
     // The registry holds the original cluster's fences and transaction ids,
-    // and the seal gate compares them with this cluster's (`staging::seal`),
-    // so it starts again: one empty active segment in the slot writers
-    // already target, numbered above every segment the dump held (a segment
-    // number is never reused).
+    // which mean nothing against this cluster's, so it starts again: one
+    // empty active segment, numbered above every segment the dump held (a
+    // segment number is never reused). It owns no slot, as every segment a
+    // fence-only seal creates.
     let next: i64 = txn
         .query_one(
             "select greatest((select coalesce(max(seg_seq), 0) from segments), \
@@ -128,32 +128,35 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
         .await?;
     txn.execute("delete from segments", &[]).await?;
     txn.execute(
-        "insert into segments (seg_seq, ring_slot, state) \
-         select $1, ring_slot, 'active' from segment_pointer",
+        "insert into segments (seg_seq, ring_slot, state) values ($1, null, 'active')",
         &[&next],
     )
     .await?;
     txn.execute("update segment_pointer set active_seq = $1", &[&next])
         .await?;
     // Writers resolve their slot from `ring_slot_mirror`, which a dump reads
-    // outside its snapshot: taken during a seal, it names another slot than
-    // the restored pointer, and every write until the next seal would land in
-    // a slot no segment covers. Pointed at the active slot again (`setval` is
-    // not transactional; the value is the pointer's either way).
+    // outside its snapshot: taken during a rotation, it names another slot
+    // than the restored pointer, which is `retiring` below. Pointed at the
+    // active slot again (`setval` is not transactional; the value is the
+    // pointer's either way).
     txn.execute(
         "select pg_catalog.setval('ring_slot_mirror', ring_slot, true) from segment_pointer",
         &[],
     )
     .await?;
-    // The slot table holds the original cluster's transaction ids. The ring
-    // is emptied below, so every slot but the pointer's is `free`: a seal
-    // needs a free slot to rotate into, and no fence exists yet that could
-    // retire one. A writer that read the mirror before the `setval` above
-    // and lands in another slot after this commits is read whole by the
-    // batch that later owns that slot; every definition is paused anyway.
+    // The slot table holds the original cluster's transaction ids. Every
+    // slot but the pointer's is `retiring` with no `rot_xid`, so none
+    // retires until rotation recovery (`staging::seal`) has set the mirror
+    // and taken a `rot_xid` of this cluster's: a writer that read the mirror
+    // before the `setval` above and lands in another slot after this commits
+    // then holds that slot until it ends, and its row until a batch applies
+    // it. Nothing waits on that: a seal needs no free slot. The ring is
+    // emptied below, so no retired lifetime has truncated a row a batch of
+    // this registry holds (`retired_rot_xid`, read by self-check).
     txn.execute(
-        "update ring_slots r set rot_xid = null, rotated_at = null, \
-                state = case when r.slot = p.ring_slot then 'active' else 'free' end \
+        "update ring_slots r set rot_xid = null, retired_rot_xid = null, \
+                state = case when r.slot = p.ring_slot then 'active' else 'retiring' end, \
+                rotated_at = now() \
          from segment_pointer p",
         &[],
     )
@@ -294,14 +297,87 @@ mod tests {
         assert_eq!(status, "paused");
     }
 
-    /// A seal's phase 1 and a restore's response, interleaved the way that
-    /// deadlocked when the seal took the active segment row before the
-    /// pointer (#2453): the seal is held mid-transaction after it has written
-    /// the active row, on the ring slots' rows, the response then starts, and
-    /// the seal is released.
-    /// With the pointer first in both, the response queues behind the seal
-    /// and both finish; with the seal's pointer last, each waits on the
-    /// other (`40P01`).
+    /// Rule 20's restored ring is never wedged: every slot but the pointer's
+    /// is `retiring` with no `rot_xid` and no retired lifetime, and a seal
+    /// goes through at once. Rotation takes a `rot_xid` of this cluster's
+    /// for every slot but defers until a batch has drained (retire proves
+    /// nothing without `S_P`); then it retires the next slot and moves
+    /// writers onto it.
+    #[tokio::test]
+    async fn a_restored_ring_seals_at_once_and_rotates_once_a_batch_drains() {
+        use crate::staging::Rotation;
+        use crate::staging::seal;
+
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut client = testkit::connect_raw(db.dsn()).await;
+        client
+            .batch_execute(
+                "update ring_slots set retired_rot_xid = '4000000000'::xid8; \
+                 insert into seg_1 (src_table, key, op, hop_gen) \
+                 values ('t', 'gone', 'recompute', 0)",
+            )
+            .await
+            .expect("the original cluster's slot state");
+        assert!(super::respond(&mut client, false).await.expect("respond"));
+        let slots: Vec<(i16, String, bool, bool)> = client
+            .query(
+                "select slot, state, rot_xid is null, retired_rot_xid is null \
+                 from ring_slots order by slot",
+                &[],
+            )
+            .await
+            .expect("slots")
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+            .collect();
+        assert_eq!(
+            slots,
+            [
+                (0, "active".to_string(), true, true),
+                (1, "retiring".to_string(), true, true),
+                (2, "retiring".to_string(), true, true),
+                (3, "retiring".to_string(), true, true),
+            ]
+        );
+        let sealed = seal::seal(&mut client, "wake")
+            .await
+            .expect("a seal needs no free slot")
+            .sealed_seg_seq;
+        assert_eq!(
+            seal::rotate(&mut client).await.expect("rotate"),
+            Rotation::Deferred { ring_slot: 1 },
+            "no batch has drained"
+        );
+        client
+            .execute(
+                "update segments set state = 'drained' where seg_seq = $1",
+                &[&sealed],
+            )
+            .await
+            .expect("drain the batch");
+        assert_eq!(
+            seal::rotate(&mut client).await.expect("rotate"),
+            Rotation::Rotated { from: 0, to: 1 }
+        );
+        let held: i64 = client
+            .query_one(
+                "select count(*) from ring_slots where state = 'retiring' and rot_xid is null",
+                &[],
+            )
+            .await
+            .expect("unfinished slots")
+            .get(0);
+        assert_eq!(held, 0, "rotation recovery took a rot_xid for every slot");
+    }
+
+    /// A seal and a restore's response, interleaved the way that deadlocked
+    /// when the seal took the active segment row before the pointer (#2453):
+    /// the seal is held mid-transaction on the active row, the response then
+    /// starts, and the seal is released. With the pointer first in both, the
+    /// response queues behind the seal and both finish; with the seal's
+    /// pointer last, the response queues behind the active row's holder
+    /// instead.
     #[tokio::test]
     async fn a_seal_and_a_restore_response_take_the_pointer_and_segments_in_one_order() {
         let cluster = testkit::TestCluster::start();
@@ -330,31 +406,24 @@ mod tests {
                 .expect("pid")
                 .get(0)
         };
-        // A predecessor row whose fence has settled, so the seal gate is open.
         let mut sealer = connect().await;
-        crate::staging::seal::seal_phase1(&mut sealer)
-            .await
-            .expect("first seal");
-        sealer
-            .execute(
-                "update segments set fence_snapshot = pg_current_snapshot() where seg_seq = 1",
-                &[],
-            )
-            .await
-            .expect("settle the fence");
 
-        // Holds the ring slots' rows, the seal's writes after the active
-        // segment row's.
+        // Holds the active row, which the seal fences after it locks the
+        // pointer.
         let mut holder = connect().await;
         let holder_pid = pid(&holder).await;
         let hold = crate::fence::begin(&mut holder).await.expect("txn");
-        hold.execute("select 1 from ring_slots for update", &[])
-            .await
-            .expect("hold the ring slots' rows");
+        hold.execute(
+            "select 1 from segments \
+             where seg_seq = (select active_seq from segment_pointer) for update",
+            &[],
+        )
+        .await
+        .expect("hold the active row");
 
         let sealer_pid = pid(&sealer).await;
         let sealing = tokio::spawn(async move {
-            let sealed = crate::staging::seal::seal_phase1(&mut sealer).await;
+            let sealed = crate::staging::seal::seal(&mut sealer, "wake").await;
             (sealer, sealed)
         });
         let watcher = connect().await;
@@ -369,7 +438,7 @@ mod tests {
             )
             .await
         };
-        // The seal has written the active row and queued on the held one.
+        // The seal has locked the pointer and queued on the active row.
         assert_eq!(queued_behind(holder_pid).await, Some(sealer_pid));
 
         let mut responder = connect().await;
@@ -378,10 +447,9 @@ mod tests {
             let responded = super::respond(&mut responder, false).await;
             (responder, responded)
         });
-        // The response has queued behind the seal: on the pointer, or, with
-        // the seal's pointer last, on the active row.
+        // The response has queued behind the seal, on the pointer.
         assert_eq!(queued_behind(sealer_pid).await, Some(responder_pid));
-        hold.commit().await.expect("release the ring slots' rows");
+        hold.commit().await.expect("release the active row");
 
         let (_, sealed) = sealing.await.expect("seal task");
         let (_, responded) = responding.await.expect("response task");
@@ -421,14 +489,13 @@ mod tests {
             client
         };
         let mut setup = connect().await;
-        crate::staging::seal::seal_phase1(&mut setup)
-            .await
-            .expect("seal");
-        let slot: i16 = setup
-            .query_one("select ring_slot from segments where seg_seq = 1", &[])
-            .await
-            .expect("slot")
-            .get(0);
+        let crate::staging::Rotation::Rotated { from: slot, .. } =
+            crate::staging::seal::rotate(&mut setup)
+                .await
+                .expect("rotate")
+        else {
+            panic!("the rotation ran");
+        };
         let table = crate::staging::append::ring_table_name(slot).expect("slot table");
 
         // The retire's two statements (`staging::retire::retire_one`), with
@@ -517,7 +584,7 @@ mod tests {
             client
         };
         let mut setup = connect().await;
-        crate::staging::seal::seal_phase1(&mut setup)
+        crate::staging::seal::seal(&mut setup, "wake")
             .await
             .expect("seal");
         // Rewrites segment 1's row so it is stored after segment 2's: a heap

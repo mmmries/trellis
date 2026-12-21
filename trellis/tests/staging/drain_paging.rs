@@ -149,10 +149,7 @@ async fn stage_truncate(client: &Client) {
 
 async fn seal(client: &mut Client) -> i64 {
     use trellis::staging::seal;
-    let outcome = seal::seal_phase1_waiting(client).await;
-    seal::seal_phase2(client, outcome.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    let outcome = seal::seal(client, "wake").await.expect("seal");
     outcome.sealed_seg_seq
 }
 
@@ -819,11 +816,13 @@ async fn an_oversized_segment_drains_alone_and_small_ones_coalesce_after_it() {
     assert_eq!(read_totals(&client).await, oracle_totals(&client).await);
 }
 
-/// The claim commits before the fold now, so it must not commit on a segment
-/// whose fence isn't published yet: `CLAIM_SQL`'s `sealed -> draining` flip
-/// would commit, and seal phase 2 only fences a segment still `sealed`, so the
+/// The claim commits before the fold, so it must not commit on a segment
+/// whose fence isn't published yet (one an older release's seal left
+/// between its phases): `CLAIM_SQL`'s `sealed -> draining` flip would
+/// commit, and the seal completes only a segment still `sealed`, so the
 /// segment would never be fenced, and never drain. The drain refuses the
-/// unfenced segment without claiming it, and drains it once phase 2 runs.
+/// unfenced segment without claiming it, and drains it once a seal
+/// completes it.
 #[tokio::test]
 async fn a_drain_never_claims_a_segment_before_its_fence_is_published() {
     use trellis::staging::seal;
@@ -834,7 +833,7 @@ async fn a_drain_never_claims_a_segment_before_its_fence_is_published() {
     setup_aggregate(&db, &client).await;
 
     insert_items(&client, &(1..=20).collect::<Vec<_>>()).await;
-    let seg = seal::seal_phase1_waiting(&mut client).await.sealed_seg_seq;
+    let seg = crate::support::pipeline::leave_unfenced(&client).await;
 
     let result = drain(&db.pool, seg, "worker", 1000, &mut DrainHooks::default()).await;
     assert!(
@@ -858,9 +857,8 @@ async fn a_drain_never_claims_a_segment_before_its_fence_is_published() {
         .get(0);
     assert_eq!(claims, 0);
 
-    seal::seal_phase2(&client, seg, "wake")
-        .await
-        .expect("seal phase 2");
+    let completed = seal::seal(&mut client, "wake").await.expect("seal");
+    assert_eq!(completed.sealed_seg_seq, seg, "the seal completes it first");
     let outcome = drain_all(&db.pool, seg, 1000).await;
     assert_eq!(outcome.segments_drained, vec![(seg, true)]);
     assert_eq!(read_totals(&client).await, oracle_totals(&client).await);
@@ -1740,7 +1738,7 @@ async fn a_drain_waits_out_a_held_lock_outside_its_transaction() {
         if sealed.len() < 2 && !transactions.is_empty() {
             next += 1;
             insert_items(&client, &[next]).await;
-            if let Some(outcome) = trellis::staging::seal_if_active_nonempty(&mut client, WAKE)
+            if let Some(outcome) = trellis::staging::seal_if_due(&mut client, WAKE)
                 .await
                 .expect("seal")
             {

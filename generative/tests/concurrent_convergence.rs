@@ -945,7 +945,7 @@ async fn a_batch_that_exceeds_the_split_threshold_converges_across_workers() {
 }
 
 /// Cross-cutting holistic-review pin: the phase-gap-straggler fix
-/// (`staging::seal::seal_if_active_nonempty`'s straggler-catching
+/// (`staging::seal::seal_if_due`'s straggler-catching
 /// case, `staging::converge::converged_through`'s condition 3 — see
 /// `generative/tests/client_lifecycle.rs`'s module doc comment for the full
 /// writeup) was found and fixed entirely under the *single*-worker,

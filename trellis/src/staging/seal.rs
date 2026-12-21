@@ -1,8 +1,9 @@
 //! Sealing: turning the append stream into immutable batches
 //! (docs/staging-and-claiming/03-sealing-and-the-fence.md). In file order:
-//! the two-phase seal ([`seal_phase1`], [`seal_phase2`]) with its guards,
-//! seal-on-demand ([`seal_if_active_nonempty`]), age-gated crash recovery
-//! ([`recover_stuck_seals`]), and the fence window ([`fenced_window`]).
+//! the one-transaction seal ([`seal`]) and the idle rule that decides when
+//! the maintenance tick runs it ([`seal_if_due`]), rotation as a separate
+//! maintenance step ([`rotate_if_due`]) with its recovery, and the fence
+//! window ([`fenced_window`]).
 //!
 //! Transaction ids are the `pg_snapshot`/`xid8` family throughout
 //! (`pg_current_xact_id()`, `pg_current_snapshot()`,
@@ -14,10 +15,10 @@
 
 use std::time::Duration;
 
-use tokio_postgres::types::{ToSql, Type};
-use tokio_postgres::{Client, GenericClient, Transaction};
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, GenericClient};
 
-use super::append::{self, RING_SIZE, ring_table_name};
+use super::append::{RING_SIZE, ring_table_name};
 use super::claim::SEG_BUCKETS;
 use super::error::StagingError;
 use super::state::SegmentState;
@@ -45,331 +46,422 @@ pub(crate) use stamp_sql;
 /// tombstone or zero group one batch longer.
 pub(crate) const STAMP_SQL: &str = stamp_sql!();
 
-/// The age gate on crash recovery
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#crash-recovery-the-one-window-that-wedges):
-/// a `sealed` segment with `seal_step1` set and no `fence_snapshot` is only
-/// recovered once it's been stuck for at least this long, so recovery can
-/// never stomp a healthy in-flight seal's sub-millisecond phase gap.
-#[derive(Debug, Clone)]
-pub struct SealConfig {
-    pub age_gate: Duration,
-}
+/// How long a slot stays active before rotation may move writers off it
+/// (`ring_rotate_age`). Rotation has no size trigger: the `row_txid` index
+/// locates a batch's rows in a slot of any size.
+pub const RING_ROTATE_AGE: Duration = Duration::from_secs(1);
 
-impl Default for SealConfig {
-    fn default() -> Self {
-        Self {
-            age_gate: Duration::from_secs(10),
-        }
-    }
-}
-
-/// What one successful seal did: which batch it closed and which segment is
-/// now active in its place.
+/// What one successful seal did: which batch it fenced.
 #[derive(Debug, Clone, Copy)]
 pub struct SealOutcome {
+    /// Read by tests and the harnesses that seal by hand.
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
     pub sealed_seg_seq: i64,
-    /// Which ring slot the sealed segment held. Read only by tests, so it
-    /// rides the `internals` feature (ADR-0012).
-    #[cfg(any(test, feature = "internals"))]
-    pub sealed_ring_slot: i16,
-    /// Which ring slot the newly-active segment took. Read only by tests, so
-    /// it rides the `internals` feature (ADR-0012).
-    #[cfg(any(test, feature = "internals"))]
-    pub next_ring_slot: i16,
 }
 
-/// Fetches the active segment's `(seg_seq, ring_slot)` from the pointer
-/// table with the row locked `FOR UPDATE`: phase 1's first statement.
-///
-/// This reads `segment_pointer`, not the `ring_slot_mirror` sequence ring
-/// writers read ([`append::active_ring_slot`]), on purpose: the table is the
-/// registry's authority for `active_seq`. The two disagree between phase 1's
-/// commit and phase 2's mirror set, which the fence argument in
-/// [`seal_phase2`] depends on.
-///
-/// The pointer comes before every `segments` row phase 1 writes, as in a
-/// restore's response (`capture::restore::respond`), which holds the
-/// pointer while it deletes every segment row; a seal that held the active
-/// row while it waited for the pointer would deadlock with it. It also
-/// serializes two sealers.
-async fn active_pointer(client: &impl GenericClient) -> Result<(i64, i16), StagingError> {
-    let row = client
-        .query_typed_one(
-            "select active_seq, ring_slot from segment_pointer for update",
-            &[],
-        )
-        .await?;
-    Ok((row.get(0), row.get(1)))
+/// What one rotation step did ([`rotate_if_due`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotation {
+    /// Nothing to rotate: the active slot is empty or younger than its age,
+    /// or an earlier rotation is still finishing.
+    NotDue,
+    /// Writers moved from slot `from` to slot `to`, and `from` is retiring.
+    Rotated { from: i16, to: i16 },
+    /// The next slot, `ring_slot`, is not yet retired. Nothing is refused:
+    /// writers stay on the active slot, which grows, and seals go on.
+    Deferred { ring_slot: i16 },
 }
 
-/// [`active_pointer`] and whether the active ring slot holds a row, as one
-/// statement: this is what the staging worker asks every tick, and two
-/// autocommit statements cost two transactions on an idle database.
-/// The `case` evaluates only the active slot's `exists` (each arm is an
-/// initplan, run on first use), though planning takes `AccessShareLock` on
-/// every ring table for the statement's duration. A slot outside the ring
-/// fails as [`ring_table_name`] does, rather than reading as empty.
-async fn active_pointer_and_nonempty(
-    client: &impl GenericClient,
-) -> Result<(i64, bool), StagingError> {
-    let mut sql = String::from("select active_seq, ring_slot, case ring_slot");
+/// What the seal step reads before it decides, in one statement: the active
+/// row and its tag, a row an older release left `sealed` without a fence
+/// (its crash between the two phases), and the newest published fence.
+const SEAL_STATE_SQL: &str = "\
+    select p.active_seq, a.ring_slot, \
+           (select u.seg_seq from segments u \
+            where u.state = 'sealed' and u.fence_snapshot is null \
+            order by u.seg_seq limit 1), \
+           (select f.fence_snapshot::text from segments f \
+            where f.fence_snapshot is not null order by f.seg_seq desc limit 1) \
+    from segment_pointer p left join segments a on a.seg_seq = p.active_seq";
+
+/// [`SEAL_STATE_SQL`]'s row.
+struct SealState {
+    active_seq: i64,
+    /// The active row's tag: a row a two-phase seal created owns its slot.
+    active_slot: Option<i16>,
+    /// A `sealed` row with no fence.
+    unfenced: Option<i64>,
+    /// `S_N`, the newest fence (`None`: none yet).
+    newest_fence: Option<String>,
+}
+
+impl SealState {
+    fn from_row(row: &tokio_postgres::Row) -> Result<SealState, StagingError> {
+        let active_slot: Option<i16> = row.get(1);
+        if let Some(slot) = active_slot {
+            ring_table_name(slot)?;
+        }
+        Ok(SealState {
+            active_seq: row.get(0),
+            active_slot,
+            unfenced: row.get(2),
+            newest_fence: row.get(3),
+        })
+    }
+}
+
+/// The idle rule
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#who-seals-and-when):
+/// a seal is due iff some committed ring row is in no fence. One statement,
+/// over `state`'s `S_N`:
+///
+/// - Every slot is asked for a row `S_N` doesn't show, located by
+///   `row_txid` literals ([`unseen_by_fence_sql`]: `>= xmax(S_N)`, or in
+///   `xip(S_N)`) so the `row_txid` index serves it. The scan sees committed
+///   rows only, so an open writer's rows make nothing due, and a writer that
+///   took its xid before `S_N` but above its `xmax` is found by the range.
+/// - While the active row is tagged, any row in its own slot is due: a
+///   tagged batch reads its slot whole, so a row `S_N` shows there can still
+///   be the active batch's.
+///
+/// Nothing here reads rotation state: a seal is never held back by it.
+async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool, StagingError> {
+    let unseen = state
+        .newest_fence
+        .as_deref()
+        .map_or_else(|| "true".to_string(), unseen_by_fence_sql);
+    let mut arms = Vec::new();
+    // Planted bug: the idle rule ignores the active row's tag. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let untagged = crate::plant::fires(crate::plant::Plant::IdleUntagged, true);
+    #[cfg(not(any(test, feature = "test-util")))]
+    let untagged = false;
+    if let Some(slot) = state.active_slot.filter(|_| !untagged) {
+        arms.push(format!("exists (select 1 from {})", ring_table_name(slot)?));
+    }
     for slot in 0..RING_SIZE {
         let table = ring_table_name(slot)?;
-        sql.push_str(&format!(" when {slot} then exists (select 1 from {table})"));
+        arms.push(format!("exists (select 1 from {table} where {unseen})"));
     }
-    sql.push_str(" end from segment_pointer");
-    let row = client.query_typed_one(&sql, &[]).await?;
-    ring_table_name(row.get(1))?;
-    Ok((row.get(0), row.get(2)))
+    let probe = format!("select ({})::text", arms.join(" or "));
+    // A long in-progress list tips the `in` arm to a sequential scan, as it
+    // does a window's ([`pins_plan`]): pinned for the message's implicit
+    // transaction only.
+    let pin = state
+        .newest_fence
+        .as_deref()
+        .is_some_and(|fence| !Fence::new(fence.to_string()).bounds.xip.is_empty());
+    let message = if pin {
+        format!("select set_config('enable_seqscan', 'off', true); {probe}")
+    } else {
+        probe
+    };
+    let due = client
+        .simple_query(&message)
+        .await?
+        .into_iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+            _ => None,
+        })
+        .next_back();
+    Ok(due.as_deref() == Some("true"))
 }
 
-/// The seal gate
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-two-guards--both-are-backpressure-never-overwrite):
-/// `xmin(now) < xmax(predecessor's fence)` means a writer that targeted the
-/// predecessor's slot hasn't settled yet. No predecessor row (genesis, or
-/// already retired) does **not** hold the gate: there's no `S_k` to wait on.
-/// A predecessor row with no captured fence yet (mid-seal, or crashed
-/// between its phases) **holds** it: settlement can't be proved against a
-/// snapshot that can't be read, and sealing here would let an in-flight
-/// writer land in neither batch. Age-gated recovery, not this check, clears
-/// that wedge by publishing `S_k`.
-async fn seal_gate_blocked(
-    txn: &Transaction<'_>,
-    predecessor_seg_seq: i64,
-) -> Result<bool, StagingError> {
-    let Some(row) = txn
-        .query_opt(
-            "select fence_snapshot::text from segments where seg_seq = $1",
-            &[&predecessor_seg_seq],
+/// The seal
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-fence), one
+/// transaction: fences the active row with its publishing statement's
+/// snapshot `S_k`, sizes the batch over that window in the same statement,
+/// then inserts the next active row (untagged: it owns no slot) and moves
+/// `active_seq` to it. It needs no free slot and waits on no writer: a row
+/// committed after `S_k`, in any slot, is in a later batch's window.
+///
+/// A row an older release left `sealed` without a fence is completed first,
+/// and is this call's seal: fenced the same way, sized over its tagged
+/// window, with no mirror set and no bump. Rotation recovery
+/// ([`rotate_if_due`]) moves the mirror off its slot.
+///
+/// Seals even an empty window; [`seal_if_due`] is the maintenance tick's
+/// call, which seals only when the idle rule says so.
+///
+/// The pointer row is locked first, as restore and rotation lock it, so two
+/// sealers take turns. [`StagingError::Raced`] is a row that changed state
+/// under a concurrent writer of the registry anyway.
+pub async fn seal(client: &mut Client, wake_channel: &str) -> Result<SealOutcome, StagingError> {
+    let txn = crate::fence::begin(client).await?;
+    let row = txn
+        .query_one(&format!("{SEAL_STATE_SQL} for update of p"), &[])
+        .await?;
+    let state = SealState::from_row(&row)?;
+    let (seg_seq, completing) = match state.unfenced {
+        Some(unfenced) => (unfenced, true),
+        None => (state.active_seq, false),
+    };
+    let registry = txn.query_one(WINDOW_REGISTRY_SQL, &[&seg_seq]).await?;
+    let shape = window_shape(seg_seq, &registry)?;
+    #[cfg(any(test, feature = "test-util"))]
+    let columns = planted_sizing_columns(&*txn, &shape).await?;
+    #[cfg(not(any(test, feature = "test-util")))]
+    let columns = SIZING_COLUMNS.to_string();
+    let window = Window {
+        sql: window_arms(
+            &shape,
+            &columns,
+            "(select s from snap)",
+            "$1::text::pg_snapshot",
+            "pg_snapshot_xmax((select s from snap))",
+        ),
+        params: shape.pred.iter().map(|pred| pred.text.clone()).collect(),
+        pin_plan: pins_plan(shape.pred.as_ref()),
+    };
+    let sql = publish_sql(
+        &window.sql,
+        window.params.len() + 1,
+        window.params.len() + 2,
+        completing,
+    );
+    let mut params: Vec<&(dyn ToSql + Sync)> = window
+        .params
+        .iter()
+        .map(|p| p as &(dyn ToSql + Sync))
+        .collect();
+    params.push(&seg_seq);
+    params.push(&wake_channel);
+    let published = with_window_plan(&*txn, &window, async || {
+        Ok(txn.query(&sql, &params).await?.len())
+    })
+    .await?;
+    if published == 0 {
+        return Err(StagingError::Raced);
+    }
+    if !completing {
+        debug_assert!(SegmentState::Active.can_transition_to(SegmentState::Sealed));
+        let next_seg_seq = seg_seq + 1;
+        txn.execute(
+            "insert into segments (seg_seq, ring_slot, state) values ($1, null, 'active')",
+            &[&next_seg_seq],
         )
-        .await?
-    else {
-        return Ok(false);
-    };
+        .await?;
+        txn.execute(
+            "update segment_pointer set active_seq = $1",
+            &[&next_seg_seq],
+        )
+        .await?;
+    }
+    txn.commit().await?;
+    Ok(SealOutcome {
+        sealed_seg_seq: seg_seq,
+    })
+}
 
-    let fence: Option<String> = row.get(0);
-    let Some(fence) = fence else {
-        return Ok(true);
-    };
+/// The columns the seal's sizing reads from its window.
+const SIZING_COLUMNS: &str = "op, src_table, new_image";
 
-    let blocked: bool = txn
+/// [`SIZING_COLUMNS`], or with the `trunc_slot_only` plant armed, those
+/// columns with a truncate row the window holds through its straddler half
+/// (`row_txid < xmax(S_{k-1})`) read as no truncate, when the window holds
+/// one. The probe spells `S_k` as its own snapshot, which the seal's later
+/// statement only extends, so a row it finds is in the seal's window.
+#[cfg(any(test, feature = "test-util"))]
+async fn planted_sizing_columns(
+    client: &impl GenericClient,
+    shape: &WindowShape,
+) -> Result<String, StagingError> {
+    use crate::plant::{Plant, fires, visit};
+    let Some(pred) = shape.pred.as_ref().filter(|_| visit(Plant::TruncSlotOnly)) else {
+        return Ok(SIZING_COLUMNS.to_string());
+    };
+    let straddler = format!(
+        "op = 'truncate' and row_txid < {}",
+        xid8_literal(pred.bounds.xmax)
+    );
+    let probe = window_arms(
+        shape,
+        &format!("({straddler}) as straddler"),
+        "pg_current_snapshot()",
+        "$1::text::pg_snapshot",
+        "pg_snapshot_xmax(pg_current_snapshot())",
+    );
+    let found: bool = client
         .query_one(
-            "select pg_snapshot_xmin(pg_current_snapshot()) < pg_snapshot_xmax($1::text::pg_snapshot)",
-            &[&fence],
+            &format!("select exists (select 1 from ({probe}) w where straddler)"),
+            &[&pred.text],
         )
         .await?
         .get(0);
-    Ok(blocked)
+    Ok(if fires(Plant::TruncSlotOnly, found) {
+        format!("case when {straddler} then 'planted' else op end as op, src_table, new_image")
+    } else {
+        SIZING_COLUMNS.to_string()
+    })
 }
 
-/// Phase 1 of the two-phase seal: one transaction. Checks both guards,
-/// stamps `seal_step1`, rotates the slots (the sealed slot `retiring`, the
-/// next `active`), allocates the next active segment, and flips the pointer
-/// last. Does **not** capture the
-/// fence — that's [`seal_phase2`], deliberately a separate transaction (the
-/// `xmax` trap: capturing `S_k` before this commits can miss the highest
-/// live xid at commit time).
+/// The maintenance tick's seal step: [`seal`], when the idle rule
+/// ([`seal_due`]) says a committed row is in no fence, or a row an older
+/// release left unfenced needs completing. A tick with nothing new adds no
+/// fence.
+pub async fn seal_if_due(
+    client: &mut Client,
+    wake_channel: &str,
+) -> Result<Option<SealOutcome>, StagingError> {
+    let row = client.query_one(SEAL_STATE_SQL, &[]).await?;
+    let state = SealState::from_row(&row)?;
+    if state.unfenced.is_none() && !seal_due(&*client, &state).await? {
+        return Ok(None);
+    }
+    seal(client, wake_channel).await.map(Some)
+}
+
+/// A [`WINDOW_REGISTRY_SQL`] row's [`WindowShape`]: the facts the seal's
+/// window needs before its statement takes `S_k`.
+fn window_shape(seg_seq: i64, row: &tokio_postgres::Row) -> Result<WindowShape, StagingError> {
+    let own_slot: Option<i16> = row.get(0);
+    let next_owner_slot: Option<i16> = row.get(4);
+    for slot in own_slot.into_iter().chain(next_owner_slot) {
+        ring_table_name(slot)?;
+    }
+    let pred = predecessor_fence(seg_seq, row.get(2), row.get(3))?;
+    Ok(WindowShape {
+        own_slot,
+        pred: pred.map(Fence::new),
+        next_owner_slot,
+    })
+}
+
+/// Rotation, the maintenance step that moves writers to the next slot
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror): due
+/// when the active slot holds a row and has been active for
+/// [`RING_ROTATE_AGE`]. Runs only when the next slot is `free`; otherwise it
+/// is [`Rotation::Deferred`] after one retirement pass, and nothing waits on
+/// it.
 ///
-/// Nor does it size the batch. `bucket_count`, `has_truncate` and
-/// `row_count` keep their column defaults here and are decided by
-/// [`seal_phase2`] over the fenced window: a writer that
-/// resolved this slot before the flip can still commit into it after this
-/// transaction does, so the slot's contents at the flip are not the batch.
-///
-/// Returns [`StagingError::RingFull`] or [`StagingError::SealGateBlocked`]
-/// from the guards, or [`StagingError::Raced`] if another worker's flip won
-/// first — all three are for the caller to retry/back off on, not to
-/// surface as failures.
-pub async fn seal_phase1(client: &mut Client) -> Result<SealOutcome, StagingError> {
+/// First finishes any earlier rotation ([`finish_rotations`]): a flip is
+/// refused while a slot is `retiring` with no `rot_xid`.
+pub async fn rotate_if_due(client: &mut Client) -> Result<Rotation, StagingError> {
+    rotate_after(client, Some(RING_ROTATE_AGE)).await
+}
+
+/// [`rotate_if_due`] whatever the active slot's age and contents, for a
+/// test that forces a rotation. The next slot must still be `free`.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn rotate(client: &mut Client) -> Result<Rotation, StagingError> {
+    rotate_after(client, None).await
+}
+
+/// A rotation when the active slot holds a row and has been active for
+/// `age`; with no `age`, unconditionally.
+async fn rotate_after(
+    client: &mut Client,
+    age: Option<Duration>,
+) -> Result<Rotation, StagingError> {
+    finish_rotations(&*client).await?;
+    match flip(client, age).await? {
+        Rotation::Deferred { .. } => {
+            super::retire::retire_drained_segments(client).await?;
+            flip(client, age).await
+        }
+        other => Ok(other),
+    }
+}
+
+/// Rotation's step 1, one transaction: the active slot goes `retiring` with
+/// no `rot_xid`, the next slot `active`, and the pointer's slot moves to it.
+/// Writers still read the old slot from the mirror until
+/// [`finish_rotations`] sets it.
+async fn flip(client: &mut Client, age: Option<Duration>) -> Result<Rotation, StagingError> {
     let txn = crate::fence::begin(client).await?;
-
-    let (active_seq, ring_slot) = active_pointer(&*txn).await?;
-    let next_ring_slot = (ring_slot + 1) % RING_SIZE;
-    let next_seg_seq = active_seq + 1;
-
-    if !append::ring_slot_is_free(&*txn, next_ring_slot).await? {
-        return Err(StagingError::RingFull {
-            ring_slot: next_ring_slot,
-        });
-    }
-
-    let predecessor_seg_seq = active_seq - 1;
-    if predecessor_seg_seq > 0 && seal_gate_blocked(&txn, predecessor_seg_seq).await? {
-        return Err(StagingError::SealGateBlocked);
-    }
-
-    debug_assert!(SegmentState::Active.can_transition_to(SegmentState::Sealed));
-    let sealed = txn
-        .query_opt(
-            "update segments \
-               set state = 'sealed', sealed_at = now(), seal_step1 = pg_current_xact_id() \
-             where seg_seq = $1 and state = 'active' \
-             returning seg_seq",
-            &[&active_seq],
+    let row = txn
+        .query_one(
+            "select p.ring_slot, \
+                    a.rotated_at is null \
+                        or a.rotated_at <= now() - make_interval(secs => $1), \
+                    exists (select 1 from ring_slots r \
+                            where r.state = 'retiring' and r.rot_xid is null) \
+             from segment_pointer p left join ring_slots a on a.slot = p.ring_slot \
+             for update of p",
+            &[&age.unwrap_or_default().as_secs_f64()],
         )
         .await?;
-    if sealed.is_none() {
-        // Another worker's flip won the race on this row; back off rather
-        // than blindly inserting an already-taken seg_seq.
-        return Err(StagingError::Raced);
+    let (slot, aged, unfinished): (i16, Option<bool>, bool) = (row.get(0), row.get(1), row.get(2));
+    let table = ring_table_name(slot)?;
+    if unfinished {
+        return Ok(Rotation::NotDue);
     }
-
-    // The rotation: the sealed slot goes `retiring`, its `rot_xid` left for
-    // phase 2, and the next slot `active`. The `state = 'free'` guard is the
-    // `RingFull` check again, under the row's lock.
+    if age.is_some() {
+        let holds_row = aged == Some(true)
+            && txn
+                .query_one(&format!("select exists (select 1 from {table})"), &[])
+                .await?
+                .get::<_, bool>(0);
+        if !holds_row {
+            return Ok(Rotation::NotDue);
+        }
+    }
+    let next = (slot + 1) % RING_SIZE;
     let activated = txn
         .execute(
-            "update ring_slots set state = 'active', rotated_at = null \
+            "update ring_slots set state = 'active', rotated_at = now() \
              where slot = $1 and state = 'free'",
-            &[&next_ring_slot],
+            &[&next],
         )
         .await?;
     if activated == 0 {
-        return Err(StagingError::RingFull {
-            ring_slot: next_ring_slot,
-        });
+        return Ok(Rotation::Deferred { ring_slot: next });
     }
     txn.execute(
         "update ring_slots set state = 'retiring', rot_xid = null, rotated_at = now() \
          where slot = $1",
-        &[&ring_slot],
+        &[&slot],
     )
     .await?;
-
-    txn.execute(
-        "insert into segments (seg_seq, ring_slot, state) values ($1, $2, 'active')",
-        &[&next_seg_seq, &next_ring_slot],
-    )
-    .await?;
-
     // The next slot's `row_txid` index, if it has none: the slot is free,
     // so empty, and no writer reaches it before the mirror moves to it,
     // after this transaction commits.
-    super::ring_index::create_before_flip(&*txn, next_ring_slot).await?;
-
-    // Flip the pointer (locked since the first statement).
-    txn.execute(
-        "update segment_pointer set active_seq = $1, ring_slot = $2",
-        &[&next_seg_seq, &next_ring_slot],
-    )
-    .await?;
-
+    super::ring_index::create_before_flip(&*txn, next).await?;
+    txn.execute("update segment_pointer set ring_slot = $1", &[&next])
+        .await?;
     txn.commit().await?;
-
-    Ok(SealOutcome {
-        sealed_seg_seq: active_seq,
-        #[cfg(any(test, feature = "internals"))]
-        sealed_ring_slot: ring_slot,
-        #[cfg(any(test, feature = "internals"))]
-        next_ring_slot,
+    finish_rotations(&*client).await?;
+    Ok(Rotation::Rotated {
+        from: slot,
+        to: next,
     })
 }
 
-/// Phase 2 of the two-phase seal, and also crash recovery's reconstruction
-/// step (recovery runs this long after the flip committed): the ring-slot
-/// mirror set, then the `xmax`-trap fix (`SELECT pg_current_xact_id()`, in
-/// **autocommit**, immediately before the snapshot), then capturing and
-/// publishing `fence_snapshot`.
+/// Rotation's steps 2 and 3, and their recovery: for every `retiring` slot
+/// with no `rot_xid`, the mirror set, guarded on the pointer row locked
+/// `for update`, then a fresh xid as `rot_xid`, each committed on its own.
+/// A writer takes its xid before it reads the mirror, so every writer that
+/// read such a slot did so before the set, hence with an xid below
+/// `rot_xid`. One transaction can't do both: its row lock would assign its
+/// xid before the set.
 ///
-/// **The publishing statement also sizes the batch**
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-batch-is-sized-when-its-fence-is-published).
-/// It counts the fenced window ([`fenced_window`], over the fence it just
-/// captured), and writes `row_count`, `has_truncate` and `bucket_count`
-/// alongside `fence_snapshot`:
-///
-/// - Every row in that window committed before `S_k` was taken, so the count
-///   is final. Counting the slot at the flip would miss a straddler that
-///   resolved the slot before the flip and committed after it, including one
-///   committing a truncate, and would never look at the predecessor's slot,
-///   where a straddler still open at `S_{k-1}` lands.
-/// - The truncate barrier (`truncate-propagation-spec.md`) needs
-///   `has_truncate` on every batch whose window holds a truncate row, and
-///   such a batch seals single-bucket so one claimant runs the clear and the
-///   same-batch post-truncate writes. A batch over the drain cap pages, but
-///   the sentinel sorts first and the bucket's cursor orders the pages, so
-///   the clear still lands first.
-/// - The barrier is per table: `src_tables` is every `src_table` in the
-///   window and `truncated_tables` those with a `truncate` row, so a
-///   `node_truncate` marker is no barrier. An empty window records empty
-///   sets, never `NULL`, which means every table (a batch an older release
-///   sealed).
-/// - `bucket_count` comes from the row count and configuration alone, never
-///   from the live-worker registry, which would make an immutable,
-///   safety-critical partition swing with whoever happened to be registered.
-/// - A claim can't read any of the three before the fence exists: the drain
-///   checks the fence before it claims, and `next_claimable_segments` skips
-///   unfenced segments. One statement publishes all four, so whoever sees the
-///   fence sees the final sizing. A raced call publishes nothing, so the
-///   winner's fence and sizing always agree.
-///
-/// **The mirror set comes first**
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror).
-/// Ring writers resolve their slot from `ring_slot_mirror`
-/// ([`append::active_ring_slot`]), not from `segment_pointer`, so they keep
-/// targeting the sealed slot until this statement moves the mirror to the
-/// slot phase 1 activated. A writer takes its xid before it reads the
-/// mirror, so every writer that read the old slot did so before this set,
-/// hence before the bump below assigned its xid, hence with an xid below
-/// `xmax(S_k)`. It is either visible in `S_k` (batch *k* claims it) or in
-/// `S_k`'s in-progress list (the seal gate blocks `S_{k+1}` until it
-/// settles, and batch *k+1*'s window claims it).
-///
-/// The same placement covers crash recovery: a sealer that died between
-/// phase 1's commit and this set leaves the mirror on the sealed slot, and
-/// writers keep landing there until recovery runs this function, every one
-/// of them still before the recovery's own bump.
-///
-/// The set is guarded to the pointer still naming this seal's successor
-/// (`active_seq = seg_seq + 1`), with the pointer row locked for the length
-/// of the statement. A normal phase 2 always matches: the successor can't
-/// seal until this fence is published. The guard is for a phase 2 that
-/// stalls past the recovery age gate: recovery publishes `S_k`, the
-/// successor seals and moves the mirror on, and the stalled call must not
-/// then drag the mirror back to a slot that is already sealed. The row lock
-/// orders the check against the successor's flip; a successor flip that
-/// commits first makes the re-checked row fail the guard, so nothing is set.
-/// A raced call that does match (a recoverer and a normal completion) sets
-/// the same value twice, which is harmless.
-///
-/// **The bump is the sealed slot's `rot_xid`** ([`record_rot_xid`]), the
-/// retire bridge: it is assigned after the mirror set, so it is above every
-/// writer of the slot, which is what retire's rule asks of it.
-///
-/// Takes `&Client`, never a `Transaction`, so the xmax fix can't run inside
-/// an open transaction: there the `SELECT` wouldn't commit and
-/// `latestCompletedXid` wouldn't move, silently reintroducing the trap. The
-/// mirror set must also commit before the bump. The mirror set and the
-/// publishing statement are writes, so a background process sends each as a
-/// fenced transaction of its own (`crate::fence::execute`), committed before
-/// the next statement; the bump and the snapshot capture stay autocommit.
-///
-/// The write is scoped `state = 'sealed' and fence_snapshot is null`, so a
-/// raced call (a concurrent recoverer, or a normal completion that beat it)
-/// matches zero rows: a benign no-op, not an error.
-///
-/// `wake_channel` is `pg_notify`'d only when this call publishes the fence,
-/// the one transition that makes the segment claimable. The `update` and the
-/// `pg_notify` are one statement (a `with` clause feeding the updated row,
-/// if any, into `pg_notify`), so the notify can't precede the fact it
-/// announces: a NOTIFY reaches another backend only once the statement's
-/// implicit transaction commits, and a raced no-op call notifies nobody. An
-/// explicit transaction around two statements is not an option, since the
-/// bump and the snapshot capture must each commit as their own autocommit
-/// statement.
-///
-/// The same statement queues a `truncated` partition correction
-/// (`capture::partitions::Kind::Truncated`) for each node a
-/// `node_truncate` marker in the window names (see
-/// `capture::sql::NODE_TRUNCATE_OP`), gated on the publishing `update` like
-/// the notify, so each marker is read once. It adds none for a node with an
-/// unstarted `new_leaf` or `truncated` correction queued, which re-derives
-/// the same keys after the truncate anyway. A started one may have walked
-/// past the rows the truncate removed, so it gets another.
-pub async fn seal_phase2(
-    client: &Client,
-    seg_seq: i64,
-    wake_channel: &str,
-) -> Result<(), StagingError> {
+/// Both statements are guarded on the pointer's slot not having moved since
+/// it was read. It can't: a flip is refused while any slot lacks its
+/// `rot_xid`.
+pub async fn finish_rotations(client: &Client) -> Result<(), StagingError> {
+    let rows = client
+        .query(
+            "select r.slot, p.ring_slot from ring_slots r cross join segment_pointer p \
+             where r.state = 'retiring' and r.rot_xid is null",
+            &[],
+        )
+        .await?;
+    let Some(active_slot) = rows.first().map(|row| row.get::<_, i16>(1)) else {
+        return Ok(());
+    };
+    let slots: Vec<i16> = rows.iter().map(|row| row.get(0)).collect();
+    let record_rot_xid = async || {
+        crate::fence::execute(
+            client,
+            "update ring_slots set rot_xid = pg_current_xact_id() \
+             where slot = any($1) and state = 'retiring' and rot_xid is null \
+               and (select ring_slot from segment_pointer) = $2",
+            &[&slots, &active_slot],
+        )
+        .await
+    };
     // Planted bug: `rot_xid` assigned before the mirror set. See
     // `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]
@@ -377,135 +469,92 @@ pub async fn seal_phase2(
     #[cfg(not(any(test, feature = "test-util")))]
     let early = false;
     if early {
-        let bump: String = client
-            .query_one("select pg_current_xact_id()::text", &[])
-            .await?
-            .get(0);
-        record_rot_xid(client, seg_seq, &bump).await?;
+        record_rot_xid().await?;
     }
     #[cfg(any(test, feature = "test-util"))]
-    super::interleave::pause_at(
-        client,
-        super::interleave::PausePoint::BeforeMirrorSet,
-        &seg_seq.to_string(),
-    )
-    .await?;
-    crate::fence::execute(
-        client,
-        "with successor as materialized ( \
-             select ring_slot from segment_pointer \
-             where active_seq = $1::bigint + 1 \
-             for update \
-         ) \
-         select setval('ring_slot_mirror', ring_slot, true) from successor",
-        &[&seg_seq],
-    )
-    .await?;
-    let bump: String = client
-        .query_one("select pg_current_xact_id()::text", &[])
-        .await?
-        .get(0);
-    if !early {
-        record_rot_xid(client, seg_seq, &bump).await?;
-    }
-    let fence: String = client
-        .query_one("select pg_current_snapshot()::text", &[])
-        .await?
-        .get(0);
-    let Some(row) = client.query_opt(WINDOW_REGISTRY_SQL, &[&seg_seq]).await? else {
-        return Ok(());
-    };
-    let inputs = window_inputs(seg_seq, &row, fence)?;
-    #[cfg(any(test, feature = "test-util"))]
-    let columns = planted_sizing_columns(client, &inputs).await?;
-    #[cfg(not(any(test, feature = "test-util")))]
-    let columns = "op, src_table, new_image".to_string();
-    let Window {
-        sql: window,
-        params,
-        pin_plan,
-    } = Window::new(&inputs, &columns);
-    let sql = publish_sql(&window, params.len() + 1, params.len() + 2);
-    let mut param_refs: Vec<&(dyn ToSql + Sync)> =
-        params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-    param_refs.push(&seg_seq);
-    param_refs.push(&wake_channel);
-    // The statement is its transaction's only one, so a pinned plan
-    // (`with_window_plan`) needs no reset.
-    let pin = pin_plan.then_some(PIN_PLAN_SQL);
-    crate::fence::execute_after(client, pin, &sql, &param_refs).await?;
-    Ok(())
-}
-
-/// The columns [`seal_phase2`]'s sizing reads from the window: with the
-/// `trunc_slot_only` plant armed, a truncate row outside the batch's own
-/// slot reads as no truncate when the window holds one.
-#[cfg(any(test, feature = "test-util"))]
-async fn planted_sizing_columns(
-    client: &Client,
-    inputs: &WindowInputs,
-) -> Result<String, StagingError> {
-    use crate::plant::{Plant, fires, visit};
-    let columns = "op, src_table, new_image".to_string();
-    let Some(own) = inputs.own_slot.filter(|_| visit(Plant::TruncSlotOnly)) else {
-        return Ok(columns);
-    };
-    let elsewhere = format!("op = 'truncate' and tableoid <> 'seg_{own}'::regclass");
-    let probe = Window::new(inputs, &format!("({elsewhere}) as elsewhere"));
-    let params: Vec<&(dyn ToSql + Sync)> = probe
-        .params
-        .iter()
-        .map(|p| p as &(dyn ToSql + Sync))
-        .collect();
-    let found: bool = client
-        .query_one(
-            &format!(
-                "select exists (select 1 from ({}) w where elsewhere)",
-                probe.sql
-            ),
-            &params,
+    for &slot in &slots {
+        super::interleave::pause_at(
+            client,
+            super::interleave::PausePoint::BeforeMirrorSet,
+            ring_table_name(slot)?,
         )
-        .await?
-        .get(0);
-    Ok(if fires(Plant::TruncSlotOnly, found) {
-        format!("case when {elsewhere} then 'planted' else op end as op, src_table, new_image")
-    } else {
-        columns
-    })
-}
-
-/// The retire bridge (rule 7's step 3 on the two-phase ring): records
-/// phase 2's bump xid, `bump`, as the `rot_xid` of batch `seg_seq`'s slot,
-/// write-once. The bump follows the mirror set, so every writer that landed
-/// in the slot has an xid below it.
-///
-/// Written only while the batch's fence is unpublished. Every publisher
-/// records `rot_xid` first, so once the fence exists the slot already has
-/// it; and until it exists the successor can't seal, so the slot can't have
-/// been truncated and rotated away again. A stalled call that wakes after
-/// that therefore writes nothing, rather than an old xid on a later
-/// rotation of the same slot.
-async fn record_rot_xid(client: &Client, seg_seq: i64, bump: &str) -> Result<(), StagingError> {
-    crate::fence::execute(
+        .await?;
+    }
+    let set = crate::fence::execute(
         client,
-        "update ring_slots r set rot_xid = $2::text::xid8 \
-         from segments s \
-         where s.seg_seq = $1 and s.fence_snapshot is null and r.slot = s.ring_slot \
-           and r.state = 'retiring' and r.rot_xid is null",
-        &[&seg_seq, &bump],
+        "with p as materialized ( \
+             select ring_slot from segment_pointer where ring_slot = $1 for update \
+         ) \
+         select setval('ring_slot_mirror', ring_slot, true) from p",
+        &[&active_slot],
     )
     .await?;
+    if set == 0 {
+        return Ok(());
+    }
+    #[cfg(any(test, feature = "test-util"))]
+    for &slot in &slots {
+        super::interleave::pause_at(
+            client,
+            super::interleave::PausePoint::BeforeRotXid,
+            ring_table_name(slot)?,
+        )
+        .await?;
+    }
+    if !early {
+        record_rot_xid().await?;
+    }
     Ok(())
 }
 
-/// [`seal_phase2`]'s publishing statement over `window`, the batch's fenced
-/// read, with the batch's `seg_seq` and the wake channel as parameters
-/// `seg_seq_param` and `channel_param`.
+/// The seal's publishing statement over `window`, the batch's window with
+/// `S_k` spelled `(select s from snap)`: the statement's own snapshot,
+/// taken once in its first CTE. The batch's `seg_seq` and the wake channel
+/// are parameters `seg_seq_param` and `channel_param`. With `completing`,
+/// it fences a row an older release left `sealed`; otherwise it seals the
+/// active row.
+///
+/// **One statement fences and sizes the batch**
+/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-batch-is-sized-when-its-fence-is-published).
+/// It writes `row_count`, `has_truncate`, `has_schema_change`, the table
+/// sets and `bucket_count` alongside `fence_snapshot`:
+///
+/// - Every row in the window committed before `S_k` was taken, so the count
+///   is final.
+/// - The truncate barrier (`truncate-propagation-spec.md`) needs
+///   `has_truncate` on every batch whose window holds a truncate row, and
+///   such a batch seals single-bucket so one claimant runs the clear and the
+///   same-batch post-truncate writes.
+/// - The barrier is per table: `src_tables` is every `src_table` in the
+///   window and `truncated_tables` those with a `truncate` row, so a
+///   `node_truncate` marker is no barrier. An empty window records empty
+///   sets, never `NULL`, which means every table (a batch an older release
+///   sealed).
+/// - `bucket_count` comes from the row count and configuration alone, never
+///   from the live-worker registry.
+/// - A claim can't read any of them before the fence commits, and whoever
+///   sees the fence sees the final sizing.
 ///
 /// The window is grouped by `src_table` first and the batch's sizing is
 /// decided over those few groups: an aggregate with `distinct` over the
 /// window's rows sorts them all, which spills to disk on a large batch.
-fn publish_sql(window: &str, seg_seq_param: usize, channel_param: usize) -> String {
+///
+/// `wake_channel` is `pg_notify`'d from the same statement, so the notify
+/// is delivered when the seal's transaction commits, never before the fence
+/// it announces. The statement also queues a `truncated` partition
+/// correction (`capture::partitions::Kind::Truncated`) for each node a
+/// `node_truncate` marker in the window names (see
+/// `capture::sql::NODE_TRUNCATE_OP`), so each marker is read once. It adds
+/// none for a node with an unstarted `new_leaf` or `truncated` correction
+/// queued, which re-derives the same keys after the truncate anyway. A
+/// started one may have walked past the rows the truncate removed, so it
+/// gets another.
+fn publish_sql(
+    window: &str,
+    seg_seq_param: usize,
+    channel_param: usize,
+    completing: bool,
+) -> String {
     let (marker, new_leaf, truncated, truncated_cause) = (
         crate::capture::sql::NODE_TRUNCATE_OP,
         partitions::Kind::NewLeaf.as_str(),
@@ -513,8 +562,14 @@ fn publish_sql(window: &str, seg_seq_param: usize, channel_param: usize) -> Stri
         partitions::Cause::Truncated.as_str(),
     );
     let min_rows = super::claim::min_rows_to_split();
+    let (state, sealed) = if completing {
+        ("sealed", "")
+    } else {
+        ("active", "state = 'sealed', sealed_at = now(), ")
+    };
     format!(
-        "with batch as ({window}), \
+        "with snap as materialized (select pg_current_snapshot() as s), \
+         batch as ({window}), \
          per_table as ( \
              select src_table, count(*) as row_count, \
                     bool_or(op = 'truncate') as truncated, \
@@ -534,7 +589,7 @@ fn publish_sql(window: &str, seg_seq_param: usize, channel_param: usize) -> Stri
          ), \
          published as ( \
              update segments s \
-                set fence_snapshot = $1::text::pg_snapshot, \
+                set {sealed}fence_snapshot = (select s from snap), \
                     row_count = d.row_count, \
                     has_truncate = d.has_truncate, \
                     has_schema_change = d.has_schema_change, \
@@ -545,7 +600,7 @@ fn publish_sql(window: &str, seg_seq_param: usize, channel_param: usize) -> Stri
                         when d.row_count >= {min_rows} then {SEG_BUCKETS} \
                         else 1 end)::smallint \
                from decided d \
-              where s.seg_seq = ${seg_seq_param} and s.state = 'sealed' \
+              where s.seg_seq = ${seg_seq_param} and s.state = '{state}' \
                 and s.fence_snapshot is null \
               returning s.seg_seq \
          ), \
@@ -565,227 +620,6 @@ fn publish_sql(window: &str, seg_seq_param: usize, channel_param: usize) -> Stri
          ) \
          select pg_notify(${channel_param}, '') from published"
     )
-}
-
-/// Whether an **empty** active segment must seal anyway, because of what its
-/// immediate predecessor (`predecessor_seg_seq`) leaves in its ring slot.
-/// Two cases, both answered by asking the slot itself, never by trusting the
-/// fence invariant
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#who-seals-and-when):
-///
-/// - **The idle seal.** The predecessor is `drained` and its slot still holds
-///   any row (`exists (select 1 from seg_N)`, which stops at the first row).
-///   The slot retires only once a drained fence is past every writer of it
-///   ([`super::retire`]); a writer still open at the predecessor's fence
-///   needs the successor's, so without this seal an idle ring can keep its
-///   last batch resident and every reader that asks the slot reads it
-///   whole. A straggler in the slot needs no separate scan here: the
-///   seal's successor read ([`fenced_window`] of the next batch) folds it
-///   exactly as the straggler seal does. Self-limiting: the next active
-///   segment's predecessor is the empty segment just sealed, whose slot holds
-///   a row only if a write landed in it.
-/// - **The straggler seal** ([`predecessor_has_unfenced_row`]), for a
-///   predecessor that isn't drained yet.
-///
-/// Returns `false` for a genesis segment and an already-retired predecessor.
-async fn empty_active_segment_needs_seal(
-    client: &impl GenericClient,
-    predecessor_seg_seq: i64,
-) -> Result<bool, StagingError> {
-    if predecessor_seg_seq <= 0 {
-        return Ok(false);
-    }
-    let Some(row) = client
-        .query_opt(
-            "select ring_slot, state = 'drained', fence_snapshot::text \
-             from segments where seg_seq = $1",
-            &[&predecessor_seg_seq],
-        )
-        .await?
-    else {
-        return Ok(false);
-    };
-    let ring_slot: i16 = row.get(0);
-    let drained: bool = row.get(1);
-    let fence: Option<String> = row.get(2);
-    let table = ring_table_name(ring_slot)?;
-    if drained {
-        // An empty drained slot holds no straggler either, so this one
-        // `exists` answers both cases.
-        let holds_row: bool = client
-            .query_typed_one(&format!("select exists (select 1 from {table})"), &[])
-            .await?
-            .get(0);
-        return Ok(holds_row);
-    }
-    predecessor_has_unfenced_row(client, table, fence).await
-}
-
-/// Whether a not-yet-drained predecessor's ring table (`table`) still holds
-/// a row that was never visible in its own published fence, a **phase-gap
-/// straggler**
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-phase-gap-straggler):
-/// a writer that resolved the pointer as the predecessor but committed into
-/// its slot only *after* that segment's fence (`S_k`) was captured. `S_k` is
-/// immutable once published, so only the immediate successor's fenced read
-/// ([`fenced_window`] of the next batch) can fold the row in, and that read
-/// runs only once the successor itself is sealed. Returns `false` for a
-/// predecessor with no fence published yet (a stall `recover_stuck_seals`
-/// owns).
-async fn predecessor_has_unfenced_row(
-    client: &impl GenericClient,
-    table: &str,
-    fence: Option<String>,
-) -> Result<bool, StagingError> {
-    let Some(fence) = fence else {
-        return Ok(false);
-    };
-    let exists: bool = client
-        .query_typed_one(
-            &format!(
-                "select exists (select 1 from {table} \
-                 where not pg_visible_in_snapshot(row_txid, $1::text::pg_snapshot))"
-            ),
-            &[(&fence, Type::TEXT)],
-        )
-        .await?
-        .get(0);
-    Ok(exists)
-}
-
-/// Seal-on-demand
-/// (docs/staging-and-claiming/03-sealing-and-the-fence.md#who-seals-and-when):
-/// seals the active segment if it's non-empty (the busy-loop guard), **or**
-/// if it's empty but its immediate predecessor's slot needs a successor read
-/// ([`empty_active_segment_needs_seal`]). At most one segment per call.
-///
-/// A `RingFull` guard is answered with exactly one retirement pass
-/// ([`super::retire::retire_drained_segments`]) plus one retry: without it,
-/// a ring full of drained-but-not-yet-retired slots wedges every later seal.
-/// A `SealGateBlocked` guard is this call having nothing to do yet
-/// (`Ok(None)`), never an error: a refused seal is a correct, retryable
-/// outcome, not a reason to reconnect the maintenance loop's connection.
-///
-/// `wake_channel` goes to [`seal_phase2`]; a refused seal never reaches it,
-/// so it never notifies.
-pub async fn seal_if_active_nonempty(
-    client: &mut Client,
-    wake_channel: &str,
-) -> Result<Option<SealOutcome>, StagingError> {
-    let (active_seq, nonempty) = active_pointer_and_nonempty(client).await?;
-    if !nonempty && !empty_active_segment_needs_seal(client, active_seq - 1).await? {
-        return Ok(None);
-    }
-
-    let attempt = match seal_phase1(client).await {
-        Ok(outcome) => Ok(outcome),
-        Err(StagingError::RingFull { .. }) => {
-            super::retire::retire_drained_segments(client).await?;
-            seal_phase1(client).await
-        }
-        Err(other) => Err(other),
-    };
-    let outcome = match attempt {
-        Ok(outcome) => outcome,
-        Err(StagingError::SealGateBlocked) => return Ok(None),
-        Err(err @ StagingError::RingFull { .. }) => {
-            crate::metrics::increment_seal_refused();
-            return Err(err);
-        }
-        Err(other) => return Err(other),
-    };
-    seal_phase2(client, outcome.sealed_seg_seq, wake_channel).await?;
-    Ok(Some(outcome))
-}
-
-/// Age-gated crash recovery: finds every segment stuck `state = 'sealed'`
-/// with `seal_step1` set, `fence_snapshot` still `NULL`, and sealed longer
-/// ago than `age_gate`, and reconstructs its fence via [`seal_phase2`].
-/// Returns the recovered `seg_seq`s.
-///
-/// The age gate is what keeps this from racing every normal seal — without
-/// it, recovery would be a second, unsynchronized writer to the
-/// soon-to-be-published fence.
-///
-/// `wake_channel` goes to [`seal_phase2`]: a recovered segment becomes
-/// claimable when its fence is published here, as with a normal seal.
-pub async fn recover_stuck_seals(
-    client: &Client,
-    config: &SealConfig,
-    wake_channel: &str,
-) -> Result<Vec<i64>, StagingError> {
-    let age_gate_secs = config.age_gate.as_secs_f64();
-    let stuck: Vec<(i64, i16)> = client
-        .query_typed(
-            "select seg_seq, ring_slot from segments \
-             where state = 'sealed' and seal_step1 is not null and fence_snapshot is null \
-               and sealed_at < now() - (interval '1 second' * $1)",
-            &[(&age_gate_secs, Type::FLOAT8)],
-        )
-        .await?
-        .into_iter()
-        .map(|row| (row.get(0), row.get(1)))
-        .collect();
-
-    for &(seg_seq, _) in &stuck {
-        seal_phase2(client, seg_seq, wake_channel).await?;
-    }
-    recover_rot_xids(client).await?;
-    Ok(stuck.into_iter().map(|(seg_seq, _)| seg_seq).collect())
-}
-
-/// Rotation recovery (rule 7): gives each `retiring` slot with no `rot_xid`
-/// one, by running the rotation's last two steps in order: the mirror set,
-/// guarded on the pointer row locked `for update`, then a fresh xid as
-/// `rot_xid`, each committed on its own. Every writer that read the slot
-/// from the mirror did so before the set, so before the xid was assigned.
-/// One transaction can't do both: its row lock would assign its xid before
-/// the set.
-///
-/// A slot whose owner is a seal still between its phases is left to
-/// [`seal_phase2`] or its recovery above, which record `rot_xid` before
-/// they publish the fence. What remains is a crash this recovery itself
-/// left, and any slot a later rotation step leaves without one.
-///
-/// Both statements are guarded on the pointer not having moved since it was
-/// read: a slot can be truncated and rotated away again only after flips,
-/// so the slots read are still the rotations the mirror set closes.
-async fn recover_rot_xids(client: &Client) -> Result<(), StagingError> {
-    let rows = client
-        .query(
-            "select r.slot, p.active_seq from ring_slots r cross join segment_pointer p \
-             where r.state = 'retiring' and r.rot_xid is null \
-               and not exists (select 1 from segments s \
-                               where s.ring_slot = r.slot and s.state = 'sealed' \
-                                 and s.fence_snapshot is null)",
-            &[],
-        )
-        .await?;
-    let Some(active_seq) = rows.first().map(|row| row.get::<_, i64>(1)) else {
-        return Ok(());
-    };
-    let slots: Vec<i16> = rows.iter().map(|row| row.get(0)).collect();
-    let set = crate::fence::execute(
-        client,
-        "with p as materialized ( \
-             select ring_slot from segment_pointer where active_seq = $1 for update \
-         ) \
-         select setval('ring_slot_mirror', ring_slot, true) from p",
-        &[&active_seq],
-    )
-    .await?;
-    if set == 0 {
-        return Ok(());
-    }
-    crate::fence::execute(
-        client,
-        "update ring_slots set rot_xid = pg_current_xact_id() \
-         where slot = any($1) and state = 'retiring' and rot_xid is null \
-           and (select active_seq from segment_pointer) = $2",
-        &[&slots, &active_seq],
-    )
-    .await?;
-    Ok(())
 }
 
 /// The fence window, the **one** definition of a batch
@@ -840,7 +674,7 @@ impl Window {
         Window {
             sql,
             params,
-            pin_plan: pins_plan(inputs),
+            pin_plan: pins_plan(inputs.pred.as_ref()),
         }
     }
 }
@@ -854,10 +688,8 @@ impl Window {
 /// Postgres 15 to 18), so any list pins. A bare range plans the index
 /// unaided. Without the index the pin changes nothing: a sequential scan is
 /// then the arm's only plan.
-fn pins_plan(w: &WindowInputs) -> bool {
-    w.pred
-        .as_ref()
-        .is_some_and(|pred| !pred.bounds.xip.is_empty())
+fn pins_plan(pred: Option<&Fence>) -> bool {
+    pred.is_some_and(|pred| !pred.bounds.xip.is_empty())
 }
 
 /// Reads `enable_seqscan`, then turns it off for the rest of the
@@ -909,24 +741,18 @@ const WINDOW_REGISTRY_SQL: &str = "\
     where k.seg_seq = $1";
 
 /// [`window_sql`]'s inputs from a [`WINDOW_REGISTRY_SQL`] row, with `fence`
-/// as batch `seg_seq`'s `S_k`: read back from `segments` or, in
-/// [`seal_phase2`], just captured and not yet published.
+/// as batch `seg_seq`'s `S_k`, read back from `segments`.
 fn window_inputs(
     seg_seq: i64,
     row: &tokio_postgres::Row,
     fence: String,
 ) -> Result<WindowInputs, StagingError> {
-    let own_slot: Option<i16> = row.get(0);
-    let next_owner_slot: Option<i16> = row.get(4);
-    for slot in own_slot.into_iter().chain(next_owner_slot) {
-        ring_table_name(slot)?;
-    }
-    let pred = predecessor_fence(seg_seq, row.get(2), row.get(3))?;
+    let shape = window_shape(seg_seq, row)?;
     Ok(WindowInputs {
-        own_slot,
+        own_slot: shape.own_slot,
         fence: Fence::new(fence),
-        pred: pred.map(Fence::new),
-        next_owner_slot,
+        pred: shape.pred,
+        next_owner_slot: shape.next_owner_slot,
     })
 }
 
@@ -1026,8 +852,36 @@ fn window_sql(w: &WindowInputs, columns: &str) -> (String, Vec<String>) {
 /// [`window_sql`]'s SQL with `S_k` spelled `s_k` and `S_{k-1}` spelled
 /// `s_prev`: parameters, or literals.
 fn window_sql_spelled(w: &WindowInputs, columns: &str, s_k: &str, s_prev: &str) -> String {
+    let shape = WindowShape {
+        own_slot: w.own_slot,
+        pred: w.pred.clone(),
+        next_owner_slot: w.next_owner_slot,
+    };
+    window_arms(
+        &shape,
+        columns,
+        s_k,
+        s_prev,
+        &xid8_literal(w.fence.bounds.xmax),
+    )
+}
+
+/// A window's registry facts but its own fence: the batch's tag, `S_{k-1}`
+/// (`None`: no row below) and its successor's tag. What the seal knows
+/// before its statement takes `S_k`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowShape {
+    own_slot: Option<i16>,
+    pred: Option<Fence>,
+    next_owner_slot: Option<i16>,
+}
+
+/// The window's arms over `shape`, with `S_k` spelled `s_k`, `S_{k-1}`
+/// spelled `s_prev`, and `xmax(S_k)` spelled `xmax`: literals, parameters,
+/// or (in the seal) expressions over the statement's own snapshot.
+fn window_arms(shape: &WindowShape, columns: &str, s_k: &str, s_prev: &str, xmax: &str) -> String {
+    let w = shape;
     let visible = format!("pg_visible_in_snapshot(row_txid, {s_k})");
-    let xmax = xid8_literal(w.fence.bounds.xmax);
     // Planted bug: the window without the `xip(S_{k-1})` arm. See
     // `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]
@@ -1250,204 +1104,6 @@ pub async fn fenced_window_plan(
         .collect::<Vec<_>>()
         .join("\n");
     Ok((plan, window.pin_plan))
-}
-
-/// How long [`seal_phase1_waiting`] waits for the seal gate: long enough for
-/// a server process stalled on a loaded box, short enough that a transaction
-/// the test itself left open fails the test in one timeout.
-#[cfg(any(test, feature = "internals"))]
-pub const SEAL_GATE_WAIT: Duration = Duration::from_secs(60);
-
-/// How often [`seal_phase1_within`] re-asks a blocked gate.
-#[cfg(any(test, feature = "internals"))]
-const SEAL_GATE_POLL: Duration = Duration::from_millis(10);
-
-/// [`seal_phase1`] for a test that expects the seal to succeed, waiting up
-/// to [`SEAL_GATE_WAIT`] for the seal gate. Panics, naming every session
-/// holding an xid open, if the gate never clears; panics at once on any
-/// other refusal.
-///
-/// The gate holds while a transaction that was in flight at the previous
-/// batch's fence is still open. That is backpressure the engine's own
-/// sealer retries, and on a loaded box the holder can be a server process
-/// (an autovacuum worker holds an xid while it works), so a bare
-/// `seal_phase1(..).expect(..)` would panic on the first refusal.
-#[cfg(any(test, feature = "internals"))]
-pub async fn seal_phase1_waiting(client: &mut Client) -> SealOutcome {
-    seal_phase1_within(client, SEAL_GATE_WAIT)
-        .await
-        .unwrap_or_else(|refused| panic!("seal phase 1: {refused}"))
-}
-
-/// [`seal_phase1_waiting`] with the wait given; `Err` says why it gave up:
-/// the sessions still holding an xid open when the gate stayed blocked for
-/// `wait`, or the refusal that is not the gate's.
-#[cfg(any(test, feature = "internals"))]
-pub async fn seal_phase1_within(
-    client: &mut Client,
-    wait: Duration,
-) -> Result<SealOutcome, String> {
-    match seal_phase1_retrying(client, wait).await {
-        Ok(outcome) => Ok(outcome),
-        Err(StagingError::SealGateBlocked) => Err(format!(
-            "the seal gate stayed blocked for {wait:?}; transactions holding an xid: {}",
-            xid_holders(client).await
-        )),
-        Err(other) => Err(format!("{other:?}")),
-    }
-}
-
-/// [`seal_phase1`], asking again while the seal gate is blocked, for at most
-/// `wait`: for a caller that answers the other refusals itself (a full
-/// ring's retirement pass, say) and wants only the gate waited out.
-#[cfg(any(test, feature = "internals"))]
-pub async fn seal_phase1_retrying(
-    client: &mut Client,
-    wait: Duration,
-) -> Result<SealOutcome, StagingError> {
-    retry_gate(wait, SEAL_GATE_POLL, client, async |client| {
-        seal_phase1(client).await
-    })
-    .await
-}
-
-/// Runs `attempt` on `ctx` until it is anything but a `SealGateBlocked`
-/// refusal, or `wait` has passed (the last refusal is then the answer),
-/// pausing `poll` between tries.
-#[cfg(any(test, feature = "internals"))]
-async fn retry_gate<C>(
-    wait: Duration,
-    poll: Duration,
-    ctx: &mut C,
-    mut attempt: impl AsyncFnMut(&mut C) -> Result<SealOutcome, StagingError>,
-) -> Result<SealOutcome, StagingError> {
-    let deadline = crate::clock::now() + wait;
-    loop {
-        match attempt(ctx).await {
-            Err(StagingError::SealGateBlocked) if crate::clock::now() < deadline => {
-                tokio::time::sleep(poll).await;
-            }
-            settled => return settled,
-        }
-    }
-}
-
-/// Every session (and prepared transaction) other than `client`'s holding an
-/// xid open, one per line: what a blocked seal gate is waiting on. A failed
-/// read is reported in the text rather than raised, since it only
-/// annotates a failure already on its way.
-#[cfg(any(test, feature = "internals"))]
-pub async fn xid_holders(client: &Client) -> String {
-    let sessions = client
-        .query(
-            "select pid, state, backend_xid::text, backend_type, \
-                    coalesce(left(query, 120), '') \
-             from pg_stat_activity \
-             where backend_xid is not null and pid <> pg_backend_pid()",
-            &[],
-        )
-        .await;
-    let prepared = client
-        .query("select gid, transaction::text from pg_prepared_xacts", &[])
-        .await;
-    let (sessions, prepared) = match (sessions, prepared) {
-        (Ok(sessions), Ok(prepared)) => (sessions, prepared),
-        (Err(err), _) | (_, Err(err)) => return format!("unreadable ({err})"),
-    };
-    let mut lines: Vec<String> = sessions
-        .iter()
-        .map(|row| {
-            format!(
-                "pid {} ({}, {}) xid {}: {}",
-                row.get::<_, i32>(0),
-                row.get::<_, String>(3),
-                row.get::<_, Option<String>>(1).unwrap_or_default(),
-                row.get::<_, String>(2),
-                row.get::<_, String>(4)
-            )
-        })
-        .collect();
-    lines.extend(prepared.iter().map(|row| {
-        format!(
-            "prepared {} xid {}",
-            row.get::<_, String>(0),
-            row.get::<_, String>(1)
-        )
-    }));
-    if lines.is_empty() {
-        "none".to_string()
-    } else {
-        lines.join("; ")
-    }
-}
-
-#[cfg(test)]
-mod seal_gate_retry_tests {
-    use std::time::Duration;
-
-    use super::{SealOutcome, StagingError, retry_gate};
-
-    fn sealed() -> SealOutcome {
-        SealOutcome {
-            sealed_seg_seq: 7,
-            sealed_ring_slot: 1,
-            next_ring_slot: 2,
-        }
-    }
-
-    /// A blocked gate is asked again until it clears.
-    #[tokio::test]
-    async fn blocked_gate_is_retried_until_it_clears() {
-        let mut tries = 0;
-        let got = retry_gate(
-            Duration::from_secs(60),
-            Duration::ZERO,
-            &mut tries,
-            async |tries| {
-                *tries += 1;
-                if *tries < 3 {
-                    Err(StagingError::SealGateBlocked)
-                } else {
-                    Ok(sealed())
-                }
-            },
-        )
-        .await;
-        assert_eq!(got.expect("the third try seals").sealed_seg_seq, 7);
-        assert_eq!(tries, 3);
-    }
-
-    /// A gate still blocked once the wait has passed is the answer.
-    #[tokio::test]
-    async fn gate_blocked_past_the_wait_is_refused() {
-        let mut tries = 0;
-        let got = retry_gate(Duration::ZERO, Duration::ZERO, &mut tries, async |tries| {
-            *tries += 1;
-            Err(StagingError::SealGateBlocked)
-        })
-        .await;
-        assert!(matches!(got, Err(StagingError::SealGateBlocked)));
-        assert_eq!(tries, 1);
-    }
-
-    /// Only the gate's refusal is waited out: a full ring or a lost race is
-    /// the caller's to see at once.
-    #[tokio::test]
-    async fn other_refusals_are_not_retried() {
-        let mut tries = 0;
-        let got = retry_gate(
-            Duration::from_secs(60),
-            Duration::ZERO,
-            &mut tries,
-            async |tries| {
-                *tries += 1;
-                Err(StagingError::RingFull { ring_slot: 2 })
-            },
-        )
-        .await;
-        assert!(matches!(got, Err(StagingError::RingFull { ring_slot: 2 })));
-        assert_eq!(tries, 1);
-    }
 }
 
 #[cfg(test)]
@@ -1800,9 +1456,9 @@ mod window_tests {
             pred: pred.map(fence),
             next_owner_slot: Some(2),
         };
-        assert!(!pins_plan(&inputs(None)));
-        assert!(!pins_plan(&inputs(Some("90:100:"))));
-        assert!(pins_plan(&inputs(Some("90:100:95"))));
+        assert!(!pins_plan(inputs(None).pred.as_ref()));
+        assert!(!pins_plan(inputs(Some("90:100:")).pred.as_ref()));
+        assert!(pins_plan(inputs(Some("90:100:95")).pred.as_ref()));
         let (sql, _) = window_sql(&inputs(Some("90:100:95")), "key");
         assert!(sql.contains("row_txid in ('95'::xid8)"), "{sql}");
     }
@@ -1831,7 +1487,7 @@ mod window_tests {
 
 #[cfg(test)]
 mod publish_plan_tests {
-    use super::{Fence, WindowInputs, publish_sql, window_sql};
+    use super::{WindowShape, publish_sql, window_arms};
 
     /// A plan line's node name, for a node line.
     fn node(line: &str) -> Option<&str> {
@@ -1872,21 +1528,22 @@ mod publish_plan_tests {
         )
         .await
         .expect("seed");
-        let fence: String = conn
-            .query_one("select pg_current_snapshot()::text", &[])
-            .await
-            .expect("fence")
-            .get(0);
-        let inputs = WindowInputs {
+        // The seal's own form: `S_k` is the statement's snapshot.
+        let shape = WindowShape {
             own_slot: Some(0),
-            fence: Fence::new(fence),
             pred: None,
             next_owner_slot: None,
         };
-        let (window, params) = window_sql(&inputs, "op, src_table, new_image");
-        let sql = publish_sql(&window, params.len() + 1, params.len() + 2);
+        let window = window_arms(
+            &shape,
+            "op, src_table, new_image",
+            "(select s from snap)",
+            "$9::text::pg_snapshot",
+            "pg_snapshot_xmax((select s from snap))",
+        );
+        let sql = publish_sql(&window, 1, 2, false);
         let plan: Vec<String> = conn
-            .query(&format!("explain {sql}"), &[&params[0], &0_i64, &"wake"])
+            .query(&format!("explain {sql}"), &[&0_i64, &"wake"])
             .await
             .expect("explain")
             .iter()
@@ -1904,5 +1561,43 @@ mod publish_plan_tests {
             !(0..plan.len()).any(|at| node(&plan[at]) == Some("Sort") && reads_the_ring(&plan, at)),
             "a sort over the window's rows:\n{shown}"
         );
+    }
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::{Rotation, flip};
+
+    /// Rule 7: a flip is refused while a slot is `retiring` with no
+    /// `rot_xid`. Every public caller finishes such a rotation first, so
+    /// only a concurrent flip reaches this; the flip is called directly.
+    #[tokio::test]
+    async fn a_flip_is_refused_while_a_rotation_is_unfinished() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut client = testkit::connect_raw(db.dsn()).await;
+        client
+            .batch_execute(
+                "update ring_slots set state = 'retiring', rot_xid = null, rotated_at = now() \
+                 where slot = 3",
+            )
+            .await
+            .expect("an unfinished rotation");
+        assert_eq!(
+            flip(&mut client, None).await.expect("flip"),
+            Rotation::NotDue
+        );
+        let (pointer, next): (i16, String) = {
+            let row = client
+                .query_one(
+                    "select p.ring_slot, n.state from segment_pointer p \
+                     join ring_slots n on n.slot = 1",
+                    &[],
+                )
+                .await
+                .expect("pointer");
+            (row.get(0), row.get(1))
+        };
+        assert_eq!((pointer, next.as_str()), (0, "free"), "nothing moved");
     }
 }

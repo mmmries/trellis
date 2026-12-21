@@ -1284,10 +1284,9 @@ mod tests {
         }
 
         let mut seal_client = client;
-        let seal_outcome = crate::staging::seal::seal_phase1_waiting(&mut seal_client).await;
-        crate::staging::seal::seal_phase2(&seal_client, seal_outcome.sealed_seg_seq, "wake")
+        let seal_outcome = crate::staging::seal::seal(&mut seal_client, "wake")
             .await
-            .expect("seal phase 2");
+            .expect("seal");
         let seg_seq = seal_outcome.sealed_seg_seq;
 
         let mut phase1_client = pool.get().await.expect("connection");
@@ -1523,10 +1522,9 @@ mod tests {
         }
 
         let mut seal_client = client;
-        let seal_outcome = crate::staging::seal::seal_phase1_waiting(&mut seal_client).await;
-        crate::staging::seal::seal_phase2(&seal_client, seal_outcome.sealed_seg_seq, "wake")
+        let seal_outcome = crate::staging::seal::seal(&mut seal_client, "wake")
             .await
-            .expect("seal phase 2");
+            .expect("seal");
         let seg_seq = seal_outcome.sealed_seg_seq;
         let mut phase1_client = pool.get().await.expect("connection");
         let txn = phase1_client.transaction().await.expect("begin phase 1");

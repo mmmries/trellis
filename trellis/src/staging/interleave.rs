@@ -307,10 +307,15 @@ pub enum PausePoint {
     /// scan's check (a) passed and before (c)'s lock, for the slot's table
     /// (`seg_<n>`): nothing is locked yet.
     BeforeRetireLock,
-    /// In a seal's phase 2 (`super::seal::seal_phase2`), before the mirror
-    /// set, for the sealed batch's `seg_seq` as text: writers still read
-    /// the sealed slot, and `rot_xid` isn't assigned yet.
+    /// In a rotation's step 2 or its recovery (`super::seal`'s
+    /// `finish_rotations`), after the flip committed and before the mirror
+    /// set, for the table of the slot rotated away (`seg_<n>`): writers
+    /// still read that slot, and `rot_xid` isn't assigned yet.
     BeforeMirrorSet,
+    /// In the same step, after the mirror set and before `rot_xid` is
+    /// recorded, for the same target: writers read the new slot, and the
+    /// old one has no `rot_xid` yet.
+    BeforeRotXid,
     /// At the start of a drain call (`super::apply`'s `drain_segments`),
     /// before its claim, for the target `drain`. Waits as
     /// [`pause_between_transactions`] does, holding no snapshot, so batches

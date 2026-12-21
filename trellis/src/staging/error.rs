@@ -27,15 +27,12 @@ pub enum StagingError {
     /// returns it from a connect; it surfaces only to callers that open a
     /// `ProducerSession` themselves.
     ProducerAlreadyRunning,
-    /// A seal would rotate into a ring slot that isn't retired yet.
-    /// A retirement pass is run and the seal retried once (see
-    /// `super::seal::seal_if_active_nonempty`, `super::retire::retire_drained_segments`);
-    /// this is what's returned if it's still full after that retry.
+    /// Rotation is deferred: the next ring slot isn't retired yet, even after
+    /// one retirement pass (`super::seal::rotate_if_due`). Nothing is
+    /// refused; the maintenance loop reports it once it persists.
     RingFull { ring_slot: i16 },
-    /// The seal gate: the predecessor's fence hasn't settled yet — a writer
-    /// that targeted its slot may still be in flight. Backpressure, not an
-    /// error to surface to an operator; the caller should back off and retry
-    /// the seal later.
+    /// No longer raised: the seal has no gate. Kept until its code's removal,
+    /// a breaking change.
     SealGateBlocked,
     /// Another worker's `state = 'active'` update won the race; this
     /// worker's matched zero rows. Back off — the ring already advanced.
@@ -130,8 +127,8 @@ impl crate::error_code::Message for StagingError {
             ),
             StagingError::RingFull { ring_slot } => write!(
                 f,
-                "ring slot {ring_slot} is not yet retired; sealing into it would lap \
-                 unretired work"
+                "ring slot {ring_slot} is not yet retired; rotation into it waits, and the \
+                 active slot grows meanwhile"
             ),
             StagingError::SealGateBlocked => write!(
                 f,

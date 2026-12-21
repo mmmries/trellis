@@ -633,8 +633,8 @@ change is more than 5 minutes old, and names the likely cause:
   (no staging worker leads). `tables` are the source tables of the oldest
   changes still pending.
 - `ReclaimWaiting`: a staging worker leads, every sealed batch has drained, and
-  the next seal waits for a drained slot to be reclaimed or for a transaction
-  older than the last batch to end.
+  the next rotation waits for a slot to be reclaimed: a dump holds it, or a
+  ring writer open since before its rotation.
 - `OverBound`: the ring is over its bound, and its oldest change is young.
 
 It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)

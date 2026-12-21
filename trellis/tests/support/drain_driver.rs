@@ -2,7 +2,7 @@
 //!
 //! Source writes go through trigger capture, installed by hand with
 //! `capture::install`, since the client doesn't install it yet
-//! (C5). The driver seals both phases itself, and drains one batch at a time
+//! (C5). The driver seals itself, and drains one batch at a time
 //! with `drain_once` on a worker name the test picks, optionally frozen at a
 //! [`PausePoint`] (`trellis::staging::interleave`). Nothing here waits for
 //! convergence. The waits are [`Driver::wait_blocked_behind`], for a backend
@@ -344,20 +344,10 @@ impl Driver {
         self.settle().await;
     }
 
-    /// [`pipeline::seal`]: seals both phases and returns the sealed batch,
-    /// waiting out the seal gate's or a full ring's backpressure.
+    /// [`pipeline::seal`]: seals and returns the sealed batch, rotating the
+    /// ring when the next slot is free.
     pub async fn seal(&mut self) -> i64 {
         pipeline::seal(&mut self.ctl).await
-    }
-
-    /// [`pipeline::seal_within`].
-    pub async fn seal_within(&mut self, wait: Duration) -> Result<i64, String> {
-        pipeline::seal_within(&mut self.ctl, wait).await
-    }
-
-    /// [`pipeline::try_seal`].
-    pub async fn try_seal(&mut self) -> Option<i64> {
-        pipeline::try_seal(&mut self.ctl).await
     }
 
     /// Stages an image-less `Recompute` (today's Re-derive request) for each

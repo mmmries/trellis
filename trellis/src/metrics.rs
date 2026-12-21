@@ -178,8 +178,9 @@ const BUILD_ROWS_METRIC: &str = "trellis_build_rows_total";
 /// timeout and were released for a retry.
 const BUILD_CHUNK_LOCK_TIMEOUTS_METRIC: &str = "trellis_build_chunk_lock_timeouts_total";
 
-/// Seals refused because the ring had no free slot, after the
-/// retirement the seal answers that with (`staging::seal_if_active_nonempty`).
+/// Rotations deferred because the next ring slot was not yet retired,
+/// after the retirement the rotation answers that with
+/// (`staging::rotate_if_due`).
 const SEAL_REFUSED_METRIC: &str = "trellis_seal_refused_total";
 
 /// Held keys the staging worker released on its own, and the retries
@@ -352,7 +353,7 @@ pub fn increment_capture_auto_rebuilds(source_table: &str, cause: CaptureRebuild
         .increment(1);
 }
 
-/// Counts a seal refused for a full ring.
+/// Counts a deferred rotation.
 pub fn increment_seal_refused() {
     ensure_installed();
     metrics::counter!(SEAL_REFUSED_METRIC, INSTANCE_LABEL => instance()).increment(1);

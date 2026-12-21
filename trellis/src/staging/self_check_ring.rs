@@ -46,14 +46,18 @@ use super::page::{
 
 /// SQL, over `poison_held` row `ph`: true when the ring may no longer hold
 /// every row parked for the key, so its parked origin is as good as unknown.
-/// That is when its origin is unknown (`NULL`), or when the slot of a batch
-/// at or after its first park (`seg_seq`) has retired since: it is free, or
-/// a later batch reuses it. Retirement doesn't wait for held keys (a key may
-/// be held indefinitely), and the release re-derives the key from
-/// `poison_held`, not from those rows. A first park pruned from the
-/// registry may have lost its slot too. A build's park
-/// ([`super::quarantine::BUILD_PARK_SEG_SEQ`]) has no batch, so no slot to
-/// lose.
+/// That is when its origin is unknown (`NULL`), or when a slot may have
+/// truncated a row of a batch at or after its first park (`seg_seq`).
+/// Retirement doesn't wait for held keys (a key may be held indefinitely),
+/// and the release re-derives the key from `poison_held`, not from those
+/// rows. A first park pruned from the registry may have lost its slot too.
+/// A build's park ([`super::quarantine::BUILD_PARK_SEG_SEQ`]) has no batch,
+/// so no slot to lose.
+///
+/// A batch's rows are shown by no earlier fence, so each has a `row_txid` at
+/// or above `xmin` of the fence before it; a retired lifetime truncated only
+/// rows below its `rot_xid` (`retired_rot_xid`). A batch tagged with a slot
+/// (an older release's) lost its rows once that slot was freed or reused.
 const HELD_ORIGIN_UNKNOWN_SQL: &str = "\
     (ph.origin_lsn is null \
      or ph.seg_seq < (select min(s0.seg_seq) from segments s0) \
@@ -62,7 +66,15 @@ const HELD_ORIGIN_UNKNOWN_SQL: &str = "\
                   and (k0.state = 'free' \
                        or exists (select 1 from segments y0 \
                                   where y0.ring_slot = s0.ring_slot \
-                                    and y0.seg_seq > s0.seg_seq))))";
+                                    and y0.seg_seq > s0.seg_seq))) \
+     or (ph.seg_seq < 9223372036854775807 \
+         and exists (select 1 from ring_slots k1 \
+                     where k1.retired_rot_xid > coalesce( \
+                         (select pg_snapshot_xmin(s1.fence_snapshot) from segments s1 \
+                          where s1.seg_seq < ph.seg_seq and s1.fence_snapshot is not null \
+                          order by s1.seg_seq desc limit 1), '0'::xid8))))";
+// The literal in `HELD_ORIGIN_UNKNOWN_SQL`'s last arm.
+const _: () = assert!(super::quarantine::BUILD_PARK_SEG_SEQ == i64::MAX);
 
 /// The weight column of [`Ring::weighted_sql`]'s rows.
 pub(super) const WEIGHT: &str = "__trellis_w";

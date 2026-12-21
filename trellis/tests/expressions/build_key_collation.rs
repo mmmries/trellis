@@ -128,7 +128,7 @@ impl Fixture {
 
     async fn drain(&mut self) {
         for _ in 0..16 {
-            trellis::staging::seal_if_active_nonempty(&mut self.raw, WAKE)
+            trellis::staging::seal_if_due(&mut self.raw, WAKE)
                 .await
                 .expect("seal");
             while let Some(seg) = apply::next_claimable_segment(&self.raw)
