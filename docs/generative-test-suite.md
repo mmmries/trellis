@@ -522,6 +522,14 @@ beside them run on every `cargo test`.
   pages and build chunks at their entry-lock step, and a fresh build inside its
   first statement so pages make stragglers (the stall is process-wide, so
   they run only in the planted-bug sweep, §6).
+- **Ring stalls** (#2200; the concurrent tier's `ring_stall` shape,
+  `generate::ring_stall`). Cooling-key cases whose bursts run under stalls on
+  the ring: `ACCESS SHARE` on every slot (one held into the quiesce, so the
+  last writes stay unfenced), a long snapshot, one-op transactions held open
+  across seals, and a page held before its entry lock while later batches
+  drain past it. It gates the window's in-progress arm, I2's position check,
+  the tombstone GC's contiguous prefix and await's prefix and tail. A new
+  stall is a `model::RingStall` variant.
 - **Non-idempotent delta convergence** (the aggregate slice of the above).
   Byte-identical convergence to a from-scratch `GROUP BY` oracle under aggregate
   delta maintenance. Grain domains stay *tiny* (`0`, `1`, `2`, plus occasional
@@ -1021,7 +1029,7 @@ once per planted bug, and judges each plant only on cases the baseline passed.
 only with **zero failures outside the quarantine list**,
 `generative/baseline-quarantine.txt`. The rule is the same for every tier
 (`cooling_key`, `hot_key`, `mid_burst`, `steady_load`, `cooling_backfill`,
-`min_max`, `source_key`, `join`, `join_one_to_one`, `join_one_to_one_key`,
+`min_max`, `source_key`, `ring_stall`, `join`, `join_one_to_one`, `join_one_to_one_key`,
 `join_star`, `join_chained`,
 `extremes_tamper`, `held_keys`).
 

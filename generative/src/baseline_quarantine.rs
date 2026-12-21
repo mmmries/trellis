@@ -28,6 +28,7 @@ pub const CONCURRENT_TIERS: &[&str] = &[
     "steady_load",
     "min_max",
     "source_key",
+    "ring_stall",
 ];
 
 /// The `JOIN` tier's sweep tier (`join_convergence.rs`).

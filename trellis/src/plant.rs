@@ -939,6 +939,59 @@ pub enum Plant {
     /// `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`
     /// and `a_truncate_raises_only_its_own_tables_floors`.
     JoinTruncateRaisesFromFloor,
+    /// ADR-0002 I2 for long transactions (#2193 `a4`): a batch's window
+    /// (`staging::seal`'s `window_sql`) locates the rows of a slot other
+    /// than its own by `[xmax(S_{k-1}), xmax(S_k))` alone, without the
+    /// `xip(S_{k-1})` arm, so a writer in flight at the predecessor's fence
+    /// is in no batch and its rows are never applied. Fires on each window
+    /// whose predecessor fence lists a transaction in progress.
+    ///
+    /// Pinned by `staging`'s `sealing::the_straddler_is_claimed_exactly_once`,
+    /// and gated by the concurrent tier's `ring_stall` sweep (its held
+    /// writers straddle seals).
+    WindowWithoutXip,
+    /// R9 (#2193 `a3b`): the seal decides a batch's `has_truncate` and
+    /// `truncated_tables` (`staging::seal`'s `publish_sql`) from the rows in
+    /// the batch's own slot only, so a `TRUNCATE` whose transaction was in
+    /// flight at the predecessor's fence, staged in an older slot, raises no
+    /// barrier and doesn't keep the batch in one bucket. Fires when the
+    /// window holds such a truncate row.
+    ///
+    /// Pinned by `capture_install`'s
+    /// `a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier`.
+    TruncSlotOnly,
+    /// ADR-0002 I2 (#2193 `i2_no_lsn`): a plain 1-1 page skips a change only
+    /// when the entry's Re-derive basis shows it
+    /// (`staging::one_to_one_ledger::update_entries`), not when a newer
+    /// change already applied, so a batch that drains after a newer one
+    /// writes the key's older value back. Fires on each page that updates a
+    /// plain 1-1 ledger's entries.
+    ///
+    /// Pinned by `one_to_one_ledger_interleavings`'s `exp2_9_one_to_one`, and
+    /// gated by the concurrent tier's `ring_stall` sweep (its held page
+    /// drains batches past an older one).
+    I2NoLsn,
+    /// ADR-0002, "Convergence and status" (#2193 `conv_highest`): await
+    /// (`staging::converge`'s `read_plan`) judges the undrained batches from
+    /// the highest drained batch instead of the contiguous drained prefix, so
+    /// a batch held below a drained one is never asked about and the wait
+    /// returns before its rows apply. Fires on each check where a batch above
+    /// `P` has drained.
+    ///
+    /// Pinned by `staging::converge`'s
+    /// `an_undrained_batch_below_a_drained_one_gates`, and gated by the
+    /// concurrent tier's `ring_stall` sweep.
+    ConvHighest,
+    /// ADR-0002, "Convergence and status" (#2193 `a5`, `conv_no_tail`):
+    /// await's last statement (`staging::converge`'s `last_statement`)
+    /// leaves out the tail, the rows no fence shows yet, so a change
+    /// committed since the newest seal never holds the wait. Fires on every
+    /// check.
+    ///
+    /// Pinned by `staging::converge`'s
+    /// `a_tail_row_gates_by_origin_and_a_null_origin_always_gates`, and gated
+    /// by the concurrent tier's `ring_stall` sweep.
+    PendingWithoutTail,
     /// Retire's check (a) passes always (`staging::retire`'s candidate
     /// scan): a slot is truncated while a writer that read it from the
     /// mirror is still open, and the writer's row lands in a `free` slot.
@@ -1112,6 +1165,11 @@ impl Plant {
         Plant::DrainBarrierOff,
         Plant::Join1TruncateKeepsLaterJoined,
         Plant::JoinTruncateRaisesFromFloor,
+        Plant::WindowWithoutXip,
+        Plant::TruncSlotOnly,
+        Plant::I2NoLsn,
+        Plant::ConvHighest,
+        Plant::PendingWithoutTail,
         Plant::RetireNoWriterTest,
         Plant::RetireXid32,
         Plant::RetireRowsBeforeLock,
@@ -1230,6 +1288,11 @@ impl Plant {
             Plant::DrainBarrierOff => "drain_barrier_off",
             Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
             Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",
+            Plant::WindowWithoutXip => "window_without_xip",
+            Plant::TruncSlotOnly => "trunc_slot_only",
+            Plant::I2NoLsn => "i2_no_lsn",
+            Plant::ConvHighest => "conv_highest",
+            Plant::PendingWithoutTail => "pending_without_tail",
             Plant::RetireNoWriterTest => "retire_no_writer_test",
             Plant::RetireXid32 => "retire_xid32",
             Plant::RetireRowsBeforeLock => "retire_rows_before_lock",
@@ -1264,6 +1327,8 @@ impl Plant {
                 | Plant::CaptureSkipNestedReread
                 | Plant::DrainBarrierOff
                 | Plant::Join1TruncateKeepsLaterJoined
+                | Plant::TruncSlotOnly
+                | Plant::PendingWithoutTail
                 | Plant::RetireNoWriterTest
                 | Plant::RetireXid32
                 | Plant::RetireRowsBeforeLock

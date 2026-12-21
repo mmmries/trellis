@@ -198,8 +198,9 @@ pub mod capture {
 /// `crate::staging::interleave`'s module doc.
 pub mod interleave {
     pub use crate::staging::interleave::{
-        PausePoint, PauseScope, Reached, force_join_key_moves, join_key_moves, set_commit_stall,
-        set_group_lock_stall, set_lock_step_stall, set_rederived_pages, set_stall, with_scope,
+        PausePoint, PauseScope, Reached, force_join_key_moves, hold_next_page, join_key_moves,
+        set_commit_stall, set_group_lock_stall, set_lock_step_stall, set_rederived_pages,
+        set_stall, with_scope,
     };
 }
 
