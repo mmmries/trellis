@@ -267,6 +267,26 @@ pub async fn migrate_with_report(pool: &Pool, config: &Config) -> Result<Migrate
         .migrated)
 }
 
+/// [`migrate`] as an older release would: this binary's migrations up to
+/// version `last`, declaring the catalog floor `floor`, claimed as
+/// `config`'s binary version. Released migrations are never edited, so this
+/// builds the catalog of the release whose last migration is `last`.
+#[cfg(feature = "internals")]
+pub async fn migrate_as_release_through(
+    config: &Config,
+    last: i32,
+    floor: &str,
+) -> Result<(), Error> {
+    let mut migrations = Migrations::embedded();
+    migrations
+        .list
+        .retain(|migration| migration.version() <= last);
+    migrations.floor = floor.to_string();
+    migrate_carrying(&Pool::new(config)?, config, &migrations)
+        .await
+        .map(drop)
+}
+
 /// A background process's claim (ADR-0023, rules 5 and 6, or its own
 /// version's pending migrations or restore): [`migrate_with_pool`] once the
 /// claim is decided again under the handover lock taken exclusive, with

@@ -370,6 +370,26 @@ pub async fn seal_phase2(
     seg_seq: i64,
     wake_channel: &str,
 ) -> Result<(), StagingError> {
+    // Planted bug: `rot_xid` assigned before the mirror set. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let early = crate::plant::fires(crate::plant::Plant::RotXidBeforeMirrorSet, true);
+    #[cfg(not(any(test, feature = "test-util")))]
+    let early = false;
+    if early {
+        let bump: String = client
+            .query_one("select pg_current_xact_id()::text", &[])
+            .await?
+            .get(0);
+        record_rot_xid(client, seg_seq, &bump).await?;
+    }
+    #[cfg(any(test, feature = "test-util"))]
+    super::interleave::pause_at(
+        client,
+        super::interleave::PausePoint::BeforeMirrorSet,
+        &seg_seq.to_string(),
+    )
+    .await?;
     crate::fence::execute(
         client,
         "with successor as materialized ( \
@@ -385,7 +405,9 @@ pub async fn seal_phase2(
         .query_one("select pg_current_xact_id()::text", &[])
         .await?
         .get(0);
-    record_rot_xid(client, seg_seq, &bump).await?;
+    if !early {
+        record_rot_xid(client, seg_seq, &bump).await?;
+    }
     let fence: String = client
         .query_one("select pg_current_snapshot()::text", &[])
         .await?
@@ -1171,6 +1193,28 @@ pub async fn fenced_rows(
         .map(|r| r.get(0))
         .collect();
     Ok(rows)
+}
+
+/// The ring keys of the rows batch `seg_seq`'s fenced read claims, in no
+/// order: [`fenced_rows`] by key, for a test whose writers write distinct
+/// keys across several slots.
+#[cfg(any(test, feature = "internals"))]
+pub async fn fenced_keys(
+    client: &impl GenericClient,
+    seg_seq: i64,
+) -> Result<Vec<String>, StagingError> {
+    let window = fenced_window(client, seg_seq, "key").await?;
+    let param_refs: Vec<&(dyn ToSql + Sync)> = window
+        .params
+        .iter()
+        .map(|p| p as &(dyn ToSql + Sync))
+        .collect();
+    Ok(client
+        .query(&window.sql, &param_refs)
+        .await?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect())
 }
 
 /// The plan batch `seg_seq`'s fold-shaped read gets, as `EXPLAIN (COSTS

@@ -115,6 +115,10 @@ At 10,000 changes per second of 300 B each, a one-hour outage needs about
 * Trellis puts no bound on the ring: it grows for as long as capture outruns
   the drain, and while every Trellis process is down nothing drains it. The
   database's own disk alerts are the only guard. Alert on free disk.
+* A transaction that writes a captured table and stays open, or is left
+  prepared, keeps every slot rotated since its first write from
+  being reclaimed until it ends. A long transaction that writes no captured
+  table holds no slot.
 * `ring_warn_bytes` (1 GiB by default) only reports: past it, `status()`
   and `self_check` warn, naming the likely cause
   ([status reference — `ring`](status-reference.md#ring)). A long `pg_dump`

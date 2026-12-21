@@ -872,7 +872,7 @@ fn one_segment_per_slot_pending_sql(slot: i16) -> String {
 /// ([`trellis::staging::converge::ring_rows_pending`]) as by
 /// [`one_segment_per_slot_pending_sql`], and kept by the pending range when
 /// pending. Returns how many rows are pending.
-async fn assert_pending_is_the_one_segment_read(client: &Client, when: &str) -> usize {
+pub(crate) async fn assert_pending_is_the_one_segment_read(client: &Client, when: &str) -> usize {
     let mut old = std::collections::BTreeMap::new();
     for slot in 0..4i16 {
         for row in client
