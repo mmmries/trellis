@@ -532,7 +532,8 @@ beside them run on every `cargo test`.
   captured writer that takes its xid early and writes late; once the burst
   settles, with that transaction still open, retire must free a slot rotated
   after it. It gates the window's in-progress arm, I2's position check,
-  the tombstone GC's contiguous prefix and await's prefix and tail. A new
+  the tombstone GC's contiguous prefix, await's prefix and tail, and retire's
+  applied-rows check. A new
   stall is a `model::RingStall` variant.
 - **Non-idempotent delta convergence** (the aggregate slice of the above).
   Byte-identical convergence to a from-scratch `GROUP BY` oracle under aggregate

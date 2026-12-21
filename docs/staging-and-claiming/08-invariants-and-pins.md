@@ -178,7 +178,8 @@ ordinary end-to-end tests pass against every one of these bugs.
       rolled-back savepoint and as a prepared transaction; an unrelated
       transaction holds nothing; (b) runs after (c)
       ([06](06-cleanup-and-reclaim.md#retiring-a-batch);
-      `retire_writers.rs`, which also pins the Postgres lock retire reads).
+      `retire_writers.rs`, which also pins the Postgres lock retire reads;
+      the generative `ring_stall` tier's unrelated-transaction stall).
       Plants: `retire_no_writer_test`, `retire_xid32`,
       `retire_rows_before_lock`, `retire_no_rows_check`, `retire_no_xip_arm`,
       `rot_xid_before_mirror_set`, `rotation_mirror_unguarded`.

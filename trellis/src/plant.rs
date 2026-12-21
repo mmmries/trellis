@@ -1024,7 +1024,8 @@ pub enum Plant {
     /// finished, though a batch holding their rows hasn't drained.
     ///
     /// Pinned by `staging`'s `retire`
-    /// `a_late_writers_row_holds_the_slot_until_its_batch_drains`.
+    /// `a_late_writers_row_holds_the_slot_until_its_batch_drains`, and
+    /// gated by the concurrent tier's `ring_stall` sweep.
     RetireNoRowsCheck,
     /// Retire's check (b) without its `xip(S_P)` probe: a writer in
     /// progress at `S_P` that committed after it is batch `P + 1`'s or

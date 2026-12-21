@@ -2246,7 +2246,9 @@ fn source_key_not_gated() -> Vec<(&'static str, &'static str)> {
 /// The plants the `ring_stall` tier gates: the ring's reads under a stall
 /// ([`generative::plant_sweep::PlantPath::RingStall`]) and the tombstone
 /// GC's contiguous prefix, which only a batch drained past a held one
-/// reaches. `trunc_slot_only` needs a `TRUNCATE` held open across a seal,
+/// reaches, and retire on check (a) alone (`retire_no_rows_check`), which
+/// the unrelated-transaction stall's forced rotations reach while pages are
+/// held (#2426 rule 4). `trunc_slot_only` needs a `TRUNCATE` held open across a seal,
 /// and the tier's held writers are drawn transactions, which never wrap one;
 /// its deterministic pin gates it.
 const RING_STALL_GATED: &[&str] = &[
@@ -2255,6 +2257,7 @@ const RING_STALL_GATED: &[&str] = &[
     "conv_highest",
     "pending_without_tail",
     "early_tombstone_gc",
+    "retire_no_rows_check",
 ];
 
 /// The `ring_stall` tier's `not_gated`: every plant but
