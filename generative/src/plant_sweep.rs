@@ -166,6 +166,13 @@ pub enum PlantPath {
     /// tier gates these: every tier lists them in its `not_gated` with
     /// [`NO_BUILD_START`], and the pins each plant names gate it.
     BuildStart,
+    /// A seam-fed build's fence (`staging::build`'s `fence_settled`) and the
+    /// seam marker its writers take. A plant here goes wrong only when a
+    /// seam writer checks for readers before a build starts and commits
+    /// after it reads, which no sweep tier draws, so every tier lists them
+    /// in its `not_gated` with [`NO_BUILD_FENCE`]; `trellis`'s
+    /// `target_mutation_seam` interleavings pin them.
+    BuildFence,
 }
 
 /// Why a tier other than `ring_stall` doesn't gate a [`PlantPath::RingStall`]
@@ -185,6 +192,10 @@ pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation
 /// Why no sweep tier gates a [`PlantPath::BuildStart`] plant.
 pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build start on purpose; \
      trellis's one_to_one_build_start and join_star_truncate pins gate it";
+
+/// Why no sweep tier gates a [`PlantPath::BuildFence`] plant.
+pub const NO_BUILD_FENCE: &str = "no sweep tier starts a build while a seam writer that checked \
+     before it is open; staging's target_mutation_seam interleavings pin them";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
 pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \
@@ -317,6 +328,10 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         Plant::PredateNever | Plant::PredateNewestFence | Plant::DefinitionsBeforeClaim => {
             PlantPath::BuildStart
         }
+        Plant::SeamFenceNoWait
+        | Plant::SeamFenceOnDefinitions
+        | Plant::SeamFenceXid32
+        | Plant::SeamMarkerAfterCheck => PlantPath::BuildFence,
     }
 }
 
@@ -339,9 +354,11 @@ pub fn plant_reaches(plant: &str, key_space: &KeySpace) -> bool {
         // of any kind.
         PlantPath::Chain | PlantPath::Capture | PlantPath::Isolation | PlantPath::SourceKey => true,
         // Every target drains through the fenced read and holds claims.
-        PlantPath::DbAdmin | PlantPath::SourceDdl | PlantPath::DrainOrder | PlantPath::Retire => {
-            true
-        }
+        PlantPath::DbAdmin
+        | PlantPath::SourceDdl
+        | PlantPath::DrainOrder
+        | PlantPath::Retire
+        | PlantPath::BuildFence => true,
         // I2's position check is a plain 1-1 ledger's; the rest are every
         // target's ring reads.
         PlantPath::RingStall => plant != Plant::I2NoLsn || (!aggregate && !join),
@@ -1134,6 +1151,7 @@ mod tests {
                 | PlantPath::SourceDdl
                 | PlantPath::DrainOrder
                 | PlantPath::Retire
+                | PlantPath::BuildFence
                 | PlantPath::SourceKey => {
                     assert!(plant_reaches(name, &one_to_one), "{name}");
                     assert!(plant_reaches(name, &group_by), "{name}");

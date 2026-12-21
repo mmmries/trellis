@@ -1729,9 +1729,17 @@ async fn stage_null_keys(
     Ok(())
 }
 
+/// The seam-fed fence `fence` (an SQL `xid8` expression, of a committed
+/// transaction) has settled: no seam writer with an id below it is in
+/// progress, each named by its lock on the seam marker
+/// (`super::target_mutations::SEAM_MARKER`). `status` asks it too.
+pub(crate) fn seam_writers_finished_sql(fence: &str) -> String {
+    super::retire::lock_writers_finished_sql(super::target_mutations::SEAM_MARKER, fence)
+}
+
 /// Where a seam-fed build's fence stands ([`fence_settled`]).
 enum FenceState {
-    /// Every transaction open when the fence was taken has ended.
+    /// Every seam writer below the fence has ended.
     Settled,
     /// One hasn't: the fence's transaction id.
     Pending(i64),
@@ -1740,16 +1748,18 @@ enum FenceState {
 }
 
 /// Takes the fence of the claimed plan job `chunk` if it has none, and
-/// reports whether the oldest running transaction began after it
+/// reports whether every seam writer below it has ended
 /// (`docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence`).
 ///
 /// The fence is a statement's own transaction id, assigned here in a
 /// transaction of its own, begun after the start commit: every seam writer
 /// that checked for readers before the start committed already has an id
-/// (the check takes one first, `super::target_mutations`), ids are assigned
-/// in order, and so each is below the fence. The snapshot's `xmin` is the
-/// oldest transaction id still running, so it passes the fence exactly when
-/// they have all ended.
+/// and holds the seam marker (the check takes both first,
+/// `super::target_mutations`), ids are assigned in order, and so each is
+/// below the fence ([`seam_writers_finished_sql`]). A writer below the fence
+/// that hasn't checked yet will see the new reader, so it is no reason to
+/// wait. The census is a statement after the fence's commit, so its
+/// snapshot's in-progress list holds every id below the fence.
 /// A fence already on the row is kept: an earlier attempt took it after the
 /// start commit too, and a later one would only wait longer.
 async fn fence_settled(
@@ -1775,15 +1785,35 @@ async fn fence_settled(
         return Ok(FenceState::Superseded);
     };
     let fence: i64 = row.get(0);
-    let settled: bool = client
-        .query_one(
-            "select pg_snapshot_xmin(pg_current_snapshot()) > \
-                    (select fence_xid from backfill_chunks where id = $1)",
+    #[allow(unused_mut)]
+    let mut settled = seam_writers_finished_sql("f.fence_xid");
+    // Planted bugs: a fence that waits for nothing, a census of the
+    // definitions table's lockers, or a 32-bit census. See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        use crate::plant::{Plant, fires};
+        if fires(Plant::SeamFenceNoWait, true) {
+            settled = "true".to_string();
+        } else if fires(Plant::SeamFenceOnDefinitions, true) {
+            settled =
+                super::retire::lock_writers_finished_sql("transform_definitions", "f.fence_xid");
+        } else if fires(Plant::SeamFenceXid32, true) {
+            settled = super::retire::planted_lock_writers_finished_32_sql(
+                super::target_mutations::SEAM_MARKER,
+                "f.fence_xid",
+            );
+        }
+    }
+    let Some(row) = client
+        .query_opt(
+            &format!("select {settled} from backfill_chunks f where f.id = $1"),
             &[&chunk.id],
         )
         .await?
-        .get(0);
-    Ok(if settled {
+    else {
+        return Ok(FenceState::Superseded);
+    };
+    Ok(if row.get(0) {
         FenceState::Settled
     } else {
         FenceState::Pending(fence)

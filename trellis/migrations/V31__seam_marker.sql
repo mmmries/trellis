@@ -1,0 +1,11 @@
+-- The seam marker (ADR-0002, "A build is Re-derive over chunks"). Every
+-- seam writer reads it with `pg_sequence_last_value` before it reads the
+-- definitions that apply to a target, which takes a lock Postgres holds
+-- until the writer's transaction ends. A seam-fed build's fence waits for
+-- the holders of that lock with an id below the fence, not for every older
+-- transaction (docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence).
+-- Its value means nothing.
+--
+-- Declares no catalog floor: V28 already raised it to 0.5.0, so no older
+-- release writes a target without taking the marker.
+create sequence if not exists seam_marker;

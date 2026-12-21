@@ -120,6 +120,7 @@ impl Driver {
             definitions,
             captured,
             Builds::Run,
+            None,
         )
         .await
     }
@@ -142,6 +143,30 @@ impl Driver {
             definitions,
             captured,
             Builds::Start,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::start`] on a cluster whose next transaction id is first moved
+    /// to `lead` ids short of the 32-bit epoch boundary
+    /// ([`TestCluster::age_xids_to_epoch_edge`]), so the scenario runs below
+    /// it until the test crosses it.
+    pub async fn start_at_epoch_edge(
+        lead: u32,
+        source_ddl: &str,
+        columns: &[(&str, ValueType)],
+        definitions: &[&str],
+        captured: &[&str],
+    ) -> Self {
+        Self::start_inner(
+            &[],
+            source_ddl,
+            columns,
+            definitions,
+            captured,
+            Builds::Run,
+            Some(lead),
         )
         .await
     }
@@ -162,6 +187,7 @@ impl Driver {
             definitions,
             captured,
             Builds::None,
+            None,
         )
         .await
     }
@@ -181,8 +207,12 @@ impl Driver {
         definitions: &[&str],
         captured: &[&str],
         builds: Builds,
+        epoch_lead: Option<u32>,
     ) -> Self {
         let cluster = TestCluster::start();
+        if let Some(lead) = epoch_lead {
+            cluster.age_xids_to_epoch_edge(lead);
+        }
         let mut db = cluster.create_isolated_database().await;
         let mut ctl = connect(db.dsn()).await;
         let gate = connect(db.dsn()).await;

@@ -285,7 +285,7 @@ pub(crate) fn ring_table_name(ring_slot: i16) -> Result<&'static str, StagingErr
 /// The read takes no lock on `segment_pointer`: that would serialize every
 /// append against every rotation. It does take `ROW EXCLUSIVE` on the
 /// sequence, which conflicts with neither, and retire finds the writers in
-/// progress by it (`super::retire::RING_WRITERS_SQL`).
+/// progress by it (`super::retire::lock_writers_sql`).
 ///
 /// `segment_pointer` stays the registry's authority for `active_seq` and for
 /// Trellis's own `READ COMMITTED` readers. Between rotation's flip and its

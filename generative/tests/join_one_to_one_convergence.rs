@@ -951,6 +951,10 @@ fn sweep_tier(
         generative::plant_sweep::NO_BUILD_START,
     ));
     not_gated.extend(not_on_path(
+        &[PlantPath::BuildFence],
+        generative::plant_sweep::NO_BUILD_FENCE,
+    ));
+    not_gated.extend(not_on_path(
         &[PlantPath::SourceKey],
         generative::plant_sweep::NO_SOURCE_KEY,
     ));
