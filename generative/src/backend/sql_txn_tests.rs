@@ -167,6 +167,7 @@ async fn every_statement_form_has_its_plain_writes_effect_and_outcome() {
 fn wrap(ops: usize, isolation: Isolation) -> TxnWrap {
     TxnWrap {
         linger: std::time::Duration::ZERO,
+        early_xid: false,
         ops: (0..ops).collect(),
         isolation,
         read_first: true,

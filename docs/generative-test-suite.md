@@ -527,7 +527,11 @@ beside them run on every `cargo test`.
   the ring: `ACCESS SHARE` on every slot (one held into the quiesce, so the
   last writes stay unfenced), a long snapshot, one-op transactions held open
   across seals, and a page held before its entry lock while later batches
-  drain past it. It gates the window's in-progress arm, I2's position check,
+  drain past it. One burst per case also holds a transaction with an xid on
+  no captured table (plain or prepared) while it forces rotations, beside a
+  captured writer that takes its xid early and writes late; once the burst
+  settles, with that transaction still open, retire must free a slot rotated
+  after it. It gates the window's in-progress arm, I2's position check,
   the tombstone GC's contiguous prefix and await's prefix and tail. A new
   stall is a `model::RingStall` variant.
 - **Non-idempotent delta convergence** (the aggregate slice of the above).

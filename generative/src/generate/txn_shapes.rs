@@ -307,6 +307,7 @@ pub fn with_transactions(mut plan: ConcurrentPlan, program: &Program) -> Concurr
             let prepare = prepare_draw(mix(d ^ 0x2d), &ops, at == lane.len(), program);
             txns.push(TxnWrap {
                 linger: std::time::Duration::ZERO,
+                early_xid: false,
                 ops,
                 isolation,
                 read_first,

@@ -18,6 +18,12 @@
 //!   across seals ([`TxnWrap::linger`]), so a later batch reads their rows
 //!   through its predecessor's in-progress list.
 //!
+//! One burst of each case also draws #2426 rule 4's stall: an unrelated
+//! transaction ([`RingStall::UnrelatedXid`] or
+//! [`RingStall::UnrelatedPrepared`]) held from the burst's start while it
+//! forces rotations, and a captured writer that takes its xid early and
+//! writes late ([`TxnWrap::early_xid`]), its wait inside that hold.
+//!
 //! Every draw comes from one seed, as [`super::txn_shapes`]'s do from the
 //! program's digest, so the cooling-key case under it is the one that tier
 //! draws. A stall is an oracle identity ([`RingStall`]), and a held writer
@@ -40,6 +46,14 @@ pub const SESSION_HOLD_MS: std::ops::RangeInclusive<u64> = 300..=1_500;
 /// batches above it to drain, and for the burst's quiesce to start under
 /// the one held as the lanes end.
 pub const PAGE_HOLD_MS: std::ops::RangeInclusive<u64> = 1_000..=3_000;
+
+/// The range an unrelated-transaction stall's hold is drawn from: many
+/// forced rotations long.
+pub const UNRELATED_HOLD_MS: std::ops::RangeInclusive<u64> = 2_000..=4_000;
+
+/// The range an early-xid writer's wait is drawn from: inside the shortest
+/// unrelated hold, so rotations come between its xid and its write.
+pub const EARLY_XID_WAIT_MS: std::ops::RangeInclusive<u64> = 1_000..=1_800;
 
 /// One step of SplitMix64.
 fn mix(mut z: u64) -> u64 {
@@ -68,6 +82,14 @@ pub fn with_ring_stalls(mut plan: ConcurrentPlan, program: &Program, seed: u64) 
     let mut next = || {
         draw = mix(draw);
         draw
+    };
+    let bursts: Vec<usize> = (0..plan.bursts.len())
+        .filter(|&b| !plan.bursts[b].ops().is_empty())
+        .collect();
+    let unrelated_burst = if bursts.is_empty() {
+        usize::MAX
+    } else {
+        bursts[(next() % bursts.len() as u64) as usize]
     };
     for (burst, b) in plan.bursts.iter().enumerate() {
         let ops = b.ops().len();
@@ -105,7 +127,21 @@ pub fn with_ring_stalls(mut plan: ConcurrentPlan, program: &Program, seed: u64) 
             hold: Duration::from_millis(in_range(next(), &SESSION_HOLD_MS)),
         });
         let lanes: Vec<&Vec<usize>> = b.lanes.iter().filter(|l| !l.is_empty()).collect();
-        for _ in 0..HELD_WRITERS {
+        let mut writers = vec![false; HELD_WRITERS];
+        if burst == unrelated_burst {
+            plan.stalls.push(TimedStall {
+                burst,
+                after: 0,
+                stall: if next().is_multiple_of(2) {
+                    RingStall::UnrelatedXid
+                } else {
+                    RingStall::UnrelatedPrepared
+                },
+                hold: Duration::from_millis(in_range(next(), &UNRELATED_HOLD_MS)),
+            });
+            writers.push(true);
+        }
+        for early_xid in writers {
             if lanes.is_empty() {
                 break;
             }
@@ -118,12 +154,20 @@ pub fn with_ring_stalls(mut plan: ConcurrentPlan, program: &Program, seed: u64) 
                 continue;
             };
             wrapped.insert(op);
+            let (think, linger) = if early_xid {
+                let wait = Duration::from_millis(in_range(next(), &EARLY_XID_WAIT_MS));
+                (wait, Duration::ZERO)
+            } else {
+                let linger = Duration::from_millis(in_range(next(), &SESSION_HOLD_MS));
+                (Duration::ZERO, linger)
+            };
             plan.txns.push(TxnWrap {
                 ops: vec![op],
                 isolation: Isolation::ReadCommitted,
                 read_first: false,
-                think: Duration::ZERO,
-                linger: Duration::from_millis(in_range(next(), &SESSION_HOLD_MS)),
+                think,
+                linger,
+                early_xid,
                 rehearse: false,
                 savepoint: None,
                 prepare: None,
@@ -162,13 +206,15 @@ mod tests {
     use proptest::strategy::Strategy;
 
     /// Every burst draws both held pages and two session stalls, inside its
-    /// ops; the cases draw each stall and held writers that wrap one
-    /// holdable op of a lane no other transaction wraps.
+    /// ops, and each case one unrelated stall; the cases draw each stall,
+    /// and held and early-xid writers that wrap one holdable op of a lane no
+    /// other transaction wraps.
     #[test]
     fn drawn_cases_hold_every_stall_inside_their_bursts() {
         let cases = seeded_cases(&super::ring_stall_case().boxed(), 1, 8);
         let mut kinds = HashSet::new();
         let mut held_writers = 0;
+        let mut early_writers = 0;
         for case in &cases {
             let plan = &case.plan;
             for (index, burst) in plan.bursts.iter().enumerate() {
@@ -180,7 +226,12 @@ mod tests {
                         .count(),
                     2
                 );
-                assert_eq!(stalls.len(), 4);
+                let unrelated = stalls
+                    .iter()
+                    .filter(|s| s.stall.holds_until_settled())
+                    .count();
+                assert!(unrelated <= 1);
+                assert_eq!(stalls.len(), 4 + unrelated);
                 assert!(stalls.iter().all(|s| s.after <= burst.ops().len()));
             }
             kinds.extend(plan.stalls.iter().map(|s| s.stall));
@@ -190,6 +241,11 @@ mod tests {
                     txn.ops.iter().all(|op| seen.insert(*op)),
                     "ops wrapped twice"
                 );
+                if txn.early_xid {
+                    early_writers += 1;
+                    assert!(txn.linger.is_zero() && !txn.think.is_zero());
+                    assert_eq!(txn.ops.len(), 1);
+                }
                 if !txn.linger.is_zero() {
                     held_writers += 1;
                     assert_eq!(txn.ops.len(), 1);
@@ -199,5 +255,15 @@ mod tests {
         }
         assert_eq!(kinds.len(), RingStall::ALL.len(), "{kinds:?}");
         assert!(held_writers > 0);
+        assert!(early_writers > 0);
+        for case in &cases {
+            let unrelated = case
+                .plan
+                .stalls
+                .iter()
+                .filter(|s| s.stall.holds_until_settled())
+                .count();
+            assert_eq!(unrelated, 1, "one unrelated stall per case");
+        }
     }
 }
