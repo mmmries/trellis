@@ -24,19 +24,13 @@ use trellis::config::DEFAULT_SCHEMA;
 use trellis::defs::{StoredStatus, TransformStatus, ValueType};
 use trellis::integer::IntWidth;
 use trellis::staging::{
-    ApplyOutcome, StagingError, apply, collect_tombstones, has_pending, retire_drained_segments,
-    seal as seal_api,
+    ApplyOutcome, apply, collect_tombstones, has_pending, retire_drained_segments, seal as seal_api,
 };
 use trellis::{Config, Trellis, TrellisOptions};
 
 /// The wake channel [`settle`]'s seals and drains notify. Nothing listens
 /// on it: the tests step the pipeline themselves.
 pub const WAKE: &str = "interleave_wake";
-
-/// How long [`seal`] waits for the seal gate or a full ring: long enough
-/// for a server process stalled on a loaded box, short enough that a
-/// transaction the test itself left open fails the test in one timeout.
-pub const SEAL_GATE_WAIT: Duration = seal_api::SEAL_GATE_WAIT;
 
 /// How many seal/drain rounds [`settle`] runs before it gives up.
 pub const SETTLE_ROUNDS: usize = 16;
@@ -125,100 +119,41 @@ pub async fn capture_pass_within(
         .expect("capture pass")
 }
 
-/// Seals both phases and returns the sealed batch. Retires every drained
-/// segment it can first, so a test never runs the four-slot ring full.
-///
-/// The seal gate holds while a transaction that was in flight at the
-/// previous batch's fence is still open. That is backpressure, which the
-/// engine's own sealer retries; here the likely holder is a server process
-/// finishing on a loaded box (autovacuum's analyze, say, which takes an xid
-/// for its statistics writes). A full ring is backpressure too, while the
-/// slot the seal needs holds a drained segment: the retirement pass skips a
-/// slot another session is reading at that instant ([`try_seal`]). So this
-/// waits up to [`SEAL_GATE_WAIT`] for either to clear. A holder the test
-/// itself leaves open never goes away, and the panic names every open
-/// xid-holding session, and for a full ring the ring's slots and their lock
-/// holders. A ring full of work not yet drained panics at once.
+/// Rotates the ring when the next slot is free, as the engine's tick does
+/// once the active slot has aged ([`trellis::staging::rotate`] skips the
+/// age), then seals and returns the sealed batch. Retires every drained
+/// segment it can first, so slots free up as the test drains. A seal needs
+/// no free slot and waits on no writer, so this never waits.
 pub async fn seal(client: &mut Client) -> i64 {
-    seal_within(client, SEAL_GATE_WAIT)
-        .await
-        .unwrap_or_else(|held| panic!("seal phase 1: {held}"))
-}
-
-/// [`seal`], waiting at most `wait` for the seal gate or a full ring; `Err`
-/// names what still held it when it ran out: the sessions holding an xid
-/// open, or the ring's registry rows and the locks held on its slots.
-pub async fn seal_within(client: &mut Client, wait: Duration) -> Result<i64, String> {
-    let deadline = Instant::now() + wait;
-    loop {
-        let refused = match seal_once(client).await {
-            Ok(batch) => return Ok(batch),
-            Err(refused) => refused,
-        };
-        if Instant::now() >= deadline {
-            return Err(match refused {
-                StagingError::RingFull { ring_slot } => format!(
-                    "the ring stayed full for {wait:?}: ring slot {ring_slot} still holds a \
-                     drained segment that retirement skipped; {}; transactions holding an \
-                     xid: {}",
-                    ring_state(client).await,
-                    seal_api::xid_holders(client).await
-                ),
-                _ => format!(
-                    "the seal gate stayed blocked for {wait:?} ({}); transactions holding an xid: {}",
-                    gate_state(client).await,
-                    seal_api::xid_holders(client).await
-                ),
-            });
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// [`seal`], or `None` when the seal is refused as backpressure: the seal
-/// gate (a transaction that may still write into the active segment's
-/// predecessor is open) or a full ring whose needed slot holds a drained
-/// segment, either of which a test running other sessions concurrently can
-/// meet.
-pub async fn try_seal(client: &mut Client) -> Option<i64> {
-    seal_once(client).await.ok()
-}
-
-/// One retirement pass and one seal; `Err` is `seal_phase1`'s backpressure
-/// refusal, `SealGateBlocked` or `RingFull`.
-///
-/// `RingFull` is backpressure here as it is to the engine's sealer, which
-/// retries it on its next tick, when the slot the seal needs holds a drained
-/// segment this pass could not retire: retirement takes the slot's table
-/// `ACCESS EXCLUSIVE ... NOWAIT` and skips it while a concurrent reader of
-/// the ring holds it (a convergence wait's poll reads every slot, so a
-/// `self_check` running alongside the drain is one), and holds it back while
-/// a session holding an xid from before the successor's seal is open. Work
-/// that is not drained keeps the ring full until the test drains it, which
-/// it cannot do while it waits here, so that panics at once, naming the
-/// slots.
-async fn seal_once(client: &mut Client) -> Result<i64, StagingError> {
     retire_drained_segments(client)
         .await
         .expect("retire drained segments");
-    let outcome = match seal_api::seal_phase1(client).await {
-        Ok(outcome) => outcome,
-        Err(refused @ StagingError::SealGateBlocked) => return Err(refused),
-        Err(refused @ StagingError::RingFull { ring_slot }) => {
-            if undrained_work_holds(client, ring_slot).await {
-                panic!(
-                    "seal phase 1: {refused}; work not yet drained holds it: {}",
-                    ring_state(client).await
-                );
-            }
-            return Err(refused);
-        }
-        Err(err) => panic!("seal phase 1: {err}"),
-    };
-    seal_api::seal_phase2(client, outcome.sealed_seg_seq, WAKE)
+    trellis::staging::rotate(client).await.expect("rotate");
+    seal_api::seal(client, WAKE)
         .await
-        .expect("seal phase 2");
-    Ok(outcome.sealed_seg_seq)
+        .expect("seal")
+        .sealed_seg_seq
+}
+
+/// Leaves the active segment as an older release's seal left it when it
+/// stopped between its two phases: `sealed`, with no fence, and a new
+/// active segment after it. Returns the unfenced segment. The next seal
+/// completes it.
+pub async fn leave_unfenced(client: &Client) -> i64 {
+    client
+        .query_one(
+            "with s as (update segments set state = 'sealed', sealed_at = now() \
+                        where seg_seq = (select active_seq from segment_pointer) \
+                        returning seg_seq), \
+                  n as (insert into segments (seg_seq, ring_slot, state) \
+                        select seg_seq + 1, null, 'active' from s) \
+             update segment_pointer set active_seq = active_seq + 1 \
+             returning active_seq - 1",
+            &[],
+        )
+        .await
+        .expect("leave a segment unfenced")
+        .get(0)
 }
 
 /// Drains `batch` to completion on worker `worker`, in its own task on a
@@ -345,75 +280,6 @@ async fn bring_live_round(raw: &mut Client, pool: &trellis::pool::Pool) {
     reconcile_pass(raw, pool).await;
     trellis::staging::build::settle_builds(pool).await;
     settle(pool, raw).await;
-}
-
-/// The two sides of the seal gate's comparison: the current snapshot's
-/// `xmin` (the oldest xid running now) and the predecessor fence's `xmax`,
-/// or that the predecessor has no fence, which holds the gate whatever is
-/// running. A holder blocks only if its xid is below that `xmax`.
-async fn gate_state(client: &Client) -> String {
-    let row = client
-        .query_one(
-            "select pg_snapshot_xmin(pg_current_snapshot())::text, \
-                    (select coalesce(pg_snapshot_xmax(s.fence_snapshot)::text, 'unfenced') \
-                     from segments s, segment_pointer p \
-                     where s.seg_seq = p.active_seq - 1)",
-            &[],
-        )
-        .await
-        .expect("read the seal gate's state");
-    format!(
-        "snapshot xmin {}, predecessor fence xmax {}",
-        row.get::<_, String>(0),
-        row.get::<_, Option<String>>(1)
-            .unwrap_or_else(|| "none (no predecessor)".to_string())
-    )
-}
-
-/// The registry rows and every lock another session holds on a ring slot's
-/// table: what a `RingFull` refusal is waiting on.
-async fn ring_state(client: &Client) -> String {
-    let segments = rows(
-        client,
-        "select seg_seq, ring_slot, state::text from segments order by seg_seq",
-    )
-    .await;
-    let locks = rows(
-        client,
-        "select l.pid, c.relname::text, l.mode, l.granted, \
-                coalesce(left(a.query, 120), '') \
-         from pg_locks l join pg_class c on c.oid = l.relation \
-         left join pg_stat_activity a on a.pid = l.pid \
-         where c.relname in ('seg_0', 'seg_1', 'seg_2', 'seg_3') \
-           and l.pid <> pg_backend_pid()",
-    )
-    .await;
-    format!(
-        "segments (seg_seq, ring_slot, state): {}; ring slot locks held: {}",
-        segments.join(", "),
-        if locks.is_empty() {
-            "none".to_string()
-        } else {
-            locks.join("; ")
-        }
-    )
-}
-
-/// Whether `ring_slot`'s segment stays unretirable until the test drains
-/// more: it, its successor, or a segment older than it is not drained. That
-/// is retirement's eligibility less its lock and its `xmin` condition, the
-/// two that clear on their own.
-async fn undrained_work_holds(client: &Client, ring_slot: i16) -> bool {
-    client
-        .query_one(
-            "select exists (select 1 from segments o join segments s \
-                              on s.seg_seq <= o.seg_seq + 1 \
-                            where o.ring_slot = $1 and s.state <> 'drained')",
-            &[&ring_slot],
-        )
-        .await
-        .expect("read the ring slot's occupant")
-        .get(0)
 }
 
 /// The `int4` column type.

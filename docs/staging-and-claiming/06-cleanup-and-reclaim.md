@@ -10,66 +10,71 @@ gated on a proof that nobody can still need it.
 
 ## Retiring a batch
 
-A `drained` batch is eligible for `TRUNCATE` when **all four** hold:
+A slot is truncated once no writer that could land in it is in progress and
+every row it holds is applied. Batches are fence windows, so a slot's rows can
+belong to several batches, and retire asks about the slot, not about one batch.
+A long transaction that never wrote the ring holds no slot back.
 
-1. **`seal_step2 IS NOT NULL`** — its successor sealed, so its own fence boundary
-   is closed;
-2. **`pg_snapshot_xmin(pg_current_snapshot()) > seal_step2`** — every transaction that could
-   still write into it has finished;
-3. **its successor is also `drained`** — the successor's window reads this slot
-   and this fence ([03](03-sealing-and-the-fence.md#the-fence));
-4. **no batch older than that successor is anything but `drained`** — no lagging
-   worker behind the boundary.
+The rotation marks the old slot `retiring` and gives it a `rot_xid`: an xid
+assigned after the mirror moved off the slot, so above every writer that read
+it ([03](03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror)).
+That xid is the seal's phase-2 bump. A `retiring` slot with `rot_xid` set
+is truncated in three steps, each its own Read Committed statement, in this
+order:
 
-Then:
+1. **(a) No writer is in progress.** No other in-progress transaction in the
+   database holds a lock on `ring_slot_mirror` with an xid below `rot_xid`.
+   Every writer reads the mirror after taking its xid, and that read takes a
+   lock held to the end of its top-level transaction, so the lock names the
+   writer. `pg_locks` gives the holder's xid in 32 bits; it is matched against
+   the in-progress list of a fresh snapshot, never compared directly. When
+   `xmin(now) > rot_xid`, (a) passes without reading `pg_locks`.
+2. **(c) Lock:** `ACCESS EXCLUSIVE NOWAIT` on the slot. If the lock is held,
+   the pass **skips** the slot and retries next pass: a blocking cleanup pass
+   turns a slow drain into a stalled fleet.
+3. **(b) Every row is applied.** No row of the slot has a `row_txid` at or past
+   `xmax(S_P)`, or in `xip(S_P)` below `rot_xid`, where `S_P` is the fence of
+   the contiguous drained prefix `P`. Every other row is visible in `S_P`, so
+   its batch is drained. The slot's `row_txid` index answers both probes. The
+   slot batch `P + 1` owns by its tag is excluded
+   ([03](03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about)).
 
-```sql
-LOCK TABLE seg_<n> IN ACCESS EXCLUSIVE MODE NOWAIT;   -- NOWAIT: skip, never block
-DELETE FROM segments WHERE seg_seq = :s AND ring_slot = :n AND state = 'drained';
-TRUNCATE seg_<n>;
-CREATE INDEX IF NOT EXISTS seg_<n>_row_txid_idx ON seg_<n> (row_txid);
-```
+(b) never runs on a snapshot taken before (a) passed or (c) was granted: that
+snapshot hides a writer still in progress, which could then commit and pass
+(a). One statement that reads `pg_locks` and the slot together is wrong.
 
-Each line fixes a real bug:
+The lock that (a) reads is undocumented Postgres behaviour, pinned on every
+supported major by `retire_writers`'s
+`the_mirror_read_takes_a_lock_retire_can_see`.
 
-- **`NOWAIT`.** If the lock is held, the pass **skips** and retries next tick — a
-  blocking cleanup pass turns a slow drain into a stalled fleet.
-- **`DELETE` before `TRUNCATE`.** The registry delete *is* the reclaim claim,
-  keyed on `(seg_seq, ring_slot, state = 'drained')`. `seg_seq` is monotonic and
-  never reused, so if another reclaimer already removed the row — or a seal
-  re-seeded the slot under a *new* `seg_seq` — the delete matches zero rows and we
-  roll back without truncating. The reverse order can destroy a slot a seal
-  already re-seeded.
-- **Removing the registry row frees the slot**, not the truncate — which is why
-  [02](02-the-staging-ring.md)'s `RingFull` check reads the registry, not the
-  table. `TRUNCATE` retires the storage in one shot; per-row deletes would
-  reintroduce the vacuum problem [02](02-the-staging-ring.md) exists to avoid.
-- **The index after the truncate.** The slot is empty and the lock is already
-  held, so the [`row_txid` index](02-the-staging-ring.md#the-objects) costs an
-  empty build once per slot; later truncates keep it. `TRUNCATE` also makes an
-  `INVALID` one valid, which `IF NOT EXISTS` alone would skip.
+Then, in the same transaction: mark the slot `free`, `TRUNCATE` it, and create
+its [`row_txid` index](02-the-staging-ring.md#the-objects) if it has none. The
+update re-checks the slot is still `retiring`, so a racing reclaimer that freed
+it first leaves nothing to match and nothing is truncated. Until the commit the
+slot isn't `free`, so no flip rotates into it. `TRUNCATE` also makes an
+`INVALID` index valid, which `IF NOT EXISTS` alone would skip.
 
-Condition 3 is phrased as *"no successor that is NOT drained"*, so an **absent**
-successor qualifies: a registry row is removed only by a completed reclaim, which
-requires `drained`, so absent means it retired and its straddlers are applied.
-Demanding a present-and-drained successor would strand a batch forever whenever
-its successor retired first — a lock skip can retire *s+1* and leave *s*
-ineligible, leaking a ring slot into a permanent `RingFull` wedge.
+A `retiring` slot without `rot_xid` never retires. The housekeeping pass's
+rotation recovery gives it one: the mirror set, guarded on the pointer row
+locked `FOR UPDATE`, then a fresh xid, each committed on its own.
 
-**An idle ring retires its tail.** Condition 1 needs the successor to have
-sealed, which ordinary traffic does only on the next write. So when the active
-segment is empty and its predecessor is drained with rows still in its slot, the
-seal step seals the empty active segment anyway (the idle seal,
-[03](03-sealing-and-the-fence.md#who-seals-and-when)). Once that empty batch
-drains, the old batch meets all four conditions and the next pass frees its slot.
-An idle ring holds no drained rows: only the empty segment sealed when it went
-idle, and the empty active one.
+**An upgrade from a release before the slot table** (0.4.x, one batch per
+slot) derives it from the registry, in the migration that adds it, under the
+claim's exclusive handover lock: the pointer's slot is `active`, a slot a
+registry row owns is `retiring`, and any other is `free`. A `retiring` slot
+whose owner is fenced takes the fence's `xmax` as `rot_xid`: the old seal's
+bump came before that fence, so it is above every writer of the slot. One
+whose seal was cut between its phases gets the bump from the seal's recovery.
 
-**Condition 4 is why an undrainable batch would be an instance-wide stop**, not a
-per-table one: one batch stuck below the boundary makes *every* candidate
-ineligible, so the ring fills and seals fail. That is why no failure class must
-leave a batch undrainable: a genuine schema error pauses the definitions it
-reaches so the batch drains without them
+**Registry rows are pruned by the drained prefix alone.** Rows below `P`'s own
+row are deleted on each pass; `S_P` and everything above it stay, since batch
+`P + 1`'s window and every pending read need `S_P`. A row's deletion is never
+tied to a slot's truncation.
+
+**A stuck batch stops reclaim instance-wide**, not per table: `P` can't pass it,
+so no slot written to after it retires, the ring fills and seals fail. That is
+why no failure class must leave a batch undrainable: a genuine schema error
+pauses the definitions it reaches so the batch drains without them
 ([05](05-apply-and-exactly-once-deltas.md#failure-classification)), and
 quarantine exists for everything that is *not* one. The one fallback that
 re-claims instead is a halt that pauses nothing (see 05).
@@ -80,12 +85,10 @@ The staging worker's maintenance loop seals on every tick (300 ms) and runs the
 **housekeeping pass** every `housekeeping_interval` (5 s, and at most a sixth of
 the reclaim TTL), whether or not the drain is busy. The pass:
 
-1. recovers any crashed mid-seal batch's fence ([03](03-sealing-and-the-fence.md));
+1. recovers any crashed mid-seal batch's fence ([03](03-sealing-and-the-fence.md)),
+   and any `retiring` slot's missing `rot_xid`;
 2. reclaims claims older than the reclaim window (default 30 s);
-3. counts each drained batch's late rows, once every transaction in its fence
-   has finished (`segments.late_rows`: the rows of its slot its fence doesn't
-   show, which its successor takes, [03](03-sealing-and-the-fence.md)), then
-   retires eligible drained batches;
+3. retires eligible slots and prunes the registry;
 4. collects the tombstones no change can still need, and the zero groups of
    group-basis aggregates and the zero `P` and `M` cells of `JOIN`s: those
    with no basis, or whose stamp the drained prefix has passed
@@ -102,8 +105,8 @@ While the ring is idle, a tombstone stamped one past the empty active segment
 lives until the next two seals.
 
 The seal itself is the **liveness unblock for a saturated ring**: a seal that gets
-`RingFull` runs retirement and retries once, so a ring full of
-drained-but-not-yet-retired slots never waits for the pass.
+`RingFull` runs retirement and retries once, so a ring full of retirable slots
+never waits for the pass.
 
 A deferred reclaim stays sound: every pending predicate counts non-`drained`
 batches, so it adds latency, never false convergence.
@@ -205,6 +208,12 @@ that applied the key all along, and parked again for one that still holds it. It
 keeps the held row's earliest origin position, so the key's band stays blocked
 until the release actually drains — the key is never in neither place, which
 would make the read-your-writes predicate lie ([07](07-convergence-and-await.md)).
+The release's writes run under a savepoint taken after its definition-row lock.
+On a group-basis aggregate and an aggregate over a `JOIN`, a recompute of the
+key's groups that fails for the key's data rolls back to it and stamps the key's
+marker as an eviction would, under the fence and row locks taken before it, so
+no page parks for the key or evicts it before the commit
+([ADR-0003](../decisions/0003-quarantine-storage-and-api.md#releasing-held-keys)).
 A resume of the transform releases every key it holds: it deletes its held rows,
 marker and death counters, and its rebuild re-derives the keys from the source.
 
@@ -248,10 +257,14 @@ them:
 
 - **A logical restore.** When a `pg_restore` of the database is detected,
   one transaction pauses every definition and deletes every ring row, drained
-  or not, with the segment registry (`capture::restore`). The rows carry the
-  original cluster's positions and transaction ids, and the restored sources
-  already hold their changes, which every definition rebuilds from on
-  `RESUME`. That `RESUME` first resets the ordering state the dump carried: a
+  or not, with the segment registry, and marks every slot but the pointer's
+  `retiring` with no `rot_xid`, so rotation recovery takes one of this
+  cluster's before any retires (`capture::restore`). It locks the slot tables
+  before the registry rows
+  ([lock order](05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap)).
+  The rows carry the original cluster's positions and transaction ids, and
+  the restored sources already hold their changes, which every definition
+  rebuilds from on `RESUME`. That `RESUME` first resets the ordering state the dump carried: a
   1-1 ledger's `__applied_lsn` and `__basis`, and the truncate floors, and it
   recreates the hidden tables of a group-basis aggregate and a `JOIN`. An
   ordinary rebuild keeps `__applied_lsn`.
@@ -270,9 +283,9 @@ them:
 | worker during Phase 2 | batch stays `draining`; **that worker's** bucket claims go stale | the sweep deletes the stale claims and, if none remain, returns the batch to `sealed`. A co-worker's claims are untouched — a dead worker costs the fleet its own share, not the batch |
 | worker errors (not a crash) at any phase | nothing applied — a fold error precedes every write, an apply error rolls back | the function that *took* the claim releases it on the spot, re-claimable in milliseconds, no TTL wait |
 | worker mid-Phase-3 before commit | whole transaction rolls back | as above — exactly once, because apply and mark share one commit |
-| worker after Phase-3 commit | its buckets' bits are set; batch is `drained` only once the mask fills | the cleanup pass retires it once every bucket lands and the four conditions hold |
+| worker after Phase-3 commit | its buckets' bits are set; batch is `drained` only once the mask fills | the batch is drained once every bucket lands, and its slot retires by the rule above |
 | worker dies holding a claim already reclaimed | a second worker may claim the reclaimed buckets while the first still computes | the first's completion deletes zero claim rows → errors and rolls back; only the current claimant's apply commits |
 | process restart with `draining` batches | every claim is stale by definition | the first idle sweep reclaims them |
 | a staged row naming a dropped table | the batch can never drain | the targeted purge above |
 | a claim of the instance by another version, mid-drain | the old version's drain and its release are fenced out; its bucket claims stay | the claim deletes them in its takeover work, so the owner re-claims at once ([04](04-claiming-and-the-fold.md#three-ways-a-claim-comes-back)) |
-| reclaimer racing a reclaimer | — | the `ACCESS EXCLUSIVE NOWAIT` lock serializes, and the registry delete is the claim |
+| reclaimer racing a reclaimer | — | the `ACCESS EXCLUSIVE NOWAIT` lock serializes, and the update to `free` is the claim |

@@ -1471,3 +1471,62 @@ async fn a_column_the_fuse_paused_resumes_through_the_in_place_rebuild() {
         assert!(deadlocks.is_empty(), "{deadlocks:?}");
     }
 }
+
+/// Drains `batch` through the failures isolation charges until it commits.
+async fn drain_through_failures(d: &Driver, batch: i64) {
+    for _ in 0..12 {
+        if trellis::staging::apply::drain_once(d.pool(), batch, "page", 1, "j1_wake")
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    panic!("the batch never drained");
+}
+
+/// A row of `a` held for a failure that is no data exception (a check on the
+/// target, which the drain's isolation charges until it evicts the key)
+/// whose release finds the cause still there: the release commits, as a
+/// plain 1-1 key's does, and the `Recompute` it stages holds the row again.
+/// With the cause gone, the next release re-derives it.
+#[tokio::test]
+async fn a_row_of_a_held_for_a_check_is_held_again_by_a_release_while_it_fails() {
+    for kind in KINDS {
+        let mut d = start(kind, A_ROWS, B_ROWS).await;
+        d.ctl
+            .batch_execute(&format!(
+                "alter table {} add constraint small check (total < 5000)",
+                kind.target()
+            ))
+            .await
+            .expect("add the check");
+        write(&d, "update public.a set x = 9999 where id = 1").await;
+        let batch = d.seal().await;
+        drain_through_failures(&d, batch).await;
+        let held = "select src_table, key, sqlstate from poison";
+        assert_eq!(d.rows(held).await, ["(public.a,1,23514)"], "{kind:?}");
+        assert_eq!(total(&d, kind, 1).await, Some(1 + 100), "{kind:?}");
+
+        let released = quarantine::release_key(d.pool(), kind.name(), "public.a", "1")
+            .await
+            .expect("the release commits while the check still fails");
+        assert_eq!(released, 1, "{kind:?}");
+        assert!(d.rows(held).await.is_empty(), "{kind:?}");
+        let batch = d.seal().await;
+        drain_through_failures(&d, batch).await;
+        assert_eq!(d.rows(held).await, ["(public.a,1,23514)"], "{kind:?}");
+        assert_eq!(total(&d, kind, 1).await, Some(1 + 100), "{kind:?}");
+
+        d.ctl
+            .batch_execute(&format!(
+                "alter table {} drop constraint small",
+                kind.target()
+            ))
+            .await
+            .expect("drop the check");
+        release(&mut d, kind, "public.a", "1").await;
+        assert_exact(&mut d, kind, "the release once the check is gone").await;
+        assert_eq!(total(&d, kind, 1).await, Some(9999 + 100), "{kind:?}");
+    }
+}

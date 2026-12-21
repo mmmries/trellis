@@ -56,8 +56,7 @@ use crate::intake::IntakeError;
 use crate::pool::{Pool, quote_ident};
 use crate::staging::quarantine::HeldKeyRetry;
 use crate::staging::{
-    self, ApplyError, HeartbeatDaemon, HeartbeatDaemonConfig, ProducerSession, SealConfig,
-    StagingError,
+    self, ApplyError, HeartbeatDaemon, HeartbeatDaemonConfig, ProducerSession, StagingError,
 };
 
 // ---------------------------------------------------------------------
@@ -1595,7 +1594,6 @@ struct LeaderConfig {
 /// wedged connection isn't spun on.
 struct Leader {
     config: LeaderConfig,
-    seal_config: SealConfig,
     failures: StepFailures,
     ring_full: RingFullLog,
     housekeeping: HousekeepingSchedule,
@@ -1617,7 +1615,6 @@ impl Leader {
         Self {
             housekeeping: HousekeepingSchedule::new(config.housekeeping_interval),
             config,
-            seal_config: SealConfig::default(),
             failures: StepFailures::default(),
             ring_full: RingFullLog::default(),
             tombstone_backlog: false,
@@ -1753,29 +1750,40 @@ impl Leader {
         let mut failed = false;
         let wake_channel = self.config.wake_channel.clone();
         let sealed = if self.backoff.due("seal", crate::clock::now()) {
-            Some(staging::seal_if_active_nonempty(c, &wake_channel).await)
+            Some(staging::seal_if_due(c, &wake_channel).await)
         } else {
             None
         };
-        // A refused seal (`RingFull`, after its own retirement retry) is
-        // backpressure on a working connection, not a failure of it: the
-        // rest of the tick still runs. The housekeeping pass is what
-        // reclaims a dead claimant's hold on the oldest segment, the one
-        // thing that can keep retirement from freeing a slot, so skipping
-        // it here would keep the ring full for good. [`RingFullLog`] reports
-        // it, warning only once the ring has stayed full.
-        match sealed {
-            Some(Err(err @ StagingError::RingFull { .. })) => {
-                self.ring_full.refused(&err, crate::clock::now());
-                self.failures.succeeded("seal");
-            }
-            Some(sealed) => {
-                if sealed.is_ok() {
-                    self.ring_full.cleared(crate::clock::now());
+        if let Some(sealed) = sealed {
+            self.settle(c, "seal", sealed, &mut failed).await;
+        }
+        // Rotation is its own step, after the seal and never before it: a
+        // deferred rotation (the next slot not yet retired) holds nothing
+        // back. It is reported, not failed: the housekeeping pass is what
+        // reclaims a dead claimant's hold on the oldest batch, the one thing
+        // that can keep retirement from freeing a slot, so skipping it here
+        // would keep the slot unretired for good. [`RingFullLog`] warns only
+        // once rotation has stayed deferred.
+        if !failed && self.backoff.due("rotate", crate::clock::now()) {
+            match staging::rotate_if_due(c).await {
+                Ok(staging::Rotation::Deferred { ring_slot }) => {
+                    crate::metrics::increment_seal_refused();
+                    self.ring_full
+                        .refused(&StagingError::RingFull { ring_slot }, crate::clock::now());
+                    self.failures.succeeded("rotate");
                 }
-                self.settle(c, "seal", sealed, &mut failed).await;
+                Ok(rotation) => {
+                    if matches!(rotation, staging::Rotation::Rotated { .. }) {
+                        self.ring_full.cleared(crate::clock::now());
+                    }
+                    self.settle(c, "rotate", Ok::<_, StagingError>(()), &mut failed)
+                        .await;
+                }
+                Err(err) => {
+                    self.settle(c, "rotate", Err::<(), _>(err), &mut failed)
+                        .await;
+                }
             }
-            None => {}
         }
         // Everything but the seal runs on the housekeeping cadence, not
         // every tick. See [`HousekeepingSchedule`] for what each step's
@@ -1783,14 +1791,6 @@ impl Leader {
         if !failed && self.housekeeping.due(crate::clock::now()) {
             let (reclaim_ttl, drainer_window) =
                 (self.config.reclaim_ttl, self.config.drainer_window);
-            if !failed {
-                let seal_config = self.seal_config.clone();
-                step!(
-                    "recover_stuck_seals",
-                    failed,
-                    staging::recover_stuck_seals(c, &seal_config, &wake_channel).await
-                );
-            }
             if !failed {
                 step!(
                     "reclaim_stale",
@@ -2208,8 +2208,7 @@ fn housekeeping_interval(configured: Duration, reclaim_ttl: Duration) -> Duratio
     configured.min(reclaim_ttl / 6)
 }
 
-/// When [`maintenance_loop`] next runs its housekeeping: recovery of
-/// stuck seals, the four reclaims, retirement, tombstone collection and the
+/// When [`maintenance_loop`] next runs its housekeeping: the four reclaims, retirement, tombstone collection and the
 /// segment gauge. Pure over an injected `now`, so the schedule is tested
 /// without a database or a clock.
 ///
@@ -4777,15 +4776,10 @@ mod maintenance_failure_tests {
         let interval = housekeeping_interval(ClientOptions::default().housekeeping_interval, ttl);
         let added = interval + tick;
         // (task, what its contract already waits before it may act, bound).
-        // Stuck-seal recovery waits out its age gate; the claim reclaims wait
-        // out the claim TTL; retirement, tombstone collection and the gauge
-        // have no contract wait, and the ring-full path retires by itself.
+        // The claim reclaims wait out the claim TTL; retirement, tombstone
+        // collection and the gauge have no contract wait, and a deferred
+        // rotation retires by itself.
         let tasks = [
-            (
-                "recover_stuck_seals",
-                SealConfig::default().age_gate,
-                Duration::from_secs(16),
-            ),
             ("reclaim_stale", ttl, ttl + ttl / 6 + tick),
             ("reclaim_stale_chunks", ttl, ttl + ttl / 6 + tick),
             ("retire_drained_segments", Duration::ZERO, added),
@@ -5243,10 +5237,7 @@ mod maintenance_failure_tests {
         // Segments 1-3 sealed into slots 0-2; segment 4 is active in slot 3,
         // and non-empty, so every tick tries to seal it into slot 0.
         for _ in 0..3 {
-            let outcome = staging::seal_phase1_waiting(&mut raw).await;
-            staging::seal_phase2(&raw, outcome.sealed_seg_seq, "wake")
-                .await
-                .expect("seal phase 2");
+            staging::seal(&mut raw, "wake").await.expect("seal");
         }
         raw.batch_execute(
             "insert into seg_3 (src_table, key, op, hop_gen) values ('orders', 'k', 'recompute', 0); \
@@ -5348,10 +5339,7 @@ mod maintenance_failure_tests {
         )
         .await
         .expect("a ledger holding more tombstones than one pass collects");
-        let outcome = staging::seal_phase1_waiting(&mut raw).await;
-        staging::seal_phase2(&raw, outcome.sealed_seg_seq, "wake")
-            .await
-            .expect("seal phase 2");
+        let outcome = staging::seal(&mut raw, "wake").await.expect("seal");
         raw.execute(
             "update segments set state = 'drained' where seg_seq = $1",
             &[&outcome.sealed_seg_seq],
@@ -6824,10 +6812,7 @@ mod restore_gate_tests {
         )
         .await
         .expect("a ring row, and a record the dump brought from another database");
-        let sealed = staging::seal_phase1_waiting(&mut raw).await;
-        staging::seal_phase2(&raw, sealed.sealed_seg_seq, "wake")
-            .await
-            .expect("seal phase 2");
+        let sealed = staging::seal(&mut raw, "wake").await.expect("seal");
         let seg_seq = sealed.sealed_seg_seq;
 
         let pool = crate::pool::Pool::new(

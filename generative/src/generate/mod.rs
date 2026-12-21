@@ -135,6 +135,7 @@ pub mod join_chained;
 pub mod join_one_to_one;
 pub mod min_max;
 pub mod partition;
+pub mod ring_stall;
 #[cfg(feature = "proptest")]
 pub mod source_ddl;
 pub mod source_key;
@@ -1676,6 +1677,7 @@ pub fn concurrent_plan(program: &Program, burst_size: usize, lanes: usize) -> Co
         commit_stall: None,
         txns: Vec::new(),
         wiring: Vec::new(),
+        stalls: Vec::new(),
     };
     for (def, &at) in program.def_install_after_op.iter().enumerate() {
         if at == 0 {
@@ -4826,7 +4828,7 @@ mod strategy {
     /// `property_convergence_holds_across_a_mid_stream_client_restart`/
     /// `a_restart_and_a_scale_out_interleaved_mid_stream_still_converge` doc
     /// comments for the confirmed root cause: a seal/append race in
-    /// `staging::seal::seal_if_active_nonempty`, latent regardless
+    /// `staging::seal::seal_if_due`, latent regardless
     /// of restart or `OneToOne` vs. `Aggregate`, that a restart's extra
     /// timing perturbation (and a tiny test program's near-instant drain)
     /// simply made likely to hit. The `OneToOne` restriction here predates

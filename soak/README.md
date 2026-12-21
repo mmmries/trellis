@@ -66,7 +66,7 @@ the run (outcome `fail`) with a message naming the metric and segment:
 - first write after an idle at most 2.0x the steady p50, and it must reach its target;
 - idle WAL at most 6.5 MB/h once settled;
 - `backend_xmin` hold at most 2 s once settled, in every segment except one that starts a
-  `long-txn` or `pg-dump` step (those hold the horizon on purpose);
+  `long-txn`, `pg-dump` or `held-page` step (those hold the horizon on purpose);
 - no WARN or ERROR in an idle segment with no injected fault (neither is gated in a faulted idle).
 
 ## Outcome
@@ -111,6 +111,15 @@ soak/canary.py status                                       # status.json and th
   20 writes/s). While a logbook reservation of kind `bench` is active the load stops and the
   daemon waits. The daemon holds one `--background` logbook entry per release, which doesn't
   hold the box.
+- **Storage.** After every round (before its quiet point) the oldest orders go, so `orders` keeps
+  as many as the seed (200k) instead of growing (#2415). A round deletes at most 30k rows, so an
+  instance that grew before this drains its backlog over a few days; the load aims its order updates
+  and deletes at the newest ids (`loadgen.py --track-orders`). Autovacuum reuses the freed pages.
+  The churn returns the files to the live size: the weekly `vacuum full orders` compacts the
+  source, and a redefine rebuilds a target and its hidden tables (`order_view`, the one that grows
+  with `orders`, every five days). `pg_wal` is outside this: the daemon caps it at every start
+  (`min_wal_size` 32 MB, `max_wal_size` 256 MB, through `ALTER SYSTEM`), where soak and chaos runs
+  keep 4 GB. The extra checkpoints step the WAL-rate and latency series in `perf.jsonl` at that change.
 - **Quiet points.** After every round, churn and upgrade (each a line in `history.tsv`). A quiet
   point holds only on correctness or a fault that doesn't recover:
   - every definition `live` and the oracle at no differences within 15 minutes;

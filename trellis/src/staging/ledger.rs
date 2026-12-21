@@ -95,23 +95,60 @@ pub(super) fn lock_statement(ledger: &str) -> String {
 }
 
 /// Whether a page whose lowest segment is `first_seg` may hold a change
-/// committed before `ledger`'s definition's Re-derive build started: its batch
-/// is at or below the definition's `build_seg` (`super::build`'s start). Such a
+/// committed before `ledger`'s definition's Re-derive build started. Such a
 /// page re-derives every key it holds for the target rather than applying
 /// their changes (`super::apply`'s `settle_one_to_one_target`).
+///
+/// It predates iff the start's `build_xid` is not visible in `S_{first-1}`,
+/// the fence below the page's oldest batch, or there is no such fence. A
+/// start an older release recorded has no `build_xid`; then the page
+/// predates iff `first_seg` is at or below its `build_seg`. A definition
+/// with neither, or none at all, doesn't predate.
+///
+/// Order-free: the answer depends only on a committed start and a sealed
+/// fence. It relies on every page reading its applying definitions after
+/// it claims (`super::apply`'s `drain_segments`).
 pub(crate) async fn page_may_predate_build(
     txn: &Transaction<'_>,
     ledger: &super::one_to_one_ledger::LedgerRef,
     first_seg: i64,
 ) -> Result<bool, tokio_postgres::Error> {
-    Ok(txn
-        .query_one(
-            "select coalesce($2 <= (select build_seg from transform_definitions \
-                                    where target_table = $1), false)",
-            &[&ledger.owner_target, &first_seg],
-        )
-        .await?
-        .get(0))
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] =
+        [&ledger.owner_target, &first_seg];
+    let row = txn.query_opt(&predate_sql("$2::int8 - 1"), &params).await?;
+    let predates = row.is_some_and(|row| row.get(0));
+    // Planted bugs: the test reads the newest fence instead
+    // (`predate_newest_fence`), or no page predates (`predate_never`). See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    if crate::plant::visit(crate::plant::Plant::PredateNewestFence) {
+        let newest = "(select seg_seq from segments where fence_snapshot is not null \
+                       order by seg_seq desc limit 1)";
+        let row = txn.query_opt(&predate_sql(newest), &params).await?;
+        let planted = row.is_some_and(|row| row.get(0));
+        if crate::plant::fires(crate::plant::Plant::PredateNewestFence, planted != predates) {
+            return Ok(planted);
+        }
+    }
+    #[cfg(any(test, feature = "test-util"))]
+    if crate::plant::fires(crate::plant::Plant::PredateNever, predates) {
+        return Ok(false);
+    }
+    Ok(predates)
+}
+
+/// [`page_may_predate_build`]'s statement, testing the start against the
+/// fence of the segment `fence_seg` names: the definition is target `$1`,
+/// the page's oldest batch `$2`.
+fn predate_sql(fence_seg: &str) -> String {
+    format!(
+        "select case when d.build_xid is not null \
+                     then coalesce(not pg_visible_in_snapshot(d.build_xid, \
+                             (select s.fence_snapshot from segments s \
+                              where s.seg_seq = {fence_seg})), true) \
+                     else coalesce($2::int8 <= d.build_seg, false) end \
+         from transform_definitions d where d.target_table = $1"
+    )
 }
 
 /// Raises the truncate floor `key` names (a `ledger_truncate_floor` key) to
@@ -203,6 +240,66 @@ mod tests {
             apply_predicate(),
             r#"(l."__basis" is null or not pg_visible_in_snapshot(v.__txid, l."__basis")) and (l."__applied_lsn" is null or v.__lsn > l."__applied_lsn") and not exists (select 1 from fl where v.__lsn <= fl.floor)"#
         );
+    }
+
+    /// #2193 rule 29: a page predates a build iff its start is not visible in
+    /// `S_{first-1}`, the fence below its oldest batch, whatever `build_seg`
+    /// says; a page with no such fence predates. Rule 30: a start with no
+    /// `build_xid` (an older release's) is judged by `build_seg`.
+    #[tokio::test]
+    async fn a_page_predates_a_build_its_lower_fence_does_not_show() {
+        use crate::staging::one_to_one_ledger::LedgerRef;
+
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(connection);
+        // Fences around a start `x = 1000`: segment 41's was taken before it
+        // committed (in flight), 42's before it began, 43's after its commit.
+        client
+            .batch_execute(&format!(
+                "set search_path to {}, public; \
+                 insert into source_table_versions (source_table, version) \
+                 values ('public.src', 1); \
+                 insert into transform_definitions \
+                     (target_table, source_table, source_version, definition_text, \
+                      build_seg, build_xid) \
+                 values ('public.one', 'public.src', 1, 'n/a', 100, '1000'); \
+                 insert into segments (seg_seq, ring_slot, state, fence_snapshot) values \
+                     (41, 0, 'drained', '990:1001:1000'), \
+                     (42, 1, 'drained', '990:995:'), \
+                     (43, 2, 'drained', '1001:1001:')",
+                crate::config::DEFAULT_SCHEMA
+            ))
+            .await
+            .expect("a definition with a start, and fences");
+        let one = LedgerRef::of_target("public.one");
+        let txn = crate::fence::begin(&mut client).await.expect("begin");
+        let predates = async |first_seg: i64| {
+            page_may_predate_build(&txn, &one, first_seg)
+                .await
+                .expect("the predate test")
+        };
+        // `build_seg = 100` would call every one of these a predating page.
+        assert!(predates(42).await, "in flight at S_41: predates");
+        assert!(predates(43).await, "begun after S_42: predates");
+        assert!(!predates(44).await, "committed before S_43: applies");
+        assert!(predates(41).await, "no S_40: predates");
+        txn.batch_execute("update transform_definitions set build_seg = 43")
+            .await
+            .expect("an earlier build_seg");
+        assert!(!predates(44).await, "build_xid decides, not build_seg");
+        txn.batch_execute("update transform_definitions set build_xid = null")
+            .await
+            .expect("an older release's start");
+        assert!(predates(43).await, "at build_seg: predates");
+        assert!(!predates(44).await, "above build_seg: applies");
+        txn.batch_execute("update transform_definitions set build_seg = null")
+            .await
+            .expect("never started");
+        assert!(!predates(1).await, "no start recorded: applies");
     }
 
     /// The build-start rule reads the definition's `build_seg` through the

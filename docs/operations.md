@@ -80,9 +80,9 @@ Two more messages describe a paused definition's state rather than a reason:
 |---|---|---|
 | `quarantined` | Too many of its keys failed to apply, so the whole-definition fuse tripped | Fix the cause `sample_quarantined` shows, then `RESUME` |
 | A column `paused`, with a `last_error`, in `Trellis::quarantined()` (`quarantine_status("<target>.<column>")`, the `trellis.column_status` table) on a `live` definition | One field failed for too many rows (Postgres couldn't compute it: an overflow, a division by zero, a constant Postgres fails while planning), so its column fuse tripped. Rows already written keep their last value of it, new rows get `NULL` for it, and its other fields keep updating | Fix the cause `sample_quarantined("<target>.<column>")` shows, then `RESUME TRANSFORM <target>.<column>`, which rebuilds that column |
-| `held_keys` | Keys that keep failing to apply are held, with their target rows frozen | Fix the cause, then [release them](#releasing-held-keys) |
+| `held_keys` | Keys that keep failing to apply are held, with their changes parked | Fix the cause, then [release them](#releasing-held-keys) |
 | `drain_failure` | A page that fails in a way no key can be charged for is held back, and every watermark token taken since waits on it | Fix what the error names; the next pass commits the page ([A page that fails only for several definitions together](#a-page-that-fails-only-for-several-definitions-together)) |
-| A [`ring`](status-reference.md#ring) `warning` (`warning: ring is ...` under `trellis status`'s `Ring:` line) | The ring is over `ring_warn_bytes` or its oldest change has waited more than 5 minutes. Nothing is paused; the ring keeps growing on the database's disk until the cause ends | `DrainBehind`: check `drain_failure`, and that a staging worker and drain workers run (`has_live_staging_worker`, `has_live_drain_workers`). `ReclaimWaiting`: find the dump or the old transaction in `pg_stat_activity` and let it finish or end it. `OverBound`: let a load drain; if capture keeps outrunning the drain, add drain threads, and [size the disk](recommendations.md#ring-sizing) |
+| A [`ring`](status-reference.md#ring) `warning` (`warning: ring is ...` under `trellis status`'s `Ring:` line) | The ring is over `ring_warn_bytes` or its oldest change has waited more than 5 minutes. Nothing is paused; the ring keeps growing on the database's disk until the cause ends | `DrainBehind`: check `drain_failure`, and that a staging worker and drain workers run (`has_live_staging_worker`, `has_live_drain_workers`). `ReclaimWaiting`: find the dump, the old transaction, or a transaction that wrote a captured table and is still open (in `pg_stat_activity`, or `pg_prepared_xacts` if prepared), and let it finish or end it. `OverBound`: let a load drain; if capture keeps outrunning the drain, add drain threads, and [size the disk](recommendations.md#ring-sizing) |
 | `backfill_failure` on a definition that isn't paused | A build or correction chunk keeps failing | Fix what the error names; it retries |
 | `capture_wait` | Installing or widening capture is waiting for a table lock | Wait for the lock holder it names |
 | A `self_check` report with divergences | The target differs from a recompute of it | Find the gap in [known correctness gaps](known-correctness-gaps.md) and use its repair |
@@ -259,7 +259,8 @@ when a rebuild keeps something wrong.
 A key that keeps failing to apply is held for the definition whose apply
 failed, with its parked changes and the error that poisoned it
 ([ADR-0003](decisions/0003-quarantine-storage-and-api.md#releasing-held-keys)).
-That definition's target row for the key stays as it was, and a held key with
+What that leaves stale depends on the target's shape
+([transforms — Held keys](transforms.md#held-keys)), and a held key with
 changes parked holds back every watermark token taken since. Every other
 definition reading the same source keeps applying the key, so two definitions
 can disagree on it. A key that fails only when several definitions apply it
@@ -285,7 +286,8 @@ audit. What clears a held key:
   itself. A key whose failure persists is held again after one attempt, and
   a paused definition keeps its keys.
 
-A released key whose cause is still there is held again. A release first
+A released key whose cause is still there is held again
+([transforms — Held keys](transforms.md#held-keys)). A release first
 waits for the drain pages in flight on the key's table to commit, so it can't
 miss a change one of them is parking for the key. If that wait runs past the
 lock timeout every Trellis connection has (30 seconds at most), the release

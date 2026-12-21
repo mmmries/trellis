@@ -42,7 +42,7 @@
 //! replication redelivery, and nothing to do with `claim`'s bucket-share
 //! math either (the leading hypothesis this comment previously carried, laid
 //! to rest below) — a genuine seal/append race in
-//! `staging::seal::seal_if_active_nonempty`, latent regardless of
+//! `staging::seal::seal_if_due`, latent regardless of
 //! restart or scale-out, that both simply made common by perturbing timing.
 //! `staging::append::append` resolves the active ring slot with a
 //! plain, unlocked read (by design — "you cannot fix this by locking the
@@ -55,7 +55,7 @@
 //! **phase-gap straggler** the design is *supposed* to recover via the
 //! immediate successor's own fenced read (`fenced_window`) — but that read
 //! only ever runs once the
-//! successor itself gets sealed, and `seal_if_active_nonempty`'s "only seal
+//! successor itself gets sealed, and `seal_if_due`'s "only seal
 //! a non-empty active segment" busy-loop guard meant nothing ever forced
 //! that seal if the ring went quiet right after (exactly what a `quiesce()`
 //! poll immediately following the triggering op does). The straggler was
@@ -64,7 +64,7 @@
 //! `'drained'` segment's slot as fully resolved, so the run reported
 //! `converged` while the write was still missing. **Fixed** in two places
 //! that close both halves of the gap — see each function's own updated doc
-//! comment for the exact mechanism: `seal_if_active_nonempty` now also
+//! comment for the exact mechanism: `seal_if_due` now also
 //! seals an empty active segment when its immediate predecessor's slot
 //! still needs a successor read: a drained predecessor whose slot holds any
 //! row (the idle seal, which folds such a straggler) or an undrained one
@@ -173,7 +173,7 @@ proptest! {
     /// have nothing to do with restart specifically, or with replication at
     /// all: see this file's own top-of-file doc comment for the full,
     /// confirmed root cause (a seal/append race in
-    /// `staging::seal::seal_if_active_nonempty`, compounded by a
+    /// `staging::seal::seal_if_due`, compounded by a
     /// false-positive gap in `staging::converge::converged_through`)
     /// and the fix, now landed in both places. Re-enabled.
     #[test]
@@ -236,7 +236,7 @@ proptest! {
 /// not checked in) against exactly this pin is what pinned the root cause
 /// down to a seal/append race — see this file's own top-of-file doc comment
 /// for the full mechanism and the fix, now landed in
-/// `staging::seal::seal_if_active_nonempty` and
+/// `staging::seal::seal_if_due` and
 /// `staging::converge::converged_through`. Restarting this file's
 /// *other* hand-built pin
 /// ([`restart_then_scale_out_are_independently_usable_against_a_live_backend`])

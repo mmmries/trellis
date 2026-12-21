@@ -97,7 +97,7 @@ pub const CLASSIFICATION: &[(&str, Class)] = &[
     (
         "transform_definitions",
         Class::Definition {
-            reset: r#"{"status":"waiting_to_backfill","fuse_rearmed_at":null,"build":null,"build_seg":null}"#,
+            reset: r#"{"status":"waiting_to_backfill","fuse_rearmed_at":null,"build":null,"build_seg":null,"build_xid":null}"#,
         },
     ),
     ("definition_join_tables", Class::Definition { reset: NONE }),
@@ -128,6 +128,13 @@ pub const CLASSIFICATION: &[(&str, Class)] = &[
                 "insert into {s}.segment_pointer (id, active_seq, ring_slot) values (true, 1, 0)",
                 "select setval('{s_lit}.ring_slot_mirror', 0, true)",
             ],
+        },
+    ),
+    (
+        "ring_slots",
+        Class::Seed {
+            statements: &["insert into {s}.ring_slots (slot, state) \
+                 values (0, 'active'), (1, 'free'), (2, 'free'), (3, 'free')"],
         },
     ),
     (

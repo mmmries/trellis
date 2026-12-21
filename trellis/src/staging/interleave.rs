@@ -31,7 +31,8 @@
 //! The generative concurrent tier's drains run on the engine's own worker
 //! tasks, outside any [`PauseScope`], so it makes steps randomly slow
 //! instead: [`set_stall`], [`set_group_lock_stall`], [`set_commit_stall`],
-//! [`set_lock_step_stall`] and [`set_rederived_pages`], each documented with
+//! [`set_lock_step_stall`], [`set_rederived_pages`] and [`hold_next_page`],
+//! each documented with
 //! the race window it opens. A stall changes when things happen, never what
 //! a step does, so a correct engine converges under it. A stall is
 //! process-wide, like a plant, and an armed point ignores it: a harness that
@@ -248,6 +249,19 @@ pub enum PausePoint {
     /// The pass holds no transaction, so the root can be swapped by
     /// renames here.
     BeforeFingerprintRead,
+    /// After the capture pass's trigger check (`capture::triggers`) of a
+    /// partitioned source has read the tree, before it reads the nodes'
+    /// live capture triggers, for the source's unquoted `schema.table`. The
+    /// pass holds no transaction, so a node it read, or a node's triggers,
+    /// can be dropped here.
+    BeforeLiveTriggerRead,
+    /// Between the two statements of a group-basis rebuild's or a `JOIN`
+    /// build step's enumeration, for the definition's target
+    /// (`super::group_basis::rebuild`, `super::group_basis::enumerate_cells`):
+    /// the first has read the hidden table, the visible target and the source
+    /// (or leaf, or side) and holds the source's lock; the ring is not read
+    /// yet. A `JOIN` build reaches it at each side it enumerates.
+    BeforeBuildRingRead,
     /// After a group-basis build or rebuild has enumerated the groups it
     /// covers, before the statement that locks them, for the definition's
     /// target (`super::group_basis::rebuild`). No group is locked
@@ -289,6 +303,25 @@ pub enum PausePoint {
     /// before anything else. The target is as for
     /// [`PausePoint::BeforeCallFence`].
     AfterCallFence,
+    /// In a slot's retire transaction (`super::retire`), after the candidate
+    /// scan's check (a) passed and before (c)'s lock, for the slot's table
+    /// (`seg_<n>`): nothing is locked yet.
+    BeforeRetireLock,
+    /// In a rotation's step 2 or its recovery (`super::seal`'s
+    /// `finish_rotations`), after the flip committed and before the mirror
+    /// set, for the table of the slot rotated away (`seg_<n>`): writers
+    /// still read that slot, and `rot_xid` isn't assigned yet.
+    BeforeMirrorSet,
+    /// In the same step, after the mirror set and before `rot_xid` is
+    /// recorded, for the same target: writers read the new slot, and the
+    /// old one has no `rot_xid` yet.
+    BeforeRotXid,
+    /// At the start of a drain call (`super::apply`'s `drain_segments`),
+    /// before its claim, for the target `drain`. Waits as
+    /// [`pause_between_transactions`] does, holding no snapshot, so batches
+    /// seal and builds start here; the batch the drain names need only be
+    /// fenced by the time it is released.
+    BeforeDrainClaim,
 }
 
 /// What a frozen worker reports when it reaches its armed point.
@@ -572,6 +605,22 @@ pub fn set_lock_step_stall(max: Option<Duration>, per_mille: u16) {
     LOCK_STEP_STALL_MAX_MICROS.store(micros, Ordering::Relaxed);
 }
 
+/// The armed held page's wait, in microseconds; 0 for none.
+static HELD_PAGE_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// Arms one held page: the next 1-1 page or build chunk to reach
+/// [`PausePoint::AfterPlaceholders`], or aggregate page to reach
+/// [`PausePoint::BeforeGroupLock`], waits `hold` there, inside its
+/// transaction and holding its claim, before it locks anything it writes. A
+/// later batch's page of the same keys then locks, applies and commits
+/// first, and the batches above it drain while the prefix stays below it:
+/// the stuck page the decoupled ring drains past (#2200). Arming again
+/// before one is taken replaces it, and a zero `hold` disarms it.
+pub fn hold_next_page(hold: Duration) {
+    let micros = u64::try_from(hold.as_micros()).unwrap_or(u64::MAX);
+    HELD_PAGE_MICROS.store(micros, Ordering::Relaxed);
+}
+
 /// The share of 1-1 `JOIN` pages re-derived, in thousandths
 /// ([`set_rederived_pages`]).
 static REDERIVED_PAGES_PER_MILLE: AtomicU64 = AtomicU64::new(0);
@@ -639,6 +688,16 @@ async fn stall(point: PausePoint) {
         }
         return;
     }
+    if matches!(
+        point,
+        PausePoint::AfterPlaceholders | PausePoint::BeforeGroupLock
+    ) {
+        let held = HELD_PAGE_MICROS.swap(0, Ordering::Relaxed);
+        if held > 0 {
+            tokio::time::sleep(Duration::from_micros(held)).await;
+            return;
+        }
+    }
     let max = match point {
         PausePoint::AfterPlaceholders
         | PausePoint::AfterEntryLock
@@ -659,6 +718,12 @@ async fn stall(point: PausePoint) {
 
 tokio::task_local! {
     static SCOPE: Arc<PauseScope>;
+}
+
+/// Whether the running task runs inside a [`PauseScope`], so that a caller
+/// can skip the work a pause needs (a pooled session) outside one.
+pub(crate) fn in_scope() -> bool {
+    SCOPE.try_with(|_| ()).is_ok()
 }
 
 /// Runs `drain` with `scope`'s points armed for it alone.

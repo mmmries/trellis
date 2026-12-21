@@ -53,13 +53,11 @@ use trellis::integer::IntWidth;
 // Harness
 // ---------------------------------------------------------------------
 
-/// The physical ring table this test should stage into *right now* —
-/// `seal::seal_phase1` rotates which ring slot is active every time it's
-/// called (`RING_SIZE = 4`), so a test that seals/drains more than once (as
-/// several below do, to exercise the delta path across several rounds)
-/// cannot hardcode `seg_0` past its first round: a row written into a stale
-/// slot belongs to whichever batch's window (`seal::fenced_window`) next sees
-/// it, or is truncated with the slot, not to the batch the test expects.
+/// The physical ring table this test should stage into *right now*: a
+/// rotation moves the active ring slot (`RING_SIZE = 4`), so a test that
+/// seals/drains more than once (as several below do, to exercise the delta
+/// path across several rounds) stages where a writer would, not into a
+/// hardcoded `seg_0`.
 async fn active_seg_table(client: &Client) -> String {
     let ring_slot: i16 = client
         .query_one("select ring_slot from segment_pointer", &[])

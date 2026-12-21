@@ -111,6 +111,10 @@ const RING_BYTES_METRIC: &str = "trellis_ring_bytes";
 /// ([`RingGauges::oldest_undrained_age`]).
 const RING_OLDEST_UNDRAINED_AGE_METRIC: &str = "trellis_ring_oldest_undrained_age_seconds";
 
+/// How long the oldest `retiring` ring slot has waited to be truncated
+/// ([`RingGauges::reclaim_age`]).
+const RING_RECLAIM_AGE_METRIC: &str = "trellis_ring_reclaim_age_seconds";
+
 /// The ring bytes still to drain, labeled `source_table`
 /// ([`RingGauges::undrained_bytes`]).
 const RING_UNDRAINED_BYTES_METRIC: &str = "trellis_ring_undrained_bytes";
@@ -174,8 +178,9 @@ const BUILD_ROWS_METRIC: &str = "trellis_build_rows_total";
 /// timeout and were released for a retry.
 const BUILD_CHUNK_LOCK_TIMEOUTS_METRIC: &str = "trellis_build_chunk_lock_timeouts_total";
 
-/// Seals refused because the ring had no free slot, after the
-/// retirement the seal answers that with (`staging::seal_if_active_nonempty`).
+/// Rotations deferred because the next ring slot was not yet retired,
+/// after the retirement the rotation answers that with
+/// (`staging::rotate_if_due`).
 const SEAL_REFUSED_METRIC: &str = "trellis_seal_refused_total";
 
 /// Held keys the staging worker released on its own, and the retries
@@ -348,13 +353,14 @@ pub fn increment_capture_auto_rebuilds(source_table: &str, cause: CaptureRebuild
         .increment(1);
 }
 
-/// Counts a seal refused for a full ring.
+/// Counts a deferred rotation.
 pub fn increment_seal_refused() {
     ensure_installed();
     metrics::counter!(SEAL_REFUSED_METRIC, INSTANCE_LABEL => instance()).increment(1);
 }
 
-/// Counts held keys the automatic retry released.
+/// Counts held keys the automatic retry tried: released, or held again by
+/// an aggregate's release whose recompute still fails.
 pub fn increment_held_key_retries(count: u64) {
     ensure_installed();
     metrics::counter!(HELD_KEY_RETRIES_METRIC, INSTANCE_LABEL => instance()).increment(count);
@@ -513,6 +519,12 @@ fn describe_metrics() {
          holds none."
     );
     metrics::describe_gauge!(
+        RING_RECLAIM_AGE_METRIC,
+        metrics::Unit::Seconds,
+        "How long the staging ring's oldest retiring slot has waited to be truncated since \
+         its rotation; 0 while no slot is retiring."
+    );
+    metrics::describe_gauge!(
         RING_SLOT_UNINDEXED_METRIC,
         "1 for a staging ring slot without a valid row_txid index, read by sequential scan \
          until the staging worker builds it; 0 once it has one. Labeled by slot."
@@ -637,6 +649,9 @@ pub(crate) struct RingGauges {
     /// How long the oldest batch that has not fully drained has waited, as
     /// of the read (`staging::ring_gauges`). `ZERO` when none waits.
     pub(crate) oldest_undrained_age: Duration,
+    /// How long the oldest `retiring` ring slot has waited since its
+    /// rotation, as of the read. `ZERO` when no slot is retiring.
+    pub(crate) reclaim_age: Duration,
     /// Bytes of the ring rows not yet drained, split by source table.
     pub(crate) undrained_bytes: BTreeMap<String, u64>,
 }
@@ -684,6 +699,8 @@ fn publish_ring_gauges(label: &str, ring: &RingGauges) {
     metrics::gauge!(RING_BYTES_METRIC, INSTANCE_LABEL => label.to_string()).set(ring.bytes as f64);
     metrics::gauge!(RING_OLDEST_UNDRAINED_AGE_METRIC, INSTANCE_LABEL => label.to_string())
         .set(ring.oldest_undrained_age.as_secs_f64());
+    metrics::gauge!(RING_RECLAIM_AGE_METRIC, INSTANCE_LABEL => label.to_string())
+        .set(ring.reclaim_age.as_secs_f64());
     for (table, bytes) in &ring.undrained_bytes {
         metrics::gauge!(RING_UNDRAINED_BYTES_METRIC, INSTANCE_LABEL => label.to_string(), "source_table" => table.clone())
             .set(*bytes as f64);
@@ -1217,6 +1234,7 @@ mod tests {
             rows: 7,
             bytes: 4096,
             oldest_undrained_age: Duration::from_secs(90),
+            reclaim_age: Duration::from_secs(30),
             undrained_bytes: tables
                 .iter()
                 .map(|(table, bytes)| (table.to_string(), *bytes))
@@ -1251,6 +1269,7 @@ mod tests {
                 Some(90.0),
                 "{rendered}"
             );
+            assert_eq!(gauge(RING_RECLAIM_AGE_METRIC), Some(30.0), "{rendered}");
             assert_eq!(table(&rendered, "public.a"), Some(300.0), "{rendered}");
             assert_eq!(table(&rendered, "public.b"), Some(100.0), "{rendered}");
 
@@ -1554,6 +1573,7 @@ mod tests {
                 RING_ROWS_METRIC,
                 RING_BYTES_METRIC,
                 RING_OLDEST_UNDRAINED_AGE_METRIC,
+                RING_RECLAIM_AGE_METRIC,
                 RING_UNDRAINED_BYTES_METRIC,
                 DEFINITIONS_METRIC,
                 PAUSED_DEFINITIONS_METRIC,

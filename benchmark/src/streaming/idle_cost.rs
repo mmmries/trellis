@@ -9,7 +9,7 @@
 //! * transactions/sec — `pg_stat_database.xact_commit` delta,
 //! * WAL bytes/sec — `pg_current_wal_lsn()` delta, and
 //! * seals/sec — `segment_pointer.active_seq`, which advances by exactly 1 per
-//!   successful seal (`seal_phase1`'s `next_seg_seq = active_seq + 1`), so a
+//!   successful seal (`staging::seal` inserts `active_seq + 1`), so a
 //!   before/after delta is an exact count rather than an estimate.
 //!
 //! This is the measurement that catches a latency fix which quietly pays for

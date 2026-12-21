@@ -636,9 +636,22 @@ async fn a_held_keys_parked_and_pending_changes_are_subtracted() {
     assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
     d.write("update public.src set g = 3 where id = 1").await;
     assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
+    // This seal retires the first park's slot, so the key's groups are
+    // left to the re-check from here on.
     let batch = d.seal().await;
     d.drain(batch, "parks").await;
-    assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
+    let (found, uncertain, all) = compare(&d, 10).await;
+    assert_eq!(
+        (uncertain.clone(), all),
+        (
+            vec!["1".to_string(), "2".to_string(), "3".to_string()],
+            false
+        )
+    );
+    assert!(
+        found.iter().all(|f| uncertain.contains(&divergence_key(f))),
+        "{found:?}"
+    );
     trellis::staging::release_key(d.pool(), "agg", SRC, "1")
         .await
         .expect("release the key");
@@ -655,44 +668,22 @@ async fn ring_reads(d: &Driver) -> std::collections::BTreeMap<String, u64> {
     let plan = trellis::staging::self_check::explain_page_executed(d.pool(), "agg", None, 10)
         .await
         .expect("explain the page as run");
-    let mut reads = std::collections::BTreeMap::new();
-    for line in plan.lines().filter(|l| l.contains(" on seg_")) {
-        let table = line
-            .split(" on ")
-            .nth(1)
-            .and_then(|t| t.split_whitespace().next())
-            .expect("a table")
-            .to_string();
-        assert!(
-            line.contains(&format!("using {table}_row_txid_idx on {table}")),
-            "{table} is not read through its row_txid index: {line}\n{plan}"
-        );
-        // Postgres 18 prints `rows=` with two decimals, earlier versions as
-        // an integer.
-        let rows = line
-            .split("rows=")
-            .nth(1)
-            .and_then(|r| r.split([' ', ')']).next())
-            .and_then(|r| r.parse::<f64>().ok())
-            .expect("the rows the read returned");
-        *reads.entry(table).or_default() += rows.round() as u64;
-    }
+    let reads = crate::support::plans::slot_reads_by_row_txid_index(&plan);
     assert_eq!(reads.len(), 4, "every ring slot is read: {plan}");
     reads
 }
 
-/// The ring slot tables of the segments, oldest first, as `seg_N`.
-async fn segment_tables(d: &Driver) -> Vec<String> {
-    d.rows("select 'seg_' || ring_slot from segments order by seg_seq")
-        .await
-        .into_iter()
-        .map(|t| t.trim_matches(|c| c == '(' || c == ')').to_string())
-        .collect()
+/// The ring slot table writers append into now, as `seg_N`.
+async fn pointer_table(d: &Driver) -> String {
+    d.rows("select 'seg_' || ring_slot from segment_pointer")
+        .await[0]
+        .trim_matches(|c| c == '(' || c == ')')
+        .to_string()
 }
 
 /// A page reads each ring slot through its `row_txid` index, from the
-/// drained prefix's fence up, for a definition with no held key: the slot
-/// the active batch owns is read whole, so its pending row is read.
+/// drained prefix's fence up, for a definition with no held key: the active
+/// slot's pending row is read.
 #[tokio::test]
 async fn a_page_reads_every_ring_slot_by_its_row_txid_index() {
     let mut d = start().await;
@@ -704,7 +695,7 @@ async fn a_page_reads_every_ring_slot_by_its_row_txid_index() {
         d.rows("select state from segments order by seg_seq").await,
         ["(drained)", "(drained)", "(active)"],
     );
-    let active = segment_tables(&d).await[2].clone();
+    let active = pointer_table(&d).await;
     let reads = ring_reads(&d).await;
     assert!(reads[&active] >= 1, "{active}: {reads:?}");
     assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
@@ -726,6 +717,7 @@ async fn a_late_writers_row_in_a_drained_slot_is_read_until_its_successor_drains
         .batch_execute("begin; insert into public.src values (2, 1, 5)")
         .await
         .expect("open the writer");
+    let slot = pointer_table(&d).await;
     let batch = d.seal().await;
     d.drain(batch, "late").await;
     assert_eq!(
@@ -735,13 +727,6 @@ async fn a_late_writers_row_in_a_drained_slot_is_read_until_its_successor_drains
         .await,
         ["(drained)"]
     );
-    let slot = d
-        .rows(&format!(
-            "select 'seg_' || ring_slot from segments where seg_seq = {batch}"
-        ))
-        .await[0]
-        .trim_matches(|c| c == '(' || c == ')')
-        .to_string();
     assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
 
     // Committed: the row is in the source and pending in the drained slot.
@@ -777,30 +762,33 @@ async fn a_drained_ring_slot_is_read_for_a_definition_with_a_held_key() {
         )
         .await
         .expect("hold the key");
+    let parked = pointer_table(&d).await;
     d.step("update public.src set g = 2, v = 11 where id = 1")
         .await;
-    d.step("update public.src set v = 12 where id = 1").await;
     assert_eq!(d.rows("select count(*) from poison_held").await, ["(1)"]);
-    let tables = segment_tables(&d).await;
-    let parked = d
-        .rows(
-            "select 'seg_' || s.ring_slot from poison_held h \
-             join segments s on s.seg_seq = h.seg_seq",
-        )
-        .await[0]
-        .trim_matches(|c| c == '(' || c == ')')
-        .to_string();
     let reads = ring_reads(&d).await;
     let held: u64 = d.rows(&format!("select count(*) from {parked}")).await[0]
         .trim_matches(|c| c == '(' || c == ')')
         .parse()
         .expect("a count");
-    assert_eq!(
-        reads[&parked], held,
-        "{parked} read whole: {reads:?} {tables:?}"
-    );
+    assert_eq!(reads[&parked], held, "{parked} read whole: {reads:?}");
     // The parked changes sit in drained segments, and are subtracted.
     assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
+
+    // The next seal retires the parked slot: retirement doesn't wait for a
+    // held key, so the key's groups, old and new, are left to the re-check.
+    d.step("update public.src set v = 12 where id = 1").await;
+    let free: Vec<String> = d.rows("select state from ring_slots order by slot").await;
+    assert!(free.iter().any(|s| s == "(free)"), "{free:?}");
+    let (found, uncertain, all) = compare(&d, 10).await;
+    assert_eq!(
+        (uncertain.clone(), all),
+        (vec!["1".to_string(), "2".to_string()], false)
+    );
+    assert!(
+        found.iter().all(|f| uncertain.contains(&divergence_key(f))),
+        "{found:?}"
+    );
 }
 
 /// A source `TRUNCATE` the drain hasn't applied touches every group: the
@@ -1218,4 +1206,14 @@ async fn an_unread_not_null_domain_column_fails_no_read_of_an_image() {
     d.settle().await;
     assert_eq!(compare(&d, 10).await, (vec![], vec![], false));
     assert_eq!(walk(&d, 10).await.0, []);
+}
+
+/// The group a row-level divergence is on.
+fn divergence_key(d: &Divergence) -> String {
+    match d {
+        Divergence::Cell { key, .. }
+        | Divergence::MissingRow { key }
+        | Divergence::ExtraRow { key } => key.clone(),
+        other => panic!("a row-level divergence: {other:?}"),
+    }
 }

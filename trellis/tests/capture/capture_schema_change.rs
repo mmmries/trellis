@@ -1244,10 +1244,9 @@ async fn a_halting_key_pauses_its_closure_once_and_the_rest_of_the_page_drains()
     )
     .await
     .expect("retype the key, and write it and the unrelated table");
-    let sealed = seal::seal_phase1_waiting(&mut raw).await;
-    seal::seal_phase2(&raw, sealed.sealed_seg_seq, "capture_schema_change_wake")
+    let sealed = seal::seal(&mut raw, "capture_schema_change_wake")
         .await
-        .expect("seal phase 2");
+        .expect("seal");
     let outcome = apply::drain_once(
         &db.pool,
         sealed.sealed_seg_seq,
@@ -1489,10 +1488,9 @@ async fn peers_halting_on_one_closure_record_one_stop() {
     ))
     .await
     .expect("retype the key, and write enough rows to split the page");
-    let sealed = seal::seal_phase1_waiting(&mut raw).await;
-    seal::seal_phase2(&raw, sealed.sealed_seg_seq, "capture_schema_change_wake")
+    let sealed = seal::seal(&mut raw, "capture_schema_change_wake")
         .await
-        .expect("seal phase 2");
+        .expect("seal");
     let drain = |claimed_by: &'static str| {
         let pool = db.pool.clone();
         async move {

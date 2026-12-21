@@ -23,9 +23,11 @@
 //!   undrained share of its sampled bytes.
 //! - **The oldest undrained batch's age** is `now() - sealed_at` of batch
 //!   `P + 1`, the oldest batch not drained, read from the registry. While
-//!   `P + 1` is the active batch it is the active batch's age once the slot
-//!   it owns holds a row, so a seal held back by an open transaction still
-//!   shows, and 0 while that slot is empty.
+//!   `P + 1` is the active batch it is the active batch's age once a seal
+//!   is due (a committed row is in no fence), and 0 otherwise: an open
+//!   transaction's rows are not committed, so it adds no age.
+//! - **The reclaim age** is `now() - rotated_at` of the oldest `retiring`
+//!   slot (`ring_slots`), 0 while none is.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -89,20 +91,34 @@ fn sql(sample_pages: u32) -> String {
             shown = shown_by_prefix_sql(slot, "t"),
         )
     });
-    // Batch `s` (`P + 1`) is the active one: whether the slot it owns holds
-    // a row.
-    let active_holds_rows = per_ring_table(" or ", |slot, table| {
+    // Batch `s` (`P + 1`) is the active one: whether a seal is due, by the
+    // idle rule's tagged arm and its range arm (a committed row past the
+    // newest fence's `xmax`; the gauge skips the in-progress arm, whose rows
+    // the next seal takes anyway).
+    let tagged = per_ring_table(" or ", |slot, table| {
         format!("(s.ring_slot = {slot} and exists (select 1 from {table}))")
     });
+    let unfenced = per_ring_table(" or ", |_, table| {
+        format!(
+            "exists (select 1 from {table} \
+                     where row_txid >= coalesce((select x from newest), '0'::xid8))"
+        )
+    });
+    let active_holds_rows = format!("({tagged}) or {unfenced}");
     let prefix = pending_prefix_sql();
     format!(
-        "with pfx as materialized ({prefix}) \
+        "with pfx as materialized ({prefix}), \
+              newest as materialized ( \
+                  select pg_snapshot_xmax(fence_snapshot) as x from segments \
+                  where fence_snapshot is not null order by seg_seq desc limit 1) \
          select r.*, \
                 c.states, c.counts, \
                 (select extract(epoch from now() - coalesce(s.sealed_at, \
                             case when {active_holds_rows} then s.created_at end))::float8 \
                  from segments s \
-                 where s.state <> 'drained' order by s.seg_seq limit 1) as age \
+                 where s.state <> 'drained' order by s.seg_seq limit 1) as age, \
+                (select extract(epoch from now() - min(k.rotated_at))::float8 \
+                 from ring_slots k where k.state = 'retiring') as reclaim_age \
          from ({slots}) r \
          cross join (select coalesce(array_agg(state), '{{}}') as states, \
                             coalesce(array_agg(n), '{{}}') as counts \
@@ -137,6 +153,7 @@ pub(crate) async fn read_sampling(
     }
     let mut slots: BTreeMap<i32, Slot> = BTreeMap::new();
     let mut age: Option<f64> = None;
+    let mut reclaim_age: Option<f64> = None;
     for row in &rows {
         let (states, counts): (Vec<String>, Vec<i64>) = (row.get(7), row.get(8));
         for (state, count) in states.iter().zip(counts) {
@@ -147,6 +164,7 @@ pub(crate) async fn read_sampling(
             }
         }
         age = row.get(9);
+        reclaim_age = row.get(10);
         let slot = slots.entry(row.get(0)).or_default();
         slot.bytes = row.get(1);
         if let Some(table) = row.get::<_, Option<String>>(3) {
@@ -178,6 +196,7 @@ pub(crate) async fn read_sampling(
         }
     }
     ring.oldest_undrained_age = Duration::from_secs_f64(age.unwrap_or(0.0).max(0.0));
+    ring.reclaim_age = Duration::from_secs_f64(reclaim_age.unwrap_or(0.0).max(0.0));
     Ok(RingReading { segments, ring })
 }
 
@@ -242,6 +261,70 @@ mod tests {
             reading.segments.map(|(_, n)| n),
             [1, 0, 0, 0],
             "the one active segment a migrated ring starts with"
+        );
+    }
+
+    /// While batch `P + 1` is the active one, untagged as a fence-only seal
+    /// leaves it, the age is its age once a committed row is in no fence (a
+    /// seal is due), and 0 for an open transaction's rows: they are not
+    /// committed, and nothing waits on them.
+    #[tokio::test]
+    async fn the_active_batch_ages_only_once_a_seal_is_due() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = testkit::connect_raw(db.dsn()).await;
+        let mut writer = testkit::connect_raw(db.dsn()).await;
+        crate::staging::seal::seal(&mut conn, "wake")
+            .await
+            .expect("seal");
+        conn.batch_execute(
+            "update segments set state = 'drained' where state = 'sealed'; \
+             update segments set created_at = now() - interval '10 minutes' \
+              where state = 'active'",
+        )
+        .await
+        .expect("drain batch 1 and age the active row");
+        let age = async |conn: &Client| read(conn).await.expect("read").ring.oldest_undrained_age;
+
+        let open = crate::fence::begin(&mut writer).await.expect("begin");
+        open.batch_execute(
+            "insert into seg_0 (src_table, key, op, hop_gen) values ('t', 'a', 'recompute', 0)",
+        )
+        .await
+        .expect("an open writer's row");
+        assert_eq!(
+            age(&conn).await,
+            Duration::ZERO,
+            "an open writer adds no age"
+        );
+        open.commit().await.expect("commit");
+        let aged = age(&conn).await;
+        assert!(aged >= Duration::from_secs(600), "a seal is due: {aged:?}");
+    }
+
+    /// The reclaim age is the oldest `retiring` slot's since its rotation,
+    /// 0 while no slot is retiring.
+    #[tokio::test]
+    async fn the_reclaim_age_is_the_oldest_retiring_slots() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let conn = db.pool.get().await.expect("connection");
+        assert_eq!(
+            read(&conn).await.expect("read").ring.reclaim_age,
+            Duration::ZERO
+        );
+        conn.batch_execute(
+            "update ring_slots set state = 'retiring', rotated_at = now() - interval '10 minutes' \
+             where slot = 2; \
+             update ring_slots set state = 'retiring', rotated_at = now() - interval '1 minute' \
+             where slot = 3",
+        )
+        .await
+        .expect("retiring slots");
+        let age = read(&conn).await.expect("read").ring.reclaim_age;
+        assert!(
+            age >= Duration::from_secs(600) && age < Duration::from_secs(660),
+            "{age:?}"
         );
     }
 

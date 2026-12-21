@@ -21,5 +21,6 @@ mod join_one_to_one_readers;
 mod join_one_to_one_recollation;
 mod join_one_to_one_resume;
 mod join_one_to_one_schema_changes;
+mod join_one_to_one_seal_straddle;
 mod join_one_to_one_self_check;
 mod join_one_to_one_status;

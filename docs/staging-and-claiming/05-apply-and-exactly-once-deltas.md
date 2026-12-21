@@ -209,10 +209,10 @@ whose entry for a key holds only the ordering state ([below](#the-ledger)); the
 target row holds the values. A change is an **Apply** when it carries the
 image of the commit it came from (its `lsn` and source `txid`), and a
 **Re-derive** when it was staged as a `recompute` or folded with one. Every
-record of a page whose oldest batch is at or below the target's `build_seg`,
-the segment its Re-derive build started in, is a Re-derive too: such a
-batch may hold a change committed before the start whose later change drained
-before it, unapplied, so its image is stale. An Apply is written from its
+record of a page that predates the target's Re-derive build
+([the start](builds.md#the-start)) is a Re-derive too: such a page may hold a
+change committed before the start whose later change drained before it,
+unapplied, so its image is stale. An Apply is written from its
 image; Phase 3 settles each 1-1 target's records in one pass:
 
 1. **The entry lock (I5).** Insert an entry for every key with none, then
@@ -361,8 +361,9 @@ and before every later one (`claimable_segments`; see
 voids its own batch's rows from before it. A batch of other tables may drain
 on either side of it, so a truncate raises only its own table's floors: the
 truncated ledger's, or the truncated side's hidden table's. Segments are
-fenced in order (the seal gate seals none past an unfenced predecessor), so
-no segment past a truncate's is claimable before its tables are decided.
+fenced in order (a seal completes an unfenced predecessor before it seals
+past it), so no segment past a truncate's is claimable before its tables are
+decided.
 
 **Release.** Releasing a quarantined key
 (`staging::release_key`) stages one `Recompute` of it and discards the parked
@@ -517,8 +518,10 @@ rest (or an upsert that does both).
 | `JOIN` targets, in target order: lock row, `J`, `P` and `M` cells, `T` | lock row `FOR SHARE`, `FOR UPDATE` with a `TRUNCATE`; `J` insert-then-lock `FOR UPDATE`; cells and `T` insert-then-lock | join columns; group columns | A page, a build |
 | A page's definition rows, then its parked rows (`poison_held`) | definition rows as above; parked rows upserted | id; `(transform_id, src_table, key)` | A page: `KEY SHARE` for each definition it parks a quarantined key's change for and each 1-1 `JOIN` target that may hold a row, `UPDATE` for each 1-1 `JOIN` whose `b` it truncates, then its parks. A group-basis build's last transaction: its target's readers `UPDATE`, after its groups. Exception: a page takes its definition rows in one id order but one statement per run of ids that share a mode, since Postgres can't mix lock modes in one statement and taking them all `FOR UPDATE` would serialize pages |
 | 1-1 `JOIN` targets, in target order: lock row, `J`, `R`, `M`, target rows | lock row as for `JOIN`; `J`, `R` and `M` insert-then-lock `FOR UPDATE`; fan-out markers and target rows `FOR UPDATE` | `J` `(position, key)`; `R` entry key; `M` `(position, id)`; markers and target rows none, since every writer of a marker holds its key's `J` row and every writer of a target row its `R` entry | A page (its markers after `M`), a build step, a fan-out chunk (one key's `J`, its marker, then `R`) |
-| Segment claims and rows (`seg_claims`, `segments`), then `drain_cursor` and `drain_holdups` | update or delete; `FOR NO KEY UPDATE`; upsert; `FOR UPDATE` | `seg_seq` | A page's completion; a drain holdup's record (claims `FOR KEY SHARE`, then its upsert). Exception: both take one segment per statement, all of a segment's classes before the next segment's, in the ascending `seg_seq` order the drain claims segments in |
-| Segment pointer (`segment_pointer`) | `FOR SHARE` or `FOR UPDATE`; updated by a seal after a segment's row | — | `SHARE`: a build's or rebuild's start, last: a page that truncates a 1-1 `JOIN`'s `b` starts its rebuilds after its completion. `UPDATE`: a restore's response, after every definition row |
+| Segment pointer (`segment_pointer`) | `FOR UPDATE` | — | A seal and a rotation's flip, first; a restore's response, after every definition row. All take it before any `segments` or `ring_slots` row |
+| Slot tables (`seg_0` to `seg_3`) | `ACCESS EXCLUSIVE` `NOWAIT`; `ROW EXCLUSIVE` | slot number | `ACCESS EXCLUSIVE`: a retire, which then takes its `ring_slots` row. `ROW EXCLUSIVE`: a restore's response, after the pointer and before any `segments` row, so a retire skips a slot the response holds, and the response waits only for a retire or a `row_txid` index build already holding one |
+| Segment claims and rows (`seg_claims`, `segments`), then `drain_cursor` and `drain_holdups` | update or delete; `FOR NO KEY UPDATE`; upsert; `FOR UPDATE` | `seg_seq` | A page's completion; a drain holdup's record (claims `FOR KEY SHARE`, then its upsert); a restore's response (every row `FOR UPDATE`, one sorted statement, before it deletes them); a fence prune (likewise, the rows it deletes). Exception: the first two take one segment per statement, all of a segment's classes before the next segment's, in the ascending `seg_seq` order the drain claims segments in |
+| Ring slot rows (`ring_slots`) | update | — | A rotation's flip, after the pointer; a retire, after its slot table; a restore's response, after every `segments` row. The flip and the response hold the pointer, so they never meet each other here |
 
 The [1-1 ledger](#absolute-writes-do-not-commute-the-1-1-ledger), the
 [group basis](group-basis.md#a-page) and

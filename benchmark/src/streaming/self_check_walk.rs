@@ -587,8 +587,7 @@ async fn report_ring(raw: &RawClient) {
     for row in raw
         .query(
             "select s.seg_seq, s.ring_slot, s.state, \
-                    (select count(*) from pg_snapshot_xip(s.fence_snapshot)) as xip, \
-                    s.late_rows \
+                    (select count(*) from pg_snapshot_xip(s.fence_snapshot)) as xip \
              from segments s order by s.seg_seq",
             &[],
         )
@@ -602,11 +601,10 @@ async fn report_ring(raw: &RawClient) {
             .expect("count the slot")
             .get(0);
         eprintln!(
-            "ring: seg {} slot {slot} {} xip {} late rows {:?} rows {n}",
+            "ring: seg {} slot {slot} {} xip {} rows {n}",
             row.get::<_, i64>(0),
             row.get::<_, String>(2),
             row.get::<_, i64>(3),
-            row.get::<_, Option<i64>>(4),
         );
     }
 }

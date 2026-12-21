@@ -31,8 +31,8 @@
 //! after the chunk applies a change only if ADR-0002's I2 holds: one the
 //! snapshot saw is refused, and one it didn't is newer than the row the
 //! chunk wrote. A key a page inserted after step 1 isn't locked, and its own
-//! change applies it. A page whose batch is at or below the start's segment
-//! re-derives its keys instead of applying them (`super::start`).
+//! change applies it. A page whose fence below its oldest batch doesn't show
+//! the start re-derives its keys instead of applying them (`super::start`).
 //!
 //! A paused column (`column_status`) is left out of the chunk's insert and
 //! update, as a page leaves it. The chunk's caller holds the source's

@@ -244,13 +244,16 @@ async fn markers(d: &Driver, kind: Kind) -> Vec<String> {
 }
 
 /// The ring rows the seam staged for `kind`'s target that no drain has
-/// applied yet (in a slot whose segment isn't drained), as their origins.
+/// applied yet (shown by no fence of the drained prefix), as their origins.
 async fn staged(d: &Driver, kind: Kind) -> Vec<String> {
     let slots: Vec<String> = (0..4)
         .map(|slot| {
             format!(
-                "select origin_lsn, src_table from seg_{slot} where exists \
-                 (select 1 from segments where ring_slot = {slot} and state <> 'drained')"
+                "select origin_lsn, src_table from seg_{slot} where \
+                 not coalesce(pg_visible_in_snapshot(row_txid, (select s.fence_snapshot from segments s \
+                 where s.state = 'drained' and not exists (select 1 from segments e \
+                     where e.seg_seq < s.seg_seq and e.state <> 'drained') \
+                 order by s.seg_seq desc limit 1)), false)"
             )
         })
         .collect();

@@ -90,8 +90,8 @@ async fn setup(dsn: &str, raw: &mut Client, pool: &trellis::pool::Pool) -> Trell
 /// segment, which names the step, the role, the table and the privilege,
 /// pauses nothing, doesn't end the tick, and is gone once the privilege is
 /// granted and a pass of the step succeeds. The ring slot's `row_txid`
-/// index, which only the ring's owner may build, is no refusal at all: the
-/// seal flips onto a slot without it, retire truncates without it, and a
+/// index, which only the ring's owner may build, is no refusal at all:
+/// rotation flips onto a slot without it, retire truncates without it, and a
 /// worker running as the owner builds it later. Nor is the older ring's
 /// `origin_lsn` index, which only the owner may drop.
 #[tokio::test]
@@ -116,13 +116,27 @@ async fn a_refused_ring_step_is_reported_pauses_nothing_and_recovers() {
         .expect("a write");
     let batch = pipeline::seal(&mut raw).await;
     pipeline::drain(&db.pool, batch, "setup").await;
-    // The worker's seal flips onto a slot it may not index.
+    // A row in the active slot, which is past its rotation age: the
+    // worker's rotation is due, and flips onto a slot it may not index.
+    raw.batch_execute("insert into public.u values (3, 3)")
+        .await
+        .expect("a write");
+    raw.batch_execute(
+        "update ring_slots set rotated_at = now() - interval '1 hour' \
+         where slot = (select ring_slot from segment_pointer)",
+    )
+    .await
+    .expect("age the active slot");
     let next = (active_slot(&raw).await + 1) % 4;
     assert!(unindexed(&raw).await.contains(&next), "slot {next}");
 
     let failed = worker.tick.tick(&mut worker.client).await;
     assert!(!failed, "a refusal doesn't drop the session");
-    assert_eq!(active_slot(&raw).await, next, "the worker's seal flipped");
+    assert_eq!(
+        active_slot(&raw).await,
+        next,
+        "the worker's rotation flipped"
+    );
     assert!(unindexed(&raw).await.contains(&next), "slot {next}");
     let refused = worker.tick.refused();
     assert_eq!(refused.len(), 1, "{refused:?}");

@@ -3,19 +3,20 @@
 //! (`testkit::TestCluster`).
 //!
 //! See docs/staging-and-claiming/06-cleanup-and-reclaim.md, "Retiring a
-//! batch", for the four eligibility conditions these tests hold the
-//! implementation to.
+//! slot", for the rule these tests hold the implementation to: a slot is
+//! truncated once every writer that could have landed in it has finished
+//! and every batch holding its rows has drained.
 
 use testkit::TestCluster;
 use testkit::connect_raw;
 use tokio_postgres::Client;
-use trellis::staging::{StagingError, retire, seal};
+use trellis::staging::{Rotation, retire, seal};
 
+/// A forced rotation, then a seal: the batch sealed holds every row the
+/// rotated slot's finished writers left.
 async fn seal_and_fence(sealer: &mut Client) -> i64 {
-    let outcome = seal::seal_phase1_waiting(sealer).await;
-    seal::seal_phase2(sealer, outcome.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    seal::rotate(sealer).await.expect("rotate");
+    let outcome = seal::seal(sealer, "wake").await.expect("seal");
     outcome.sealed_seg_seq
 }
 
@@ -39,251 +40,343 @@ async fn live_seg_seqs(client: &Client) -> Vec<i64> {
         .collect()
 }
 
-/// The straight-line case: two segments sealed, both drained and truncated,
-/// the older one's successor also drained — all four conditions hold, so it
-/// retires.
-#[tokio::test]
-async fn a_fully_drained_batch_with_a_drained_successor_retires() {
-    let cluster = TestCluster::start();
-    let db = cluster.create_isolated_database().await;
-    let mut sealer = connect_raw(db.dsn()).await;
-
-    seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    seal_and_fence(&mut sealer).await; // segment 2, slot 1
-
-    mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
-    sealer
-        .batch_execute("truncate seg_0; truncate seg_1")
+async fn slot_state(client: &Client, slot: i16) -> String {
+    client
+        .query_one("select state from ring_slots where slot = $1", &[&slot])
         .await
-        .expect("truncate seg_0 and seg_1");
-
-    let retired = retire::retire_drained_segments(&mut sealer)
-        .await
-        .expect("retire_drained_segments");
-    assert_eq!(retired, vec![1]);
-    assert_eq!(live_seg_seqs(&sealer).await, vec![2, 3]);
+        .expect("read ring_slots")
+        .get(0)
 }
 
-/// The `TRUNCATE`'s actual effect: a drained slot still holding its applied
-/// batch's rows (every other test truncates the slot manually before
-/// retiring, which never exercises `retire_one`'s own `truncate` statement)
-/// must come back empty, and the registry row must be gone.
-#[tokio::test]
-async fn retirement_truncates_a_slot_still_holding_rows() {
-    let cluster = TestCluster::start();
-    let db = cluster.create_isolated_database().await;
-    let mut sealer = connect_raw(db.dsn()).await;
+async fn rows_in(client: &Client, slot: i16) -> i64 {
+    client
+        .query_one(&format!("select count(*) from seg_{slot}"), &[])
+        .await
+        .expect("count the slot")
+        .get(0)
+}
 
-    seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    sealer
+async fn stage_row(client: &Client, slot: i16) {
+    client
         .execute(
-            "insert into seg_0 (src_table, key, op, hop_gen) values ('orders', 'k', 'recompute', 0)",
+            &format!(
+                "insert into seg_{slot} (src_table, key, op, hop_gen) \
+                 values ('orders', 'k', 'recompute', 0)"
+            ),
             &[],
         )
         .await
-        .expect("insert a row into segment 1's slot");
-    seal_and_fence(&mut sealer).await; // segment 2, slot 1
-
-    mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
-    sealer
-        .batch_execute("truncate seg_1")
-        .await
-        .expect("truncate seg_1 (segment 2 has no rows to prove anything with)");
-
-    let row_count_before: i64 = sealer
-        .query_one("select count(*) from seg_0", &[])
-        .await
-        .expect("count seg_0 before retirement")
-        .get(0);
-    assert_eq!(row_count_before, 1, "segment 1's slot should hold its row");
-
-    let retired = retire::retire_drained_segments(&mut sealer)
-        .await
-        .expect("retire_drained_segments");
-    assert_eq!(retired, vec![1]);
-    assert_eq!(live_seg_seqs(&sealer).await, vec![2, 3]);
-
-    let row_count_after: i64 = sealer
-        .query_one("select count(*) from seg_0", &[])
-        .await
-        .expect("count seg_0 after retirement")
-        .get(0);
-    assert_eq!(
-        row_count_after, 0,
-        "retirement's own truncate must clear the slot, not just the registry row"
-    );
+        .expect("stage a row");
 }
 
-/// Condition 2, in its actual blocking direction: a still-open transaction
-/// keeps `pg_snapshot_xmin(pg_current_snapshot())` at or below the
-/// candidate's `seal_step2`, so retirement must wait for it to settle —
-/// exactly the same "hasn't finished yet" proof the seal gate itself checks,
-/// just re-run at retirement time for the far slot boundary.
+/// A ring writer as production writes: takes its xid and reads the slot
+/// from the mirror, and stays open. Returns the slot it read.
+async fn open_writer(writer: &mut Client) -> (tokio_postgres::Transaction<'_>, i16) {
+    let txn = writer.transaction().await.expect("begin the writer");
+    let slot: i64 = txn
+        .query_one(
+            "select pg_current_xact_id()::text, pg_sequence_last_value('ring_slot_mirror')",
+            &[],
+        )
+        .await
+        .expect("take an xid and read the mirror")
+        .get(1);
+    (txn, slot as i16)
+}
+
+/// The writer's insert into the slot it read.
+async fn write_row(txn: &tokio_postgres::Transaction<'_>, slot: i16) {
+    txn.execute(
+        &format!(
+            "insert into seg_{slot} (src_table, key, op, hop_gen) \
+             values ('orders', 'late', 'recompute', 0)"
+        ),
+        &[],
+    )
+    .await
+    .expect("the writer's row");
+}
+
+/// The straight-line case: a drained batch whose writers have all finished
+/// retires its slot, truncated and `free`, without waiting for its
+/// successor. Its registry row stays: it is the drained prefix's fence.
 #[tokio::test]
-async fn an_open_transaction_below_the_fence_blocks_condition_two() {
+async fn a_drained_batch_retires_its_slot_without_waiting_for_its_successor() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
-    seal_and_fence(&mut sealer).await; // segment 1, slot 0 — fenced first
-
-    // Only now does the holder acquire its xid: after segment 1's own fence
-    // is captured (so it doesn't trip the *seal gate* on segment 2, which
-    // checks against segment 1's fence, not segment 2's seal_step2), but
-    // before segment 2 seals (so its xid lands below segment 2's seal_step1
-    // — segment 1's seal_step2 — holding xmin down against it).
-    let mut holder = connect_raw(db.dsn()).await;
-    let holder_txn = holder.transaction().await.expect("begin holder");
-    holder_txn
-        .query_one("select pg_current_xact_id()", &[])
-        .await
-        .expect("assign the holder an xid");
-
-    seal_and_fence(&mut sealer).await; // segment 2, slot 1
-
-    mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
-    sealer
-        .batch_execute("truncate seg_0; truncate seg_1")
-        .await
-        .expect("truncate seg_0 and seg_1");
-
-    let retired = retire::retire_drained_segments(&mut sealer)
-        .await
-        .expect("retire_drained_segments while the holder is open");
-    assert!(
-        retired.is_empty(),
-        "segment 1 must not retire while a transaction below its fence is still open: {retired:?}"
-    );
-
-    holder_txn.commit().await.expect("release the holder");
-
-    let retired = retire::retire_drained_segments(&mut sealer)
-        .await
-        .expect("retire_drained_segments after the holder settles");
-    assert_eq!(retired, vec![1]);
-}
-
-/// Condition 3: an **absent** successor (already retired) qualifies too —
-/// retirement must not require a present-and-drained successor, which would
-/// permanently strand a batch whenever its successor retired first.
-#[tokio::test]
-async fn an_absent_successor_qualifies_condition_three() {
-    let cluster = TestCluster::start();
-    let db = cluster.create_isolated_database().await;
-    let mut sealer = connect_raw(db.dsn()).await;
-
+    stage_row(&sealer, 0).await;
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    seal_and_fence(&mut sealer).await; // segment 2, slot 1
-
+    stage_row(&sealer, 1).await;
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: sealed, not drained
+    assert_eq!(slot_state(&sealer, 0).await, "retiring");
     mark_drained(&sealer, 1).await;
-    sealer
-        .batch_execute("truncate seg_0")
-        .await
-        .expect("truncate seg_0");
-
-    // Simulate segment 2 already having been retired by an earlier pass:
-    // its registry row is gone (its own eligibility isn't this test's
-    // concern), leaving segment 1's successor absent.
-    sealer
-        .execute("delete from segments where seg_seq = 2", &[])
-        .await
-        .expect("delete segment 2's row");
 
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
-        .expect("retire_drained_segments");
-    assert_eq!(retired, vec![1]);
-}
-
-/// Condition 3, the other direction: a successor that exists but isn't
-/// drained blocks retirement.
-#[tokio::test]
-async fn a_sealed_but_not_yet_drained_successor_blocks_retirement() {
-    let cluster = TestCluster::start();
-    let db = cluster.create_isolated_database().await;
-    let mut sealer = connect_raw(db.dsn()).await;
-
-    seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    seal_and_fence(&mut sealer).await; // segment 2, slot 1 — sealed, not drained
-
-    mark_drained(&sealer, 1).await;
-    sealer
-        .batch_execute("truncate seg_0")
-        .await
-        .expect("truncate seg_0");
-
-    let retired = retire::retire_drained_segments(&mut sealer)
-        .await
-        .expect("retire_drained_segments");
-    assert!(
-        retired.is_empty(),
-        "segment 1 must not retire while segment 2 is only sealed: {retired:?}"
-    );
+        .expect("retire");
+    assert_eq!(retired, vec![0]);
+    assert_eq!(rows_in(&sealer, 0).await, 0, "retire truncates the slot");
+    assert_eq!(slot_state(&sealer, 0).await, "free");
     assert_eq!(live_seg_seqs(&sealer).await, vec![1, 2, 3]);
 }
 
-/// Condition 1/2: no fence at all (segment sealed via phase 1 only, no
-/// `seal_step2`/no successor sealed) blocks retirement even if the row were
-/// somehow marked drained early.
+/// The retire bridge: phase 2 records its bump as the sealed slot's
+/// `rot_xid`, below the fence it then publishes, and the next slot is the
+/// active one.
 #[tokio::test]
-async fn an_unclosed_fence_boundary_blocks_retirement() {
+async fn the_seal_records_the_rotated_slots_rot_xid_below_its_fence() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
-    let outcome = seal::seal_phase1_waiting(&mut sealer).await;
-    seal::seal_phase2(&sealer, outcome.sealed_seg_seq, "wake")
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    let row = sealer
+        .query_one(
+            "select r.state, r.rot_xid < pg_snapshot_xmax(s.fence_snapshot), \
+                    r.rotated_at is not null, \
+                    (select state from ring_slots where slot = 1) \
+             from ring_slots r, segments s where r.slot = 0 and s.seg_seq = 1",
+            &[],
+        )
         .await
-        .expect("seal phase 2");
-    // No second seal: segment 1 has no successor, so seal_step2 is null.
-    mark_drained(&sealer, 1).await;
-    sealer
-        .batch_execute("truncate seg_0")
-        .await
-        .expect("truncate seg_0");
+        .expect("read the slots");
+    assert_eq!(row.get::<_, String>(0), "retiring");
+    assert!(row.get::<_, bool>(1), "rot_xid is below xmax(S_1)");
+    assert!(row.get::<_, bool>(2));
+    assert_eq!(row.get::<_, String>(3), "active");
+}
 
-    let retired = retire::retire_drained_segments(&mut sealer)
+/// Whether slot 0's `rot_xid` was assigned after the last mirror set. The
+/// mirror set locks the pointer row `for update`, which leaves its xid as
+/// the row's `xmax`; `age` compares the two across any epoch.
+async fn rot_xid_follows_the_mirror_set(client: &Client) -> bool {
+    client
+        .query_one(
+            "select age(p.xmax) > age(r.rot_xid::xid) \
+             from ring_slots r, segment_pointer p where r.slot = 0",
+            &[],
+        )
         .await
-        .expect("retire_drained_segments");
+        .expect("read the pointer's lock and rot_xid")
+        .get(0)
+}
+
+/// Rule 7's order: `rot_xid` is assigned after the mirror set, by the
+/// rotation and by its recovery alike. Assigned before it, a writer
+/// that takes its xid in between still reads the old slot, with an xid
+/// above `rot_xid`, and retire frees the slot under it.
+#[tokio::test]
+async fn rot_xid_is_assigned_after_the_mirror_set() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    seal::rotate(&mut sealer).await.expect("rotate"); // slot 0 retiring
     assert!(
-        retired.is_empty(),
-        "a segment with no successor sealed yet (seal_step2 is null) must not retire: {retired:?}"
+        rot_xid_follows_the_mirror_set(&sealer).await,
+        "the rotation"
+    );
+
+    sealer
+        .execute("update ring_slots set rot_xid = null where slot = 0", &[])
+        .await
+        .expect("lose the rot_xid");
+    seal::finish_rotations(&sealer).await.expect("recover");
+    assert!(
+        rot_xid_follows_the_mirror_set(&sealer).await,
+        "the rotation recovery"
     );
 }
 
-/// Condition 4: one batch stuck below the boundary makes every later
-/// candidate ineligible, not just its own slot — the instance-wide-stop
-/// semantic.
+/// Retire compares full `xid8`s: past the 32-bit epoch boundary a slot
+/// holding a row of a batch that hasn't drained still waits, where ids cut
+/// to 32 bits would put the row below `S_1` and free it.
 #[tokio::test]
-async fn a_stuck_older_batch_blocks_every_later_candidate() {
+async fn retire_holds_an_undrained_slot_past_the_epoch_boundary() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    cluster.age_xids_to_epoch_edge(testkit::XID_PAGE);
+    cluster.burn_xids(testkit::XID_PAGE);
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    mark_drained(&sealer, 1).await;
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: `P + 1`'s, excluded
+    stage_row(&sealer, 2).await;
+    seal_and_fence(&mut sealer).await; // segment 3, slot 2: sealed, not drained
+    let epoch: i64 = sealer
+        .query_one(
+            "select (pg_snapshot_xmin(fence_snapshot)::text::numeric / 4294967296)::int8 \
+             from segments where seg_seq = 1",
+            &[],
+        )
+        .await
+        .expect("read S_1")
+        .get(0);
+    assert!(epoch >= 1, "S_1 is past the boundary");
+
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(
+        retired,
+        vec![0, 1],
+        "slot 2's row is in batch 3, not drained"
+    );
+}
+
+/// Retire waits for the writers: one that read slot 0 from the mirror
+/// before the rotation and is still open holds the slot, though every
+/// batch sealed so far has drained. It hasn't inserted yet, so it holds no
+/// lock on the slot either. The spike's `no_writer_wait` mutation (retire
+/// once every sealed batch has drained) frees the slot under it.
+#[tokio::test]
+async fn an_open_writer_of_the_slot_holds_it_though_every_sealed_batch_drained() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+    let mut writer = connect_raw(db.dsn()).await;
+
+    let (txn, slot) = open_writer(&mut writer).await;
+    assert_eq!(slot, 0);
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0: the writer in flight
+    mark_drained(&sealer, 1).await;
+
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert!(retired.is_empty(), "{retired:?}");
+    assert_eq!(slot_state(&sealer, 0).await, "retiring");
+
+    write_row(&txn, slot).await;
+    txn.commit().await.expect("the writer commits");
+    assert_eq!(
+        rows_in(&sealer, 0).await,
+        1,
+        "the writer's row is still in its slot"
+    );
+}
+
+/// Retire waits for the batches holding the writers' rows: a writer that
+/// was in flight at `S_1` and committed after it is batch 2's, so slot 0
+/// waits for batch 2 to drain, though every writer has finished. The
+/// spike's `no_drain_wait` mutation (retire once the writers have
+/// finished) truncates the row before batch 2 applies it.
+#[tokio::test]
+async fn a_late_writers_row_holds_the_slot_until_its_batch_drains() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+    let mut writer = connect_raw(db.dsn()).await;
+
+    let (txn, slot) = open_writer(&mut writer).await;
+    assert_eq!(slot, 0);
+    write_row(&txn, slot).await;
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    txn.commit().await.expect("the writer commits after S_1");
+    mark_drained(&sealer, 1).await;
+
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert!(retired.is_empty(), "{retired:?}");
+
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1: takes the row
+    assert_eq!(
+        seal::fenced_rows(&sealer, 2).await.expect("window").len(),
+        1,
+        "batch 2 holds the late writer's row"
+    );
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(retired, vec![1], "slot 1 is empty; batch 2 hasn't drained");
+    assert_eq!(rows_in(&sealer, 0).await, 1);
+
+    mark_drained(&sealer, 2).await;
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(retired, vec![0]);
+}
+
+/// A stuck batch holds every slot whose rows may be in it or after it,
+/// whatever drained later.
+#[tokio::test]
+async fn a_stuck_older_batch_holds_the_slots_after_it() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
-    seal_and_fence(&mut sealer).await; // segment 1, slot 0 — left merely sealed
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0: left sealed
     seal_and_fence(&mut sealer).await; // segment 2, slot 1
     seal_and_fence(&mut sealer).await; // segment 3, slot 2
-
-    // Segment 2 and 3 both look individually eligible (drained, drained
-    // successor) — but segment 1, older than both, is stuck `sealed`.
     mark_drained(&sealer, 2).await;
     mark_drained(&sealer, 3).await;
-    sealer
-        .batch_execute("truncate seg_1; truncate seg_2")
-        .await
-        .expect("truncate seg_1 and seg_2");
 
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
-        .expect("retire_drained_segments");
-    assert!(
-        retired.is_empty(),
-        "segment 1 being stuck sealed must block segments 2 and 3 too: {retired:?}"
-    );
+        .expect("retire");
+    assert!(retired.is_empty(), "{retired:?}");
     assert_eq!(live_seg_seqs(&sealer).await, vec![1, 2, 3, 4]);
+
+    mark_drained(&sealer, 1).await;
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(retired, vec![0, 1, 2]);
+    assert_eq!(
+        live_seg_seqs(&sealer).await,
+        vec![3, 4],
+        "rows below the drained prefix's are pruned"
+    );
+}
+
+/// A `retiring` slot with no `rot_xid` never retires. The rotation recovery
+/// gives it a fresh one, after the mirror set; a row that landed in the slot
+/// after `S_1` then holds it until a later batch claims the row and drains.
+#[tokio::test]
+async fn a_slot_without_rot_xid_waits_for_the_rotation_recovery() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = connect_raw(db.dsn()).await;
+
+    seal_and_fence(&mut sealer).await; // segment 1, slot 0
+    mark_drained(&sealer, 1).await;
+    sealer
+        .execute("update ring_slots set rot_xid = null where slot = 0", &[])
+        .await
+        .expect("lose the rot_xid");
+    stage_row(&sealer, 0).await;
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert!(retired.is_empty(), "{retired:?}");
+
+    seal::finish_rotations(&sealer).await.expect("recover");
+    let recovered: bool = sealer
+        .query_one(
+            "select rot_xid is not null from ring_slots where slot = 0",
+            &[],
+        )
+        .await
+        .expect("read")
+        .get(0);
+    assert!(recovered);
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert!(retired.is_empty(), "S_1 doesn't show the row: {retired:?}");
+
+    stage_row(&sealer, 1).await;
+    seal_and_fence(&mut sealer).await; // segment 2, slot 1
+    mark_drained(&sealer, 2).await;
+    let retired = retire::retire_drained_segments(&mut sealer)
+        .await
+        .expect("retire");
+    assert_eq!(retired, vec![0, 1]);
 }
 
 /// `NOWAIT`: a held lock on the slot's table means skip-and-retry, never an
@@ -295,17 +388,8 @@ async fn a_locked_slot_is_skipped_not_errored() {
     let mut sealer = connect_raw(db.dsn()).await;
 
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    seal_and_fence(&mut sealer).await; // segment 2, slot 1
-
     mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
-    sealer
-        .batch_execute("truncate seg_0; truncate seg_1")
-        .await
-        .expect("truncate seg_0 and seg_1");
 
-    // Another connection holds a conflicting lock on seg_0 (e.g. a
-    // concurrent reader) across the retirement attempt.
     let mut locker = connect_raw(db.dsn()).await;
     let locker_txn = locker.transaction().await.expect("begin locker");
     locker_txn
@@ -313,25 +397,26 @@ async fn a_locked_slot_is_skipped_not_errored() {
         .await
         .expect("lock seg_0");
 
-    let retired = retire::retire_drained_segments(&mut sealer)
-        .await
-        .expect("retire_drained_segments must not error on lock contention");
-    assert!(
-        retired.is_empty(),
-        "segment 1 must be skipped while its slot is locked: {retired:?}"
-    );
-    assert_eq!(live_seg_seqs(&sealer).await, vec![1, 2, 3]);
+    let retired = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        retire::retire_drained_segments(&mut sealer),
+    )
+    .await
+    .expect("retire skips a locked slot, never waits on it")
+    .expect("retire must not error on lock contention");
+    assert!(retired.is_empty(), "{retired:?}");
+    assert_eq!(slot_state(&sealer, 0).await, "retiring");
 
     locker_txn.commit().await.expect("release the lock");
 
     let retired = retire::retire_drained_segments(&mut sealer)
         .await
-        .expect("retire_drained_segments after the lock releases");
-    assert_eq!(retired, vec![1]);
+        .expect("retire after the lock releases");
+    assert_eq!(retired, vec![0]);
 }
 
-/// Two reclaimers racing the same candidate: exactly one truncates, the
-/// other's `DELETE` matches zero rows and it rolls back without truncating.
+/// Two reclaimers racing the same slot: exactly one truncates, the other's
+/// update finds it `free` and rolls back without truncating.
 #[tokio::test]
 async fn two_concurrent_retirement_passes_never_double_retire() {
     let cluster = TestCluster::start();
@@ -339,14 +424,7 @@ async fn two_concurrent_retirement_passes_never_double_retire() {
     let mut sealer = connect_raw(db.dsn()).await;
 
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
-    seal_and_fence(&mut sealer).await; // segment 2, slot 1
-
     mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
-    sealer
-        .batch_execute("truncate seg_0; truncate seg_1")
-        .await
-        .expect("truncate seg_0 and seg_1");
 
     let mut racer_a = connect_raw(db.dsn()).await;
     let mut racer_b = connect_raw(db.dsn()).await;
@@ -357,46 +435,42 @@ async fn two_concurrent_retirement_passes_never_double_retire() {
     );
     let retired_a = result_a.expect("racer a");
     let retired_b = result_b.expect("racer b");
-
-    let total_retired = retired_a.len() + retired_b.len();
     assert_eq!(
-        total_retired, 1,
-        "exactly one racer should retire segment 1: a={retired_a:?} b={retired_b:?}"
+        retired_a.len() + retired_b.len(),
+        1,
+        "exactly one racer retires slot 0: a={retired_a:?} b={retired_b:?}"
     );
-    assert_eq!(live_seg_seqs(&sealer).await, vec![2, 3]);
+    assert_eq!(slot_state(&sealer, 0).await, "free");
 }
 
-/// The liveness unblock: after three isolated seals wedge the ring
-/// (the exact repro), a fully drained oldest segment lets the
-/// stuck fourth seal succeed via `seal_if_active_nonempty`'s one retry.
+/// The liveness unblock: three rotations with nothing drained leave no free
+/// slot, so the next rotation is deferred (seals go on); once the oldest
+/// batch drains, the rotation's one retirement pass frees slot 0 and the
+/// retried flip takes it.
 #[tokio::test]
-async fn ring_full_self_heals_once_the_oldest_segment_is_retirable() {
+async fn a_deferred_rotation_self_heals_once_the_oldest_slot_is_retirable() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
     seal_and_fence(&mut sealer).await; // segment 1, slot 0
     seal_and_fence(&mut sealer).await; // segment 2, slot 1
-    seal_and_fence(&mut sealer).await; // segment 3, slot 2 — segment 4 now active, slot 3
+    seal_and_fence(&mut sealer).await; // segment 3, slot 2: slot 3 active
 
-    match seal::seal_phase1(&mut sealer).await {
-        Err(StagingError::RingFull { ring_slot: 0 }) => {}
-        other => panic!("expected RingFull{{ring_slot: 0}}, got {other:?}"),
-    }
+    assert_eq!(
+        seal::rotate(&mut sealer).await.expect("rotate"),
+        Rotation::Deferred { ring_slot: 0 }
+    );
+    let sealed = seal::seal(&mut sealer, "wake")
+        .await
+        .expect("a seal needs no free slot");
+    assert_eq!(sealed.sealed_seg_seq, 4);
 
     mark_drained(&sealer, 1).await;
-    mark_drained(&sealer, 2).await;
-    sealer
-        .batch_execute("truncate seg_0; truncate seg_1; insert into seg_3 (src_table, key, op, hop_gen) values ('orders', 'k', 'recompute', 0)")
-        .await
-        .expect("truncate retired slots and give segment 4 a row to seal");
-
-    let outcome = seal::seal_if_active_nonempty(&mut sealer, "wake")
-        .await
-        .expect("seal_if_active_nonempty should retire segment 1 and retry")
-        .expect("segment 4 is non-empty and must seal");
-    assert_eq!(outcome.sealed_seg_seq, 4);
-    assert_eq!(outcome.next_ring_slot, 0);
+    assert_eq!(
+        seal::rotate(&mut sealer).await.expect("rotate"),
+        Rotation::Rotated { from: 3, to: 0 }
+    );
 }
 
 // -------------------------------------------------- tombstone GC

@@ -485,17 +485,16 @@ pub(crate) async fn resume_released_dependents(
 /// `JOIN`'s plan job moves its sweep's bound past the `M` pass
 /// ([`run_plan`]).
 ///
-/// **The start's segment** (`docs/staging-and-claiming/builds.md#the-start`).
+/// **The start's transaction** (`docs/staging-and-claiming/builds.md#the-start`).
 /// Pages drain batches out of order, so a page that ran before the start can
 /// drain a key's later change while an older one waits in an earlier batch,
 /// which a page drains after the start. The later change never reaches the
 /// definition, and the older one's image is stale: applied, it would count a
 /// key that a chunk then can't find (it was deleted) back in for good. So
-/// the start also stores `build_seg`, the segment active at its commit, read
-/// under a share lock on `segment_pointer` that keeps seal phase 1
-/// (`super::seal`) from moving it until the start commits, and a page that
-/// drains a batch at or below it re-derives its keys for the definition
-/// rather than applying their changes ([`ledger::page_may_predate_build`]).
+/// the start also stores `build_xid`, its own transaction id, and a page
+/// whose fence below its oldest batch does not show it re-derives its keys
+/// for the definition rather than applying their changes
+/// ([`ledger::page_may_predate_build`]).
 ///
 /// Returns `None`, writing nothing, when the definition left
 /// `waiting_to_backfill` meanwhile, and otherwise the readers in other
@@ -588,7 +587,7 @@ async fn start(
         )
         .await?;
     }
-    // The start's segment, last ([`BuildStarts::stamp`]).
+    // The start's transaction ([`BuildStarts::stamp`]).
     BuildStarts(vec![definition.id]).stamp(&*txn).await?;
     txn.commit().await?;
     crate::instance_log::info!(
@@ -664,7 +663,7 @@ pub(crate) async fn rebuildable(
 /// plain 1-1 target does (`join_one_to_one`).
 ///
 /// The definition applies throughout. The caller holds each definition's row
-/// `for update`, and stamps the returned [`BuildStarts`] last. From the
+/// `for update`, and stamps the returned [`BuildStarts`]. From the
 /// commit the definition reads `backfilling`, so a caller that waits for
 /// `live` waits for the rebuild.
 pub(crate) async fn start_rebuilds(
@@ -721,26 +720,25 @@ pub(crate) async fn start_rebuilds(
 }
 
 /// The definitions whose build a transaction started ([`start`],
-/// [`start_rebuilds`]), until [`BuildStarts::stamp`] records the segment
-/// active at its commit as their `build_seg`. A field build
+/// [`start_rebuilds`]), until [`BuildStarts::stamp`] records that
+/// transaction as their `build_xid`. A field build
 /// ([`start_field_build`]) stamps none: its definition applied every change
 /// before it started, and its chunks rewrite fields of rows that exist,
 /// never whether a key does.
-#[must_use = "stamp the started builds last, before the commit"]
+#[must_use = "stamp the started builds before the commit"]
 #[derive(Debug, Default)]
 pub(crate) struct BuildStarts(Vec<i64>);
 
 impl BuildStarts {
-    /// Records the segment active at the commit as the definitions'
-    /// `build_seg` (see [`start`]'s doc). Last, so the share lock that keeps
-    /// the active segment from sealing until the transaction commits is held
-    /// only for the commit.
+    /// Records the transaction as the definitions' `build_xid` (see
+    /// [`start`]'s doc). It takes no lock on `segment_pointer`, so no seal
+    /// queues on a start's lock.
     ///
     /// A 1-1 `JOIN` among them has its pair's lock row taken `FOR UPDATE` first
     /// (ADR-0021's build start): a page holds
     /// it `FOR SHARE` from before it reads its key set until it commits, so the
-    /// start waits out every page in flight on the definition, and a page that
-    /// comes after reads the build's segment. Several are taken in the order a
+    /// start waits out every page in flight on the definition. Several are
+    /// taken in the order a
     /// page takes them, by bare target name in byte order (the drain's
     /// `join1_targets`), so a page on two of them and the start never each hold
     /// one the other waits for.
@@ -774,9 +772,13 @@ impl BuildStarts {
             )
             .await?;
         }
+        // `build_seg` too, unlocked: only a start an older release recorded,
+        // with no `build_xid`, is judged by it.
         txn.execute(
-            "update transform_definitions set build_seg = p.active_seq \
-             from (select active_seq from segment_pointer for share) p where id = any($1)",
+            "update transform_definitions \
+             set build_xid = pg_current_xact_id(), \
+                 build_seg = (select active_seq from segment_pointer) \
+             where id = any($1)",
             &[&self.0],
         )
         .await?;
@@ -1302,11 +1304,11 @@ pub async fn work_probe(pool: &Pool) -> Result<WorkProbe, ChunkQueueError> {
 
 /// Whether a drain worker may claim a build chunk now: the
 /// sealed, undrained rows are under twice `drain_batch_cap`, and the next
-/// seal has a slot: the ring's next slot is free, or holds a segment the
-/// seal's own retirement pass would retire before it takes the slot
-/// (`super::seal::seal_if_active_nonempty`). A chunk claimed past either
-/// would compete with the drains the backlog is waiting on, or hold off the
-/// seal.
+/// rotation has a slot: the ring's next slot is `free`, or one rotation's
+/// own retirement pass would retire before it takes the slot
+/// (`super::seal::rotate_if_due`). A chunk claimed past either
+/// would compete with the drains the backlog is waiting on, or grow the
+/// active slot while rotation is deferred.
 pub async fn chunk_allowed(
     client: &impl GenericClient,
     drain_batch_cap: usize,
@@ -1314,8 +1316,8 @@ pub async fn chunk_allowed(
     let bound = i64::try_from(drain_batch_cap.max(1))
         .unwrap_or(i64::MAX / 2)
         .saturating_mul(2);
-    // A retirable segment counts as free without being retired here: on a
-    // quiet ring nothing seals, so nothing would retire it until the next
+    // A retirable slot counts as free without being retired here: on a
+    // quiet ring nothing rotates, so nothing would retire it until the next
     // housekeeping pass, and a build would wait that long for nothing.
     Ok(client
         .query_typed_one(
@@ -1323,10 +1325,12 @@ pub async fn chunk_allowed(
                 "select coalesce((select sum(row_count)::bigint from segments \
                          where state in ('sealed', 'draining') \
                            and drained_mask <> ((1::bigint << bucket_count) - 1)), 0) < $1 \
-                     and not exists (select 1 from segments \
-                         where ring_slot = ((select ring_slot from segment_pointer) + 1) % $2 \
-                           and seg_seq not in (select seg_seq from ({}) retirable))",
-                super::retire::RETIRE_CANDIDATES_SQL
+                     and exists (with pfx as materialized ({prefix}) \
+                         select 1 from ring_slots r \
+                         where r.slot = ((select ring_slot from segment_pointer) + 1) % $2 \
+                           and (r.state = 'free' or {retirable}))",
+                prefix = super::page::pending_prefix_sql(),
+                retirable = super::retire::retirable_sql("r"),
             ),
             &[
                 (&bound, Type::INT8),
@@ -2856,8 +2860,7 @@ async fn run_group_structure(
     )
     .await?;
     // The transaction that completes the whole build rebuilds its readers,
-    // once, not per leaf; the segment stamp is the last
-    // statement before the commit.
+    // once, not per leaf.
     let finished = !advances;
     let rebuilt = if finished && readers == ReadersOnCommit::Park {
         crate::intake::catch_up::park_target_catchup_if_read(&*txn, chunk.definition_id)

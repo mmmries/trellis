@@ -156,7 +156,7 @@ async fn a_definition_installed_after_preexisting_rows_backfills_and_keeps_conve
 
 /// Cross-cutting holistic-review pin: does a mid-stream definition install
 /// interact with the phase-gap-straggler fix (the engine's own
-/// `staging::seal::seal_if_active_nonempty`'s straggler-catching case,
+/// `staging::seal::seal_if_due`'s straggler-catching case,
 /// `staging::converge::converged_through`'s condition 3 — see
 /// `generative/tests/client_lifecycle.rs`'s module doc comment for the full
 /// writeup) on a table whose definition was *just* installed? Neither of

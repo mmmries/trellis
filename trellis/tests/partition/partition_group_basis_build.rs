@@ -365,3 +365,107 @@ async fn a_leaf_of_a_changed_tree_reads_through_the_root() {
         Vec::<String>::new()
     );
 }
+
+/// The slots (`seg_N`) retire's `lock table ... access exclusive mode
+/// nowait` is refused on.
+async fn blocked_slots(d: &Driver) -> Vec<i16> {
+    let mut blocked = Vec::new();
+    for slot in 0..4i16 {
+        let refused = d
+            .user()
+            .await
+            .batch_execute(&format!(
+                "begin; lock table seg_{slot} in access exclusive mode nowait; rollback"
+            ))
+            .await
+            .is_err();
+        if refused {
+            blocked.push(slot);
+        }
+    }
+    blocked
+}
+
+/// A leaf's transaction of a fresh build over a changed tree (the
+/// rebuild's statements, scoped to the leaf) holds no ring slot at any of
+/// its pause points: it reads the ring in a savepoint it rolls back.
+#[tokio::test]
+async fn a_leafs_rebuild_holds_no_slot() {
+    let d = seeded(ROWS).await;
+    d.write("alter table public.items detach partition public.items_p3")
+        .await;
+    d.write("update public.items set v = v + 1 where id = 1")
+        .await;
+    define(&d, columns()).await;
+    let points = [
+        PausePoint::BeforeBuildRingRead,
+        PausePoint::AfterRebuildEnumerate,
+        PausePoint::AfterRebuildLock,
+        PausePoint::BetweenRebuildStructures,
+    ];
+    let mut building = build_frozen(&d, &points).await;
+    let mut blocked = Vec::new();
+    for point in points {
+        building.reached(point).await;
+        blocked.push((point, blocked_slots(&d).await));
+        d.release(&mut building, point).await;
+    }
+    building.finish().await;
+    assert!(blocked.iter().all(|(_, b)| b.is_empty()), "{blocked:?}");
+    assert_finished(&d).await;
+}
+
+/// Group 3 (first leaf) has one row, seeded through capture with its slot
+/// retired since. Its delete, committed before the leaf's first statement,
+/// is applied by its page between the leaf's two enumeration statements,
+/// and its slot retired before the ring statement. The ring statement reads
+/// the hidden row the page left with no basis, so the leaf locks and zeroes
+/// the group; without it the page's `-1` would stand. A changed tree, so
+/// the leaf takes the rebuild's statements.
+#[tokio::test]
+async fn a_change_applied_and_retired_between_a_leafs_statements_is_enumerated() {
+    let mut d = seeded(&format!("{ROWS}, (31, 3, 100)")).await;
+    d.write("alter table public.items detach partition public.items_p3")
+        .await;
+    // Retire the seed's slot, so no insert image names group 3.
+    d.step("update public.items set v = v where id = 1").await;
+    let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
+        .await
+        .expect("retire the seed");
+    assert!(!retired.is_empty(), "the seed's slot is retired");
+    define(&d, columns()).await;
+    d.write("delete from public.items where id = 31").await;
+    // The slot the delete landed in: the pointer's, until the seal's
+    // rotation moves it.
+    let deleted_slot: i16 = d
+        .ctl
+        .query_one(
+            &format!("select ring_slot from {}.segment_pointer", DEFAULT_SCHEMA),
+            &[],
+        )
+        .await
+        .expect("the delete's slot")
+        .get(0);
+    let deleted = d.seal().await;
+    // Sealed before the build: the successor's seal ends the delete's
+    // segment's second phase, which retire waits on transactions older than.
+    d.write("update public.items set v = v where id = 1").await;
+    let successor = d.seal().await;
+    let mut building = build_frozen(&d, &[PausePoint::BeforeBuildRingRead]).await;
+    building.reached(PausePoint::BeforeBuildRingRead).await;
+    d.drain(deleted, "delete").await;
+    d.drain(successor, "successor").await;
+    let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
+        .await
+        .expect("retire");
+    assert!(
+        retired.contains(&deleted_slot),
+        "the delete's slot is retired under the build: {retired:?}"
+    );
+    d.release(&mut building, PausePoint::BeforeBuildRingRead)
+        .await;
+    building.finish().await;
+    assert_finished(&d).await;
+    assert_eq!(partials(&d, 3).await, ["(0,0,0,t)"], "locked and zeroed");
+    assert_oracle(&mut d).await;
+}

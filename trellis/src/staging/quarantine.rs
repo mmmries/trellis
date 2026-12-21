@@ -3823,8 +3823,8 @@ pub(crate) async fn resume_pairs(
         }
         // A 1-1 `JOIN` has no field build: it is rebuilt in place, which
         // writes every field that isn't paused, under the definition row
-        // taken above and then its lock row ([`super::build::BuildStarts::stamp`],
-        // last), as a rebuild's start takes them.
+        // taken above and then its lock row ([`super::build::BuildStarts::stamp`]),
+        // as a rebuild's start takes them.
         if join1 && !unbuilt {
             let started = super::build::start_rebuilds(&*txn, vec![def.id]).await?;
             started.stamp(&*txn).await?;
@@ -4811,13 +4811,20 @@ async fn complete_resume(
 }
 
 /// Deletes the ring rows of `tables` with an `origin_lsn` at or below `gate`
-/// that every definition has drained: their segment is `drained`
-/// and its fence saw them. They wait in their slot until a later segment
-/// reuses it, and a group-basis or JOIN rebuild names groups from the old
-/// images of every row there (`super::group_basis`), casting their text.
+/// that every definition has applied: the drained prefix's fence `S_P`
+/// shows them, and batch `P + 1` doesn't own their slot by its tag
+/// (`super::page::shown_by_prefix_sql`, rule 26). They wait in their slot
+/// until it retires, and a group-basis or JOIN rebuild names groups from the
+/// old images of every row there (`super::group_basis`), casting their text.
 /// After a relabel, below `gate` that text may name a label that no longer
-/// exists. A drained row has reached every definition it will, so no
-/// reader loses a change.
+/// exists. An applied row has reached every definition it will, so no
+/// reader loses a change. A slot holds rows of any batch its writers'
+/// commits fell in, so "the slot's segment drained" would also delete rows
+/// an undrained batch still has to apply.
+///
+/// `row_txid < xmax(S_P)` is implied by the visibility test and only bounds
+/// the read. The plan is the planner's: this runs only on a relabel's
+/// resume, never polled and never on a writer's path.
 async fn discard_drained_changes(
     txn: &Transaction<'_>,
     tables: &[String],
@@ -4827,15 +4834,14 @@ async fn discard_drained_changes(
         let ring = super::append::ring_table_name(slot)?;
         txn.execute(
             &format!(
-                "delete from {ring} r \
+                "with pfx as materialized ({prefix}) \
+                 delete from {ring} r using pfx \
                  where r.src_table = any($1) and r.origin_lsn <= $2 \
-                   and exists (select 1 from segments s \
-                               where s.ring_slot = $3 and s.state = 'drained' \
-                                 and pg_visible_in_snapshot(r.row_txid, s.fence_snapshot)) \
-                   and not exists (select 1 from segments s \
-                                   where s.ring_slot = $3 and s.state <> 'drained')"
+                   and r.row_txid < pg_snapshot_xmax(pfx.sp) and {shown}",
+                prefix = super::page::pending_prefix_sql(),
+                shown = super::page::shown_by_prefix_sql(slot, "r"),
             ),
-            &[&tables, &gate, &slot],
+            &[&tables, &gate],
         )
         .await?;
     }
@@ -5943,6 +5949,9 @@ async fn end_request(
 /// [`ApplyError::KeyNotHeld`], changing nothing, when the transform holds no
 /// such key. A first lock that waits out the session's `lock_timeout` is
 /// [`ApplyError::ReleaseLockTimeout`], also changing nothing: retryable.
+/// On a group-basis aggregate or an aggregate over a `JOIN`, a recompute
+/// that fails for the data (the cause is still there) holds the key again
+/// and errs with [`ApplyError::ReleaseHeldAgain`] ([`rehold`]).
 /// Returns how many held rows it deleted: 1 for a key with parked changes,
 /// 0 for one only marked poisoned (one more for a key also held
 /// under its other spelling).
@@ -6057,6 +6066,11 @@ async fn release_key_as(
         }
     }
 
+    // Everything from here to the commit is undone if an aggregate's
+    // recompute below fails for the key's own data: the key is then held
+    // again under the locks taken above ([`rehold`]).
+    txn.batch_execute("savepoint release_work").await?;
+
     // A held row of a 1-1 `JOIN`'s `FROM` table is re-derived here, under
     // its `J` lock, before its rows are deleted.
     if let Some(definition) =
@@ -6131,10 +6145,43 @@ async fn release_key_as(
             .collect();
         // On a `JOIN`, the cells of the key's side, carried into `T`
         // under the `J` locks.
-        if !super::group_basis::release(&txn, pool.schema(), definition, &groups, key).await? {
-            super::join::release(&txn, pool.schema(), definition, &names[0], &groups, key).await?;
+        let recomputed = async {
+            if !super::group_basis::release(&txn, pool.schema(), definition, &groups, key).await? {
+                super::join::release(&txn, pool.schema(), definition, &names[0], &groups, key)
+                    .await?;
+            }
+            Ok::<(), ApplyError>(())
+        }
+        .await;
+        if let Err(err) = recomputed {
+            if classify(&err) != FailureClass::Isolate || is_claim_lost(&err) {
+                return Err(err);
+            }
+            rehold(&txn, &names, key, transform_id, retry.is_some(), &err).await?;
+            #[cfg(any(test, feature = "test-util"))]
+            super::interleave::pause_at(
+                &*txn,
+                super::interleave::PausePoint::BeforeReleaseCommit,
+                &names[0],
+            )
+            .await?;
+            txn.commit().await?;
+            crate::instance_log::warn!(
+                transform,
+                src_table = %names[0],
+                key,
+                error = %err,
+                "a released key's groups still fail their recompute; the key is held again"
+            );
+            return Err(ApplyError::ReleaseHeldAgain {
+                transform: transform.to_string(),
+                src_table: src_table.to_string(),
+                key: key.to_string(),
+                error: cap_message(&err.to_string()),
+            });
         }
     }
+    txn.batch_execute("release savepoint release_work").await?;
 
     txn.execute(
         "delete from key_deaths \
@@ -6179,6 +6226,44 @@ async fn release_key_as(
         "released a held key; a recompute re-derives it from its current row"
     );
     Ok(held.len())
+}
+
+/// Holds `key` again after its release's recompute of an aggregate's
+/// groups failed with `err`, a failure of the key's data ([`classify`]'s
+/// isolate class), in the release's transaction: rolls back to the
+/// `release_work` savepoint, which undoes every delete, the staged
+/// `Recompute` and every group the recompute wrote or locked, and stamps the
+/// key's `poison` rows as an eviction would ([`evict_key`]): `poisoned_at`
+/// now, the failure, and the attempt count one higher for the automatic
+/// retry (`retry`), or 0 for an operator's release, whose re-hold restarts
+/// the backoff. The parked row and death counter stay as they were. The
+/// version fence and the definition row, taken before the savepoint, stay
+/// held to the commit, so no page parks for the key or evicts it in between.
+async fn rehold(
+    txn: &Transaction<'_>,
+    names: &[String],
+    key: &str,
+    transform_id: i64,
+    retry: bool,
+    err: &ApplyError,
+) -> Result<(), ApplyError> {
+    txn.batch_execute("rollback to savepoint release_work; release savepoint release_work")
+        .await?;
+    txn.execute(
+        "update poison set poisoned_at = now(), last_error = $4, sqlstate = $5, \
+             retry_attempts = case when $6 then retry_attempts + 1 else 0 end \
+         where transform_id = $3 and src_table = any($1::text[]) and key = $2",
+        &[
+            &names,
+            &key,
+            &transform_id,
+            &cap_message(&err.to_string()),
+            &sqlstate_of(err),
+            &retry,
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Releases the keys the capture pass asked for when it followed a renamed
@@ -6244,8 +6329,13 @@ pub(crate) async fn release_retyped_keys(pool: &Pool) -> Result<(), ApplyError> 
             let key: String = row.get(1);
             match release_key(pool, &transform, &src_table, &key).await {
                 Ok(_) => released += 1,
-                // Released or dropped meanwhile.
-                Err(ApplyError::KeyNotHeld { .. } | ApplyError::TransformNotFound { .. }) => {}
+                // Released or dropped meanwhile, or tried and held again
+                // because its cause is still there (logged by the release).
+                Err(
+                    ApplyError::KeyNotHeld { .. }
+                    | ApplyError::TransformNotFound { .. }
+                    | ApplyError::ReleaseHeldAgain { .. },
+                ) => {}
                 Err(err) => {
                     done = false;
                     crate::instance_log::warn!(
@@ -6419,8 +6509,14 @@ pub(crate) async fn release_upstream_rebuilt_keys(pool: &Pool) -> Result<(), App
             };
             match retry_held_key(pool, &transform, &src_table, &key, poisoned_at).await {
                 Ok(_) => released += 1,
-                // Released, held again since the read, or dropped meanwhile.
-                Err(ApplyError::KeyNotHeld { .. } | ApplyError::TransformNotFound { .. }) => {}
+                // Released, held again since the read, or dropped meanwhile;
+                // or retried and held again because its cause is still there
+                // (logged by the release).
+                Err(
+                    ApplyError::KeyNotHeld { .. }
+                    | ApplyError::TransformNotFound { .. }
+                    | ApplyError::ReleaseHeldAgain { .. },
+                ) => {}
                 Err(err) => {
                     done = false;
                     crate::instance_log::warn!(
@@ -6622,6 +6718,7 @@ pub async fn retry_held_keys(
             .await?
     };
     let mut released = 0;
+    let mut held_again = 0;
     for row in due {
         let transform: String = row.get(0);
         let src_table: String = row.get(1);
@@ -6629,6 +6726,10 @@ pub async fn retry_held_keys(
         let poisoned_at: SystemTime = row.get(3);
         match retry_held_key(pool, &transform, &src_table, &key, poisoned_at).await {
             Ok(_) => released += 1,
+            // Retried, and its cause is still there: held again with its
+            // attempt count one higher, so it backs off further (logged by
+            // the release).
+            Err(ApplyError::ReleaseHeldAgain { .. }) => held_again += 1,
             // Released by an operator, poisoned again since the read above
             // (so not due), or dropped meanwhile.
             Err(ApplyError::KeyNotHeld { .. } | ApplyError::TransformNotFound { .. }) => {}
@@ -6650,8 +6751,10 @@ pub async fn retry_held_keys(
             }
         }
     }
+    if released + held_again > 0 {
+        crate::metrics::increment_held_key_retries((released + held_again) as u64);
+    }
     if released > 0 {
-        crate::metrics::increment_held_key_retries(released as u64);
         crate::instance_log::info!(released, "retried held keys whose backoff was up");
     }
     Ok(RetryPass {
@@ -9477,5 +9580,82 @@ mod unit_tests {
             assert_eq!(cancels_of(&raw, id).await, None, "{timeout_cancel}");
         }
         assert_eq!(status_of(&raw).await, "waiting_to_backfill");
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::discard_drained_changes;
+    use crate::config::DEFAULT_SCHEMA;
+
+    async fn ring_rows(client: &tokio_postgres::Client) -> Vec<String> {
+        client
+            .query(
+                "select key from seg_0 union all select key from seg_1 order by 1",
+                &[],
+            )
+            .await
+            .expect("ring rows")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    async fn discard(client: &mut tokio_postgres::Client) {
+        let txn = crate::fence::begin(client).await.expect("begin");
+        discard_drained_changes(&txn, &["orders".to_string()], crate::PgLsn::from(u64::MAX))
+            .await
+            .expect("discard");
+        txn.commit().await.expect("commit");
+    }
+
+    /// A relabel's discard deletes only the rows the drained prefix's fence
+    /// shows, never a row of a batch still undrained because a later batch
+    /// that owns its slot drained first: that row is gone with nothing to
+    /// apply it. Nor the rows of the slot batch `P + 1` owns by its tag,
+    /// which `S_P` shows and `P + 1` still has to apply.
+    #[tokio::test]
+    async fn discard_deletes_only_rows_the_drained_prefix_applied() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        // Batch 1 (untagged) sees `early` in slot 0 and is undrained; batch
+        // 2 owns slot 0 by its tag and drained out of order; batch 3 owns
+        // slot 1, whose `gap` row batch 2's fence shows.
+        client
+            .batch_execute(&format!(
+                "set search_path to {DEFAULT_SCHEMA}, public; \
+                 alter table segments alter column ring_slot drop not null; \
+                 delete from segments; \
+                 insert into segments (seg_seq, ring_slot, state, fence_snapshot) values \
+                     (1, null, 'sealed', '100:100:'), (2, 0, 'drained', '200:200:'), \
+                     (3, 1, 'sealed', '300:300:'), (4, 2, 'active', null); \
+                 insert into seg_0 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                     values ('orders', 'early', 'recompute', 0, '50', '0/1'), \
+                            ('orders', 'mid', 'recompute', 0, '150', '0/1'); \
+                 insert into seg_1 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                     values ('orders', 'gap', 'recompute', 0, '160', '0/1')"
+            ))
+            .await
+            .expect("the ring");
+
+        discard(&mut client).await;
+        assert_eq!(ring_rows(&client).await, ["early", "gap", "mid"]);
+
+        client
+            .batch_execute("update segments set state = 'drained' where seg_seq = 1")
+            .await
+            .expect("drain batch 1");
+        discard(&mut client).await;
+        assert_eq!(
+            ring_rows(&client).await,
+            ["gap"],
+            "batch 3 owns slot 1 and hasn't applied its row"
+        );
     }
 }

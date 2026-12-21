@@ -928,6 +928,79 @@ async fn a_root_swapped_during_the_pass_pauses_both_readers() {
     assert_eq!(queued, "0");
 }
 
+/// Runs a capture pass on case `race`'s tree frozen after its trigger check
+/// read the tree and before it reads the live triggers, runs `window` there,
+/// lets the pass finish, runs one more, and returns both readers' failures.
+async fn frozen_before_the_live_trigger_read(window: &str) -> Vec<Option<String>> {
+    use trellis::staging::interleave::{PausePoint, PauseScope, with_scope};
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut raw = connect(db.dsn()).await;
+    let trellis = definer(db.dsn()).await;
+    create_case_tables(&raw, &trellis, &["race".to_string()]).await;
+    bring_live_all(&mut raw, &db.pool).await;
+    let app = connect(db.dsn()).await;
+    let gate = connect(db.dsn()).await;
+
+    const LOCK: i64 = 1_200_002;
+    gate.execute("select pg_advisory_lock($1)", &[&LOCK])
+        .await
+        .unwrap();
+    let scope = PauseScope::new();
+    let reached = scope.arm(PausePoint::BeforeLiveTriggerRead, "public.p_race", LOCK);
+    let dsn = db.dsn().to_string();
+    let pool = db.pool.clone();
+    let pass = tokio::spawn(with_scope(scope, async move {
+        let mut client = connect(&dsn).await;
+        let desired = trellis::defs::tables_to_capture(&pool).await.unwrap();
+        reconcile::reconcile(
+            &mut client,
+            SCHEMA,
+            &desired,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("capture pass")
+    }));
+    reached.await.expect("the pass reaches the pause");
+    app.batch_execute(&window.replace("{t}", "p_race"))
+        .await
+        .unwrap_or_else(|e| panic!("{window}: {e:?}"));
+    gate.execute("select pg_advisory_unlock($1)", &[&LOCK])
+        .await
+        .unwrap();
+    let outcome = pass.await.unwrap();
+    assert!(outcome.failed.is_empty(), "{:?}", outcome.failed);
+    capture_pass(&mut raw, &db.pool).await;
+    capture_failures(&trellis, &["r_race", "s_race"]).await
+}
+
+/// A leaf dropped after the trigger check read the tree, before it read the
+/// triggers, is partition maintenance: the check reads the tree again after
+/// the triggers and finds the leaf departed, not disrupted.
+#[tokio::test]
+async fn a_leaf_dropped_during_the_trigger_check_pauses_nothing() {
+    let failures = frozen_before_the_live_trigger_read("drop table public.{t}_l3").await;
+    assert_eq!(failures, vec![None, None]);
+}
+
+/// The control: a live leaf's triggers dropped in the same window still
+/// pause both readers, naming the leaf.
+#[tokio::test]
+async fn a_leafs_triggers_dropped_during_the_trigger_check_pause_both_readers() {
+    let failures = frozen_before_the_live_trigger_read(&each_trigger(
+        "{t}_l3",
+        "drop trigger %I on public.{t}_l3",
+    ))
+    .await;
+    assert!(
+        failures.iter().all(|f| f
+            .as_deref()
+            .is_some_and(|f| f.contains("is gone (on public.p_race_l3)"))),
+        "{failures:?}"
+    );
+}
+
 /// Both of case `id`'s targets equal what its source holds.
 async fn oracle(raw: &Client, id: &str, failures: &mut Vec<String>) {
     let t = format!("p_{id}");

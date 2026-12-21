@@ -24,7 +24,7 @@ updated, locked, and deleted — the worst possible workload for MVCC bloat.
 
 The ring inverts it. **Producers append blind; merging happens at read
 time.** The hot path never issues an `UPDATE` or `DELETE`. Throughput goes flat in
-worker count instead of convoying, and the vacuum burden moves onto three small
+worker count instead of convoying, and the vacuum burden moves onto four small
 metadata tables where autovacuum can keep up.
 
 ## The objects
@@ -75,10 +75,14 @@ they read **its mirror**, a sequence (`ring_slot_mirror`) the seal sets to the
 same slot. They read it inside their writing transaction and do not lock it —
 see below.
 
-**The registry** holds one row per live batch: state, fence, bucket split,
-timestamps. `seg_seq` is monotonic and **never reused**; the physical `ring_slot`
-is. Every ordering argument is in `seg_seq`, never slot number — that is what
-makes slot reuse safe.
+**The registry** holds one row per batch from the drained prefix up: state,
+fence, bucket split, timestamps. `seg_seq` is monotonic and **never reused**; the
+physical `ring_slot` is. Every ordering argument is in `seg_seq`, never slot
+number — that is what makes slot reuse safe.
+
+**The slot table** (`ring_slots`) holds each slot's reclaim state: `active` (the
+pointer's), `retiring` (rotated away, with the `rot_xid` retire waits on) or
+`free`.
 
 ## The append
 
@@ -168,20 +172,19 @@ paying for coordination on every append.*
 | ring tables | INSERT + TRUNCATE only | `autovacuum_enabled = off`, `fillfactor = 100` |
 | pointer | UPDATE once per seal | aggressive autovacuum, `fillfactor = 90` |
 | registry | UPDATE per state transition | aggressive autovacuum, `fillfactor = 70` |
+| slot table | UPDATE per rotation and retire | aggressive autovacuum, `fillfactor = 70` |
 | claims | INSERT per claim, DELETE per completion | aggressive autovacuum, `fillfactor = 70` |
 
-Bloat lives on three small tables where vacuum is effective. A high-volume table
+Bloat lives on four small tables where vacuum is effective. A high-volume table
 that is also the hot-update table needs constant vacuum tuning forever.
 
 ## Ring size and backpressure
 
-The ring is finite (default 4 slots). A seal that would lap a slot still holding a
-live registry row **fails with `RingFull` and blocks** rather than overwrite
-un-applied work. Backpressure is the correct response to consumers falling behind;
-silent loss is not.
-
-The slot is freed by **removing the registry row**, not truncating the table —
-see [06](06-cleanup-and-reclaim.md).
+The ring is finite (default 4 slots). A seal whose next slot is not `free`
+**fails with `RingFull` and blocks** rather than overwrite un-applied work.
+Backpressure is the correct response to consumers falling behind; silent loss is
+not. Retire marks a slot `free` in the transaction that truncates it
+([06](06-cleanup-and-reclaim.md#retiring-a-batch)).
 
 The slots bound the number of segments, not their bytes. While a seal is refused,
 the capture triggers keep appending to the active segment, so the ring grows with

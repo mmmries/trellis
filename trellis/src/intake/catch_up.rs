@@ -28,7 +28,7 @@ use crate::staging::build::{self, BuildStarts};
 ///
 /// A reader is every applying definition that reads the target
 /// ([`crate::defs::catalog::applying_readers`]). A no-op for a target nothing
-/// reads. The caller stamps the returned [`BuildStarts`] last.
+/// reads. The caller stamps the returned [`BuildStarts`].
 pub(crate) async fn park_target_catchup_if_read(
     client: &impl GenericClient,
     definition_id: i64,
@@ -47,7 +47,7 @@ pub(crate) async fn park_target_catchup_if_read(
 /// Rebuilds the readers of each of `tables` that may be missing changes to
 /// it: a table whose capture triggers are installed (`capture::install`), and
 /// an explicit re-backfill ([`crate::Trellis::request_backfill`]).
-/// The caller stamps the returned [`BuildStarts`] last.
+/// The caller stamps the returned [`BuildStarts`].
 ///
 /// `new_nodes` says the install only added nodes new to a captured
 /// partitioned root's recorded tree (`capture::install::adds_only_new_nodes`).
