@@ -115,14 +115,15 @@ below, and the histograms above, also carries the `trellis_instance` label
   readers. Watch it to see how often these are detected: a steady rate means
   routine DDL keeps meeting a detector, which costs a rebuild each time.
 * `held_key_retries_total` and `held_key_retries_succeeded_total` — held keys the
-  staging worker released on its own ([the automatic retry](decisions/0003-quarantine-storage-and-api.md#retry-policy),
+  staging worker retried on its own ([the automatic retry](decisions/0003-quarantine-storage-and-api.md#retry-policy),
   off unless `TrellisOptions::held_key_retry` is set), and the retries whose key then applied
   cleanly and left quarantine. The difference is the retries that were poisoned again, or
-  have not drained yet. The first counts a pass's releases; the second counts on the page that
+  have not drained yet. The first counts a pass's attempts; the second counts on the page that
   clears the key, in whichever process drains it.
-* `seal_refused_total` — seals refused because the staging ring had no free slot,
-  after the retirement the seal answers that with. A steady rate means capture
-  outruns the drain and every slot is in use; see
+* `seal_refused_total` — rotations deferred because the next ring slot was not
+  yet retired, after the retirement the rotation answers that with. Seals go
+  on; the active slot grows meanwhile. A steady rate means something holds a
+  slot (a dump, a stuck batch, an old ring writer); see
   [recommendations](recommendations.md) for the ring's disk growth.
 * `build_statement_seconds{class}` — worker time a Re-derive build spends in each
   class of statement: `chunk_setup` (the chunk's catalog reads, pooled
@@ -169,8 +170,9 @@ below, and the histograms above, also carries the `trellis_instance` label
     its pages, so its rows are approximate.
   * `ring_oldest_undrained_age_seconds` is how long the oldest batch not yet
     fully drained has waited since its seal, as of the read. When that batch
-    is the active one, it is the active batch's age once it holds a row, and
-    0 while it holds none. Between two reads the gauge holds its last value.
+    is the active one, it is the active batch's age once a committed row is
+    in no fence (a seal is due), and 0 otherwise: an open transaction adds no
+    age. Between two reads the gauge holds its last value.
   * `ring_reclaim_age_seconds` is how long the oldest `retiring` ring slot has
     waited to be truncated since its rotation, and 0 while none is. It grows
     while a ring writer still open from before the rotation, or a row not
@@ -248,7 +250,7 @@ the new leader's series side by side for up to 60 s.
 | A definition reads a paused column | `max by (trellis_instance) (trellis_definitions_reading_paused_columns) > 0` |
 | The pipeline is behind | `max by (trellis_instance) (trellis_ring_oldest_undrained_age_seconds) > 60` |
 | The ring is large | `max by (trellis_instance) (trellis_ring_bytes) > 1073741824` |
-| Reclaim is waiting (a dump or an old transaction) | `max by (trellis_instance) (trellis_ring_oldest_undrained_age_seconds) > 300 unless on (trellis_instance) max by (trellis_instance) (trellis_staging_segments{state=~"sealed\|draining"}) > 0` |
+| Reclaim is waiting (a dump or an old transaction) | `max by (trellis_instance) (trellis_ring_reclaim_age_seconds) > 300` |
 | No staging worker | `sum by (trellis_instance) (trellis_staging_leader) < 1 or absent(trellis_staging_leader)` |
 | No drain worker | `max by (trellis_instance) (trellis_drain_workers) < 1` |
 

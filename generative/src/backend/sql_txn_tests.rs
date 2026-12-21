@@ -166,6 +166,7 @@ async fn every_statement_form_has_its_plain_writes_effect_and_outcome() {
 
 fn wrap(ops: usize, isolation: Isolation) -> TxnWrap {
     TxnWrap {
+        linger: std::time::Duration::ZERO,
         ops: (0..ops).collect(),
         isolation,
         read_first: true,
@@ -197,6 +198,7 @@ async fn a_wrapped_transaction_commits_each_op_once_at_every_isolation_level() {
                 delete(3, AffectsNoRows),
             ];
             let wrap = TxnWrap {
+                linger: std::time::Duration::ZERO,
                 rehearse,
                 savepoint: Some(SavepointWrap {
                     start: 1,
@@ -336,6 +338,7 @@ async fn a_prepared_transaction_leaves_the_rows_the_program_expects() {
             let other = connect(db.dsn()).await;
             let ops = [insert(1, "1.00", Succeeds), update(1, "1.50", Succeeds)];
             let wrap = TxnWrap {
+                linger: std::time::Duration::ZERO,
                 prepare: Some(crate::model::PrepareWrap { commit, hold }),
                 ..wrap(ops.len(), isolation)
             };

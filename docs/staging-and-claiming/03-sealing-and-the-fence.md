@@ -73,7 +73,8 @@ empty. A predecessor row that is gone while an older one is live fails loud
 A two-phase seal records its slot on the registry row (`ring_slot`). Such a
 batch keeps the read it was sealed under: its own slot **without** the `NOT
 visible in S_{k-1}` filter, and nothing from the slot its successor owns. Every
-other slot is read as above.
+other slot is read as above. Every batch a release before 0.5.0 sealed is such a batch, so an
+upgrade reads each one as it was sealed.
 
 The two terms go together. A writer that resolves the pointer between the
 flip's `COMMIT` and the capture of `S_k` writes into the *new* slot and can
@@ -88,7 +89,10 @@ The seal is **two transactions** — the split fixes the deepest hole in the na�
 version.
 
 **Phase 1** (one transaction):
-1. check the guards (below);
+1. lock the pointer row `FOR UPDATE` and read it, then check the guards
+   (below). The pointer comes first, before any `segments` row, as a restore's
+   response takes it
+   ([lock order](05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap));
 2. stamp `seal_step1 = pg_current_xact_id()`;
 3. rotate the slots: this slot `retiring`, the next one `active`;
 4. allocate the next `seg_seq` into the next slot as `active`;
@@ -96,7 +100,7 @@ version.
    if it has none: the slot is free, so empty, and no writer reaches it before
    the mirror set. Under `SHARE NOWAIT`, so a lock someone else holds on it
    skips the build rather than holding the flip;
-6. flip the pointer — last;
+6. flip the pointer — last write, its row already locked;
 7. `COMMIT`.
 
 **Phase 2** (separate autocommit statements, after the flip has committed and is
@@ -264,10 +268,9 @@ A refused seal is always the correct outcome:
   snapshot you can't read. A predecessor that doesn't exist does not.
 
 A third outcome, **`Raced`**, means another worker sealed this active segment
-first. The pointer read is a plain `SELECT`, so two idle workers can both plan a
-seal; the row lock on the registry serializes the two `state = 'active'` updates
-and the loser's `WHERE` matches zero rows. It backs off rather than inserting an
-already-taken `seg_seq`.
+first. The pointer's row lock serializes two workers' phase 1; the loser
+re-reads the flipped pointer. Its `state = 'active'` update still guards against
+inserting an already-taken `seg_seq`.
 
 ## Who seals, and when
 

@@ -437,14 +437,18 @@ fn run_star_case(case: &StarCase) -> Result<(), String> {
 /// for as long as it lives. They are process-wide, like the commit stall:
 /// any other test running in this binary's threads meanwhile (another
 /// ignored property run in the same `--ignored` invocation) drains under
-/// them too. That changes its timing, not its verdict: each knob changes
-/// when things happen, or how a page reads, never what a correct engine
-/// writes. The planted-bug sweep runs each plant's cases in a process of
-/// its own, one test at a time, so its counts see only the star case's.
-struct StarKnobsGuard;
+/// them too. A correct engine still converges, but another case's stall
+/// can stretch this case's settle wait past its budget, so the guard holds
+/// `InterleaveExclusive` and cases never overlap. The planted-bug sweep
+/// runs each plant's cases in a process of its own, one test at a time, so
+/// its counts see only the star case's.
+struct StarKnobsGuard(generative::run::InterleaveExclusive);
 
 impl StarKnobsGuard {
     fn set(knobs: &generative::generate::join_one_to_one::StarKnobs) -> Self {
+        // Before touching a knob: the 1-1 property's commit stall must not
+        // overlap this case (and vice versa).
+        let exclusive = generative::run::InterleaveExclusive::acquire();
         trellis::dev::interleave::set_lock_step_stall(
             Some(knobs.lock_step_stall),
             knobs.stalled_lock_steps_per_mille,
@@ -454,7 +458,7 @@ impl StarKnobsGuard {
             knobs.fan_out_chunk_rows.unwrap_or(0),
         );
         trellis::dev::staging::set_min_rows_to_split(knobs.split_rows.unwrap_or(0));
-        StarKnobsGuard
+        StarKnobsGuard(exclusive)
     }
 }
 
@@ -935,8 +939,16 @@ fn sweep_tier(
         generative::plant_sweep::NO_DRAIN_ORDER,
     ));
     not_gated.extend(not_on_path(
+        &[PlantPath::RingStall],
+        generative::plant_sweep::NO_RING_STALL,
+    ));
+    not_gated.extend(not_on_path(
         &[PlantPath::Retire],
         generative::plant_sweep::NO_RETIRE,
+    ));
+    not_gated.extend(not_on_path(
+        &[PlantPath::BuildStart],
+        generative::plant_sweep::NO_BUILD_START,
     ));
     not_gated.extend(not_on_path(
         &[PlantPath::BuildFence],

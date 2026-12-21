@@ -28,10 +28,7 @@ const TEST_NAME: &str = "resume_drops_deleted_keys_test";
 /// deterministic loop, not a wait-for-convergence poll.
 async fn drain_to_quiescence(pool: &trellis::pool::Pool, client: &mut Client) {
     for _ in 0..16 {
-        let outcome = seal::seal_phase1_waiting(client).await;
-        seal::seal_phase2(client, outcome.sealed_seg_seq, "wake")
-            .await
-            .expect("seal phase 2");
+        let outcome = seal::seal(client, "wake").await.expect("seal");
         while apply::drain_once(
             pool,
             outcome.sealed_seg_seq,

@@ -176,7 +176,7 @@ pub use one_to_one_ledger::explain_page as explain_one_to_one_ledger_page;
 #[cfg(any(test, feature = "internals"))]
 pub use pause_message::refreshes as pause_message_refreshes;
 pub use retire::{collect_tombstones, retire_drained_segments};
-pub use seal::{SealConfig, recover_stuck_seals, seal_if_active_nonempty};
+pub use seal::{Rotation, rotate_if_due, seal_if_due};
 // `lib.rs` re-exports `self_check`'s non-error types (tier 2, ADR-0012)
 // through these flat names, so they are always on. `SelfCheckError` is left
 // out: `lib.rs` reaches it by its qualified path, so a flat re-export would
@@ -203,15 +203,12 @@ pub use worker_registry::{
 #[cfg(any(test, feature = "test-util"))]
 pub use converge::{await_converged, has_pending, watermark_token};
 #[cfg(any(test, feature = "test-util"))]
-pub use seal::{seal_phase1, seal_phase2};
+pub use seal::{rotate, seal};
 
 // Reached only by this crate's own `tests/` targets, through the `internals`
 // feature (ADR-0012; see `Cargo.toml`). Not part of `dev`.
 #[cfg(any(test, feature = "internals"))]
-pub use append::{
-    RING_SIZE, SCHEMA_CHANGED_SENTINEL_KEY, TRUNCATE_SENTINEL_KEY, active_ring_slot,
-    ring_slot_is_free,
-};
+pub use append::{RING_SIZE, SCHEMA_CHANGED_SENTINEL_KEY, TRUNCATE_SENTINEL_KEY, active_ring_slot};
 #[cfg(any(test, feature = "internals"))]
 pub use apply::next_claimable_segment;
 #[cfg(any(test, feature = "internals"))]
@@ -236,10 +233,7 @@ pub use quarantine::{
     release_key,
 };
 #[cfg(any(test, feature = "internals"))]
-pub use seal::{
-    SEAL_GATE_WAIT, SealOutcome, fenced_rows, seal_phase1_retrying, seal_phase1_waiting,
-    seal_phase1_within, xid_holders,
-};
+pub use seal::{RING_ROTATE_AGE, SealOutcome, fenced_rows};
 #[cfg(any(test, feature = "internals"))]
 pub use session::producer_singleton_lock_key;
 #[cfg(any(test, feature = "internals"))]

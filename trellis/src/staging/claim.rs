@@ -3,7 +3,7 @@
 //!
 //! This module decides how many buckets a batch gets
 //! ([`SEG_BUCKETS`]/[`MIN_ROWS_TO_SPLIT`], applied by
-//! `super::seal::seal_phase2`), tracks live workers as the share
+//! `super::seal::seal`), tracks live workers as the share
 //! denominator ([`register_drainers`]/[`count_live_drainers`]), and lets a
 //! worker claim a share of a batch's free buckets ([`claim`]) with the
 //! `sealed -> draining` flip committing in the same statement. It does

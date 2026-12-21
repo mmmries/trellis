@@ -319,8 +319,9 @@ order; resuming while the cause persists halts it again.
 Set while the definition holds source keys in quarantine, whatever its status,
 `live` included: how many, and when the one held longest was poisoned. A key
 whose change kept failing in this definition's apply (a value its target
-refuses, say) is left out of its apply, and its target row stays as it was;
-every other definition reading the key keeps applying it. A key with changes
+refuses, say) is left out of its apply; what that leaves stale depends on the
+target's shape ([transforms — Held keys](transforms.md#held-keys)). Every
+other definition reading the key keeps applying it. A key with changes
 parked holds back every watermark token taken since, so `await_converged` and
 `self_check` don't converge past it until it is released. A finished
 `self_check` job's report carries the same `held_keys`, so a `live` definition
@@ -632,8 +633,8 @@ change is more than 5 minutes old, and names the likely cause:
   (no staging worker leads). `tables` are the source tables of the oldest
   changes still pending.
 - `ReclaimWaiting`: a staging worker leads, every sealed batch has drained, and
-  the next seal waits for a drained slot to be reclaimed or for a transaction
-  older than the last batch to end.
+  the next rotation waits for a slot to be reclaimed: a dump holds it, or a
+  ring writer open since before its rotation.
 - `OverBound`: the ring is over its bound, and its oldest change is young.
 
 It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)

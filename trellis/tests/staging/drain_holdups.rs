@@ -22,7 +22,7 @@ use tokio_postgres::Client;
 use trellis::defs::TransformStatus;
 use trellis::intake::harness;
 use trellis::staging::self_check::CheckPageExt;
-use trellis::staging::{apply, quarantine, seal};
+use trellis::staging::{apply, quarantine};
 
 use crate::support::pipeline;
 
@@ -139,12 +139,11 @@ async fn worker(it: &Instance, options: &str) -> trellis::pool::Pool {
     trellis::pool::Pool::new(&config).expect("pool")
 }
 
-/// Seals the ring, both phases, and returns the sealed segment.
+/// Seals the ring and returns the sealed segment.
 async fn seal(raw: &mut Client) -> i64 {
-    let sealed = seal::seal_phase1_waiting(raw).await;
-    seal::seal_phase2(raw, sealed.sealed_seg_seq, "wake")
+    let sealed = trellis::staging::seal::seal(raw, "wake")
         .await
-        .expect("seal phase 2");
+        .expect("seal");
     sealed.sealed_seg_seq
 }
 

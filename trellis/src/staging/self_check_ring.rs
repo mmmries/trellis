@@ -24,7 +24,7 @@
 //! ([`Lands`]): above its hidden table's truncate floor, and not seen by the
 //! basis of the group or cell it lands in.
 //!
-//! A slot is read only from `xmin(S_P)` up
+//! A slot is read only for the rows `S_P` doesn't show
 //! ([`super::page::ring_pending_range_sql`]), through its `row_txid` index,
 //! unless the definition holds keys of the source: their parked rows count
 //! wherever they sit.
@@ -39,18 +39,25 @@ use crate::pool::{quote_ident, quote_literal};
 
 use super::ImageColumns;
 use super::converge::per_ring_table;
-use super::page::{pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql};
+use super::page::{
+    PendingFence, pending_prefix_sql, phase_gap_row_sql, ring_pending_range_sql,
+    ring_row_pending_sql,
+};
 
 /// SQL, over `poison_held` row `ph`: true when the ring may no longer hold
 /// every row parked for the key, so its parked origin is as good as unknown.
-/// That is when its origin is unknown (`NULL`), or when the slot of a batch
-/// at or after its first park (`seg_seq`) has retired since: it is free, or
-/// a later batch reuses it. Retirement doesn't wait for held keys (a key may
-/// be held indefinitely), and the release re-derives the key from
-/// `poison_held`, not from those rows. A first park pruned from the
-/// registry may have lost its slot too. A build's park
-/// ([`super::quarantine::BUILD_PARK_SEG_SEQ`]) has no batch, so no slot to
-/// lose.
+/// That is when its origin is unknown (`NULL`), or when a slot may have
+/// truncated a row of a batch at or after its first park (`seg_seq`).
+/// Retirement doesn't wait for held keys (a key may be held indefinitely),
+/// and the release re-derives the key from `poison_held`, not from those
+/// rows. A first park pruned from the registry may have lost its slot too.
+/// A build's park ([`super::quarantine::BUILD_PARK_SEG_SEQ`]) has no batch,
+/// so no slot to lose.
+///
+/// A batch's rows are shown by no earlier fence, so each has a `row_txid` at
+/// or above `xmin` of the fence before it; a retired lifetime truncated only
+/// rows below its `rot_xid` (`retired_rot_xid`). A batch tagged with a slot
+/// (an older release's) lost its rows once that slot was freed or reused.
 const HELD_ORIGIN_UNKNOWN_SQL: &str = "\
     (ph.origin_lsn is null \
      or ph.seg_seq < (select min(s0.seg_seq) from segments s0) \
@@ -59,7 +66,15 @@ const HELD_ORIGIN_UNKNOWN_SQL: &str = "\
                   and (k0.state = 'free' \
                        or exists (select 1 from segments y0 \
                                   where y0.ring_slot = s0.ring_slot \
-                                    and y0.seg_seq > s0.seg_seq))))";
+                                    and y0.seg_seq > s0.seg_seq))) \
+     or (ph.seg_seq < 9223372036854775807 \
+         and exists (select 1 from ring_slots k1 \
+                     where k1.retired_rot_xid > coalesce( \
+                         (select pg_snapshot_xmin(s1.fence_snapshot) from segments s1 \
+                          where s1.seg_seq < ph.seg_seq and s1.fence_snapshot is not null \
+                          order by s1.seg_seq desc limit 1), '0'::xid8))))";
+// The literal in `HELD_ORIGIN_UNKNOWN_SQL`'s last arm.
+const _: () = assert!(super::quarantine::BUILD_PARK_SEG_SEQ == i64::MAX);
 
 /// The weight column of [`Ring::weighted_sql`]'s rows.
 pub(super) const WEIGHT: &str = "__trellis_w";
@@ -80,6 +95,8 @@ pub(super) struct Ring<'a> {
     /// at their current types: what an image is read as, and what the
     /// weighted rows hold ([`super::ImageColumns`]).
     pub(super) columns: ImageColumns,
+    /// `S_P`, read ahead of the statement ([`PendingFence`]).
+    pub(super) fence: PendingFence,
 }
 
 /// Where a side of an unapplied change lands, for the page that would apply
@@ -151,7 +168,7 @@ impl Ring<'_> {
              {sides} as materialized ({sides_sql}), \
              {kept} as materialized ({kept_sql}), ",
             rows = self.cte("rows"),
-            rows_sql = self.rows_sql(),
+            rows_sql = self.rows_sql(false),
             sides = self.cte("sides"),
             sides_sql = self.sides_sql(),
             kept = self.cte("kept"),
@@ -163,8 +180,9 @@ impl Ring<'_> {
     /// `(__txid, __lsn, __key, __op, __o, __n, __x, __kind)`. `__kind` is
     /// `side` for a change whose images apply as deltas, `uncertain` for one
     /// that can't be subtracted but names its groups, and `global` for an op
-    /// that touches every group.
-    fn rows_sql(&self) -> String {
+    /// that touches every group. With `phase_gap`, also `__gap`: whether the
+    /// row is a phase-gap row ([`phase_gap_row_sql`]).
+    fn rows_sql(&self, phase_gap: bool) -> String {
         let src = quote_literal(self.src_table);
         let id = self.transform_id;
         let held_keys = format!(
@@ -172,9 +190,14 @@ impl Ring<'_> {
                      where hk.transform_id = {id} and hk.src_table = {src})"
         );
         let arms = per_ring_table(" union all ", |slot, table| {
+            let gap = if phase_gap {
+                format!("{} as __gap, ", phase_gap_row_sql(slot, "r"))
+            } else {
+                String::new()
+            };
             format!(
                 "select r.row_txid as __txid, r.lsn as __lsn, r.key as __key, r.op as __op, \
-                        r.old_image as __o, r.new_image as __n, r.transition_images as __x, \
+                        r.old_image as __o, r.new_image as __n, r.transition_images as __x, {gap}\
                         case when r.op not in ('insert', 'update', 'delete', 'recompute') \
                                   then 'global' \
                              when r.op = 'recompute' or h.unknown then 'uncertain' \
@@ -193,7 +216,7 @@ impl Ring<'_> {
                  where r.src_table = {src} \
                    and {range} \
                    and (coalesce(h.unknown or h.parked, false) or {pending})",
-                range = ring_pending_range_sql(slot, Some(&held_keys)),
+                range = ring_pending_range_sql(slot, Some(&held_keys), &self.fence),
                 pending = ring_row_pending_sql(slot, None),
                 unknown = HELD_ORIGIN_UNKNOWN_SQL,
             )
@@ -229,8 +252,17 @@ impl Ring<'_> {
     /// The changes I2 refuses are always a prefix of a key's in `lsn` order,
     /// so the rest are the changes the target hasn't applied.
     ///
-    /// `__unledgered` says the key has no entry on `ledger` at all, which
-    /// [`Self::uncertain_keys_sql`] reads.
+    /// That telescoping holds only while a transaction's rows of the key are
+    /// applied together. A two-phase seal's phase gap can split one
+    /// transaction across two batches (ADR-0002, "The seal fence under
+    /// application writers"): with its first batch applied, its rows still
+    /// unapplied no longer telescope to the row the target holds. Its rows in
+    /// the later batch are phase-gap rows, so `__split` marks a key with an
+    /// unapplied phase-gap row. The applied half can't be the test: retire
+    /// may have truncated its slot.
+    ///
+    /// `__unledgered` says the key has no entry on `ledger` at all. Both
+    /// flags are read by [`Self::uncertain_keys_sql`].
     pub(super) fn one_to_one_ctes(&self, ledger: &super::one_to_one_ledger::LedgerRef) -> String {
         let rows = self.cte("rows");
         let pend = self.cte("pend");
@@ -239,7 +271,7 @@ impl Ring<'_> {
             "{rows} as materialized ({rows_sql}), \
              {pend} as materialized ( \
                  with s as ( \
-                 select d.__key, d.__lsn, \
+                 select d.__key, d.__lsn, d.__gap, \
                         {old} as __old, {new} as __new, {live} as __live, \
                         l.{key_col} is null as __unledgered \
                  from {rows} d \
@@ -254,7 +286,8 @@ impl Ring<'_> {
                    and d.__lsn > coalesce( \
                        (select floor from ledger_truncate_floor where target_table = {floor}), \
                        '0/0'::pg_lsn)) \
-                 select distinct on (__k) __k, __i, __unledgered from ( \
+                 select distinct on (__k) __k, __i, __unledgered, \
+                        __k in (select __key from s where __gap) as __split from ( \
                      select __key as __k, __i, bool_or(__unledgered) as __unledgered, \
                             0 as __last, min(__lsn) filter (where __sgn < 0) as __at \
                      from (select __key, __lsn, __unledgered, -1 as __sgn, __old as __i from s \
@@ -272,7 +305,7 @@ impl Ring<'_> {
                 "case when jsonb_typeof(d.__x) = 'object' then d.__x -> 'new' else d.__n end"
             ),
             live = image_or_null("d.__n"),
-            rows_sql = self.rows_sql(),
+            rows_sql = self.rows_sql(true),
             id = self.transform_id,
             src = quote_literal(self.src_table),
             ledger = ledger.ident,
@@ -292,13 +325,15 @@ impl Ring<'_> {
 
     /// The keys (`(__k)`) of a 1-1 page the comparison can't vouch for: those
     /// with an unapplied row that isn't subtractable, held keys whose parked
-    /// origin is unknown, and keys with no ledger entry that had a row before
-    /// their unapplied changes. Applying a change always leaves an
-    /// entry (a delete its tombstone), so only a build makes the last kind:
-    /// it read the source past a change still in the ring, and wrote no entry
-    /// for a row that change had already changed or deleted. Until the change
-    /// drains, that row is not what the target holds. In a statement
-    /// with [`Self::one_to_one_ctes`]'s CTEs.
+    /// origin is unknown, keys with an unapplied phase-gap row, whose
+    /// transaction a seal may have split across two batches
+    /// ([`Self::one_to_one_ctes`]'s `__split`), and keys with no ledger entry
+    /// that had a row before their unapplied changes. Applying a change
+    /// always leaves an entry (a delete its tombstone), so only a build makes
+    /// the last kind: it read the source past a change still in the ring, and
+    /// wrote no entry for a row that change had already changed or deleted.
+    /// Until the change drains, that row is not what the target holds. In a
+    /// statement with [`Self::one_to_one_ctes`]'s CTEs.
     pub(super) fn uncertain_keys_sql(&self) -> String {
         self.uncertain_keys_sql_where(None)
     }
@@ -323,7 +358,8 @@ impl Ring<'_> {
              union select ph.key from poison_held ph \
              where ph.transform_id = {id} and ph.src_table = {src} and {unknown} \
              union select __k from {pend} \
-             where __unledgered and jsonb_typeof(__i) = 'object'{member}",
+             where __unledgered and jsonb_typeof(__i) = 'object'{member} \
+             union select __k from {pend} where __split",
             rows = self.cte("rows"),
             pend = self.cte("pend"),
             id = self.transform_id,
@@ -542,7 +578,7 @@ mod tests {
     use crate::staging::ImageColumns;
 
     /// A key the audited definition holds has its parked rows read wherever
-    /// they sit, below `xmin(S_P)` included, where the pending range would
+    /// they sit, rows `S_P` shows included, where the pending range would
     /// otherwise cut them; another key's applied row there is not read.
     #[tokio::test]
     async fn a_held_keys_parked_rows_are_read_below_the_drained_prefix() {
@@ -570,10 +606,11 @@ mod tests {
             transform_id: 7,
             tag: "t",
             columns: ImageColumns(Vec::new()),
+            fence: PendingFence::read(&**conn).await.expect("read S_P"),
         };
         let keys: Vec<String> = conn
             .query(
-                &format!("select __key from ({}) x order by 1", ring.rows_sql()),
+                &format!("select __key from ({}) x order by 1", ring.rows_sql(false)),
                 &[],
             )
             .await

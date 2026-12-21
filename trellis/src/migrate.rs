@@ -267,6 +267,26 @@ pub async fn migrate_with_report(pool: &Pool, config: &Config) -> Result<Migrate
         .migrated)
 }
 
+/// [`migrate`] as an older release would: this binary's migrations up to
+/// version `last`, declaring the catalog floor `floor`, claimed as
+/// `config`'s binary version. Released migrations are never edited, so this
+/// builds the catalog of the release whose last migration is `last`.
+#[cfg(feature = "internals")]
+pub async fn migrate_as_release_through(
+    config: &Config,
+    last: i32,
+    floor: &str,
+) -> Result<(), Error> {
+    let mut migrations = Migrations::embedded();
+    migrations
+        .list
+        .retain(|migration| migration.version() <= last);
+    migrations.floor = floor.to_string();
+    migrate_carrying(&Pool::new(config)?, config, &migrations)
+        .await
+        .map(drop)
+}
+
 /// A background process's claim (ADR-0023, rules 5 and 6, or its own
 /// version's pending migrations or restore): [`migrate_with_pool`] once the
 /// claim is decided again under the handover lock taken exclusive, with
@@ -1181,7 +1201,8 @@ mod tests {
             .expect("definitions stored before the migration");
         let row_before: String = client
             .query_one(
-                "select row_to_json(d)::text from transform_definitions d where target_table = 'public.v'",
+                "select (to_jsonb(d) - 'build_xid')::text from transform_definitions d \
+                 where target_table = 'public.v'",
                 &[],
             )
             .await
@@ -1194,12 +1215,14 @@ mod tests {
 
         let row_after: String = client
             .query_one(
-                "select row_to_json(d)::text from transform_definitions d where target_table = 'public.v'",
+                "select (to_jsonb(d) - 'build_xid')::text from transform_definitions d \
+                 where target_table = 'public.v'",
                 &[],
             )
             .await
             .expect("row")
             .get(0);
+        // A later migration's new column aside (V29's `build_xid`).
         assert_eq!(row_after, row_before, "the definition row is unchanged");
         let ids: Vec<i64> = client
             .query("select id from transform_definitions order by id", &[])

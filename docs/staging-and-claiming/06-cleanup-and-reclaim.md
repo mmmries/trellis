@@ -58,6 +58,14 @@ A `retiring` slot without `rot_xid` never retires. The housekeeping pass's
 rotation recovery gives it one: the mirror set, guarded on the pointer row
 locked `FOR UPDATE`, then a fresh xid, each committed on its own.
 
+**An upgrade from a release before the slot table** (0.4.x, one batch per
+slot) derives it from the registry, in the migration that adds it, under the
+claim's exclusive handover lock: the pointer's slot is `active`, a slot a
+registry row owns is `retiring`, and any other is `free`. A `retiring` slot
+whose owner is fenced takes the fence's `xmax` as `rot_xid`: the old seal's
+bump came before that fence, so it is above every writer of the slot. One
+whose seal was cut between its phases gets the bump from the seal's recovery.
+
 **Registry rows are pruned by the drained prefix alone.** Rows below `P`'s own
 row are deleted on each pass; `S_P` and everything above it stay, since batch
 `P + 1`'s window and every pending read need `S_P`. A row's deletion is never
@@ -200,6 +208,12 @@ that applied the key all along, and parked again for one that still holds it. It
 keeps the held row's earliest origin position, so the key's band stays blocked
 until the release actually drains — the key is never in neither place, which
 would make the read-your-writes predicate lie ([07](07-convergence-and-await.md)).
+The release's writes run under a savepoint taken after its definition-row lock.
+On a group-basis aggregate and an aggregate over a `JOIN`, a recompute of the
+key's groups that fails for the key's data rolls back to it and stamps the key's
+marker as an eviction would, under the fence and row locks taken before it, so
+no page parks for the key or evicts it before the commit
+([ADR-0003](../decisions/0003-quarantine-storage-and-api.md#releasing-held-keys)).
 A resume of the transform releases every key it holds: it deletes its held rows,
 marker and death counters, and its rebuild re-derives the keys from the source.
 
@@ -243,10 +257,14 @@ them:
 
 - **A logical restore.** When a `pg_restore` of the database is detected,
   one transaction pauses every definition and deletes every ring row, drained
-  or not, with the segment registry (`capture::restore`). The rows carry the
-  original cluster's positions and transaction ids, and the restored sources
-  already hold their changes, which every definition rebuilds from on
-  `RESUME`. That `RESUME` first resets the ordering state the dump carried: a
+  or not, with the segment registry, and marks every slot but the pointer's
+  `retiring` with no `rot_xid`, so rotation recovery takes one of this
+  cluster's before any retires (`capture::restore`). It locks the slot tables
+  before the registry rows
+  ([lock order](05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap)).
+  The rows carry the original cluster's positions and transaction ids, and
+  the restored sources already hold their changes, which every definition
+  rebuilds from on `RESUME`. That `RESUME` first resets the ordering state the dump carried: a
   1-1 ledger's `__applied_lsn` and `__basis`, and the truncate floors, and it
   recreates the hidden tables of a group-basis aggregate and a `JOIN`. An
   ordinary rebuild keeps `__applied_lsn`.

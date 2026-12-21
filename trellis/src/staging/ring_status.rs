@@ -32,7 +32,8 @@ use super::append::RING_SIZE;
 use super::converge::per_ring_table;
 use super::error::StagingError;
 use super::page::{
-    pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql, shown_by_prefix_sql,
+    PendingFence, pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql,
+    shown_by_prefix_sql,
 };
 use super::session::{OWNER_LEADS_SQL, producer_singleton_lock_key};
 
@@ -91,10 +92,9 @@ pub enum RingWarning {
         tables: Vec<String>,
     },
     /// The oldest undrained change is more than 5 minutes old, a staging
-    /// worker runs, every sealed batch has drained, and the next seal waits
-    /// on reclaim: a dump holds a drained slot so it can't be reclaimed, or
-    /// a transaction older than the last batch is still open (see
-    /// `pg_stat_activity`).
+    /// worker runs, every sealed batch has drained, and the next rotation
+    /// waits on reclaim: a dump holds a slot so it can't be reclaimed, or a
+    /// ring writer open since before its rotation (see `pg_stat_activity`).
     ReclaimWaiting,
     /// The ring is over its bound and its oldest change is young: capture is
     /// outrunning the drain, a large write just landed, or a stall began less
@@ -111,11 +111,9 @@ pub(crate) struct Reading {
     pub(crate) oldest: Option<(Duration, Vec<String>)>,
     /// Segments `sealed` or `draining`: batches still to drain.
     pub(crate) undrained_batches: i64,
-    /// Whether the active segment can't seal for reclaim's sake: the slot it
-    /// seals into isn't retired yet, or a transaction older than its
-    /// predecessor's fence is still open (the seal's two guards,
-    /// [`super::seal::seal_phase1`]).
-    pub(crate) seal_held: bool,
+    /// Whether rotation is deferred for reclaim's sake: the next slot isn't
+    /// retired yet ([`super::seal::rotate_if_due`]).
+    pub(crate) rotation_deferred: bool,
     /// Whether a staging worker of the owner's version leads
     /// ([`super::session::owner_leads`]): with none, nothing seals or
     /// reclaims, whatever holds the slots.
@@ -125,16 +123,19 @@ pub(crate) struct Reading {
 /// The warning a reading gives under bound `warn_bytes` (`0`: no bound).
 ///
 /// An old change behind a sealed batch is the drain's. One with every sealed
-/// batch drained, a staging worker leading, and the seal held, waits on
-/// reclaim: that is how the ring parks while a dump or an old transaction
-/// holds it. Otherwise nothing seals because no staging worker runs, which
+/// batch drained, a staging worker leading, and rotation deferred, waits on
+/// reclaim: a dump or an old ring writer holds the next slot. Otherwise nothing seals because no staging worker runs, which
 /// is the drain's too. A large ring of young changes says nothing about
 /// either.
 pub(crate) fn warning(reading: &Reading, warn_bytes: u64) -> Option<RingWarning> {
     let old = reading.oldest.as_ref().filter(|(age, _)| *age > AGE_HINT);
     let over = warn_bytes > 0 && reading.bytes > warn_bytes;
     match old {
-        Some(_) if reading.undrained_batches == 0 && reading.seal_held && reading.staging_leads => {
+        Some(_)
+            if reading.undrained_batches == 0
+                && reading.rotation_deferred
+                && reading.staging_leads =>
+        {
             Some(RingWarning::ReclaimWaiting)
         }
         Some((_, tables)) => Some(RingWarning::DrainBehind {
@@ -147,10 +148,10 @@ pub(crate) fn warning(reading: &Reading, warn_bytes: u64) -> Option<RingWarning>
 
 /// The statement: one row per ring slot (its bytes, its oldest undrained
 /// change's age, and the tables of its oldest pending changes), each with
-/// [`Reading::undrained_batches`], [`Reading::seal_held`] and
+/// [`Reading::undrained_batches`], [`Reading::rotation_deferred`] and
 /// [`Reading::staging_leads`]. `$1` is the instance's
 /// [`producer_singleton_lock_key`].
-fn sql() -> String {
+fn sql(fence: &PendingFence) -> String {
     let slots = per_ring_table("\n union all\n", |slot, table| {
         let first = format!("ctid < '({AGE_PAGES},0)'::tid");
         // The age is the oldest row's, as the gauge reads it; the tables are
@@ -178,7 +179,7 @@ fn sql() -> String {
                                    where not exists (select 1 from {table} where {first})) r \
                              cross join pfx \
                              where u.undrained) v) w) o",
-            range = ring_pending_range_sql(slot, None),
+            range = ring_pending_range_sql(slot, None, fence),
             shown = shown_by_prefix_sql(slot, "r"),
             pending = ring_row_pending_sql(slot, None),
         )
@@ -190,12 +191,7 @@ fn sql() -> String {
                 (select count(*) from segments where state in ('sealed', 'draining')), \
                 exists (select 1 from segment_pointer a \
                         join ring_slots n on n.slot = (a.ring_slot + 1) % {RING_SIZE} \
-                        where n.state <> 'free') \
-                or exists (select 1 from segments a \
-                           join segments p on p.seg_seq = a.seg_seq - 1 \
-                           where a.state = 'active' and p.fence_snapshot is not null \
-                             and pg_snapshot_xmin(pg_current_snapshot()) \
-                                 < pg_snapshot_xmax(p.fence_snapshot)), \
+                        where n.state <> 'free'), \
                 {OWNER_LEADS_SQL} \
          from ({slots}) r"
     )
@@ -220,14 +216,15 @@ async fn read_reading(client: &mut Client, schema: &str) -> Result<Reading, Stag
     let txn = crate::fence::build(client).read_only(true).start().await?;
     crate::locks::set_local_lock_timeout(&*txn, LOCK_WAIT).await?;
     let key = producer_singleton_lock_key(schema);
-    let rows = txn.query_typed(&sql(), &[(&key, Type::INT8)]).await?;
+    let fence = PendingFence::read(&*txn).await?;
+    let rows = txn.query_typed(&sql(&fence), &[(&key, Type::INT8)]).await?;
     txn.commit().await?;
     let mut reading = Reading::default();
     let mut oldest: Option<(f64, Vec<String>)> = None;
     for row in &rows {
         reading.bytes += row.get::<_, i64>(0).max(0) as u64;
         reading.undrained_batches = row.get(3);
-        reading.seal_held = row.get(4);
+        reading.rotation_deferred = row.get(4);
         reading.staging_leads = row.get(5);
         if let Some(age) = row.get::<_, Option<f64>>(1)
             && oldest.as_ref().is_none_or(|(seen, _)| age > *seen)
@@ -253,13 +250,13 @@ mod tests {
         bytes: u64,
         age: Option<Duration>,
         undrained_batches: i64,
-        seal_held: bool,
+        rotation_deferred: bool,
     ) -> Reading {
         Reading {
             bytes,
             oldest: age.map(|age| (age, vec!["public.orders".to_string()])),
             undrained_batches,
-            seal_held,
+            rotation_deferred,
             staging_leads: true,
         }
     }
@@ -325,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn an_old_change_with_every_sealed_batch_drained_and_the_seal_held_waits_on_reclaim() {
+    fn an_old_change_with_every_sealed_batch_drained_and_the_rotation_deferred_waits_on_reclaim() {
         assert_eq!(
             warning(&reading(2000, Some(10 * MIN), 0, true), 1000),
             Some(RingWarning::ReclaimWaiting)
@@ -597,10 +594,10 @@ mod tests {
     }
 
     /// Hand-stepped: a write transaction older than the last batch's fence
-    /// holds the next seal (its gate), with a free slot to seal into. The
-    /// warning says reclaim is waiting until it ends.
+    /// holds no seal, so with the next slot free an old change is the
+    /// drain's, before and after the writer ends.
     #[tokio::test]
-    async fn an_open_write_transaction_older_than_the_last_batch_reads_as_reclaim_waiting() {
+    async fn an_open_write_transaction_older_than_the_last_batch_holds_no_reclaim() {
         let cluster = testkit::TestCluster::start();
         let db = cluster.create_isolated_database().await;
         let mut conn = db.pool.get().await.expect("connection");
@@ -626,21 +623,19 @@ mod tests {
         .expect("segments");
         seed(&conn, 0, "public.orders", 100, "10 minutes").await;
 
+        let behind = Some(RingWarning::DrainBehind {
+            tables: vec!["public.orders".to_string()],
+        });
         let status = read(&mut conn, SCHEMA, 0).await.expect("read");
         assert!(near(age_of(&status), 10 * MIN), "{status:?}");
-        assert_eq!(status.warning, Some(RingWarning::ReclaimWaiting));
+        assert_eq!(status.warning, behind);
 
         writer
             .batch_execute("commit")
             .await
             .expect("end the writer");
         let status = read(&mut conn, SCHEMA, 0).await.expect("read");
-        assert_eq!(
-            status.warning,
-            Some(RingWarning::DrainBehind {
-                tables: vec!["public.orders".to_string()],
-            })
-        );
+        assert_eq!(status.warning, behind);
     }
 
     /// The ring parked with no staging worker leading reads as the drain's:

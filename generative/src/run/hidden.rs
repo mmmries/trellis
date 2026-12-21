@@ -170,7 +170,7 @@ async fn check_hidden_once(
         ),
         &[]
     );
-    let others: Vec<(i64, i32, String)> = segments
+    let others: Vec<(i64, Option<i32>, String)> = segments
         .iter()
         .map(|r| (r.get(0), r.get(1), r.get(2)))
         .filter(|(seq, _, _)| Some(*seq) != active)

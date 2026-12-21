@@ -34,7 +34,7 @@ const WAKE: &str = "seam_wake";
 /// Seals and drains until nothing is pending, one batch per round.
 async fn drain_to_quiescence(pool: &trellis::pool::Pool, client: &mut Client) {
     for _ in 0..16 {
-        trellis::staging::seal_if_active_nonempty(client, WAKE)
+        trellis::staging::seal_if_due(client, WAKE)
             .await
             .expect("seal");
         while let Some(seg) = apply::next_claimable_segment(&*client)
@@ -55,8 +55,9 @@ async fn drain_to_quiescence(pool: &trellis::pool::Pool, client: &mut Client) {
     panic!("pipeline did not reach quiescence within 16 seal/drain rounds");
 }
 
-/// Every `recompute` row staged for `src_table` in the active (not yet
-/// sealed) segment, as key -> the prior-image hint it carries.
+/// Every `recompute` row staged for `src_table` that no batch has sealed yet
+/// (shown by no fence: a seal leaves the slot in place), as key -> the
+/// prior-image hint it carries.
 async fn staged_recomputes(raw: &Client, src_table: &str) -> BTreeMap<String, Option<String>> {
     let slot: i16 = raw
         .query_one("select ring_slot from segment_pointer", &[])
@@ -66,7 +67,10 @@ async fn staged_recomputes(raw: &Client, src_table: &str) -> BTreeMap<String, Op
     raw.query(
         &format!(
             "select key, old_image::text from seg_{slot} \
-             where src_table = $1 and op = 'recompute'"
+             where src_table = $1 and op = 'recompute' \
+               and not coalesce(pg_visible_in_snapshot(row_txid, \
+                   (select fence_snapshot from segments where fence_snapshot is not null \
+                    order by seg_seq desc limit 1)), false)"
         ),
         &[&src_table],
     )
@@ -934,7 +938,7 @@ async fn a_chained_reader_reports_catching_up_while_its_upstream_builds_a_field(
 /// Seals the active segment and drains every sealed one, once: the seam
 /// rows the drain itself stages stay in the new active segment.
 async fn seal_and_drain_once(pool: &trellis::pool::Pool, client: &mut Client) {
-    trellis::staging::seal_if_active_nonempty(client, WAKE)
+    trellis::staging::seal_if_due(client, WAKE)
         .await
         .expect("seal");
     while let Some(seg) = apply::next_claimable_segment(&*client)
@@ -1036,7 +1040,7 @@ async fn stale_seam_rows_after_a_rebuilds_refresh_leave_an_aggregate_consumer_co
         BTreeMap::from([("1".to_string(), "10".to_string())]),
         "precondition: the target took both writes"
     );
-    trellis::staging::seal_if_active_nonempty(&mut raw, WAKE)
+    trellis::staging::seal_if_due(&mut raw, WAKE)
         .await
         .expect("seal the seam rows, undrained");
 
@@ -1085,10 +1089,7 @@ async fn stale_seam_rows_after_a_rebuilds_refresh_leave_an_aggregate_consumer_co
 
 /// Seals the active segment and returns its `seg_seq`, leaving it undrained.
 async fn seal_only(raw: &mut Client) -> i64 {
-    let outcome = trellis::staging::seal::seal_phase1_waiting(raw).await;
-    trellis::staging::seal::seal_phase2(raw, outcome.sealed_seg_seq, WAKE)
-        .await
-        .expect("seal phase 2");
+    let outcome = trellis::staging::seal::seal(raw, WAKE).await.expect("seal");
     outcome.sealed_seg_seq
 }
 
@@ -1534,9 +1535,11 @@ async fn settle_through_failures(d: &mut drain_driver::Driver) {
         let arms: Vec<String> = (0..4)
             .map(|slot| {
                 format!(
-                    "select 1 from seg_{slot} where exists ( \
-                         select 1 from segments s \
-                         where s.ring_slot = {slot} and s.state <> 'drained')"
+                    "select 1 from seg_{slot} where \
+                 not coalesce(pg_visible_in_snapshot(row_txid, (select s.fence_snapshot from segments s \
+                 where s.state = 'drained' and not exists (select 1 from segments e \
+                     where e.seg_seq < s.seg_seq and e.state <> 'drained') \
+                 order by s.seg_seq desc limit 1)), false)"
                 )
             })
             .collect();

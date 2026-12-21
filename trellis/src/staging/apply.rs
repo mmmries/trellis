@@ -261,6 +261,19 @@ pub enum ApplyError {
         src_table: String,
         key: String,
     },
+    /// `super::quarantine::release_key` (or the automatic retry's release)
+    /// of a key of a group-basis aggregate or an aggregate over a `JOIN`,
+    /// whose recompute of the key's groups failed for the data again
+    /// (`error`): the cause is still there. The recompute was rolled back
+    /// whole and the key is held again, with a new `poisoned_at` and the
+    /// failure recorded, as an eviction holds it; its parked changes stay
+    /// parked. Fix the cause, then release it again.
+    ReleaseHeldAgain {
+        transform: String,
+        src_table: String,
+        key: String,
+        error: String,
+    },
     /// A column pause, resume, fuse trip or cascade pair, or a build's
     /// release of capture-widen pauses, waited for the column-pause lock
     /// (`crate::locks::lock_column_pauses`) past its transaction's
@@ -358,6 +371,8 @@ impl ApplyError {
             // A wait that ran out, not a fault: the release changed nothing
             // and the same call succeeds once the table's pages commit.
             ApplyError::ReleaseLockTimeout { .. } => ErrorCode::Timeout,
+            // The data still fails, as the eviction's did.
+            ApplyError::ReleaseHeldAgain { .. } => ErrorCode::Validation,
             // The same kind of wait, on the column-pause lock.
             ApplyError::ColumnPauseLockTimeout(_) => ErrorCode::Timeout,
             // The schema blocks the request, as define's own refusal does.
@@ -395,6 +410,7 @@ impl ApplyError {
             ApplyError::TransformNotPaused { .. } => ErrorId(177),
             ApplyError::KeyNotHeld { .. } => ErrorId(178),
             ApplyError::ReleaseLockTimeout { .. } => ErrorId(179),
+            ApplyError::ReleaseHeldAgain { .. } => ErrorId(259),
             ApplyError::ColumnPauseLockTimeout(err) => err.error_id(),
             ApplyError::ResumeRefused { reason, .. } => reason.error_id(),
             ApplyError::TruncateWithoutLsn { .. } => ErrorId(182),
@@ -524,6 +540,16 @@ impl crate::error_code::Message for ApplyError {
                  alter or column build on it, which hold its version fence); nothing changed \
                  and the key is still held: retry the release"
             ),
+            ApplyError::ReleaseHeldAgain {
+                transform,
+                src_table,
+                key,
+                error,
+            } => write!(
+                f,
+                "key {key:?} of '{src_table}' still fails for '{transform}' ({error}); it is \
+                 held again: fix the cause, then release it again"
+            ),
             ApplyError::ColumnPauseLockTimeout(err) => write!(f, "{err}"),
             ApplyError::ResumeRefused {
                 transform,
@@ -597,6 +623,7 @@ impl std::error::Error for ApplyError {
             | ApplyError::TransformNotPaused { .. }
             | ApplyError::KeyNotHeld { .. }
             | ApplyError::ReleaseLockTimeout { .. }
+            | ApplyError::ReleaseHeldAgain { .. }
             | ApplyError::TruncateWithoutLsn { .. }
             | ApplyError::DefinitionFailsAlone { .. } => None,
         }
@@ -1257,10 +1284,9 @@ mod tests {
         }
 
         let mut seal_client = client;
-        let seal_outcome = crate::staging::seal::seal_phase1_waiting(&mut seal_client).await;
-        crate::staging::seal::seal_phase2(&seal_client, seal_outcome.sealed_seg_seq, "wake")
+        let seal_outcome = crate::staging::seal::seal(&mut seal_client, "wake")
             .await
-            .expect("seal phase 2");
+            .expect("seal");
         let seg_seq = seal_outcome.sealed_seg_seq;
 
         let mut phase1_client = pool.get().await.expect("connection");
@@ -1496,10 +1522,9 @@ mod tests {
         }
 
         let mut seal_client = client;
-        let seal_outcome = crate::staging::seal::seal_phase1_waiting(&mut seal_client).await;
-        crate::staging::seal::seal_phase2(&seal_client, seal_outcome.sealed_seg_seq, "wake")
+        let seal_outcome = crate::staging::seal::seal(&mut seal_client, "wake")
             .await
-            .expect("seal phase 2");
+            .expect("seal");
         let seg_seq = seal_outcome.sealed_seg_seq;
         let mut phase1_client = pool.get().await.expect("connection");
         let txn = phase1_client.transaction().await.expect("begin phase 1");
@@ -2882,6 +2907,15 @@ pub(super) async fn compute_page(
         if let Some(definitions) = definitions {
             defs.retain(|def| definitions.keeps(def.id));
         }
+        // Planted bug: the definition list read before the claim. See
+        // `crate::plant`.
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(early) = crate::plant::early_definitions() {
+            let late = defs.iter().any(|def| !early.contains(&def.id));
+            if crate::plant::fires(crate::plant::Plant::DefinitionsBeforeClaim, late) {
+                defs.retain(|def| early.contains(&def.id));
+            }
+        }
 
         // Which readers each change is left out of (see
         // `KeyExclusion`). A change poisoned for a reader of this table is
@@ -3540,13 +3574,12 @@ type AppliedTarget = (usize, usize);
 /// latest Apply.
 ///
 /// `first_seg` and `seg_seq` are the lowest and highest segments of the
-/// page's batches. A page whose first is at or below the target's
-/// `build_seg` re-derives every record instead of applying it, as a ledger
-/// target's page does (`super::ledger::page_may_predate_build`): a
-/// change committed before the target's Re-derive build started may have
-/// had a later change drained before the start, which never reached the
-/// target, and a key deleted that way has no source row for a chunk to
-/// find. A tombstone takes `seg_seq` as its `applied_seg`, or the
+/// page's batches. A page that predates the target's build
+/// (`super::ledger::page_may_predate_build`) re-derives every record
+/// instead of applying it: a change committed before the target's
+/// Re-derive build started may have had a later change drained before the
+/// start, which never reached the target, and a key deleted that way has no
+/// source row for a chunk to find. A tombstone takes `seg_seq` as its `applied_seg`, or the
 /// Re-derive read's stamp when that is newer: the read is
 /// live, so it can see a later batch's delete, and a tombstone stamped below
 /// that batch could be collected while an older change in it is pending.
@@ -4518,6 +4551,9 @@ pub(crate) async fn apply_page(
     plan.retries_succeeded
         .store(retried, std::sync::atomic::Ordering::Relaxed);
 
+    // 4c. The rebuilds a `TRUNCATE` of a 1-1 `JOIN`'s `b` starts.
+    super::join_one_to_one::start_rebuilds(txn, &join1_rebuilds).await?;
+
     // 5. Completion, one statement per segment (each has its own
     // `seg_claims` rows and `drained_mask`). A page that isn't its buckets'
     // last instead checks the claim and advances their cursor. See
@@ -4529,11 +4565,6 @@ pub(crate) async fn apply_page(
         super::holdup::clear(txn, step).await?;
         segments_drained.push((step.seg_seq, batch_drained));
     }
-
-    // 5b. The rebuilds a `TRUNCATE` of a 1-1 `JOIN`'s `b` starts, after the
-    // segment rows step 5 locked: the start's segment stamp takes the
-    // segment pointer, which seal phase 1 updates after a segment's row.
-    super::join_one_to_one::start_rebuilds(txn, &join1_rebuilds).await?;
 
     // 6. Wake anything awaiting convergence.
     txn.execute("select pg_notify($1, '')", &[&wake_channel])
@@ -5100,8 +5131,32 @@ async fn drain_segments(
     if seg_seqs.is_empty() {
         return Ok(None);
     }
+    // Planted bug: the definition list read before the claim. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    if crate::plant::visit(crate::plant::Plant::DefinitionsBeforeClaim) {
+        let sql = format!(
+            "select id from transform_definitions t where {}",
+            crate::defs::model::applying_sql("t")
+        );
+        let rows = pool.get().await?.query(&sql, &[]).await?;
+        crate::plant::set_early_definitions(rows.iter().map(|row| row.get(0)).collect());
+    }
+    // Test-only: a drain held before its claim. See `super::interleave`.
+    #[cfg(any(test, feature = "test-util"))]
+    if super::interleave::in_scope() {
+        let client = pool.get().await?;
+        super::interleave::pause_between_transactions(
+            &**client,
+            super::interleave::PausePoint::BeforeDrainClaim,
+            "drain",
+        )
+        .await?;
+    }
 
-    // Phase 1: the claim, committed on its own. Segments are claimed in
+    // Phase 1: the claim, committed on its own. Every page reads its
+    // applying definitions after this (Phase 2), which the build-start rule
+    // relies on (`super::ledger::page_may_predate_build`). Segments are claimed in
     // order until one would take the batch past the cap: a share that must
     // page (over the cap, or resuming a cursor) drains alone, so it either
     // comes first and ends the batch, or its claim is undone in this same

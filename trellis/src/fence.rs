@@ -408,8 +408,8 @@ pub(crate) async fn write(
 /// session it shares (`&Client`), as a fenced transaction of its own: in a
 /// background process's task it is wrapped in `BEGIN`, the fence and
 /// `COMMIT`; anywhere else it runs as the autocommit statement it is. For a
-/// caller that can't take the session `&mut` (the seal's phase 2, whose
-/// other statements must stay autocommit). Not cancel-safe: dropped between
+/// caller that can't take the session `&mut` (rotation's last two steps,
+/// each of which must commit on its own). Not cancel-safe: dropped between
 /// its `BEGIN` and `COMMIT`, it leaves the session in the transaction.
 pub(crate) async fn execute(
     client: &tokio_postgres::Client,
@@ -438,53 +438,6 @@ pub(crate) async fn execute(
         let _ = client.batch_execute("rollback").await;
     }
     fenced
-}
-
-/// [`execute`] with `prelude`, when given, run first in the same
-/// transaction: a `set_config(…, true)` that must apply to `sql`'s plan and
-/// to nothing after it. With a prelude the statement always runs in an
-/// explicit transaction, fenced as [`execute`]'s would be. Not cancel-safe,
-/// as [`execute`].
-pub(crate) async fn execute_after(
-    client: &tokio_postgres::Client,
-    prelude: Option<&str>,
-    sql: &str,
-    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-) -> Result<u64, tokio_postgres::Error> {
-    let Some(prelude) = prelude else {
-        return execute(client, sql, params).await;
-    };
-    let background = match SCOPE.try_with(Clone::clone) {
-        Ok(Scope::Background(background)) => Some(background),
-        _ => None,
-    };
-    #[cfg(debug_assertions)]
-    let _open = background.as_ref().and_then(|_| nesting::enter());
-    client.batch_execute("begin").await?;
-    let done = async {
-        let verdict = match &background {
-            Some(background) => Some(queue(client, background).await?),
-            None => None,
-        };
-        let work = async {
-            client.simple_query(prelude).await?;
-            client.execute(sql, params).await
-        }
-        .await;
-        if let Some(verdict) = verdict
-            && let Some(refusal) = verdict.await.unwrap_or(Ok(None))?
-        {
-            refuse(client, &refusal).await?;
-        }
-        let n = work?;
-        client.batch_execute("commit").await?;
-        Ok(n)
-    }
-    .await;
-    if done.is_err() {
-        let _ = client.batch_execute("rollback").await;
-    }
-    done
 }
 
 /// Begins a transaction on `client` that is never fenced, for `why`.

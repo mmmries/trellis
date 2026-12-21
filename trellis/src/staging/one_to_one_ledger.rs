@@ -425,7 +425,8 @@ fn update_statement(ledger: &LedgerRef, predicate: bool) -> String {
         #[cfg(any(test, feature = "test-util"))]
         let (no_visibility, no_position) = (
             crate::plant::fires(crate::plant::Plant::Join1LsnOnly, ledger.hidden),
-            crate::plant::fires(crate::plant::Plant::Join1VisOnly, ledger.hidden),
+            crate::plant::fires(crate::plant::Plant::Join1VisOnly, ledger.hidden)
+                || crate::plant::fires(crate::plant::Plant::I2NoLsn, !ledger.hidden),
         );
         #[cfg(not(any(test, feature = "test-util")))]
         let (no_visibility, no_position) = (false, false);

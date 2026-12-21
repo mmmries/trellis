@@ -1159,10 +1159,7 @@ const O1_USER_OBJECTS: &str = "\
 /// retrying a failing page until the keys it fails on are held and it
 /// commits. Bounded, not a wait for convergence.
 async fn drain_until_committed(pool: &trellis::pool::Pool, client: &mut Client) {
-    let outcome = seal::seal_phase1_waiting(client).await;
-    seal::seal_phase2(client, outcome.sealed_seg_seq, "wake")
-        .await
-        .expect("seal phase 2");
+    let outcome = seal::seal(client, "wake").await.expect("seal");
     for _ in 0..20 {
         match apply::drain_once(
             pool,

@@ -13,16 +13,21 @@ The code is `staging::build`.
 Once the reconcile pass finds a definition ready
 ([01](01-capture-by-triggers.md#which-definitions-may-start-a-build)), one
 transaction moves it `waiting_to_backfill -> backfilling`, enqueues its plan
-job and records `build_seg`, the segment active at its commit. From that commit
+job and records its own transaction id as `build_xid`. From that commit
 Apply folds every change to the source into the definition, as for a `live`
 one, so nothing needs a catch-up afterwards. Registration only registers.
+The start takes no lock a seal waits on.
 
-Every change committed before the start is in a batch at or below
-`build_seg`, since seal phase 1 can't move the active segment until the start
-commits. A 1-1 page re-derives rather than applies the keys of such a batch,
-whose images may be stale
-([05](05-apply-and-exactly-once-deltas.md#absolute-writes-do-not-commute-the-1-1-ledger));
-an aggregate's sides commute and need no such rule.
+A 1-1 page predates the start when `S_{first-1}`, the fence below its oldest
+batch, does not show `build_xid`, or there is no such fence. Its images may
+be stale, so it re-derives rather than applies the keys it holds
+([05](05-apply-and-exactly-once-deltas.md#absolute-writes-do-not-commute-the-1-1-ledger)).
+Every page reads its definitions after it claims, so a page that missed the
+start drained a batch fenced before the start committed. Every older batch's
+lower fence is older still and misses the start too, so its page
+re-derives. A start a release before 0.5.0 recorded has only `build_seg`,
+the segment then active, and a page whose oldest batch is at or below it
+predates. An aggregate's sides commute and need no such rule.
 
 ## A 1-1 build: Re-derive over chunks
 
@@ -127,7 +132,9 @@ structure, applied while pages apply. Its statements are in
 [the group basis](group-basis.md#absolute-writes): a fresh build or a resume
 inserts each group with no hidden row from its own read and locks the rest,
 which a later statement rewrites from a new snapshot; a rebuild in place locks
-every group, then replaces them all from one snapshot. The zero-group GC
+every group, then replaces them all from one snapshot. A rebuild in place and
+every `JOIN` step read the ring after the source, in a savepoint they roll
+back, so they hold no ring slot to their commit. The zero-group GC
 collects nothing of the definition from the build's start to its commit.
 
 - **Over a partitioned source**, or a partitioned table of a `JOIN`, the write

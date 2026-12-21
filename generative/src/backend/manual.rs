@@ -43,8 +43,8 @@ use trellis::dev::defs::{
 };
 use trellis::dev::pool::Pool;
 use trellis::dev::staging::{
-    StagingError, has_pending as staging_has_pending, retire_drained_segments,
-    seal_if_active_nonempty, seal_phase1, seal_phase2,
+    StagingError, has_pending as staging_has_pending, retire_drained_segments, rotate, seal,
+    seal_if_due,
 };
 use trellis::{Client as EngineClient, ClientError, ClientOptions, Config};
 
@@ -108,11 +108,10 @@ const _: () = assert!(SERVER_STOP_RECLAIM_TTL.as_secs() * 3 <= QUIESCE_TIMEOUT.a
 /// between two of its own checks that the two sealed segments are
 /// consecutive.
 ///
-/// The tick's other jobs don't run after that first one either: retirement
-/// (both seal helpers retire on `RingFull` themselves), stuck-seal recovery
-/// (every seal here runs both phases at once, so none sticks), reclaiming
-/// stale claims (no worker dies), and further reconcile passes. A pin that
-/// needs any of those keeps a real interval.
+/// The tick's other jobs don't run after that first one either: rotation
+/// and retirement ([`ManualBackend::force_seal_active_segment`] rotates and
+/// retires itself), reclaiming stale claims (no worker dies), and further
+/// reconcile passes. A pin that needs any of those keeps a real interval.
 pub const SEAL_ON_DEMAND_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// How long [`ManualBackend::restart`] waits for the old client's
@@ -1175,65 +1174,38 @@ impl ManualBackend {
     }
 
     /// Forces whatever is currently active in the ring to seal immediately,
-    /// returning the sealed segment's `seg_seq`: a direct
-    /// wrapper around `trellis::dev::staging::seal_phase1`/`seal_phase2`, the
-    /// same two-phase seal the engine's own maintenance loop performs on its
-    /// normal cadence. Sealing one change into its own segment, then a later
-    /// change into a strictly later one, lands the two in different segments
-    /// deterministically instead of hoping a maintenance tick's timing does
-    /// it for you.
+    /// returning the sealed segment's `seg_seq`: a direct wrapper around
+    /// `trellis::dev::staging::seal`, the same one-transaction seal the
+    /// engine's own maintenance loop performs on its normal cadence. Sealing
+    /// one change into its own segment, then a later change into a strictly
+    /// later one, lands the two in different segments deterministically
+    /// instead of hoping a maintenance tick's timing does it for you.
     ///
     /// Callers **must** first confirm the change they mean to seal is in
     /// the ring ([`ManualBackend::has_pending`]) — see that method's doc
     /// comment.
     ///
-    /// `seal_phase1`'s three refusals (`RingFull`, `SealGateBlocked`,
-    /// `Raced`) are backpressure the caller must retry through, not
-    /// failures (see its doc comment), so this retries them the way the
-    /// engine's own `seal_if_active_nonempty` does. On `RingFull` it runs a
-    /// retirement pass first. Nothing else in this harness retires a
-    /// drained slot: only the engine's maintenance tick does. Without that
-    /// pass, whether the next slot is free depends on whether a tick
-    /// happened to land between the slot's occupant becoming retirable and
-    /// this call. If the ring is really full of undrained work (a
-    /// maintenance tick sealed an extra segment just before this call and
-    /// the drain workers haven't caught up), the retry waits for the
-    /// workers to drain it, bounded by [`QUIESCE_TIMEOUT`] like
-    /// [`ManualBackend::quiesce`]. After that the last refusal is returned
-    /// as the error.
+    /// Before the seal it runs a retirement pass and a rotation when the
+    /// next slot is free, as the engine's tick does: nothing else in this
+    /// harness turns the ring. A seal needs no free slot, so a deferred
+    /// rotation is no refusal. `Raced` (a tick's seal got there first) is
+    /// retried.
     ///
     /// This module is the one place the backend seam allows direct access
     /// to `trellis::staging`'s seal machinery — see the module doc comment
     /// and [`ManualBackend::max_bucket_count`]'s own precedent for the same
     /// door.
     pub async fn force_seal_active_segment(&mut self) -> Result<i64, ManualBackendError> {
-        const INITIAL_BACKOFF: Duration = Duration::from_millis(5);
-        const MAX_BACKOFF: Duration = Duration::from_millis(250);
-        let started = std::time::Instant::now();
-        let mut backoff = INITIAL_BACKOFF;
-        let outcome = loop {
-            let refusal = match seal_phase1(&mut self.raw).await {
-                Ok(outcome) => break outcome,
-                Err(StagingError::Raced) => continue,
-                Err(err @ StagingError::RingFull { .. }) => {
-                    if !retire_drained_segments(&mut self.raw).await?.is_empty() {
-                        continue;
-                    }
-                    err
-                }
-                Err(err @ StagingError::SealGateBlocked) => err,
-                Err(other) => return Err(other.into()),
-            };
-            let waited = started.elapsed();
-            if waited >= QUIESCE_TIMEOUT {
-                return Err(refusal.into());
-            }
-            tokio::time::sleep(backoff.min(QUIESCE_TIMEOUT - waited)).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
-        };
+        retire_drained_segments(&mut self.raw).await?;
+        rotate(&mut self.raw).await?;
         let wake_channel = self.wake_channel();
-        seal_phase2(&self.raw, outcome.sealed_seg_seq, &wake_channel).await?;
-        Ok(outcome.sealed_seg_seq)
+        loop {
+            match seal(&mut self.raw, &wake_channel).await {
+                Ok(outcome) => return Ok(outcome.sealed_seg_seq),
+                Err(StagingError::Raced) => continue,
+                Err(other) => return Err(other.into()),
+            }
+        }
     }
 
     /// [`Backend::quiesce`](super::Backend::quiesce), or with
@@ -1300,7 +1272,7 @@ impl ManualBackend {
     /// only a seal makes them drainable.
     ///
     /// Each pass seals the active segment if it holds anything, with the
-    /// tick's own seal step (`seal_if_active_nonempty`), then checks
+    /// tick's own seal step (`seal_if_due`), then checks
     /// [`sql::settled`]. It backs off only after a pass that found nothing
     /// to seal. Once settled, a plain quiesce confirms it, so this never
     /// returns on weaker evidence than [`Backend::quiesce`](super::Backend::quiesce)
@@ -1313,11 +1285,10 @@ impl ManualBackend {
         let wake_channel = self.wake_channel();
         let mut backoff = INITIAL_BACKOFF;
         while started.elapsed() < QUIESCE_TIMEOUT {
-            let sealed = match seal_if_active_nonempty(&mut self.raw, &wake_channel).await {
+            let sealed = match seal_if_due(&mut self.raw, &wake_channel).await {
                 Ok(outcome) => outcome.is_some(),
-                // Every slot holds an undrained segment: the workers free one.
-                // Or a tick's seal got there first.
-                Err(StagingError::RingFull { .. } | StagingError::Raced) => false,
+                // A tick's seal got there first.
+                Err(StagingError::Raced) => false,
                 Err(other) => return Err(other.into()),
             };
             if sealed {
@@ -1337,8 +1308,8 @@ impl ManualBackend {
         Ok(sql::quiesce(&self.raw, &self.defs, budget).await?)
     }
 
-    /// The channel a seal notifies (`seal_phase2` `pg_notify`s it
-    /// the instant it publishes the fence). This backend never overrides the
+    /// The channel a seal notifies (`seal` `pg_notify`s it as its
+    /// transaction commits the fence). This backend never overrides the
     /// wake channel, so it is the schema's default channel (what an engine
     /// client started with these options listens on) when no engine client has
     /// started yet to remember its own options.
@@ -2190,7 +2161,8 @@ impl super::OpApplier for ManualApplier {
 /// created in the instance schema `schema` (already quoted). Two
 /// `AFTER` row triggers on the engine's own staging registry: one on a
 /// segment's fence being published, which records the batch's bucket count
-/// and row count and every `(table, key, op)` in its slot, and one on each
+/// and row count and every `(table, key, op)` in its window (shown by its
+/// fence and not by the one before it, in any slot), and one on each
 /// `seg_claims` insert, which records which worker claimed which bucket. A
 /// retired segment's registry rows are deleted, so the audit keeps its own
 /// copy. The seal decides the bucket count and row count in the statement
@@ -2217,14 +2189,23 @@ fn drain_audit_ddl(schema: &str) -> String {
          language plpgsql as $audit$ \
          declare \
              current_burst int; \
-             ring text := '{schema}.' || quote_ident('seg_' || new.ring_slot); \
+             prev pg_snapshot; \
+             rings text; \
          begin \
              select burst into current_burst from {schema}.generative_audit_burst; \
              insert into {schema}.generative_audit_sealed \
                  values (new.seg_seq, current_burst, new.bucket_count, new.row_count); \
-             execute format('insert into {schema}.generative_audit_keys \
-                 select distinct $1, $2, src_table, key, op from %s', ring) \
-                 using new.seg_seq, current_burst; \
+             select fence_snapshot into prev from {schema}.segments \
+                 where seg_seq < new.seg_seq and fence_snapshot is not null \
+                 order by seg_seq desc limit 1; \
+             select string_agg('select src_table, key, op, row_txid from {schema}.' \
+                     || quote_ident('seg_' || slot), ' union all ') \
+                 into rings from {schema}.ring_slots; \
+             execute 'insert into {schema}.generative_audit_keys \
+                 select distinct $1, $2, src_table, key, op from (' || rings || ') r \
+                 where pg_visible_in_snapshot(row_txid, $3) \
+                   and ($4 is null or not pg_visible_in_snapshot(row_txid, $4))' \
+                 using new.seg_seq, current_burst, new.fence_snapshot, prev; \
              return null; \
          end $audit$; \
          create trigger generative_audit_on_seal after update of fence_snapshot on {schema}.segments \

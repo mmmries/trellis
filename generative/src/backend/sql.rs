@@ -31,7 +31,7 @@ use trellis::dev::staging::{
 
 use super::DefinitionState;
 use super::ring_wait::{
-    Expiry, ProgressDeadline, QuiesceBudget, await_ring, dump_state, expiry_reason,
+    ProgressDeadline, QuiesceBudget, TimedOut, await_ring, dump_state, expiry_reason,
     unbounded_holdups,
 };
 
@@ -1463,14 +1463,15 @@ pub(super) async fn quiesce_within(
     maintenance: Maintenance,
 ) -> Result<(), QuiesceError> {
     let result = quiesce_passes(raw, defs, deadline, held, maintenance).await;
-    if let Err(
-        QuiesceError::DefinitionsUnsettled { .. } | QuiesceError::PartitionsUnsettled { .. },
-    ) = &result
-    {
-        let expiry = deadline
-            .expired(Instant::now())
-            .unwrap_or(Expiry::NoProgress);
-        dump_state(raw, None, &expiry_reason(expiry, deadline)).await;
+    let settle = match &result {
+        Err(QuiesceError::DefinitionsUnsettled { .. }) => Some("definition status"),
+        Err(QuiesceError::PartitionsUnsettled { .. }) => Some("partition maintenance"),
+        _ => None,
+    };
+    if let Some(what) = settle {
+        let expiry = deadline.expired(Instant::now());
+        let timed_out = TimedOut::Settle { what, expiry };
+        dump_state(raw, None, &expiry_reason(timed_out, deadline)).await;
         // A status wait stuck behind a page retried without bound (a build's
         // drain, say) is that page's failure.
         if let Some(holdups) = unbounded_holdups(raw).await {
@@ -2061,6 +2062,9 @@ async fn txn_attempt(
             );
         }
     }
+    if !wrap.linger.is_zero() {
+        tokio::time::sleep(wrap.linger).await;
+    }
     match wrap.prepare.filter(|p| p.commit || p.hold) {
         None => {
             step!(raw.batch_execute("commit").await);
@@ -2120,6 +2124,7 @@ pub(super) async fn finish_prepared(
         return Ok(super::TxnApplied::default());
     }
     let again = TxnWrap {
+        linger: std::time::Duration::ZERO,
         prepare: None,
         rehearse: false,
         ..wrap.clone()
@@ -2264,7 +2269,7 @@ mod tests {
         assert!(retry_pause(2, early, false, 500).unwrap() >= Duration::from_millis(2));
     }
 
-    use super::super::ring_wait::{MAX_DRAIN_ATTEMPTS, await_ring_with};
+    use super::super::ring_wait::{Expiry, MAX_DRAIN_ATTEMPTS, await_ring_with};
     use super::*;
     use trellis::dev::defs::parse;
 

@@ -32,7 +32,8 @@ mod source_ddl;
 mod two_instance;
 
 pub use concurrent::{
-    ConcurrentRun, run_convergence_concurrent, run_convergence_concurrent_sampled,
+    ConcurrentRun, InterleaveExclusive, run_convergence_concurrent,
+    run_convergence_concurrent_sampled,
 };
 pub use coverage::{ConcurrentShape, Coverage, HOT_WRITES, key_space_name};
 pub use db_admin::run_convergence_with_db_admin;
@@ -353,6 +354,11 @@ pub enum RunError {
     BurstAction {
         burst: usize,
         action: BurstAction,
+        error: String,
+    },
+    /// A ring stall (#2200) of burst `burst` could not take or end its hold.
+    Stall {
+        burst: usize,
         error: String,
     },
     /// The oracle agreed with every target after burst

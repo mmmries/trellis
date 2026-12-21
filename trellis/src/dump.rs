@@ -97,7 +97,7 @@ pub const CLASSIFICATION: &[(&str, Class)] = &[
     (
         "transform_definitions",
         Class::Definition {
-            reset: r#"{"status":"waiting_to_backfill","fuse_rearmed_at":null,"build":null,"build_seg":null}"#,
+            reset: r#"{"status":"waiting_to_backfill","fuse_rearmed_at":null,"build":null,"build_seg":null,"build_xid":null}"#,
         },
     ),
     ("definition_join_tables", Class::Definition { reset: NONE }),

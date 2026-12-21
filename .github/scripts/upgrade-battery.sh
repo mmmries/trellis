@@ -22,6 +22,8 @@
 #                    old one stands by, its drains in flight end, then the candidate claims
 #                    (`trellis run`, an embedded worker, and `migrate` + define with a paged
 #                    drain in flight), audited: no old write commits after the claim
+#   ring          7b. the candidate takes over a full ring the old release wrote, with a backlog,
+#                    a dump holding every table and a batch that won't drain: no row lost or applied twice
 #   downgrade     8. the old release on a database the candidate wrote (ADR-0024)
 #   rollback      9. `rollback --to` the old release, its rebuild, the hold, then forward again
 #
@@ -106,7 +108,7 @@ while [ $# -gt 0 ]; do
 done
 [ -z "$cand_ver_req" ] || [ "$cand_ver_req" = none ] || [[ "$cand_ver_req" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
   die "--candidate-version $cand_ver_req is not a version (want e.g. 0.3.0, or none)"
-all_steps="migrations definitions grammar inflight structure pgrestore basebackup clients mixed downgrade rollback"
+all_steps="migrations definitions grammar inflight structure pgrestore basebackup clients mixed ring downgrade rollback"
 [ ${#steps[@]} -gt 0 ] || read -r -a steps <<< "$all_steps"
 for s in "${steps[@]}"; do
   case " $all_steps " in *" $s "*) ;; *) die "unknown step $s (steps: $all_steps)" ;; esac
@@ -384,8 +386,12 @@ held_key_of() { [ "$(scalar "$1" "$2" "select count(*) from trellis.poison p joi
 builds_in_flight() { [ "$(scalar "$1" "$2" "select count(*) from trellis.transform_definitions where status = 'backfilling'")" -ge "$3" ]; }
 paused_columns() { scalar "$1" "$2" "select count(*) from trellis.column_status where transform_table ~ '(^|[.])orders_wide$' and column_name = 'plus3'"; }
 
-ring_rows() { # port db: rows in the ring's segment tables
-  scalar "$1" "$2" "select coalesce(sum((xpath('/row/c/text()', query_to_xml(format('select count(*) c from trellis.%I', relname), false, true, '')))[1]::text::bigint), 0) from pg_class where relnamespace = 'trellis'::regnamespace and relname ~ '^seg_[0-9]+\$'"
+ring_rows() { # port db: rows in the ring's segment tables (no XML: not every server is built with libxml)
+  local t q=""
+  for t in $(scalar "$1" "$2" "select relname from pg_class where relnamespace = 'trellis'::regnamespace and relkind = 'r' and relname ~ '^seg_[0-9]+\$'"); do
+    q="$q + (select count(*) from trellis.$t)"
+  done
+  scalar "$1" "$2" "select 0$q"
 }
 
 # ---------------------------------------------------------------- the old build
@@ -578,7 +584,7 @@ mkdir -p "$work/cluster-a"
 start_cluster "$work/cluster-a" "$port"
 pg_major=$("$pg_bin/psql" -X -At -h 127.0.0.1 -p "$port" -U postgres -d postgres -c "show server_version_num")
 [ "$pg_major" -ge 150000 ] || die "PostgreSQL 15 or later is required (partitioned sources); this is $pg_major"
-for d in shapes inflight ctl mixed mixedemb mixedpage clients keys consts; do sql "$port" postgres -c "create database $d"; done
+for d in shapes inflight ctl mixed mixedemb mixedpage ring clients keys consts; do sql "$port" postgres -c "create database $d"; done
 # The mixed step runs the old release as a role of its own, so the audit tells
 # its writes from the candidate's whatever application_name a transaction sets.
 sql "$port" postgres -c "create role trellis_old superuser login"
@@ -1797,6 +1803,115 @@ rollback_with_floors() {
   stop_run cand-rb2
 }
 
+# ring_takeover: the candidate's `trellis run` takes over a ring the old
+# release filled (#2199): the old release stages and seals with no drain
+# thread until the ring is full and a backlog sits in the active slot, then
+# the candidate starts while a dump-shaped session holds ACCESS SHARE on
+# every table (as pg_dump does) and another holds the 1-1 target `q_copy`,
+# so the batches with `q` rows can't drain. Writers run throughout. Every
+# key is written by the writers alone, so the targets equal a recompute only
+# if no ring row was lost or applied twice across the switch.
+ring_takeover() {
+  local db=ring dump_secs=20 stall_secs=40 t0 secs states full iters dump_pid stall_pid
+  sql "$port" "$db" -c "create table r(id bigint primary key, g bigint not null, v bigint not null)" \
+    -c "create index on r(g)" -c "create table q(id bigint primary key, v bigint not null)" \
+    -c "insert into r select g, g % 11, g from generate_series(1, 2000) g" \
+    -c "insert into q select g, g from generate_series(1, 500) g"
+  seed_rows=$((seed_rows + 2500))
+  apply_old "$db" 'TRANSFORM r_agg FROM r GROUP BY g SELECT g AS g, COUNT(*) AS n, SUM(v) AS s' || { record FAIL ring "$old_tag refused a definition (see $logs/apply-old.log)"; return 0; }
+  apply_old "$db" 'TRANSFORM r_copy FROM r SELECT g AS g, v AS v' || { record FAIL ring "$old_tag refused a definition (see $logs/apply-old.log)"; return 0; }
+  apply_old "$db" 'TRANSFORM q_copy FROM q SELECT v AS v' || { record FAIL ring "$old_tag refused a definition (see $logs/apply-old.log)"; return 0; }
+  run_bg old-ring "$port" "$db" "$old_bin"
+  WAIT=180 wait_all "$port" "$db" "$old_bin" live r_agg r_copy q_copy || { record FAIL ring "$old_tag did not bring the definitions live"; stop_run old-ring; return 0; }
+  : >"$work/ring-writers.on"; : >"$work/ring-iters.log"
+  (
+    while [ -e "$work/ring-writers.on" ]; do
+      sql "$port" "$db" -c "insert into r select 100000 + (random()*900000)::int, (random()*10)::int, (random()*1000)::int from generate_series(1,20) on conflict do nothing" \
+        -c "update r set v = v + 1 where id in (select 1 + (random()*1999)::int from generate_series(1,20))" \
+        -c "update r set g = (random()*10)::int where id in (select 1 + (random()*1999)::int from generate_series(1,5))" \
+        -c "delete from r where id in (select 100000 + (random()*900000)::int from generate_series(1,10))" \
+        -c "insert into q select (random()*2000)::int, (random()*1000)::int from generate_series(1,10) on conflict (id) do update set v = excluded.v" \
+        >>"$logs/ring-writers.log" 2>&1 || true
+      echo >>"$work/ring-iters.log"
+      sleep 0.02
+    done
+  ) &
+  bg_pids+=("$!")
+  sleep 3
+  # The old release stages and seals, but drains nothing: the ring fills,
+  # every slot owned by a registry row (a drained one keeps its slot until
+  # its successor drains), so its next seal is RingFull.
+  stop_run old-ring
+  run_bg old-ring-stage "$port" "$db" "$old_bin" --drain-threads 0
+  full=0
+  for _ in $(seq 1 60); do
+    if [ "$(scalar "$port" "$db" "select count(distinct ring_slot) from trellis.segments")" -ge 4 ]; then full=1; break; fi
+    sleep 0.5
+  done
+  sleep 4
+  states=$(scalar "$port" "$db" "select string_agg(seg_seq || ':' || ring_slot || ':' || state || case when fence_snapshot is null then '/unfenced' else '' end, ' ' order by seg_seq) from trellis.segments")
+  if [ "$full" -eq 1 ]; then
+    record PASS ring "$old_tag filled the ring: $states, $(ring_rows "$port" "$db") ring rows"
+  else
+    record FAIL ring "precondition: $old_tag did not fill the ring ($states)"
+  fi
+  # A dump in progress (every table's ACCESS SHARE and a snapshot), and a
+  # lock on q_copy that holds every batch with q rows.
+  sql "$port" "$db" -c "begin isolation level repeatable read" \
+    -c "do \$\$ declare t regclass; begin for t in select c.oid::regclass from pg_class c where c.relkind in ('r','p') and c.relnamespace in ('trellis'::regnamespace, 'public'::regnamespace) and c.relname <> 'q_copy' order by c.oid loop execute format('lock table %s in access share mode', t); end loop; end \$\$" \
+    -c "select pg_sleep($dump_secs)" -c "commit" >>"$logs/ring-dump.log" 2>&1 &
+  dump_pid=$!; bg_pids+=("$dump_pid")
+  sql "$port" "$db" -c "begin" -c "lock table public.q_copy in access exclusive mode" \
+    -c "select pg_sleep($stall_secs)" -c "commit" >>"$logs/ring-stall.log" 2>&1 &
+  stall_pid=$!; bg_pids+=("$stall_pid")
+  sleep 1
+  t0=$(date +%s)
+  run_bg new-ring "$port" "$db" "$candidate_bin"
+  if wait_for 180 "the claim" owner_is "$port" "$db" "$cand_ver" && run_alive new-ring; then
+    secs=$(($(date +%s) - t0))
+    record PASS ring "the candidate claimed the full ring ${secs}s after it started (the dump held it for up to ${dump_secs}s)"
+    record INFO ring "slot table at the claim: $(scalar "$port" "$db" "select string_agg(slot || ':' || state || coalesce(':' || rot_xid::text, ''), ' ' order by slot) from trellis.ring_slots")"
+  else
+    record FAIL ring "the candidate did not claim within 180 s (log: $(tail -c 300 "$logs/run-new-ring.log" | tr '\n' ' '))"
+  fi
+  wait "$dump_pid" "$stall_pid" || record FAIL ring "the dump or the stall session failed (see $logs/ring-dump.log, $logs/ring-stall.log)"
+  sleep 5
+  rm -f "$work/ring-writers.on"; sleep 1
+  iters=$(wc -l <"$work/ring-iters.log")
+  writer_iters_total=$((writer_iters_total + iters * 65 / 80))
+  run_alive old-ring-stage && record PASS ring "$old_tag stays up, standing by" || record FAIL ring "$old_tag exited: $(tail -c 240 "$logs/run-old-ring-stage.log" | tr '\n' ' ')"
+  WAIT=240 wait_all "$port" "$db" "$candidate_bin" live r_agg r_copy q_copy || record FAIL ring "not live after the stall: $(status_lines "$port" "$db" "$candidate_bin" | tr '\n' ' ')"
+  wait_for 240 "the targets to equal a recompute" ring_exact "$db" || true
+  if ring_exact "$db"; then
+    record PASS ring "r_agg, r_copy and q_copy equal a recompute after $iters writer iterations across the switch"
+  else
+    record FAIL ring "a target differs from a recompute: $(ring_diff "$db")"
+  fi
+  check_self "$port" "$db" ring r_agg r_copy q_copy
+  wait_for 120 "the ring to drain" ring_drained "$db" || true
+  ring_drained "$db" && record PASS ring "the ring drained and retired: $(scalar "$port" "$db" "select string_agg(slot || ':' || state, ' ' order by slot) from trellis.ring_slots")" ||
+    record FAIL ring "the ring did not drain: $(scalar "$port" "$db" "select string_agg(seg_seq || ':' || state, ' ' order by seg_seq) from trellis.segments")"
+  stop_run new-ring; stop_run old-ring-stage
+}
+ring_diff() { # db: rows where each target differs from a recompute
+  scalar "$port" "$1" "select 'r_agg=' || (select count(*) from ((select g, count(*)::bigint, sum(v) from r group by g except select g, n, s from r_agg) union all (select g, n, s from r_agg except select g, count(*)::bigint, sum(v) from r group by g)) d)
+     || ' r_copy=' || (select count(*) from ((select id, g, v from r except select id, g, v from r_copy) union all (select id, g, v from r_copy except select id, g, v from r)) d)
+     || ' q_copy=' || (select count(*) from ((select id, v from q except select id, v from q_copy) union all (select id, v from q_copy except select id, v from q)) d)"
+}
+ring_exact() { [ "$(ring_diff "$1")" = "r_agg=0 r_copy=0 q_copy=0" ]; } # db
+ring_drained() { [ "$(scalar "$port" "$1" "select count(*) from trellis.segments where state <> 'drained' and state <> 'active'")" = 0 ]; } # db
+
+if want ring; then
+  say "7b. the candidate takes over a full ring $old_tag wrote"
+  if [ "$(ver_cmp "$old_rel" 0.4.0)" -lt 0 ]; then
+    record INFO ring "not run: written for a one-batch-per-slot ring from 0.4.x"
+  else
+    ring_takeover
+  fi
+else
+  record SKIP ring "not selected"
+fi
+
 if want downgrade; then
   say "8. rollback: $old_tag against a database the candidate wrote"
   stop_run new-shapes; stop_run new-inflight
@@ -1935,6 +2050,7 @@ if want rollback; then
 else
   record SKIP rollback "not selected"
 fi
+
 
 # ---------------------------------------------------------------- summary
 stop_run new-shapes 2>/dev/null || true; stop_run new-inflight 2>/dev/null || true

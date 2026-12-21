@@ -536,6 +536,64 @@ pub struct ConcurrentPlan {
     /// Application triggers and foreign keys on the sources (#2181),
     /// installed with the tables, before any definition.
     pub wiring: Vec<Wiring>,
+    /// Stalls on the ring the run holds while bursts write (#2200).
+    pub stalls: Vec<TimedStall>,
+}
+
+/// A [`RingStall`] in a [`ConcurrentPlan`]: it starts once `after` of burst
+/// `burst`'s ops have been applied and holds for at least `hold`, and until
+/// the burst's lanes have all finished (a [`RingStall::HeldPage`], for
+/// `hold` alone), so writes, seals, drains and retires go on under it. One
+/// whose `hold` outlasts the lanes holds into the burst's quiesce, which
+/// waits it out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedStall {
+    pub burst: usize,
+    pub after: usize,
+    pub stall: RingStall,
+    pub hold: std::time::Duration,
+}
+
+/// Something that holds the ring back without changing what the sources
+/// hold (#2200): an oracle identity, as a database administrator's or an
+/// application's long transaction is. A writer held open across seals is a
+/// drawn transaction's [`TxnWrap::linger`] instead, since its writes must be
+/// the program's own.
+///
+/// A new stall is a variant here, its session statements in
+/// `crate::run::concurrent`'s `hold_stall`, and its draw in
+/// `crate::generate::ring_stall`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RingStall {
+    /// `ACCESS SHARE` on every ring slot, as `pg_dump` takes: a slot's
+    /// retire, which needs `ACCESS EXCLUSIVE NOWAIT`, gives up until it ends.
+    ShareLockRing,
+    /// A `REPEATABLE READ` transaction that holds its first statement's
+    /// snapshot, with no transaction id and no table lock: the oldest `xmin`
+    /// every vacuum and horizon waits on.
+    LongSnapshot,
+    /// The next drain page or build chunk that reaches its entry-lock step
+    /// waits there for the stall's `hold`
+    /// (`trellis::dev::interleave::hold_next_page`), holding its claim, so
+    /// later batches drain past it.
+    HeldPage,
+}
+
+impl RingStall {
+    pub const ALL: &'static [RingStall] = &[
+        RingStall::ShareLockRing,
+        RingStall::LongSnapshot,
+        RingStall::HeldPage,
+    ];
+
+    /// The stall's name in a coverage report.
+    pub fn name(self) -> &'static str {
+        match self {
+            RingStall::ShareLockRing => "share_lock_ring",
+            RingStall::LongSnapshot => "long_snapshot",
+            RingStall::HeldPage => "held_page",
+        }
+    }
 }
 
 /// A steady load on the engine, for a whole [`ConcurrentPlan`].
@@ -1122,6 +1180,10 @@ pub struct TxnWrap {
     /// How long it waits after the read and after each op but the last, as
     /// an application doing work between statements does.
     pub think: std::time::Duration,
+    /// How long it stays open after its last op, before it commits or
+    /// prepares: a writer in flight across seals, the `ring_stall` shape's
+    /// held writer (#2200). Zero in every other shape.
+    pub linger: std::time::Duration,
     /// Whether it runs once and rolls back before the run that commits.
     pub rehearse: bool,
     pub savepoint: Option<SavepointWrap>,

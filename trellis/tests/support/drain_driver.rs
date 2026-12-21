@@ -2,7 +2,7 @@
 //!
 //! Source writes go through trigger capture, installed by hand with
 //! `capture::install`, since the client doesn't install it yet
-//! (C5). The driver seals both phases itself, and drains one batch at a time
+//! (C5). The driver seals itself, and drains one batch at a time
 //! with `drain_once` on a worker name the test picks, optionally frozen at a
 //! [`PausePoint`] (`trellis::staging::interleave`). Nothing here waits for
 //! convergence. The waits are [`Driver::wait_blocked_behind`], for a backend
@@ -57,6 +57,17 @@ pub fn split_seed(ddl: &str) -> (String, String) {
 /// Opens a plain connection to `dsn` with the engine's schema on the path.
 pub use pipeline::connect;
 
+/// How far [`Driver::start_inner`] takes the definitions' builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Builds {
+    /// Run to `live`, and the pipeline settled.
+    Run,
+    /// Started, their jobs unclaimed.
+    Start,
+    /// Not started: `waiting_to_backfill`.
+    None,
+}
+
 /// Fields drop in declaration order: the clients first, then the database,
 /// then the cluster, so `TestDatabase::drop`'s `dropdb` runs against a live
 /// server instead of retrying against a stopped one and leaking.
@@ -109,7 +120,7 @@ impl Driver {
             columns,
             definitions,
             captured,
-            true,
+            Builds::Run,
             None,
         )
         .await
@@ -132,7 +143,7 @@ impl Driver {
             columns,
             definitions,
             captured,
-            false,
+            Builds::Start,
             None,
         )
         .await
@@ -155,10 +166,39 @@ impl Driver {
             columns,
             definitions,
             captured,
-            true,
+            Builds::Run,
             Some(lead),
         )
         .await
+    }
+
+    /// [`Self::start`] with the definitions only registered
+    /// (`waiting_to_backfill`): capture is installed, so writes are staged,
+    /// and no build starts until the test calls [`Self::start_builds`].
+    pub async fn start_registered(
+        source_ddl: &str,
+        columns: &[(&str, ValueType)],
+        definitions: &[&str],
+        captured: &[&str],
+    ) -> Self {
+        Self::start_inner(
+            &[],
+            source_ddl,
+            columns,
+            definitions,
+            captured,
+            Builds::None,
+            None,
+        )
+        .await
+    }
+
+    /// Starts every registered definition's build, as the staging worker
+    /// does, leaving its jobs unclaimed.
+    pub async fn start_builds(&self) {
+        harness::start_registered_builds(&self.db.pool)
+            .await
+            .expect("start the builds");
     }
 
     async fn start_inner(
@@ -167,7 +207,7 @@ impl Driver {
         columns: &[(&str, ValueType)],
         definitions: &[&str],
         captured: &[&str],
-        built: bool,
+        builds: Builds,
         epoch_lead: Option<u32>,
     ) -> Self {
         let cluster = TestCluster::start();
@@ -223,12 +263,12 @@ impl Driver {
         }
         phases.push(("capture_install", started.elapsed()));
         let started = Instant::now();
-        if built {
-            harness::settle_builds(&db.pool).await;
-        } else {
-            harness::start_registered_builds(&db.pool)
+        match builds {
+            Builds::Run => harness::settle_builds(&db.pool).await,
+            Builds::Start => harness::start_registered_builds(&db.pool)
                 .await
-                .expect("start the builds");
+                .expect("start the builds"),
+            Builds::None => {}
         }
         let mut driver = Driver {
             cluster,
@@ -238,7 +278,7 @@ impl Driver {
             next_lock: AtomicI64::new(623_000),
             phases,
         };
-        if !built {
+        if builds != Builds::Run {
             return driver;
         }
         driver.settle().await;
@@ -334,20 +374,10 @@ impl Driver {
         self.settle().await;
     }
 
-    /// [`pipeline::seal`]: seals both phases and returns the sealed batch,
-    /// waiting out the seal gate's or a full ring's backpressure.
+    /// [`pipeline::seal`]: seals and returns the sealed batch, rotating the
+    /// ring when the next slot is free.
     pub async fn seal(&mut self) -> i64 {
         pipeline::seal(&mut self.ctl).await
-    }
-
-    /// [`pipeline::seal_within`].
-    pub async fn seal_within(&mut self, wait: Duration) -> Result<i64, String> {
-        pipeline::seal_within(&mut self.ctl, wait).await
-    }
-
-    /// [`pipeline::try_seal`].
-    pub async fn try_seal(&mut self) -> Option<i64> {
-        pipeline::try_seal(&mut self.ctl).await
     }
 
     /// Stages an image-less `Recompute` (today's Re-derive request) for each

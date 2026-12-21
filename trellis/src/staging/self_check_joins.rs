@@ -62,6 +62,7 @@ use crate::pool::{Pool, quote_ident};
 use super::ImageColumns;
 use super::group_basis::exact_sums::SumKind;
 use super::group_basis::{self, SumPart};
+use super::page::PendingFence;
 use super::self_check::{
     AuditRender, ComparePass, Divergence, SelfCheckError, SelfCheckScope, render_audit,
 };
@@ -461,6 +462,8 @@ struct Audit<'a> {
     /// What each side's ring images are read as ([`Ring::columns`]).
     from_columns: ImageColumns,
     joined_columns: ImageColumns,
+    /// `S_P`, read ahead of the page ([`Ring::fence`]).
+    fence: PendingFence,
 }
 
 impl Audit<'_> {
@@ -509,6 +512,7 @@ impl Audit<'_> {
                 transform_id: self.id,
                 tag: "a",
                 columns: self.from_columns.clone(),
+                fence: self.fence.clone(),
             },
             JoinSide::Joined(_) => Ring {
                 src_table: self.joined_src,
@@ -517,6 +521,7 @@ impl Audit<'_> {
                 transform_id: self.id,
                 tag: "b",
                 columns: self.joined_columns.clone(),
+                fence: self.fence.clone(),
             },
         }
     }
@@ -1189,8 +1194,10 @@ async fn build_audit<'a>(
         joined_basis: Vec::new(),
         from_columns: ImageColumns::default(),
         joined_columns: ImageColumns::default(),
+        fence: PendingFence::default(),
     };
     let client = pool.get().await?;
+    audit.fence = PendingFence::read(&**client).await?;
     for side in [JoinSide::From, spec::JOINED] {
         let reads = spec::side_columns(&def.def, side);
         let (source, pk) = match side {

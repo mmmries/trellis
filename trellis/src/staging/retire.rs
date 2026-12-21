@@ -11,7 +11,7 @@
 //! prefix alone ([`prune_registry`]).
 //!
 //! [`retire_drained_segments`] is the retirement pass, run by
-//! [`crate::client`]'s maintenance loop and as `seal_if_active_nonempty`'s
+//! [`crate::client`]'s maintenance loop and as `rotate_if_due`'s
 //! one `RingFull` retry
 //! (docs/staging-and-claiming/06-cleanup-and-reclaim.md#who-runs-the-sweeps).
 //!
@@ -321,7 +321,8 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
         .execute(
             &format!(
                 "with pfx as materialized ({prefix}) \
-                 update ring_slots r set state = 'free', rot_xid = null, rotated_at = null \
+                 update ring_slots r set state = 'free', rot_xid = null, rotated_at = null, \
+                     retired_rot_xid = r.rot_xid \
                  where r.slot = $1 and r.state = 'retiring' \
                    and r.rot_xid = $2::text::xid8 and {b}",
                 prefix = super::page::pending_prefix_sql(),
@@ -365,12 +366,16 @@ pub async fn lock_writers(client: &Client, relation: &str) -> Result<Vec<String>
 /// `S_P` and every row above it are kept: batch `P + 1`'s window and every
 /// pending read need `S_P`. Nothing ties a row's deletion to its slot's
 /// truncation: a slot holds rows of any batch its writers' commits fell in.
+/// The rows are locked in `seg_seq` order, as a page's completion and a
+/// restore's response take them, so a prune never deadlocks against either.
 async fn prune_registry(client: &Client) -> Result<(), StagingError> {
     crate::fence::execute(
         client,
         &format!(
-            "with pfx as materialized ({prefix}) \
-             delete from segments where seg_seq < (select base from pfx)",
+            "with pfx as materialized ({prefix}), \
+             doomed as materialized (select seg_seq from segments \
+               where seg_seq < (select base from pfx) order by seg_seq for update) \
+             delete from segments where seg_seq in (select seg_seq from doomed)",
             prefix = super::page::pending_prefix_sql(),
         ),
         &[],

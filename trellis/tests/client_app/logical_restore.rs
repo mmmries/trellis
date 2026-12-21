@@ -244,6 +244,23 @@ async fn original(cluster: &TestCluster) -> Original {
     .await
     .expect("stale copies");
     assert!(count(&raw, &format!("select count(*) from seg_{slot}")).await >= 6);
+    // A slot waiting on one of the original cluster's xids, as a rotation
+    // leaves it (an empty one, so the original retires it harmlessly).
+    raw.execute(
+        "update ring_slots set state = 'retiring', rot_xid = '3', rotated_at = now() \
+         where slot = ($1::smallint + 3) % 4 and state = 'free'",
+        &[&slot],
+    )
+    .await
+    .expect("a retiring slot");
+    assert!(
+        count(
+            &raw,
+            "select count(*) from ring_slots where state = 'retiring'"
+        )
+        .await
+            > 0
+    );
 
     let dump = cluster.root().join("original.dump");
     run(Command::new("pg_dump")
@@ -286,6 +303,21 @@ async fn assert_paused_by_the_restore(raw: &Client, trellis: &Trellis) {
         ring_rows(raw).await,
         0,
         "no ring row survives the detection"
+    );
+    // The slot table held the original cluster's xids: every slot but the
+    // pointer's is retiring with no `rot_xid`, so none retires before
+    // rotation recovery takes one of this cluster's.
+    assert_eq!(
+        rows(
+            raw,
+            "select r.state, r.rot_xid::text from ring_slots r cross join segment_pointer p \
+             order by r.slot <> p.ring_slot, r.slot"
+        )
+        .await,
+        ["active", "retiring", "retiring", "retiring"]
+            .map(|state| vec![Some(state.to_string()), None])
+            .to_vec(),
+        "the restored slot table"
     );
 }
 
@@ -746,10 +778,9 @@ async fn a_drain_worker_waits_for_the_restore_response_before_its_first_claim() 
     );
 
     // A sealed segment holding a ring row.
-    let outcome = trellis::staging::seal::seal_phase1_waiting(&mut original.raw).await;
-    trellis::staging::seal::seal_phase2(&original.raw, outcome.sealed_seg_seq, "gate_test")
+    trellis::staging::seal::seal(&mut original.raw, "gate_test")
         .await
-        .expect("seal phase 2");
+        .expect("seal");
     assert!(ring_rows(&original.raw).await > 0, "the ring holds rows");
 
     // The restore signal: a stored oid that isn't the live one.
