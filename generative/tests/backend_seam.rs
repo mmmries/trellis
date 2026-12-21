@@ -258,11 +258,6 @@ async fn a_straggler_in_a_long_drained_segment_is_never_retired_away() {
         .await
         .expect("settle the install");
 
-    // Three empty seals leave the active segment empty, three past the first.
-    let first = backend.force_seal_active_segment().await.expect("seal");
-    backend.force_seal_active_segment().await.expect("seal");
-    backend.force_seal_active_segment().await.expect("seal");
-
     let (side, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
         .await
         .expect("side connection");
@@ -272,6 +267,22 @@ async fn a_straggler_in_a_long_drained_segment_is_never_retired_away() {
     side.batch_execute("set search_path = trellis")
         .await
         .expect("search path");
+
+    // Three empty seals leave the active segment empty, three past the first.
+    // The first segment's slot is read before the next two: each forced seal
+    // runs a retirement pass, which prunes its registry row once the drained
+    // prefix passes it.
+    let first = backend.force_seal_active_segment().await.expect("seal");
+    let slot: i16 = side
+        .query_one(
+            "select ring_slot from segments where seg_seq = $1",
+            &[&first],
+        )
+        .await
+        .expect("slot of the first segment")
+        .get(0);
+    backend.force_seal_active_segment().await.expect("seal");
+    backend.force_seal_active_segment().await.expect("seal");
     let drained = async {
         for _ in 0..200 {
             let undrained: i64 = side
@@ -293,14 +304,6 @@ async fn a_straggler_in_a_long_drained_segment_is_never_retired_away() {
 
     // A row lands in the first segment's slot after its fence: invisible to
     // it, so nothing applies it.
-    let slot: i16 = side
-        .query_one(
-            "select ring_slot from segments where seg_seq = $1",
-            &[&first],
-        )
-        .await
-        .expect("slot of the first segment")
-        .get(0);
     side.execute(
         &format!(
             "insert into seg_{slot} (src_table, key, op, hop_gen) \

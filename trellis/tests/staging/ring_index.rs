@@ -726,7 +726,7 @@ async fn the_seals_sizing_runs_pinned_only_with_an_in_progress_list() {
 
     insert_rows(&c, 0, 10).await;
     // Open at batch 1's fence, so batch 2's window has an in-progress list;
-    // committed before batch 2 seals, so the seal gate lets it.
+    // committed before batch 2 seals.
     let mut writer = connect_raw(db.dsn()).await;
     let open = writer.transaction().await.expect("begin");
     open.query_one(

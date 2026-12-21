@@ -177,7 +177,7 @@ pub struct ClientOptions {
     /// (ADR-0002): a segment share larger than this drains in pages of at most
     /// this many, each its own compute-and-apply transaction, so a worker's
     /// memory is bounded by this cap rather than by how large a segment grew
-    /// (a backlog built while seal was refused).
+    /// (a backlog built while drains were behind).
     /// Several small sealed segments coalesce into one drain only while their
     /// ring rows sum to at most this. Defaults to
     /// `staging::DEFAULT_DRAIN_BATCH_CAP` (100,000); peak drain memory is
@@ -1767,7 +1767,7 @@ impl Leader {
         if !failed && self.backoff.due("rotate", crate::clock::now()) {
             match staging::rotate_if_due(c).await {
                 Ok(staging::Rotation::Deferred { ring_slot }) => {
-                    crate::metrics::increment_seal_refused();
+                    crate::metrics::increment_rotation_deferred();
                     self.ring_full
                         .refused(&StagingError::RingFull { ring_slot }, crate::clock::now());
                     self.failures.succeeded("rotate");
@@ -1975,6 +1975,13 @@ impl Leader {
                 self.refused_refreshes(c, refreshes).await;
             }
             self.next_reconcile = crate::clock::now() + self.config.reconcile_interval;
+            #[cfg(any(test, feature = "test-util"))]
+            if let Ok(row) = c
+                .query_one("select pg_catalog.current_database()::text", &[])
+                .await
+            {
+                leader_passes::finished(&row.get::<_, String>(0), &self.config.schema);
+            }
         }
         failed
     }
@@ -2107,6 +2114,45 @@ impl LockSchedule {
             .unwrap_or_else(standby_poll);
         self.next = now + delay;
     }
+}
+
+/// How many reconcile passes the maintenance loops' leaders have finished,
+/// per instance, for a harness that steps the passes itself and must not
+/// start before the leader's first one (due at once on its first tick) is
+/// over: a pass of its own overlapping that one reads the table before a
+/// change and installs after it.
+#[cfg(any(test, feature = "test-util"))]
+mod leader_passes {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    static FINISHED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+    pub(super) fn finished(database: &str, schema: &str) {
+        *FINISHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_default()
+            .entry(crate::capture::reconcile::instance_key(database, schema))
+            .or_default() += 1;
+    }
+
+    pub(super) fn count(database: &str, schema: &str) -> u64 {
+        FINISHED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|m| m.get(&crate::capture::reconcile::instance_key(database, schema)))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// The reconcile passes the maintenance loop's leader of the instance in
+/// `database` and `schema` has finished in this process.
+#[cfg(any(test, feature = "test-util"))]
+pub fn leader_reconcile_passes(database: &str, schema: &str) -> u64 {
+    leader_passes::count(database, schema)
 }
 
 /// One staging-worker reconcile pass, exactly as the maintenance loop runs it
@@ -2269,19 +2315,20 @@ impl StepFailures {
     }
 }
 
-/// How long the ring must stay full before [`RingFullLog`] warns. A ring
-/// full for a tick or two is backpressure; one full for this long is a stall
-/// (drains dead or wedged, or a dump pinning the slots).
+/// How long rotation must stay deferred before [`RingFullLog`] warns. A
+/// rotation deferred for a tick or two is a slot finishing its retire; one
+/// deferred this long is a stall (drains dead or wedged, an old ring writer,
+/// or a dump pinning the slot).
 const RING_FULL_WARN_AFTER: Duration = STEP_FAILURE_WARN_INTERVAL;
 
-/// Reports the leader's refused seals (`T0185 RingFull`). Each refusal logs
-/// at `debug`: a ring that fills for a moment is normal backpressure. One
-/// that stays full for [`RING_FULL_WARN_AFTER`] warns, then at most once per
-/// [`STEP_FAILURE_WARN_INTERVAL`] while it stays full, and logs one `info`
-/// once a seal goes through again. Pure over an injected `now`.
+/// Reports the leader's deferred rotations (`T0185 RingFull`). Each logs at
+/// `debug`: a rotation deferred for a moment is normal. One that stays
+/// deferred for [`RING_FULL_WARN_AFTER`] warns, then at most once per
+/// [`STEP_FAILURE_WARN_INTERVAL`] while it stays so, and logs one `info` once
+/// a rotation goes through again. Pure over an injected `now`.
 #[derive(Default)]
 struct RingFullLog {
-    /// When the current run of refusals began, if the ring is full.
+    /// When the current run of deferrals began, if rotation is deferred.
     since: Option<Instant>,
     /// When the current run last warned, if it has.
     last_warned: Option<Instant>,
@@ -2300,21 +2347,21 @@ impl RingFullLog {
             crate::instance_log::warn!(
                 error = %error,
                 full_for_secs = full_for.as_secs(),
-                "seal refused: the ring has stayed full; drains are not keeping up or are stalled"
+                "rotation deferred: the next ring slot has stayed unretired; the active slot grows"
             );
         } else {
-            crate::instance_log::debug!(error = %error, "seal refused: the ring is full");
+            crate::instance_log::debug!(error = %error, "rotation deferred: the next ring slot is not retired");
         }
     }
 
-    /// A seal that wasn't refused for a full ring.
+    /// A rotation that went through.
     fn cleared(&mut self, now: Instant) {
         if let Some(since) = self.since.take()
             && self.last_warned.take().is_some()
         {
             crate::instance_log::info!(
                 full_for_secs = now.duration_since(since).as_secs(),
-                "the ring is no longer full; sealing again"
+                "the next ring slot retired; rotating again"
             );
         }
     }
@@ -5171,9 +5218,9 @@ mod maintenance_failure_tests {
 
     /// A full ring whose oldest segment a dead drain worker still claims:
     /// retirement cannot free a slot until that claim is reclaimed, and only
-    /// the housekeeping pass reclaims it. A refused seal (`RingFull`) is
-    /// backpressure, not a broken connection, so it must not skip that pass,
-    /// or the ring stays full for good.
+    /// the housekeeping pass reclaims it. A deferred rotation (`RingFull`) is
+    /// not a broken connection, so it must not skip that pass, or rotation
+    /// stays deferred for good.
     #[tokio::test]
     async fn a_full_ring_still_reclaims_a_dead_claim() {
         let cluster = testkit::TestCluster::start();

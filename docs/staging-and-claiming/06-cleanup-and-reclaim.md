@@ -18,7 +18,7 @@ A long transaction that never wrote the ring holds no slot back.
 The rotation marks the old slot `retiring` and gives it a `rot_xid`: an xid
 assigned after the mirror moved off the slot, so above every writer that read
 it ([03](03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror)).
-That xid is the seal's phase-2 bump. A `retiring` slot with `rot_xid` set
+A `retiring` slot with `rot_xid` set
 is truncated in three steps, each its own Read Committed statement, in this
 order:
 
@@ -54,9 +54,8 @@ it first leaves nothing to match and nothing is truncated. Until the commit the
 slot isn't `free`, so no flip rotates into it. `TRUNCATE` also makes an
 `INVALID` index valid, which `IF NOT EXISTS` alone would skip.
 
-A `retiring` slot without `rot_xid` never retires. The housekeeping pass's
-rotation recovery gives it one: the mirror set, guarded on the pointer row
-locked `FOR UPDATE`, then a fresh xid, each committed on its own.
+A `retiring` slot without `rot_xid` never retires; the next rotation step
+gives it one ([03](03-sealing-and-the-fence.md#rotation)).
 
 **An upgrade from a release before the slot table** (0.4.x, one batch per
 slot) derives it from the registry, in the migration that adds it, under the
@@ -64,7 +63,7 @@ claim's exclusive handover lock: the pointer's slot is `active`, a slot a
 registry row owns is `retiring`, and any other is `free`. A `retiring` slot
 whose owner is fenced takes the fence's `xmax` as `rot_xid`: the old seal's
 bump came before that fence, so it is above every writer of the slot. One
-whose seal was cut between its phases gets the bump from the seal's recovery.
+whose seal was cut between its phases gets one from rotation recovery.
 
 **Registry rows are pruned by the drained prefix alone.** Rows below `P`'s own
 row are deleted on each pass; `S_P` and everything above it stay, since batch
@@ -72,7 +71,8 @@ row are deleted on each pass; `S_P` and everything above it stay, since batch
 tied to a slot's truncation.
 
 **A stuck batch stops reclaim instance-wide**, not per table: `P` can't pass it,
-so no slot written to after it retires, the ring fills and seals fail. That is
+so no slot written to after it retires, rotation defers, and the active slot
+grows on disk. That is
 why no failure class must leave a batch undrainable: a genuine schema error
 pauses the definitions it reaches so the batch drains without them
 ([05](05-apply-and-exactly-once-deltas.md#failure-classification)), and
@@ -81,35 +81,32 @@ re-claims instead is a halt that pauses nothing (see 05).
 
 ## Who runs the sweeps
 
-The staging worker's maintenance loop seals on every tick (300 ms) and runs the
-**housekeeping pass** every `housekeeping_interval` (5 s, and at most a sixth of
-the reclaim TTL), whether or not the drain is busy. The pass:
+The staging worker's maintenance loop seals and then rotates on every tick
+(300 ms), each when due ([03](03-sealing-and-the-fence.md#who-seals-and-when)),
+and runs the **housekeeping pass** every `housekeeping_interval` (5 s, and at
+most a sixth of the reclaim TTL), whether or not the drain is busy. The pass:
 
-1. recovers any crashed mid-seal batch's fence ([03](03-sealing-and-the-fence.md)),
-   and any `retiring` slot's missing `rot_xid`;
-2. reclaims claims older than the reclaim window (default 30 s);
-3. retires eligible slots and prunes the registry;
-4. collects the tombstones no change can still need, and the zero groups of
+1. reclaims claims older than the reclaim window (default 30 s);
+2. retires eligible slots and prunes the registry;
+3. collects the tombstones no change can still need, and the zero groups of
    group-basis aggregates and the zero `P` and `M` cells of `JOIN`s: those
    with no basis, or whose stamp the drained prefix has passed
    ([ADR-0002](../decisions/0002-async-data-flow.md) R4,
    [ADR-0019](../decisions/0019-join-transforms.md)). A `JOIN`'s zero `T`
    groups have no basis, so each goes once no writer holds it.
 
-So a crashed seal is recovered within its 10 s age gate plus about 5 s, and a dead
-claimant's buckets are freed within the reclaim TTL plus about 5 s. A full ring
-does not change that: a refused seal still lets the pass run, and the pass is what
-frees a dead claimant's hold on the oldest batch. A tombstone collection that
+A dead claimant's buckets are freed within the reclaim TTL plus about 5 s. A
+deferred rotation does not skip the pass, which is what frees a dead claimant's
+hold on the oldest batch. A tombstone collection that
 stopped at its per-ledger cap runs again on the next tick rather than 5 s later.
 While the ring is idle, a tombstone stamped one past the empty active segment
 lives until the next two seals.
 
-The seal itself is the **liveness unblock for a saturated ring**: a seal that gets
-`RingFull` runs retirement and retries once, so a ring full of retirable slots
-never waits for the pass.
+A deferred rotation runs one retirement pass and tries again, so a ring full
+of retirable slots never waits for the pass.
 
 A deferred reclaim stays sound: every pending predicate counts non-`drained`
-batches, so it adds latency, never false convergence.
+batches, so it costs disk, never false convergence.
 
 ## Quarantine: when a change deterministically kills its worker
 

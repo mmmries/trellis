@@ -154,9 +154,9 @@ impl AwaitPlan {
     /// with the token spelled `token` and conditions 4 and 5 scoped by
     /// `held`.
     ///
-    /// Fails loud as the window does: a listed batch whose predecessor row
-    /// is gone while an older row is live (`MissingPredecessor`), or whose
-    /// predecessor has no fence (`UnfencedSealedSegment`).
+    /// Fails loud as the window does (`MissingFence`): a listed batch whose
+    /// predecessor row is gone while an older row is live, or whose
+    /// predecessor has no fence.
     fn new(
         p: Option<i64>,
         rows: &[RegistryRow],
@@ -172,16 +172,17 @@ impl AwaitPlan {
         {
             let fence = k.fence.as_deref().expect("listed batches are fenced");
             let pred = match (at(k.seg_seq - 1), k.below) {
-                (Some(pred), _) => Some(pred.fence.as_deref().ok_or(
-                    StagingError::UnfencedSealedSegment {
-                        seg_seq: pred.seg_seq,
-                    },
-                )?),
-                (None, None) => None,
-                (None, Some(below)) => {
-                    return Err(StagingError::MissingPredecessor {
+                (Some(pred), _) => {
+                    Some(pred.fence.as_deref().ok_or(StagingError::MissingFence {
                         seg_seq: k.seg_seq,
-                        below,
+                        missing: pred.seg_seq,
+                    })?)
+                }
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return Err(StagingError::MissingFence {
+                        seg_seq: k.seg_seq,
+                        missing: k.seg_seq - 1,
                     });
                 }
             };
@@ -1085,9 +1086,9 @@ mod tests {
         assert!(
             matches!(
                 err,
-                StagingError::MissingPredecessor {
+                StagingError::MissingFence {
                     seg_seq: 4,
-                    below: 2
+                    missing: 3
                 }
             ),
             "{err:?}"

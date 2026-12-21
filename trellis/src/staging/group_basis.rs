@@ -3545,7 +3545,7 @@ impl GroupTargetPlan {
              union all \
              select true, pg_catalog.pg_current_snapshot(), {stamp}, {nulls}",
             table = grouped.trim_start_matches("pg_temp."),
-            stamp = super::seal::STAMP_SQL,
+            stamp = planted_stamp(super::seal::STAMP_SQL),
             fresh = self.fresh_select(&self.group_values(), node, strict),
             nulls = nulls.join(", "),
         )
@@ -5450,13 +5450,21 @@ const SNAPSHOT_AND_STAMP: &str = concat!(
 /// [`SNAPSHOT_AND_STAMP`], or without R5's `+ 1` when the `seal_stamp_plus0`
 /// plant is armed.
 fn snapshot_and_stamp() -> std::borrow::Cow<'static, str> {
+    planted_stamp(SNAPSHOT_AND_STAMP)
+}
+
+/// `sql`, which holds [`super::seal::STAMP_SQL`] once, or with that stamp's
+/// `+ 1` dropped when the `seal_stamp_plus0` plant is armed.
+fn planted_stamp(sql: &'static str) -> std::borrow::Cow<'static, str> {
     // Planted bug: the stamp is the newest segment the snapshot sees. See
     // `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]
     if crate::plant::fires(crate::plant::Plant::SealStampPlus0, true) {
-        return SNAPSHOT_AND_STAMP.replace("0) + 1)", "0) + 0)").into();
+        debug_assert_eq!(sql.matches(super::seal::STAMP_SQL).count(), 1);
+        let planted = super::seal::STAMP_SQL.replace("0) + 1)", "0) + 0)");
+        return sql.replace(super::seal::STAMP_SQL, &planted).into();
     }
-    SNAPSHOT_AND_STAMP.into()
+    sql.into()
 }
 
 /// How an absolute write's `up` finds each group's hidden row: by `r`'s

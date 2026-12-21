@@ -85,11 +85,11 @@ deadlocked with the peer's completion. A drain page's completion takes the same 
 lock before it deletes its claims, so both follow one order: the `segments` row,
 then its `seg_claims` rows.
 
-**Never claim an unfenced batch.** Seal phase 2 publishes the fence only on a batch
-still `sealed`, so a committed `sealed → draining` flip on a batch whose fence isn't
-out yet would leave it unfenced, and undrainable, for good. The drain therefore
-checks the fence first and refuses the batch without claiming it; a fence only
-ever goes from absent to present, so a batch fenced at the check stays fenced.
+**Never claim an unfenced batch.** A seal completes an older release's unfenced
+`sealed` batch only while it is still `sealed`, so a committed `sealed → draining`
+flip on it would leave it unfenced, and undrainable, for good. The drain therefore
+checks the fence first and stops before that batch without claiming it; a fence
+only ever goes from absent to present, so a batch fenced at the check stays fenced.
 
 > **Postgres gotcha:** a data-modifying CTE that nothing references can be planned
 > away. The flip CTE must be referenced through a `count(*)` guard in the outer
@@ -280,12 +280,11 @@ would fold it to NULL and lose the truncate.
 
 A drain holds at most `ClientOptions::drain_batch_cap` folded records at once
 (100,000 by default; ADR-0002's I8). Memory is then bounded by the cap, not by how
-large a segment grew: a sealer starved by a slow drain lets the active segment
-grow at the write rate. The cap counts **folded records**, not ring rows: that is what the worker
+large a segment grew: one large transaction lands in one batch. The cap counts **folded records**, not ring rows: that is what the worker
 holds, and capping rows would cut a 1000:1 fold into pages of 100 records.
 
 **Picking the path.** The seal stores the row count of the batch's fenced window,
-both halves, as `segments.row_count` ([03](03-sealing-and-the-fence.md), "The
+every slot, as `segments.row_count` ([03](03-sealing-and-the-fence.md), "The
 batch is sized when its fence is published"). A share estimated at `row_count /
 bucket_count × buckets held` that fits the cap folds whole, with
 a `limit cap + 1` guard (the estimate assumes routes spread evenly across

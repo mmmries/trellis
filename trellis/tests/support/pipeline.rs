@@ -5,9 +5,7 @@
 //! here. [`super::drain_driver::Driver`] is built on them.
 //!
 //! Nothing here waits for convergence. [`settle`] is a bounded number of
-//! explicit rounds, and [`seal`] waits only for the seal gate's or a full
-//! ring's backpressure to clear, with a hard deadline and a panic naming
-//! what held it.
+//! explicit rounds, and [`seal`] never waits.
 //!
 //! A family target reaches it as `crate::support::pipeline`; a single-file
 //! target declares it at its root, `#[path = "support/pipeline.rs"] mod

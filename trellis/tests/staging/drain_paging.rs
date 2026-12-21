@@ -820,7 +820,7 @@ async fn an_oversized_segment_drains_alone_and_small_ones_coalesce_after_it() {
 /// whose fence isn't published yet (one an older release's seal left
 /// between its phases): `CLAIM_SQL`'s `sealed -> draining` flip would
 /// commit, and the seal completes only a segment still `sealed`, so the
-/// segment would never be fenced, and never drain. The drain refuses the
+/// segment would never be fenced, and never drain. The drain stops at the
 /// unfenced segment without claiming it, and drains it once a seal
 /// completes it.
 #[tokio::test]
@@ -837,12 +837,7 @@ async fn a_drain_never_claims_a_segment_before_its_fence_is_published() {
 
     let result = drain(&db.pool, seg, "worker", 1000, &mut DrainHooks::default()).await;
     assert!(
-        matches!(
-            result,
-            Err(ApplyError::Staging(
-                trellis::staging::StagingError::UnfencedSealedSegment { .. }
-            ))
-        ),
+        matches!(result, Ok(None)),
         "an unfenced segment can't drain yet: {result:?}"
     );
     let (state, _) = segment_state(&client, seg).await;
@@ -1678,13 +1673,8 @@ async fn lock_waiters(client: &Client, except: i32) -> Vec<(i32, String, f64)> {
 /// `lock_timeout` long inside its transaction. The transaction rolls back,
 /// the drain backs off outside any transaction with its claim kept, and
 /// retries. So while the lock is held no drain transaction stays open much
-/// past the timeout, and the sealer, whose gate waits out every transaction
-/// running when the last fence was taken, still seals. Once the lock is
+/// past the timeout, and the sealer keeps sealing. Once the lock is
 /// released the same drain call applies the batch.
-///
-/// The holder takes a table lock, which assigns no transaction id, so it
-/// doesn't hold the seal gate itself: only a drain transaction still open
-/// from before the last seal could.
 #[tokio::test]
 async fn a_drain_waits_out_a_held_lock_outside_its_transaction() {
     let cluster = TestCluster::start();
@@ -1720,10 +1710,7 @@ async fn a_drain_waits_out_a_held_lock_outside_its_transaction() {
         drain(&task_pool, seg, "worker", 1000, &mut DrainHooks::default()).await
     });
 
-    // Watch the drain's transactions for a while, sealing meanwhile. The
-    // first seal's fence is taken while a drain transaction may be open;
-    // the second seal's gate waits on that transaction, so it only passes
-    // because the transaction ended.
+    // Watch the drain's transactions for a while, sealing meanwhile.
     let hold = Duration::from_secs(3);
     let started = std::time::Instant::now();
     let mut transactions: std::collections::HashSet<(i32, String)> = Default::default();

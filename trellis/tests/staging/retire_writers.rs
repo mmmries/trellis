@@ -76,6 +76,19 @@ async fn read_mirror(writer: &Client) -> (String, i16) {
     (row.get(0), row.get::<_, i64>(1) as i16)
 }
 
+/// Takes an xid and reads sequence `seq` in one statement, as a ring writer
+/// reads the mirror and a seam writer the marker. Returns the xid (text).
+async fn read_sequence(writer: &Client, seq: &str) -> String {
+    writer
+        .query_one(
+            &format!("select pg_current_xact_id()::text, pg_sequence_last_value('{seq}')"),
+            &[],
+        )
+        .await
+        .expect("take an xid and read the sequence")
+        .get(0)
+}
+
 async fn write_ring(writer: &Client, slot: i16, key: &str) {
     writer
         .execute(
@@ -112,17 +125,36 @@ fn gid(db: &TestDatabase, what: &str) -> String {
 /// `pg_sequence_last_value` takes `ROW EXCLUSIVE` on the sequence before it
 /// reads, owned by the top-level transaction until that transaction ends.
 /// Check (a) finds the ring writers in progress by that lock
-/// (`staging::retire`'s `RING_WRITERS_SQL`), so a writer that read a slot
-/// from the mirror holds the slot until it ends. Asserted here, as a role
-/// that is not a superuser: the lock shows in `pg_locks` with the writer's
-/// `transactionid` row; it survives a rolled-back savepoint and a plpgsql
-/// exception block; it stays until the transaction ends; it shows for a
-/// prepared transaction; and it is taken before the read.
+/// (`staging::retire`'s `lock_writers_sql`), so a writer that read a slot
+/// from the mirror holds the slot until it ends ([`pin_the_sequence_lock`]).
 ///
 /// **If this fails on a new Postgres major, do not weaken it.** Retire would
 /// miss ring writers on that major; how to find them there is decided then.
 #[tokio::test]
 async fn the_mirror_read_takes_a_lock_retire_can_see() {
+    pin_the_sequence_lock("ring_slot_mirror").await;
+}
+
+/// **A seam-fed build's fence depends on the same behaviour.** Every seam
+/// writer reads `seam_marker` in the statement that takes its xid, before
+/// it checks for readers, and the fence waits for the holders of its lock
+/// below the fence (`staging::build`'s `seam_writers_finished_sql`).
+///
+/// **If this fails on a new Postgres major, do not weaken it.** The fence
+/// would miss seam writers on that major; how to find them there is decided
+/// then.
+#[tokio::test]
+async fn the_seam_marker_read_takes_a_lock_the_build_fence_can_see() {
+    pin_the_sequence_lock("seam_marker").await;
+}
+
+/// The lock `pg_sequence_last_value` takes on sequence `seq`, as a role
+/// that is not a superuser sees it through `staging::retire::lock_writers`:
+/// it shows in `pg_locks` with the writer's `transactionid` row when taken
+/// in the statement that takes the xid; it survives a rolled-back savepoint
+/// and a plpgsql exception block; it stays until the transaction ends; it
+/// shows for a prepared transaction; and it is taken before the read.
+async fn pin_the_sequence_lock(seq: &str) {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let admin = setup(&db).await;
@@ -155,13 +187,15 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
             .batch_execute("select pg_current_xact_id()")
             .await
             .expect("commit a later xid");
-        retire::ring_writers(&watcher).await.expect("ring writers")
+        retire::lock_writers(&watcher, seq)
+            .await
+            .expect("the lock's writers")
     };
 
     // A plain writer, until it ends.
     let writer = connect_raw(db.dsn()).await;
     writer.batch_execute("begin").await.expect("begin");
-    let (xid, _) = read_mirror(&writer).await;
+    let xid = read_sequence(&writer, seq).await;
     writer
         .batch_execute("insert into public.unrelated values (1); select 1")
         .await
@@ -172,10 +206,10 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
 
     // The read in a savepoint that rolls back.
     writer
-        .batch_execute(
+        .batch_execute(&format!(
             "begin; savepoint s; insert into public.unrelated values (2); \
-             select pg_sequence_last_value('ring_slot_mirror'); rollback to savepoint s",
-        )
+             select pg_sequence_last_value('{seq}'); rollback to savepoint s"
+        ))
         .await
         .expect("a read in a rolled-back savepoint");
     let xid: String = writer
@@ -192,13 +226,13 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
 
     // The read in a plpgsql exception block.
     writer
-        .batch_execute(
+        .batch_execute(&format!(
             "begin; select pg_current_xact_id(); \
              do $$ begin \
-                 perform pg_sequence_last_value('ring_slot_mirror'); \
+                 perform pg_sequence_last_value('{seq}'); \
                  raise exception 'undo the block'; \
-             exception when others then null; end $$",
-        )
+             exception when others then null; end $$"
+        ))
         .await
         .expect("a read in an exception block");
     let xid: String = writer
@@ -210,9 +244,9 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
     writer.batch_execute("rollback").await.expect("rollback");
 
     // A prepared transaction.
-    let prepared = gid(&db, "pin");
+    let prepared = gid(&db, &format!("pin_{seq}"));
     writer.batch_execute("begin").await.expect("begin");
-    let (xid, _) = read_mirror(&writer).await;
+    let xid = read_sequence(&writer, seq).await;
     writer
         .batch_execute(&format!("prepare transaction '{prepared}'"))
         .await
@@ -226,16 +260,18 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
 
     // Taken before the read: a reader queued on the lock reads the value
     // set while it waited, where one that read first would return the old.
-    let before: i64 = admin
-        .query_one("select pg_sequence_last_value('ring_slot_mirror')", &[])
+    // Null for a sequence never set (the marker); 1 to 3 fit both.
+    let before: Option<i64> = admin
+        .query_one(&format!("select pg_sequence_last_value('{seq}')"), &[])
         .await
-        .expect("the mirror")
+        .expect("the sequence")
         .get(0);
+    let moved = before.unwrap_or(0) % 3 + 1;
     let mut locker = connect_raw(db.dsn()).await;
     let lock = locker.transaction().await.expect("begin");
     // `ALTER SEQUENCE` holds `SHARE ROW EXCLUSIVE`, which the read's `ROW
     // EXCLUSIVE` queues behind (`LOCK` refuses a sequence).
-    lock.batch_execute("alter sequence ring_slot_mirror cache 1")
+    lock.batch_execute(&format!("alter sequence {seq} cache 1"))
         .await
         .expect("lock the mirror");
     let writer_pid: i32 = writer
@@ -248,8 +284,7 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
         async {
             writer
                 .query_one(
-                    "select pg_current_xact_id()::text, \
-                            pg_sequence_last_value('ring_slot_mirror')",
+                    &format!("select pg_current_xact_id()::text, pg_sequence_last_value('{seq}')"),
                     &[],
                 )
                 .await
@@ -263,8 +298,10 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
                 async || {
                     admin
                         .query_one(
-                            "select exists (select 1 from pg_locks where pid = $1 \
-                             and relation = 'ring_slot_mirror'::regclass and not granted)",
+                            &format!(
+                                "select exists (select 1 from pg_locks where pid = $1 \
+                                 and relation = '{seq}'::regclass and not granted)"
+                            ),
                             &[&writer_pid],
                         )
                         .await
@@ -273,23 +310,20 @@ async fn the_mirror_read_takes_a_lock_retire_can_see() {
                 },
             )
             .await;
-            lock.batch_execute(&format!(
-                "select setval('ring_slot_mirror', {}, true)",
-                (before + 1) % 4
-            ))
-            .await
-            .expect("move the mirror");
+            lock.batch_execute(&format!("select setval('{seq}', {moved}, true)"))
+                .await
+                .expect("move the mirror");
             lock.commit().await.expect("release the lock");
         },
     );
-    assert_eq!(read, (before + 1) % 4, "the read follows the lock");
+    assert_eq!(read, moved, "the read follows the lock");
     writer.batch_execute("rollback").await.expect("rollback");
-    admin
-        .batch_execute(&format!(
-            "select setval('ring_slot_mirror', {before}, true)"
-        ))
-        .await
-        .expect("restore the mirror");
+    if let Some(before) = before {
+        admin
+            .batch_execute(&format!("select setval('{seq}', {before}, true)"))
+            .await
+            .expect("restore the sequence");
+    }
 }
 
 /// A transaction that never read the mirror holds no slot, whatever its

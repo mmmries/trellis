@@ -717,11 +717,10 @@ fn publish_sql(
 /// `params.len() + 1` — and runs its statement through
 /// [`with_window_plan`].
 ///
-/// Fails loud rather than guess admit-all or admit-none: a `sealed` segment
-/// with no fence is the crash window (`UnfencedSealedSegment`), and so is a
-/// predecessor with none; a predecessor row that is gone while an older row
-/// is still live is `MissingPredecessor`. With no older row at all (genesis,
-/// a restore) `S_{k-1}` is empty.
+/// Fails loud rather than guess admit-all or admit-none (`MissingFence`): a
+/// segment with no fence, a predecessor with none, or a predecessor row that
+/// is gone while an older row is still live. With no older row at all
+/// (genesis, a restore) `S_{k-1}` is empty.
 pub(crate) async fn fenced_window(
     client: &impl GenericClient,
     seg_seq: i64,
@@ -729,7 +728,10 @@ pub(crate) async fn fenced_window(
 ) -> Result<Window, StagingError> {
     let row = client.query_one(WINDOW_REGISTRY_SQL, &[&seg_seq]).await?;
     let fence: Option<String> = row.get(1);
-    let fence = fence.ok_or(StagingError::UnfencedSealedSegment { seg_seq })?;
+    let fence = fence.ok_or(StagingError::MissingFence {
+        seg_seq,
+        missing: seg_seq,
+    })?;
     let inputs = window_inputs(seg_seq, &row, fence)?;
     Ok(Window::new(&inputs, columns))
 }
@@ -842,10 +844,14 @@ fn predecessor_fence(
 ) -> Result<Option<String>, StagingError> {
     match below {
         None => Ok(None),
-        Some(below) if below == seg_seq - 1 => fence
-            .map(Some)
-            .ok_or(StagingError::UnfencedSealedSegment { seg_seq: below }),
-        Some(below) => Err(StagingError::MissingPredecessor { seg_seq, below }),
+        Some(below) if below == seg_seq - 1 => fence.map(Some).ok_or(StagingError::MissingFence {
+            seg_seq,
+            missing: below,
+        }),
+        Some(_) => Err(StagingError::MissingFence {
+            seg_seq,
+            missing: seg_seq - 1,
+        }),
     }
 }
 
@@ -1549,13 +1555,16 @@ mod window_tests {
         assert_eq!(predecessor_fence(5, Some(4), f()).unwrap(), f());
         assert!(matches!(
             predecessor_fence(5, Some(4), None),
-            Err(StagingError::UnfencedSealedSegment { seg_seq: 4 })
+            Err(StagingError::MissingFence {
+                seg_seq: 5,
+                missing: 4
+            })
         ));
         assert!(matches!(
             predecessor_fence(5, Some(3), f()),
-            Err(StagingError::MissingPredecessor {
+            Err(StagingError::MissingFence {
                 seg_seq: 5,
-                below: 3
+                missing: 4
             })
         ));
     }
