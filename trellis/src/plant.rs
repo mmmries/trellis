@@ -1083,7 +1083,7 @@ pub enum Plant {
     /// `a_stalled_rotation_does_not_move_the_mirror_backwards`.
     RotationMirrorUnguarded,
     /// ADR-0002 R5 (#2193 `a1`): a group-basis absolute write's stamp
-    /// (`staging::group_basis`'s `snapshot_and_stamp`) is the newest segment
+    /// (`staging::group_basis`'s `planted_stamp`) is the newest segment
     /// its snapshot sees, without the `+ 1`. A seal is one transaction that
     /// fences `S_k` and inserts batch `k + 1`'s row, so a snapshot taken
     /// before it commits sees `k` as the newest while a change committed
