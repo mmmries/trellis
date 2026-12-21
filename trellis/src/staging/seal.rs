@@ -126,6 +126,27 @@ impl SealState {
 ///
 /// Nothing here reads rotation state: a seal is never held back by it.
 async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool, StagingError> {
+    let (probe, pin) = idle_probe(state)?;
+    let message = if pin {
+        format!("select set_config('enable_seqscan', 'off', true); {probe}")
+    } else {
+        probe
+    };
+    let due = client
+        .simple_query(&message)
+        .await?
+        .into_iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+            _ => None,
+        })
+        .next_back();
+    Ok(due.as_deref() == Some("true"))
+}
+
+/// [`seal_due`]'s statement over `state`, and whether its plan is pinned
+/// (`enable_seqscan` off).
+fn idle_probe(state: &SealState) -> Result<(String, bool), StagingError> {
     let unseen = state
         .newest_fence
         .as_deref()
@@ -147,28 +168,45 @@ async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool
         arms.push(format!("exists (select 1 from {table} where {unseen})"));
     }
     let probe = format!("select ({})::text", arms.join(" or "));
-    // A long in-progress list tips the `in` arm to a sequential scan, as it
-    // does a window's ([`pins_plan`]): pinned for the message's implicit
-    // transaction only.
-    let pin = state
-        .newest_fence
-        .as_deref()
-        .is_some_and(|fence| !Fence::new(fence.to_string()).bounds.xip.is_empty());
-    let message = if pin {
-        format!("select set_config('enable_seqscan', 'off', true); {probe}")
-    } else {
-        probe
-    };
-    let due = client
-        .simple_query(&message)
-        .await?
-        .into_iter()
-        .filter_map(|message| match message {
-            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
-            _ => None,
-        })
-        .next_back();
-    Ok(due.as_deref() == Some("true"))
+    // Pinned for the message's implicit transaction only. Without
+    // statistics on a slot (a ring slot is never analyzed), `exists` over
+    // the range arm expects to meet a match early and plans a sequential
+    // scan, which reads a large slot whole when nothing is unseen; a long
+    // in-progress list tips the `in` arm the same way ([`pins_plan`]).
+    let pin = state.newest_fence.is_some();
+    Ok((probe, pin))
+}
+
+/// The plan [`seal_if_due`]'s idle probe gets now, as `EXPLAIN (COSTS
+/// OFF)` text, planned under its pin, and whether it was pinned.
+#[cfg(test)]
+pub(crate) async fn idle_probe_plan(client: &mut Client) -> (String, bool) {
+    let row = client
+        .query_one(SEAL_STATE_SQL, &[])
+        .await
+        .expect("the seal state");
+    let state = SealState::from_row(&row).expect("the seal state");
+    let (probe, pin) = idle_probe(&state).expect("the idle probe");
+    let txn = crate::fence::build(client)
+        .read_only(true)
+        .start()
+        .await
+        .expect("begin");
+    if pin {
+        txn.batch_execute("set local enable_seqscan = off")
+            .await
+            .expect("pin");
+    }
+    let plan = txn
+        .query(&format!("explain (costs off) {probe}"), &[])
+        .await
+        .expect("explain the idle probe")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    txn.rollback().await.expect("rollback");
+    (plan, pin)
 }
 
 /// The idle rule's test for a row the newest fence doesn't show, or a
