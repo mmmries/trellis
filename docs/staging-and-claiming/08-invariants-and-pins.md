@@ -82,7 +82,7 @@ R1 and R2 are I1 and I2 per group, R4 is I4, and R7 is I5.
 | [R2](../decisions/0002-async-data-flow.md#apply-sums-sides-per-group-and-transaction) | Sides summed per (group, transaction), checked against each group's basis, never folded per key | [a page](group-basis.md#a-page) | `apply_locked_groups`, `GroupTargetPlan::push` | `r2_a_move_is_checked_against_each_groups_basis`, `r2_a_change_in_flight_at_the_basis_applies`, `f2_a_basis_between_two_changes_of_a_key` | `gb_lsn_not_visibility`, `gb_fold_sides_per_key` |
 | [R3](../decisions/0002-async-data-flow.md#capture-by-statement-triggers) | A row's images chain, so sides telescope | [transition rows](01-capture-by-triggers.md#every-transition-row-counts-once) | `capture::sql::function_statements` | `r3_nested_writes_sum_once` | - |
 | [R4](../decisions/0002-async-data-flow.md#convergence-and-status) | A zero group with a basis stays until the drained prefix passes its stamp | [zero groups](group-basis.md#zero-groups-r4-rx7) | `collect_zero_groups` | `r4_a_zero_group_with_a_basis_stays_until_the_prefix_passes_its_stamp` | `gb_early_zero_gc` |
-| [R5](../decisions/0002-async-data-flow.md#absolute-group-writes-lock-first-and-cover-every-group-they-could-owe) | The stamp is one past the newest segment, read in the snapshot's statement | [absolute writes](group-basis.md#absolute-writes) | `STAMP_SQL` | `every_stamp_read_is_the_stamp_constant`, `r4_a_zero_group_with_a_basis_stays_until_the_prefix_passes_its_stamp`, `a_rederives_tombstone_outlives_the_changes_its_read_saw_one_to_one` | - |
+| [R5](../decisions/0002-async-data-flow.md#absolute-group-writes-lock-first-and-cover-every-group-they-could-owe) | The stamp is one past the newest segment, read in the snapshot's statement | [absolute writes](group-basis.md#absolute-writes) | `STAMP_SQL` | `every_stamp_read_is_the_stamp_constant`, `r4_a_zero_group_with_a_basis_stays_until_the_prefix_passes_its_stamp`, `a_rederives_tombstone_outlives_the_changes_its_read_saw_one_to_one`, `a_seal_held_open_across_a_recompute_stamps_the_next_batch` | `seal_stamp_plus0` |
 | [R6](../decisions/0002-async-data-flow.md#absolute-group-writes-lock-first-and-cover-every-group-they-could-owe) | A recompute is never one unlocked `UPDATE … FROM (GROUP BY)` | [absolute writes](group-basis.md#absolute-writes) | `recompute_groups` | - | - |
 | [R7](../decisions/0002-async-data-flow.md#invariants) | Pages lock groups in one order (I5 per group) | [a page](group-basis.md#a-page) | `lock_groups` | `r7_concurrent_pages_over_shared_groups_never_deadlock` | - |
 | [R8](../decisions/0002-async-data-flow.md#absolute-group-writes-lock-first-and-cover-every-group-they-could-owe) | Each producer covers every group it could owe | [absolute writes](group-basis.md#absolute-writes) | `enumerate_cells`, `rebuild`, `read_ring_groups` | `an_image_less_change_recomputes_the_groups_it_names`, `a_release_recomputes_every_group_the_held_key_moved_through`, `a_change_applied_and_retired_between_the_statements_is_enumerated`, `a_delete_committed_between_the_statements_is_enumerated` | - |
@@ -151,12 +151,13 @@ These guarantees have no rule id. Each fails only if written deliberately;
 ordinary end-to-end tests pass against every one of these bugs.
 
 - **The straddler.** Hold a writer's transaction open across a seal; assert its
-      row is applied exactly once.
+      row is applied exactly once, and that its commit on a quiet ring makes
+      a seal due. Plants: `window_without_xip`, `idle_by_change_id`.
 - **The mirror-gap writer.** Read the mirror between a rotation's flip and its
       mirror set; assert exactly once.
 - **The high-xid writer.** A writer that is the highest live transaction id
       when a fence is captured — the `xmax` arm of the idle rule in
-      [03](03-sealing-and-the-fence.md#who-seals-and-when).
+      [03](03-sealing-and-the-fence.md#who-seals-and-when). Plant: `idle_no_xmax_arm`.
 - **A writer open across a full wrap** holds no seal, and the ring recovers
       when it ends (`ring_decoupling.rs`).
 - **Tagged batches keep their read.** Batches an older release sealed drain
@@ -180,7 +181,7 @@ ordinary end-to-end tests pass against every one of these bugs.
       `retire_writers.rs`, which also pins the Postgres lock retire reads).
       Plants: `retire_no_writer_test`, `retire_xid32`,
       `retire_rows_before_lock`, `retire_no_rows_check`, `retire_no_xip_arm`,
-      `rot_xid_before_mirror_set`.
+      `rot_xid_before_mirror_set`, `rotation_mirror_unguarded`.
 - **A seam-fed build waits for seam writers, not every old transaction.** A
       writer that checked for readers before the build started holds its fence,
       also when the check ran in a rolled-back savepoint or just before the

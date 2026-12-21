@@ -210,6 +210,117 @@ async fn a_transaction_open_across_a_seal_holds_no_later_seal() {
     }
 }
 
+/// A writer open across three seals and three rotations writes a row in
+/// each slot it reads from the mirror, so its rows lie in three slots, each
+/// drawn before a later writer's that a fence shows. It is in every fence's
+/// in-progress list until it commits, so no batch takes a row of it before
+/// then, and retire frees none of its slots. Once it commits, on a quiet
+/// ring, the idle rule seals, and that one batch holds all three rows,
+/// exactly once.
+#[tokio::test]
+async fn a_writer_open_across_three_seals_and_rotations_is_one_batch() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = sealer(&db).await;
+    let mut writer = connect_raw(db.dsn()).await;
+    let mut other = connect_raw(db.dsn()).await;
+
+    let open = writer.transaction().await.expect("begin");
+    let mut batches = Vec::new();
+    for round in 0..3_i16 {
+        let (_, slot) = read_mirror(&open).await;
+        assert_eq!(slot, round);
+        write_ring(&open, slot, &format!("open{round}")).await;
+        write_committed(&mut other, &format!("k{round}")).await;
+        assert_eq!(
+            seal::rotate(&mut c).await.expect("rotate"),
+            Rotation::Rotated {
+                from: round,
+                to: round + 1
+            }
+        );
+        let sealed = seal_due(&mut c).await;
+        batches.push(drain(&c, sealed).await);
+        assert!(
+            retire_pass(&mut c).await.is_empty(),
+            "round {round}: the open writer holds every slot it read"
+        );
+    }
+    nothing_due(&mut c, "the writer is still open").await;
+    open.commit().await.expect("commit the writer");
+
+    let sealed = seal_due(&mut c).await;
+    let last = drain(&c, sealed).await;
+    let mut held = last.clone();
+    held.sort();
+    assert_eq!(held, ["open0", "open1", "open2"]);
+    batches.push(last);
+    for key in ["open0", "open1", "open2", "k0", "k1", "k2"] {
+        assert_eq!(times(&batches, key), 1, "{key}: {batches:?}");
+    }
+    assert_eq!(retire_pass(&mut c).await, vec![0, 1, 2]);
+}
+
+/// A `TRUNCATE` writer frozen across a rotation: it takes its xid and reads
+/// slot 0 from the mirror, then stops while a rotation moves writers to
+/// slot 1 and a seal fences a batch it isn't in. Retire keeps slot 0 for
+/// it. It then writes its `truncate` row into slot 0 and commits on a quiet
+/// ring: the idle rule seals, and that batch carries the barrier
+/// (`has_truncate`, its table in `truncated_tables`, one bucket), though its
+/// only row is in a slot no longer active, through the window's straddler
+/// half.
+#[tokio::test]
+async fn a_truncate_writer_frozen_across_a_rotation_raises_the_barrier() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = sealer(&db).await;
+    let mut writer = connect_raw(db.dsn()).await;
+    let mut other = connect_raw(db.dsn()).await;
+
+    let frozen = writer.transaction().await.expect("begin");
+    let (_, slot) = read_mirror(&frozen).await;
+    assert_eq!(slot, 0);
+    write_committed(&mut other, "before").await;
+    assert_eq!(
+        seal::rotate(&mut c).await.expect("rotate"),
+        Rotation::Rotated { from: 0, to: 1 }
+    );
+    let first = seal_due(&mut c).await;
+    assert_eq!(drain(&c, first).await, vec!["before".to_string()]);
+    assert!(
+        retire_pass(&mut c).await.is_empty(),
+        "the frozen writer holds slot 0"
+    );
+
+    frozen
+        .execute(
+            &format!(
+                "insert into seg_{slot} (src_table, key, op, hop_gen) \
+                 values ('orders', '', 'truncate', 0)"
+            ),
+            &[],
+        )
+        .await
+        .expect("the truncate's ring row");
+    frozen.commit().await.expect("commit the truncate");
+    let second = seal_due(&mut c).await;
+    let row = c
+        .query_one(
+            "select has_truncate, truncated_tables, bucket_count from segments \
+             where seg_seq = $1",
+            &[&second],
+        )
+        .await
+        .expect("the batch's sizing");
+    let (has_truncate, truncated, buckets): (bool, Vec<String>, i16) =
+        (row.get(0), row.get(1), row.get(2));
+    assert!(has_truncate, "the batch raises the barrier");
+    assert_eq!(truncated, ["orders"]);
+    assert_eq!(buckets, 1);
+    assert_eq!(drain(&c, second).await, vec![String::new()]);
+    assert_eq!(retire_pass(&mut c).await, vec![0]);
+}
+
 /// The idle rule: a tick with nothing new adds no fence; an open writer's
 /// rows make nothing due, and its commit does; so does a committed write.
 #[tokio::test]
