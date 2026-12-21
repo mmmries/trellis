@@ -240,6 +240,13 @@ fn last_statement(rows: &[RegistryRow], token: &str, held: HeldScope) -> String 
         "select 1 from join1_fan_out where {held_by}{}",
         gates(token)
     );
+    // Planted bug: the check without the tail. See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let tail = if crate::plant::fires(crate::plant::Plant::PendingWithoutTail, true) {
+        "select null::pg_lsn as origin_lsn where false".to_string()
+    } else {
+        tail
+    };
     format!(
         "select not exists (select 1 from ({tail}) t where {gates}) \
              and not exists ({condition4}) \
@@ -272,6 +279,19 @@ async fn read_plan(
             fence: row.get(4).map(str::to_string),
             below: int(5),
         });
+    }
+    // Planted bug: the batches judged from the highest drained one, not
+    // `P`. See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        let highest = registry
+            .iter()
+            .filter(|r| r.drained)
+            .map(|r| r.seg_seq)
+            .max();
+        if crate::plant::fires(crate::plant::Plant::ConvHighest, highest > p.or(Some(0))) {
+            p = highest;
+        }
     }
     AwaitPlan::new(p, &registry, token, held)
 }
@@ -985,6 +1005,23 @@ mod tests {
         )
         .await;
         assert!(check(&client).await);
+    }
+
+    #[tokio::test]
+    async fn an_undrained_batch_below_a_drained_one_gates() {
+        // Batch 3 drained before batch 2, whose row (txid 25) is still to
+        // apply: the check reads batch 2 from `P = 1`, not from batch 3.
+        let (_cluster, _db, client) = hand_built(
+            &[
+                (1, Some(0), "drained", Some("20:20:")),
+                (2, Some(1), "sealed", Some("30:30:")),
+                (3, Some(2), "drained", Some("40:40:")),
+                (4, Some(3), "active", None),
+            ],
+            &[(1, "a", 25, BELOW)],
+        )
+        .await;
+        assert!(!check(&client).await);
     }
 
     #[tokio::test]

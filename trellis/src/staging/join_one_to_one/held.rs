@@ -429,7 +429,7 @@ pub(super) async fn charge(
 /// that holds the key's `J` row and holds the row again meanwhile commits
 /// first, and the release then deletes that too.
 ///
-/// A Re-derive that fails on a data exception (the row still fails) or on a
+/// A Re-derive that fails for the row's data (the row still fails) or on a
 /// key that moved under it is rolled back to a savepoint and left to the
 /// `Recompute` the release stages; a lock wait past the session's
 /// `lock_timeout` is [`ApplyError::ReleaseLockTimeout`], changing nothing.
@@ -469,8 +469,14 @@ pub(crate) async fn release(
                 key: key.to_string(),
             })
         }
+        // Any failure isolation would charge to the row (a target check it
+        // still breaks, say): the `Recompute` then holds it again, as it
+        // holds a plain 1-1 key, rather than the release failing with the
+        // key's `poisoned_at` unchanged, which leaves the retry no backoff.
         Err(err)
             if super::super::one_to_one_render::is_data_exception(&err)
+                || (quarantine::classify(&err) == quarantine::FailureClass::Isolate
+                    && !quarantine::is_claim_lost(&err))
                 || quarantine::is_join_key_moved(&err) =>
         {
             crate::instance_log::info!(

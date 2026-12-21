@@ -939,29 +939,59 @@ pub enum Plant {
     /// `reverse_a_from_side_batch_drains_after_a_truncate_of_the_joined_side`
     /// and `a_truncate_raises_only_its_own_tables_floors`.
     JoinTruncateRaisesFromFloor,
-    /// #2193 rule 29: no page predates a build
-    /// (`staging::ledger::page_may_predate_build` answers no), so a page
-    /// below the start applies a change whose later change a page drained
-    /// before the start, unapplied, and a chunk can't find the deleted key.
+    /// ADR-0002 I2 for long transactions (#2193 `a4`): a batch's window
+    /// (`staging::seal`'s `window_sql`) locates the rows of a slot other
+    /// than its own by `[xmax(S_{k-1}), xmax(S_k))` alone, without the
+    /// `xip(S_{k-1})` arm, so a writer in flight at the predecessor's fence
+    /// is in no batch and its rows are never applied. Fires on each window
+    /// whose predecessor fence lists a transaction in progress.
     ///
-    /// Pinned by `one_to_one`'s `one_to_one_build_start`
-    /// `a_page_below_the_start_re_derives_a_key_deleted_before_it`.
-    PredateNever,
-    /// #2193 rule 29: the predate test reads the newest fence instead of
-    /// `S_{first-1}`, so a page below the start drained after a later seal
-    /// sees the start and applies a stale change.
+    /// Pinned by `staging`'s `sealing::the_straddler_is_claimed_exactly_once`,
+    /// and gated by the concurrent tier's `ring_stall` sweep (its held
+    /// writers straddle seals).
+    WindowWithoutXip,
+    /// R9 (#2193 `a3b`): the seal decides a batch's `has_truncate` and
+    /// `truncated_tables` (`staging::seal`'s `publish_sql`) without the
+    /// rows its window holds through the straddler half (`row_txid <
+    /// xmax(S_{k-1})`), so a `TRUNCATE` whose transaction was in flight at
+    /// the predecessor's fence raises no barrier and doesn't keep the batch
+    /// in one bucket. Fires when the window holds such a truncate row.
     ///
-    /// Pinned by `one_to_one`'s `one_to_one_build_start`
-    /// `a_page_below_the_start_re_derives_after_later_seals`.
-    PredateNewestFence,
-    /// #2193 rule 32: a page applies the definition list it read before its
-    /// claim (`staging::apply`'s `drain_segments`), so a start that commits
-    /// between the two leaves the page applying none of a definition whose
-    /// later pages, above a fence that shows the start, apply.
+    /// Pinned by `capture_install`'s
+    /// `a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier`.
+    TruncSlotOnly,
+    /// ADR-0002 I2 (#2193 `i2_no_lsn`): a plain 1-1 page skips a change only
+    /// when the entry's Re-derive basis shows it
+    /// (`staging::one_to_one_ledger::update_entries`), not when a newer
+    /// change already applied, so a batch that drains after a newer one
+    /// writes the key's older value back. Fires on each page that updates a
+    /// plain 1-1 ledger's entries.
     ///
-    /// Pinned by `one_to_one`'s `one_to_one_build_start`
-    /// `a_page_reads_its_definitions_after_it_claims`.
-    DefinitionsBeforeClaim,
+    /// Pinned by `one_to_one_ledger_interleavings`'s `exp2_9_one_to_one`, and
+    /// gated by the concurrent tier's `ring_stall` sweep (its held page
+    /// drains batches past an older one).
+    I2NoLsn,
+    /// ADR-0002, "Convergence and status" (#2193 `conv_highest`): await
+    /// (`staging::converge`'s `read_plan`) judges the undrained batches from
+    /// the highest drained batch instead of the contiguous drained prefix, so
+    /// a batch held below a drained one is never asked about and the wait
+    /// returns before its rows apply. Fires on each check where a batch above
+    /// `P` has drained.
+    ///
+    /// Pinned by `staging::converge`'s
+    /// `an_undrained_batch_below_a_drained_one_gates`, and gated by the
+    /// concurrent tier's `ring_stall` sweep.
+    ConvHighest,
+    /// ADR-0002, "Convergence and status" (#2193 `a5`, `conv_no_tail`):
+    /// await's last statement (`staging::converge`'s `last_statement`)
+    /// leaves out the tail, the rows no fence shows yet, so a change
+    /// committed since the newest seal never holds the wait. Fires on every
+    /// check.
+    ///
+    /// Pinned by `staging::converge`'s
+    /// `a_tail_row_gates_by_origin_and_a_null_origin_always_gates`, and gated
+    /// by the concurrent tier's `ring_stall` sweep.
+    PendingWithoutTail,
     /// Retire's check (a) passes always (`staging::retire`'s candidate
     /// scan): a slot is truncated while a writer that read it from the
     /// mirror is still open, and the writer's row lands in a `free` slot.
@@ -1011,6 +1041,29 @@ pub enum Plant {
     ///
     /// Pinned by `staging`'s `ring_decoupling` `idle_untagged`.
     IdleUntagged,
+    /// #2193 rule 29: no page predates a build
+    /// (`staging::ledger::page_may_predate_build` answers no), so a page
+    /// below the start applies a change whose later change a page drained
+    /// before the start, unapplied, and a chunk can't find the deleted key.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_below_the_start_re_derives_a_key_deleted_before_it`.
+    PredateNever,
+    /// #2193 rule 29: the predate test reads the newest fence instead of
+    /// `S_{first-1}`, so a page below the start drained after a later seal
+    /// sees the start and applies a stale change.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_below_the_start_re_derives_after_later_seals`.
+    PredateNewestFence,
+    /// #2193 rule 32: a page applies the definition list it read before its
+    /// claim (`staging::apply`'s `drain_segments`), so a start that commits
+    /// between the two leaves the page applying none of a definition whose
+    /// later pages, above a fence that shows the start, apply.
+    ///
+    /// Pinned by `one_to_one`'s `one_to_one_build_start`
+    /// `a_page_reads_its_definitions_after_it_claims`.
+    DefinitionsBeforeClaim,
 }
 
 impl Plant {
@@ -1119,9 +1172,11 @@ impl Plant {
         Plant::DrainBarrierOff,
         Plant::Join1TruncateKeepsLaterJoined,
         Plant::JoinTruncateRaisesFromFloor,
-        Plant::PredateNever,
-        Plant::PredateNewestFence,
-        Plant::DefinitionsBeforeClaim,
+        Plant::WindowWithoutXip,
+        Plant::TruncSlotOnly,
+        Plant::I2NoLsn,
+        Plant::ConvHighest,
+        Plant::PendingWithoutTail,
         Plant::RetireNoWriterTest,
         Plant::RetireXid32,
         Plant::RetireRowsBeforeLock,
@@ -1129,6 +1184,9 @@ impl Plant {
         Plant::RetireNoXipArm,
         Plant::RotXidBeforeMirrorSet,
         Plant::IdleUntagged,
+        Plant::PredateNever,
+        Plant::PredateNewestFence,
+        Plant::DefinitionsBeforeClaim,
     ];
 
     /// The name [`PLANT_ENV`] takes.
@@ -1238,9 +1296,11 @@ impl Plant {
             Plant::DrainBarrierOff => "drain_barrier_off",
             Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
             Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",
-            Plant::PredateNever => "predate_never",
-            Plant::PredateNewestFence => "predate_newest_fence",
-            Plant::DefinitionsBeforeClaim => "definitions_before_claim",
+            Plant::WindowWithoutXip => "window_without_xip",
+            Plant::TruncSlotOnly => "trunc_slot_only",
+            Plant::I2NoLsn => "i2_no_lsn",
+            Plant::ConvHighest => "conv_highest",
+            Plant::PendingWithoutTail => "pending_without_tail",
             Plant::RetireNoWriterTest => "retire_no_writer_test",
             Plant::RetireXid32 => "retire_xid32",
             Plant::RetireRowsBeforeLock => "retire_rows_before_lock",
@@ -1248,6 +1308,9 @@ impl Plant {
             Plant::RetireNoXipArm => "retire_no_xip_arm",
             Plant::RotXidBeforeMirrorSet => "rot_xid_before_mirror_set",
             Plant::IdleUntagged => "idle_untagged",
+            Plant::PredateNever => "predate_never",
+            Plant::PredateNewestFence => "predate_newest_fence",
+            Plant::DefinitionsBeforeClaim => "definitions_before_claim",
         }
     }
 
@@ -1273,8 +1336,8 @@ impl Plant {
                 | Plant::CaptureSkipNestedReread
                 | Plant::DrainBarrierOff
                 | Plant::Join1TruncateKeepsLaterJoined
-                | Plant::PredateNewestFence
-                | Plant::DefinitionsBeforeClaim
+                | Plant::TruncSlotOnly
+                | Plant::PendingWithoutTail
                 | Plant::RetireNoWriterTest
                 | Plant::RetireXid32
                 | Plant::RetireRowsBeforeLock
@@ -1282,6 +1345,8 @@ impl Plant {
                 | Plant::RetireNoXipArm
                 | Plant::RotXidBeforeMirrorSet
                 | Plant::IdleUntagged
+                | Plant::PredateNewestFence
+                | Plant::DefinitionsBeforeClaim
         )
     }
 }

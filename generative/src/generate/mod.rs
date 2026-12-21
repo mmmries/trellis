@@ -135,6 +135,7 @@ pub mod join_chained;
 pub mod join_one_to_one;
 pub mod min_max;
 pub mod partition;
+pub mod ring_stall;
 #[cfg(feature = "proptest")]
 pub mod source_ddl;
 pub mod source_key;
@@ -1676,6 +1677,7 @@ pub fn concurrent_plan(program: &Program, burst_size: usize, lanes: usize) -> Co
         commit_stall: None,
         txns: Vec::new(),
         wiring: Vec::new(),
+        stalls: Vec::new(),
     };
     for (def, &at) in program.def_install_after_op.iter().enumerate() {
         if at == 0 {

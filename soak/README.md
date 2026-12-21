@@ -66,7 +66,7 @@ the run (outcome `fail`) with a message naming the metric and segment:
 - first write after an idle at most 2.0x the steady p50, and it must reach its target;
 - idle WAL at most 6.5 MB/h once settled;
 - `backend_xmin` hold at most 2 s once settled, in every segment except one that starts a
-  `long-txn` or `pg-dump` step (those hold the horizon on purpose);
+  `long-txn`, `pg-dump` or `held-page` step (those hold the horizon on purpose);
 - no WARN or ERROR in an idle segment with no injected fault (neither is gated in a faulted idle).
 
 ## Outcome

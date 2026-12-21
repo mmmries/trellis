@@ -208,6 +208,12 @@ that applied the key all along, and parked again for one that still holds it. It
 keeps the held row's earliest origin position, so the key's band stays blocked
 until the release actually drains — the key is never in neither place, which
 would make the read-your-writes predicate lie ([07](07-convergence-and-await.md)).
+The release's writes run under a savepoint taken after its definition-row lock.
+On a group-basis aggregate and an aggregate over a `JOIN`, a recompute of the
+key's groups that fails for the key's data rolls back to it and stamps the key's
+marker as an eviction would, under the fence and row locks taken before it, so
+no page parks for the key or evicts it before the commit
+([ADR-0003](../decisions/0003-quarantine-storage-and-api.md#releasing-held-keys)).
 A resume of the transform releases every key it holds: it deletes its held rows,
 marker and death counters, and its rebuild re-derives the keys from the source.
 

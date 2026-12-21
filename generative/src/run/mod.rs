@@ -356,6 +356,11 @@ pub enum RunError {
         action: BurstAction,
         error: String,
     },
+    /// A ring stall (#2200) of burst `burst` could not take or end its hold.
+    Stall {
+        burst: usize,
+        error: String,
+    },
     /// The oracle agreed with every target after burst
     /// `burst`, but a `Strict` `self_check` of a target found a divergence
     /// (a hidden `P`/`M`/`J`/`T` table off) or could not finish.

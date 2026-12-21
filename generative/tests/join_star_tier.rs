@@ -54,7 +54,9 @@ fn digest(cases: &[JoinCase]) -> u64 {
         }
         let plan = format!("{plan:?}")
             .replace(", wiring: []", "")
-            .replace(", prepare: None", "");
+            .replace(", prepare: None", "")
+            .replace(", linger: 0ns", "")
+            .replace(", stalls: []", "");
         for def in &case.program.defs {
             let mut def = def.clone();
             def.predicate = trellis::dev::defs::ast::Predicate::True;

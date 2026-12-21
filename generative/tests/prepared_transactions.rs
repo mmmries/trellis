@@ -86,6 +86,7 @@ fn held_plan(target: &str, commit: bool) -> ConcurrentPlan {
         settle_after_install: false,
         commit_stall: None,
         txns: vec![TxnWrap {
+            linger: std::time::Duration::ZERO,
             ops: vec![1, 2],
             isolation: Isolation::RepeatableRead,
             read_first: true,
@@ -95,6 +96,7 @@ fn held_plan(target: &str, commit: bool) -> ConcurrentPlan {
             prepare: Some(PrepareWrap { commit, hold: true }),
         }],
         wiring: Vec::new(),
+        stalls: Vec::new(),
     }
 }
 

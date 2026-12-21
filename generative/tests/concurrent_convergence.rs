@@ -139,6 +139,16 @@
 //! and gates the extremes' plants (`MIN_MAX_MISSES` and `MIN_MAX_NOT_GATED`
 //! give the measured rates of the rest).
 //!
+//! The ring-stall tier (#2200) draws `generate::ring_stall::ring_stall_case`:
+//! the cooling-key case with every burst under stalls on the ring (slots held
+//! `ACCESS SHARE`, a long snapshot, transactions held open across seals, a
+//! page held while later batches drain). Its held page is a one-shot
+//! (`trellis::dev::interleave::hold_next_page`) that delays only the page
+//! that takes it and is disarmed at each burst's end, so unlike the steady
+//! load's stall on every page it also runs as a property,
+//! [`property_ring_stalls_converge_under_concurrent_drains`]. The sweep tier
+//! `ring_stall` gates the plants in `RING_STALL_GATED`.
+//!
 //! # Planted ordering bugs
 //!
 //! [`planted_bugs_are_caught`] is the tier's check on itself. The engine carries a few known
@@ -268,6 +278,7 @@ use generative::backend::{
 };
 use generative::baseline_quarantine;
 use generative::generate::min_max::{self, min_max_case};
+use generative::generate::ring_stall::ring_stall_case;
 use generative::generate::source_key::{keyed_case, trivial_or_keyed_program};
 use generative::generate::{
     ActionDraw, ActionKind, AggregateColumn, AggregateFn, ConcurrentCase, DefShape, Mutate,
@@ -689,6 +700,17 @@ proptest! {
     #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
     fn property_min_max_extremes_converge_under_concurrent_drains(case in min_max_case(false)) {
         run_concurrent_case(&case, |h| &h.min_max_coverage)?;
+    }
+
+    /// The ring-stall tier (#2200): the cooling-key tier under stalls on
+    /// the ring. Its held page is a process-wide one-shot
+    /// (`trellis::dev::interleave::hold_next_page`); the run holds
+    /// `InterleaveExclusive`, so no other concurrent case's page takes it.
+    /// See `generative::generate::ring_stall`.
+    #[test]
+    #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
+    fn property_ring_stalls_converge_under_concurrent_drains(case in ring_stall_case()) {
+        run_concurrent_case(&case, |h| &h.cooling_coverage)?;
     }
 }
 
@@ -2076,10 +2098,14 @@ fn not_gated(listed: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'st
             plant_sweep::NO_DRAIN_ORDER,
         ))
         .chain(not_on_path(
+            &[PlantPath::RingStall],
+            plant_sweep::NO_RING_STALL,
+        ))
+        .chain(not_on_path(&[PlantPath::Retire], plant_sweep::NO_RETIRE))
+        .chain(not_on_path(
             &[PlantPath::BuildStart],
             plant_sweep::NO_BUILD_START,
         ))
-        .chain(not_on_path(&[PlantPath::Retire], plant_sweep::NO_RETIRE))
         .chain(ONE_TO_ONE_PINNED.iter().copied())
         .chain([
             LEAF_UNREACHED,
@@ -2177,12 +2203,16 @@ fn min_max_not_gated() -> Vec<(&'static str, &'static str)> {
         generative::plant_sweep::NO_DRAIN_ORDER,
     ));
     out.extend(not_on_path(
-        &[PlantPath::BuildStart],
-        generative::plant_sweep::NO_BUILD_START,
+        &[PlantPath::RingStall],
+        generative::plant_sweep::NO_RING_STALL,
     ));
     out.extend(not_on_path(
         &[PlantPath::Retire],
         generative::plant_sweep::NO_RETIRE,
+    ));
+    out.extend(not_on_path(
+        &[PlantPath::BuildStart],
+        generative::plant_sweep::NO_BUILD_START,
     ));
     out
 }
@@ -2200,6 +2230,43 @@ fn source_key_not_gated() -> Vec<(&'static str, &'static str)> {
                 plant.name(),
                 "the source_key tier gates capture's key for a source read through a \
                  nullable KEY (...); the plant's own path is gated by the tier its comment names",
+            )
+        })
+        .collect()
+}
+
+/// The plants the `ring_stall` tier gates: the ring's reads under a stall
+/// ([`generative::plant_sweep::PlantPath::RingStall`]) and the tombstone
+/// GC's contiguous prefix, which only a batch drained past a held one
+/// reaches. `trunc_slot_only` needs a `TRUNCATE` held open across a seal,
+/// and the tier's held writers are drawn transactions, which never wrap one;
+/// its deterministic pin gates it.
+const RING_STALL_GATED: &[&str] = &[
+    "window_without_xip",
+    "i2_no_lsn",
+    "conv_highest",
+    "pending_without_tail",
+    "early_tombstone_gc",
+];
+
+/// The `ring_stall` tier's `not_gated`: every plant but
+/// [`RING_STALL_GATED`]. Its programs are the cooling-key tier's, which
+/// gates their other paths.
+fn ring_stall_not_gated() -> Vec<(&'static str, &'static str)> {
+    trellis::dev::plant::Plant::ALL
+        .iter()
+        .filter(|plant| !RING_STALL_GATED.contains(&plant.name()))
+        .map(|plant| {
+            (
+                plant.name(),
+                if plant.name() == "trunc_slot_only" {
+                    "it needs a TRUNCATE held open across a seal, and the tier's held writers \
+                     are drawn transactions, which never wrap one; capture_install's \
+                     a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier gates it"
+                } else {
+                    "the ring_stall tier gates the ring's reads under a stall; the plant's own \
+                     path is gated by the tier its comment names"
+                },
             )
         })
         .collect()
@@ -2295,6 +2362,14 @@ fn sweep_tier_named(name: &str) -> Option<(SweepTier, BoxedStrategy<ConcurrentCa
                 not_gated: source_key_not_gated(),
             },
             keyed_case().boxed(),
+        ),
+        "ring_stall" => (
+            SweepTier {
+                name: "ring_stall",
+                known_misses: &[],
+                not_gated: ring_stall_not_gated(),
+            },
+            ring_stall_case().boxed(),
         ),
         _ => return None,
     })
