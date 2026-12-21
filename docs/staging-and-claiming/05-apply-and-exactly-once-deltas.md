@@ -545,10 +545,9 @@ residual serialization failures (`40001`/`40P01`) is the whole deadlock story.
 A consistent order stops deadlocks; it doesn't bound a wait. A drain page
 queued behind a lock holds its transaction, and with it its snapshot, its
 transaction id and every lock it took before, for as long as the holder
-does. Vacuum can't pass it, and the sealer's gate, which waits out every
-transaction running when the last fence was taken, refuses every seal
-meanwhile. In a benchmark run a drain batch's ledger insert waited 1 h 50 min behind
-chunk transactions, and the sealer was refused for the whole wait.
+does. Vacuum can't pass it, and, once it has written the ring, no slot
+rotated since can be reclaimed. In a benchmark run a drain batch's ledger
+insert waited 1 h 50 min behind chunk transactions.
 
 **The rule.** Every lock wait in a Trellis transaction is bounded by
 `lock_timeout`, and on `55P03` the transaction rolls back and the work is

@@ -377,8 +377,7 @@ async fn ppc_c10_a_chunk_whose_rederived_row_moved_at_position_2_retries() {
     for star in N3.stars() {
         let mut d = star::start(&[star], A_ROWS, B_ROWS).await;
         rebuild_planned(&mut d).await;
-        // Sealed before the chunk opens (the seal gate refuses while the
-        // chunk's transaction is open).
+        // Sealed before the chunk opens.
         star::write(&d, "insert into public.b2 values (7, 70, 700, 'k7')").await;
         let insert = d.seal().await;
         let target = star.target();

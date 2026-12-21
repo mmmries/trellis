@@ -6,9 +6,8 @@
 //! with `drain_once` on a worker name the test picks, optionally frozen at a
 //! [`PausePoint`] (`trellis::staging::interleave`). Nothing here waits for
 //! convergence. The waits are [`Driver::wait_blocked_behind`], for a backend
-//! to queue on a lock a frozen worker holds, which the test has forced, and
-//! [`Driver::seal`], for the seal gate's or a full ring's backpressure to
-//! clear; neither is a race.
+//! to queue on a lock a frozen worker holds, which the test has forced. It
+//! is not a race. [`Driver::seal`] never waits.
 
 #![allow(dead_code)]
 

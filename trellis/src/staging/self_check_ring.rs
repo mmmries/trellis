@@ -253,7 +253,7 @@ impl Ring<'_> {
     /// so the rest are the changes the target hasn't applied.
     ///
     /// That telescoping holds only while a transaction's rows of the key are
-    /// applied together. A two-phase seal's phase gap can split one
+    /// applied together. An older release's two-phase seal can split one
     /// transaction across two batches (ADR-0002, "The seal fence under
     /// application writers"): with its first batch applied, its rows still
     /// unapplied no longer telescope to the row the target holds. Its rows in

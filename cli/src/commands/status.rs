@@ -291,11 +291,10 @@ pub fn ring_warning(ring: &RingStatus) -> Option<String> {
              runs, or a page is stuck; see drain_failure",
             tables.join(", ")
         ),
-        RingWarning::ReclaimWaiting => format!(
-            "oldest undrained change is {age} old, and the next seal waits on reclaim: a \
-             dump, or a transaction older than the last batch, holds it; see \
-             pg_stat_activity"
-        ),
+        RingWarning::ReclaimWaiting => "rotation waits on a ring slot unreclaimed for over 5 \
+             minutes, and the active slot grows: a dump, or a transaction that wrote the ring \
+             before the slot rotated, holds it; see pg_stat_activity"
+            .to_string(),
         RingWarning::OverBound => {
             "no change has waited 5 minutes: capture is outrunning the drain, a large \
              write just landed, or a stall began less than 5 minutes ago"
@@ -823,17 +822,12 @@ mod tests {
         // Under the bound, warned for its age: no bound named.
         let line = ring_warning(&ring(40 << 20, Some(540), Some(behind))).unwrap();
         assert!(line.starts_with("ring is 40 MB: oldest"), "{line}");
-        let line = ring_warning(&ring(
-            40 << 20,
-            Some(3 * 3600),
-            Some(RingWarning::ReclaimWaiting),
-        ))
-        .unwrap();
+        let line = ring_warning(&ring(40 << 20, None, Some(RingWarning::ReclaimWaiting))).unwrap();
         assert_eq!(
             line,
-            "ring is 40 MB: oldest undrained change is 3 h old, and the next seal waits on \
-             reclaim: a dump, or a transaction older than the last batch, holds it; see \
-             pg_stat_activity"
+            "ring is 40 MB: rotation waits on a ring slot unreclaimed for over 5 minutes, \
+             and the active slot grows: a dump, or a transaction that wrote the ring before \
+             the slot rotated, holds it; see pg_stat_activity"
         );
         let line = ring_warning(&ring(gb, Some(2), Some(RingWarning::OverBound))).unwrap();
         assert_eq!(

@@ -183,8 +183,8 @@ pub(crate) async fn respond(client: &mut Client, recheck: bool) -> Result<bool, 
 mod tests {
     /// A restore's response takes every definition row before the segment
     /// pointer (ADR-0028 I5). Frozen with a definition's row held by a
-    /// transaction that then takes the pointer: had the response taken the
-    /// pointer first, the two would deadlock.
+    /// transaction that then takes the pointer, in that order: had the
+    /// response taken the pointer first, the two would deadlock.
     #[tokio::test]
     async fn a_restore_response_locks_definitions_before_the_segment_pointer() {
         use std::collections::HashMap;
@@ -236,15 +236,15 @@ mod tests {
             .expect("live");
 
         let mut taker = connect().await;
-        let start = crate::fence::begin(&mut taker).await.expect("txn");
-        start
+        let holder = crate::fence::begin(&mut taker).await.expect("txn");
+        holder
             .execute(
                 "select 1 from transform_definitions where id = $1 for update",
                 &[&def.id],
             )
             .await
             .expect("lock the definition");
-        let start_pid: i32 = start
+        let holder_pid: i32 = holder
             .query_one("select pg_backend_pid()", &[])
             .await
             .expect("pid")
@@ -265,7 +265,7 @@ mod tests {
             let blocked: bool = watcher
                 .query_one(
                     "select $2 = any(pg_blocking_pids($1))",
-                    &[&responder_pid, &start_pid],
+                    &[&responder_pid, &holder_pid],
                 )
                 .await
                 .expect("blocking pids")
@@ -279,11 +279,11 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
-        start
+        holder
             .execute("select 1 from segment_pointer for share", &[])
             .await
             .expect("the response holds no pointer while it waits on a definition");
-        start.commit().await.expect("commit");
+        holder.commit().await.expect("commit");
         let (responder, responded) = responding.await.expect("response task");
         assert!(responded.expect("respond"), "the response ran");
         let status: String = responder

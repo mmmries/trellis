@@ -639,9 +639,8 @@ async fn c10_a_chunk_whose_row_moved_onto_a_key_it_did_not_lock_retries() {
         let mut d = start(&[kind], false).await;
         // No `b` row on 70 yet: the build's `M` pass reads none.
         assert_eq!(build_step(d.pool(), "planner", 100).await, Step::Planned);
-        // The `b` insert on 70, sealed before the chunk opens (the seal gate
-        // refuses while the chunk's transaction is open); its page drains
-        // while the chunk is frozen.
+        // The `b` insert on 70, sealed before the chunk opens; its page
+        // drains while the chunk is frozen.
         write(&d, "insert into public.b values (7, 70, 700, 'k7')").await;
         let insert = d.seal().await;
         let target = kind.target();
@@ -733,8 +732,7 @@ async fn c10_a_chunk_whose_rederived_row_moved_onto_a_key_it_did_not_lock_retrie
     for kind in KINDS {
         let mut d = start(&[kind], true).await;
         rebuild_planned(&mut d).await;
-        // Sealed before the chunk opens (the seal gate refuses while the
-        // chunk's transaction is open).
+        // Sealed before the chunk opens.
         write(&d, "insert into public.b values (7, 70, 700, 'k7')").await;
         let insert = d.seal().await;
         let target = kind.target();
@@ -788,8 +786,7 @@ async fn c10_a_chunk_whose_entry_moved_off_its_key_set_retries() {
         // in later segments: their pages apply them rather than re-derive.
         step(&mut d, "update public.a set s = s where id = 'a20'").await;
         // Each sealed apart, so each drains alone; the move back is sealed
-        // once the chunk is done (the seal gate refuses while the chunk is
-        // open).
+        // once the chunk is done.
         write(&d, "update public.a set k = 70 where id = 'a01'").await;
         let forth = d.seal().await;
         write(&d, "insert into public.b values (7, 70, 700, 'k7')").await;

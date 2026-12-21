@@ -28,7 +28,7 @@
 //!   engine's side ([`crate::staging::partition_correction`]).
 //!
 //! A leaf or middle `TRUNCATE` is no catalog change: the seal, not the pass,
-//! queues its [`Kind::Truncated`] correction (`staging::seal::seal_phase2`).
+//! queues its [`Kind::Truncated`] correction (`staging::seal::seal`).
 //!
 //! # A renamed root
 //!

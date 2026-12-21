@@ -61,9 +61,9 @@ the claim fence, so no stale write lands after it. A pause freezes the build
 where it is.
 
 Drain threads take build work only after their segments, and a chunk only
-while the ring's undrained backlog is under its bound and the next seal has a
-slot (`chunk_allowed`), so a build never starves the drain or holds off a
-seal.
+while the ring's undrained backlog is under its bound and the next rotation
+has a slot (`chunk_allowed`), so a build never starves the drain or grows the
+active slot while rotation is deferred.
 
 **Rebuild and resume.** A paused or quarantined definition keeps its ledger.
 Its resume, `request_backfill` and a capture re-install start a Re-derive build
