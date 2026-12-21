@@ -1647,6 +1647,10 @@ pub struct Blocker {
     /// backend this role may not see (another role's, without
     /// `pg_read_all_stats`), whose query reads `<insufficient privilege>`.
     pub backend_type: String,
+    /// `pg_stat_activity.application_name`, as far as this role may see it
+    /// (`trellis build chunk` for a Trellis build chunk); empty for a
+    /// prepared transaction.
+    pub application_name: String,
     /// The lock mode it holds or asks for, as `pg_locks` spells it.
     pub mode: String,
     /// Whether it holds the lock (`true`) or is queued for it ahead of the
@@ -1676,7 +1680,15 @@ impl Blocker {
             Some(since) => format!(" for {:.1?}", at.duration_since(since).unwrap_or_default()),
             None => String::new(),
         };
-        let mut line = format!("{who} ({}, {state} {}{age})", self.backend_type, self.mode);
+        let app = if self.application_name.is_empty() {
+            String::new()
+        } else {
+            format!(", {:?}", self.application_name)
+        };
+        let mut line = format!(
+            "{who} ({}{app}, {state} {}{age})",
+            self.backend_type, self.mode
+        );
         if !self.query.is_empty() {
             line.push_str(": ");
             line.push_str(&self.query);
@@ -1726,7 +1738,8 @@ async fn blockers_of(
                     case when not l.granted then l.waitstart \
                          when l.pid is null then p.prepared \
                          else a.xact_start end, \
-                    coalesce(pg_catalog.left(a.query, $3), '') \
+                    coalesce(pg_catalog.left(a.query, $3), ''), \
+                    coalesce(a.application_name, '') \
              from pg_catalog.pg_locks l \
              left join pg_catalog.pg_stat_activity a on a.pid = l.pid \
              left join lateral ( \
@@ -1760,8 +1773,28 @@ async fn blockers_of(
             granted: row.get(4),
             since: row.get(5),
             query: row.get(6),
+            application_name: row.get(7),
         })
         .collect())
+}
+
+/// Who, other than this session, holds or is queued for any lock on
+/// `table` (quoted), as a lock `ACCESS EXCLUSIVE` would wait for.
+pub(crate) async fn table_lockers(
+    client: &impl GenericClient,
+    table: &str,
+) -> Result<Vec<Blocker>, tokio_postgres::Error> {
+    const EVERY_MODE: &[&str] = &[
+        "AccessShareLock",
+        "RowShareLock",
+        "RowExclusiveLock",
+        "ShareUpdateExclusiveLock",
+        "ShareLock",
+        "ShareRowExclusiveLock",
+        "ExclusiveLock",
+        "AccessExclusiveLock",
+    ];
+    blockers_of(client, table, false, EVERY_MODE).await
 }
 
 /// Reads the [`LockWait`] for `op`, waiting since `started`.
@@ -2006,6 +2039,7 @@ mod tests {
             granted: true,
             since: None,
             query: query.to_string(),
+            application_name: String::new(),
         }
     }
 
@@ -2040,6 +2074,15 @@ mod tests {
         assert_eq!(
             queued.describe(at),
             "pid 42 (unknown, waits for AccessExclusiveLock for 1.0s)"
+        );
+        let build = Blocker {
+            mode: "AccessShareLock".to_string(),
+            application_name: "trellis build chunk".to_string(),
+            ..blocker("client backend", "select 1")
+        };
+        assert_eq!(
+            build.describe(at),
+            "pid 42 (client backend, \"trellis build chunk\", holds AccessShareLock): select 1"
         );
     }
 

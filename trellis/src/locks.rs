@@ -119,6 +119,21 @@ pub fn is_lock_not_available(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// What a lock wait [`is_lock_not_available`] accepts waited on, as
+/// Postgres's `CONTEXT` line names it (`while updating tuple (0,1) in
+/// relation "orders"` for a row lock, in the server's `lc_messages`);
+/// `None` where Postgres names nothing, as for a table or advisory lock.
+pub(crate) fn lock_wait_context(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut link = Some(err);
+    while let Some(err) = link {
+        if let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() {
+            return pg.as_db_error()?.where_().map(str::to_string);
+        }
+        link = err.source();
+    }
+    None
+}
+
 /// The first int of the column-pause lock's key.
 const COLUMN_PAUSE_LOCK_CLASS: i32 = 922;
 
@@ -691,6 +706,52 @@ mod tests {
             .get(0);
         assert_eq!(pooled, other, "pooled and unpooled sessions agree");
         pooled
+    }
+
+    /// A row-lock wait that ran out its `lock_timeout` names the relation
+    /// and tuple it waited on; a table-lock wait names nothing.
+    #[tokio::test]
+    async fn a_row_lock_timeout_names_what_it_waited_on() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let holder = db.pool.get().await.expect("connection");
+        let waiter = db.pool.get().await.expect("connection");
+        holder
+            .batch_execute(
+                "create table public.orders (id int primary key); \
+                 insert into public.orders values (1)",
+            )
+            .await
+            .expect("the table");
+        holder
+            .batch_execute("begin; update public.orders set id = 1")
+            .await
+            .expect("hold the row");
+        waiter
+            .batch_execute("set lock_timeout = '50ms'")
+            .await
+            .expect("a short lock wait");
+        let err = waiter
+            .batch_execute("update public.orders set id = 1 where id = 1")
+            .await
+            .expect_err("the row is locked");
+        assert!(is_lock_not_available(&err), "{err:?}");
+        let context = lock_wait_context(&err).expect("a context");
+        assert!(
+            context.contains("tuple") && context.contains("relation \"orders\""),
+            "{context}"
+        );
+        let err = waiter
+            .batch_execute("begin; lock table public.orders in access exclusive mode")
+            .await
+            .expect_err("the table is locked");
+        assert!(is_lock_not_available(&err), "{err:?}");
+        assert_eq!(lock_wait_context(&err), None);
+        waiter.batch_execute("rollback").await.expect("rollback");
+        holder
+            .batch_execute("rollback")
+            .await
+            .expect("release the row");
     }
 
     /// I7's floor: every session Trellis opens caps its `lock_timeout` at

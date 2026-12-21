@@ -118,7 +118,10 @@ At 10,000 changes per second of 300 B each, a one-hour outage needs about
 * A transaction that writes a captured table and stays open, or is left
   prepared, keeps every slot rotated since its first write from being
   reclaimed until it ends, and the ring grows meanwhile. Changes keep
-  draining. A long transaction that writes no captured table holds no slot.
+  draining, and after 5 minutes the `ring` warning names it. A long
+  transaction that writes no captured table holds no slot. Set
+  `idle_in_transaction_session_timeout` or `transaction_timeout` on
+  application roles to bound such transactions; neither ends a prepared one.
 * `ring_warn_bytes` (1 GiB by default) only reports: past it, `status()`
   and `self_check` warn, naming the likely cause
   ([status reference — `ring`](status-reference.md#ring)). A long `pg_dump`

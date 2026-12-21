@@ -5778,9 +5778,13 @@ async fn retry_or_surface(
                 return Err(Surface::Plain(err));
             }
             let delay = transient.next_delay();
+            let waited_on = crate::locks::lock_wait_context(&err);
             crate::instance_log::warn!(
                 seg_seq,
                 delay_ms = delay.as_millis() as u64,
+                waited_on = waited_on
+                    .as_deref()
+                    .unwrap_or("a lock Postgres does not name"),
                 "drain page waited out its lock_timeout; rolled back, retrying outside the \
                  transaction"
             );

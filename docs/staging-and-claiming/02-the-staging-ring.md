@@ -165,8 +165,12 @@ paying for coordination on every append.*
 | slot table | UPDATE per rotation and retire | aggressive autovacuum, `fillfactor = 70` |
 | claims | INSERT per claim, DELETE per completion | aggressive autovacuum, `fillfactor = 70` |
 
-Bloat lives on four small tables where vacuum is effective. A high-volume table
-that is also the hot-update table needs constant vacuum tuning forever.
+Bloat lives on four small tables where vacuum is effective, while nothing holds
+the vacuum horizon back: a long snapshot (a `pg_dump`), a replication slot's
+`xmin`, or a standby with `hot_standby_feedback` and an open query keeps their
+dead rows, and those of hot ledger and group rows, until it ends. A
+high-volume table that is also the hot-update table needs constant vacuum
+tuning forever.
 
 ## Ring size and growth
 
