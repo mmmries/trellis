@@ -1146,7 +1146,7 @@ async fn a_truncate_clears_every_target_row_but_a_same_batch_post_truncate_inser
 
     // The truncate sentinel, followed by a post-truncate insert for a new
     // key — both land in `seg_0`, so both are in the one single-bucket batch
-    // `seal::seal_phase1` forces whenever `has_truncate` is true.
+    // the seal forces whenever `has_truncate` is true.
     insert_truncate_row(&client, "seg_0", "orders").await;
     insert_cdc_row(
         &client,

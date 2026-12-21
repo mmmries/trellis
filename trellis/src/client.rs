@@ -177,7 +177,7 @@ pub struct ClientOptions {
     /// (ADR-0002): a segment share larger than this drains in pages of at most
     /// this many, each its own compute-and-apply transaction, so a worker's
     /// memory is bounded by this cap rather than by how large a segment grew
-    /// (a backlog built while seal was refused).
+    /// (a backlog built while drains were behind).
     /// Several small sealed segments coalesce into one drain only while their
     /// ring rows sum to at most this. Defaults to
     /// `staging::DEFAULT_DRAIN_BATCH_CAP` (100,000); peak drain memory is

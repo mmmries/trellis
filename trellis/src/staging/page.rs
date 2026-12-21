@@ -304,8 +304,8 @@ pub(crate) fn ring_pending_range_sql(
 ///
 /// A row `S_P` shows is applied: its batch is at or below `P`. The
 /// exception is a row of the slot batch `P + 1` owns (its `ring_slot` tag):
-/// a two-phase seal's phase-gap rows are visible in the predecessor's fence
-/// and belong to the batch that owns the slot
+/// an older release's two-phase seal's phase-gap rows are visible in the
+/// predecessor's fence and belong to the batch that owns the slot
 /// (docs/staging-and-claiming/03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about).
 ///
 /// Any other row's owner is the first fence after `P` that sees it, found
@@ -371,8 +371,8 @@ pub(crate) fn shown_by_prefix_sql(slot: i16, alias: &str) -> String {
 }
 
 /// SQL, over ring row `alias` of ring slot `slot` and the prefix `pfx`
-/// ([`pending_prefix_sql`]): true when the row is a two-phase seal's
-/// phase-gap row, owned by the batch after the first fence that shows it
+/// ([`pending_prefix_sql`]): true when the row is an older release's two-phase
+/// seal's phase-gap row, owned by the batch after the first fence that shows it
 /// ([`ring_row_pending_sql`]). Its transaction committed in that seal's
 /// phase gap and may have rows in the earlier batch too (ADR-0002, "The seal
 /// fence under application writers"), which retire can truncate first.
@@ -885,7 +885,7 @@ mod tests {
         assert_pending(&client, &[(0, "in-flight", false), (0, "seen", true)]).await;
     }
 
-    /// A two-phase seal's phase-gap row: in the slot batch `P + 1` owns and
+    /// An older release's two-phase seal's phase-gap row: in the slot batch `P + 1` owns and
     /// visible in `S_P`. `P + 1` owns it, so `S_P` proves nothing and the
     /// range doesn't cut that slot; another slot's row `S_P` shows is
     /// applied.

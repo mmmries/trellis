@@ -470,7 +470,7 @@ fn describe_metrics() {
     );
     metrics::describe_counter!(
         ROTATION_DEFERRED_METRIC,
-        "Count of seals refused because the staging ring had no free slot."
+        "Count of ring rotations deferred because the next staging ring slot was not yet retired."
     );
     metrics::describe_counter!(
         HELD_KEY_RETRIES_METRIC,
