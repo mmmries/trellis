@@ -640,6 +640,22 @@ impl Statements {
                     .await?;
                 let names: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
                 if names.is_empty() {
+                    // Capture exists only while some reader can use it: a
+                    // table whose every reader is paused (a key retype whose
+                    // RESUME refuses) has no triggers, and nothing to disable.
+                    let statuses = passes
+                        .query(
+                            "select split_part(target_table, '.', 2), status \
+                             from transform_definitions",
+                            &[],
+                        )
+                        .await?
+                        .iter()
+                        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+                        .collect::<Vec<_>>();
+                    if !has_live_reader(&program.defs, &event.table, &statuses) {
+                        return Ok(Self::default());
+                    }
                     return Err(format!("{table} has no capture triggers to disable"));
                 }
                 let alter = |how: &str| {
@@ -939,6 +955,18 @@ async fn execute_app(backend: &ManualBackend, statements: &[String]) -> Result<(
     Ok(())
 }
 
+/// Whether a definition reading `table` is `live` among `statuses` (each
+/// target and its catalog status). Only then must the table have capture
+/// triggers.
+fn has_live_reader(defs: &[TransformDef], table: &str, statuses: &[(String, String)]) -> bool {
+    defs.iter().any(|def| {
+        crate::model::reads(def, table)
+            && statuses
+                .iter()
+                .any(|(target, status)| *target == def.target && status == "live")
+    })
+}
+
 /// The name a renamed-away column takes.
 fn away(column: &str) -> String {
     format!("{column}_away")
@@ -952,6 +980,18 @@ fn quote(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::generate::{DefShape, TableSpec, build_program_multi_with_shapes};
+
+    /// A table with no live reader has no capture triggers to disable.
+    #[test]
+    fn only_a_table_with_a_live_reader_must_have_triggers() {
+        let def = |text: &str| trellis::dev::defs::parse(text).expect("parses");
+        let defs = vec![def("TRANSFORM a FROM t0 SELECT id AS id")];
+        let status = |s: &str| vec![("a".to_string(), s.to_string())];
+        assert!(has_live_reader(&defs, "t0", &status("live")));
+        assert!(!has_live_reader(&defs, "t0", &status("paused")));
+        assert!(!has_live_reader(&defs, "t0", &status("quarantined")));
+        assert!(!has_live_reader(&defs, "t1", &status("live")));
+    }
 
     /// Only a refusal, inside a change that takes something from Trellis,
     /// may fail an in-window pass.

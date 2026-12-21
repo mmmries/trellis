@@ -1168,8 +1168,11 @@ async fn unsettled_definitions(
     defs: &[TransformDef],
 ) -> Result<Vec<String>, tokio_postgres::Error> {
     let mut unsettled = Vec::new();
+    // Each definition's stored status, whether a `RESUME` of it waits, and
+    // its held-key count; `None` for one with no catalog row.
+    let mut seen: Vec<Option<(StoredStatus, bool, i64)>> = Vec::with_capacity(defs.len());
     for def in defs {
-        let Some(row) = raw
+        let row = raw
             .query_opt(
                 "select d.status, exists (select 1 from resume_requests r \
                                           where r.transform_id = d.id), \
@@ -1178,20 +1181,35 @@ async fn unsettled_definitions(
                  where split_part(d.target_table, '.', 2) = $1",
                 &[&def.target],
             )
-            .await?
-        else {
+            .await?;
+        seen.push(row.map(|row| {
+            let status_text: String = row.get(0);
+            let status = StoredStatus::from_persisted(&status_text).expect("a stored status");
+            (status, row.get(1), row.get(2))
+        }));
+    }
+    for (def, entry) in defs.iter().zip(&seen) {
+        let Some((status, resuming, held)) = *entry else {
             unsettled.push(def.target.clone());
             continue;
         };
-        let status_text: String = row.get(0);
-        let status = StoredStatus::from_persisted(&status_text).expect("a stored status");
         // A `RESUME` that waits for an upstream to be `live` leaves its
         // definition paused with a resume request, which the capture pass
-        // completes: still on its way back, so not settled.
-        let resuming: bool = row.get(1);
-        let held: i64 = row.get(2);
+        // completes: still on its way back, so not settled. Unless the
+        // upstream is itself stuck (paused or quarantined, its own `RESUME`
+        // refused, say): the request then waits for good (ADR-0014), and
+        // the judge ends the definition as paused.
+        let held_up = resuming
+            && defs.iter().zip(&seen).any(|(upstream, entry)| {
+                upstream.target != def.target
+                    && crate::model::upstream_of(defs, def, &upstream.target)
+                    && matches!(
+                        entry,
+                        Some((StoredStatus::Paused | StoredStatus::Quarantined, false, _))
+                    )
+            });
         let fuse_due = status == StoredStatus::Live && held >= crate::run::TRANSFORM_FUSE as i64;
-        if resuming || fuse_due {
+        if (resuming && !held_up) || fuse_due {
             unsettled.push(def.target.clone());
             continue;
         }
@@ -2696,6 +2714,46 @@ mod tests {
                 .await
                 .expect("read")
                 .is_empty()
+        );
+    }
+
+    /// A `RESUME` queued behind a reader's upstream is unsettled while the
+    /// upstream can still come back, and settled (left paused) once the
+    /// upstream is paused with no `RESUME` of its own waiting.
+    #[tokio::test]
+    async fn a_resume_behind_a_stuck_upstream_is_settled() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let raw = session(db.dsn()).await;
+        let up = catalog_definition(&raw, "paused").await;
+        raw.batch_execute(&format!(
+            "insert into transform_definitions \
+                 (target_table, source_table, source_version, definition_text, status) \
+                 values ('public.v', '{SOURCE}', 1, 'TRANSFORM v FROM t SELECT a AS a', 'paused'); \
+             insert into resume_requests (transform_id) \
+                 select id from transform_definitions where target_table = 'public.v'"
+        ))
+        .await
+        .expect("a queued resume");
+        let defs = vec![
+            up,
+            parse("TRANSFORM v FROM t SELECT a AS a").expect("parse"),
+        ];
+        assert!(
+            unsettled_definitions(&raw, &defs)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        raw.batch_execute(
+            "insert into resume_requests (transform_id) \
+             select id from transform_definitions where target_table = 'public.t'",
+        )
+        .await
+        .expect("the upstream's resume waits too");
+        assert_eq!(
+            unsettled_definitions(&raw, &defs).await.expect("read"),
+            vec!["t".to_string(), "v".to_string()]
         );
     }
 

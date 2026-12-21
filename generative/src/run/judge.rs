@@ -41,7 +41,7 @@ use trellis::dev::pool::Pool;
 
 use crate::backend::{Backend, ConcurrentBackend, DefinitionState, ManualBackend};
 use crate::gaps::{Gap, Repair};
-use crate::model::{BurstAction, Program, Server};
+use crate::model::{BurstAction, Program, Server, upstream_of};
 
 use super::{RunError, check_def};
 
@@ -149,12 +149,16 @@ pub fn repairable(allowed: &[Gap]) -> Option<Gap> {
 }
 
 /// The look after a paused definition's `RESUME` (`resumed`: its error
-/// text on a refusal) and a settle.
+/// text on a refusal) and a settle. `queued_behind` is the code of a
+/// refused `RESUME` of a definition this one reads: this one's `RESUME` was
+/// accepted but waits for that upstream (ADR-0014), so it stays paused, as
+/// honestly as a refusal of its own.
 pub fn after_resume(
     reason: &str,
     resumed: Result<(), String>,
     state: &DefinitionState,
     diverged: Option<bool>,
+    queued_behind: Option<&str>,
 ) -> Result<Verdict, String> {
     if let Err(error) = resumed {
         return match error_code(&error) {
@@ -166,6 +170,14 @@ pub fn after_resume(
                 "paused ({reason}), and its RESUME failed with no error code: {error}"
             )),
         };
+    }
+    if state.is_paused()
+        && let Some(code) = queued_behind
+    {
+        return Ok(Verdict::ResumeRefused {
+            reason: reason.to_string(),
+            code: code.to_string(),
+        });
     }
     if state.status != "live" {
         return Err(format!(
@@ -704,9 +716,17 @@ pub async fn judge(
                 })
             })
             .collect();
+        let refusals: Vec<(usize, String)> = resumed
+            .iter()
+            .filter_map(|(j, _, result)| Some((*j, error_code(result.as_ref().err()?)?)))
+            .collect();
         for (i, reason, result) in resumed {
             let (state, diverged, report) = &again[i];
-            let verdict = after_resume(&reason, result, state, *diverged)
+            let behind = refusals
+                .iter()
+                .find(|(j, _)| *j != i && upstream_of(defs, &defs[i], &defs[*j].target))
+                .map(|(_, code)| code.as_str());
+            let verdict = after_resume(&reason, result, state, *diverged, behind)
                 .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?;
             judged[i] = Some(verdict);
         }
@@ -731,17 +751,6 @@ pub async fn judge(
             verdict: verdict.expect("every definition is judged"),
         })
         .collect())
-}
-
-/// Whether `def` reads `target`, directly or through the target of a
-/// definition among `defs` that does (a chained reader's upstream).
-fn upstream_of(defs: &[TransformDef], def: &TransformDef, target: &str) -> bool {
-    crate::model::reads(def, target)
-        || defs.iter().any(|upstream| {
-            upstream.target != def.target
-                && crate::model::reads(def, &upstream.target)
-                && upstream_of(defs, upstream, target)
-        })
 }
 
 fn quote_ident(name: &str) -> String {
@@ -834,7 +843,7 @@ mod tests {
     fn a_resume_ends_exact_or_refused_with_a_code() {
         let live = state("live", None);
         assert_eq!(
-            after_resume("r", Ok(()), &live, Some(false)),
+            after_resume("r", Ok(()), &live, Some(false), None),
             Ok(Verdict::ResumedExact {
                 reason: "r".to_string()
             })
@@ -844,6 +853,7 @@ mod tests {
                 "r",
                 Err("T0123: define would refuse it".to_string()),
                 &state("paused", Some("r")),
+                None,
                 None
             ),
             Ok(Verdict::ResumeRefused {
@@ -851,9 +861,42 @@ mod tests {
                 code: "T0123".to_string()
             })
         );
-        assert!(after_resume("r", Err("no code".to_string()), &live, None).is_err());
-        assert!(after_resume("r", Ok(()), &live, Some(true)).is_err());
-        assert!(after_resume("r", Ok(()), &state("paused", Some("r")), Some(false)).is_err());
+        assert!(after_resume("r", Err("no code".to_string()), &live, None, None).is_err());
+        assert!(after_resume("r", Ok(()), &live, Some(true), None).is_err());
+        assert!(after_resume("r", Ok(()), &state("paused", Some("r")), Some(false), None).is_err());
+    }
+
+    /// An accepted `RESUME` that waits behind an upstream whose own `RESUME`
+    /// refused ends paused, with the upstream's code; a live or quarantined
+    /// definition is not excused by it.
+    #[test]
+    fn a_resume_queued_behind_a_refused_upstream_ends_refused() {
+        assert_eq!(
+            after_resume(
+                "r",
+                Ok(()),
+                &state("paused", Some("r")),
+                None,
+                Some("T0121")
+            ),
+            Ok(Verdict::ResumeRefused {
+                reason: "r".to_string(),
+                code: "T0121".to_string()
+            })
+        );
+        assert!(
+            after_resume(
+                "r",
+                Ok(()),
+                &state("quarantined", None),
+                None,
+                Some("T0121")
+            )
+            .is_err()
+        );
+        assert!(
+            after_resume("r", Ok(()), &state("live", None), Some(true), Some("T0121")).is_err()
+        );
     }
 
     #[test]
