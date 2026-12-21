@@ -130,6 +130,8 @@ async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool
         .newest_fence
         .as_deref()
         .map_or_else(|| "true".to_string(), unseen_by_fence_sql);
+    #[cfg(any(test, feature = "test-util"))]
+    let unseen = planted_unseen(state, unseen);
     let mut arms = Vec::new();
     // Planted bug: the idle rule ignores the active row's tag. See
     // `crate::plant`.
@@ -167,6 +169,38 @@ async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool
         })
         .next_back();
     Ok(due.as_deref() == Some("true"))
+}
+
+/// The idle rule's test for a row the newest fence doesn't show, or a
+/// planted wrong one: with `idle_no_xmax_arm`, its in-progress arm alone;
+/// with `idle_by_change_id`, a `change_id` above every row the fence shows.
+#[cfg(any(test, feature = "test-util"))]
+fn planted_unseen(state: &SealState, unseen: String) -> String {
+    use crate::plant::{Plant, fires};
+    let Some(fence) = state.newest_fence.as_deref() else {
+        return unseen;
+    };
+    if fires(Plant::IdleNoXmaxArm, true) {
+        return format!(
+            "(false{})",
+            FenceXids::of(fence).in_progress_arm("row_txid")
+        );
+    }
+    if fires(Plant::IdleByChangeId, true) {
+        let shown = (0..RING_SIZE)
+            .filter_map(|slot| ring_table_name(slot).ok())
+            .map(|table| {
+                format!(
+                    "select max(change_id) from {table} \
+                     where pg_visible_in_snapshot(row_txid, {}::pg_snapshot)",
+                    quote_literal(fence)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" union all ");
+        return format!("change_id > (select coalesce(max(m), 0) from ({shown}) as shown(m))");
+    }
+    unseen
 }
 
 /// The seal
@@ -480,15 +514,19 @@ pub async fn finish_rotations(client: &Client) -> Result<(), StagingError> {
         )
         .await?;
     }
-    let set = crate::fence::execute(
-        client,
-        "with p as materialized ( \
+    let guarded = "with p as materialized ( \
              select ring_slot from segment_pointer where ring_slot = $1 for update \
          ) \
-         select setval('ring_slot_mirror', ring_slot, true) from p",
-        &[&active_slot],
-    )
-    .await?;
+         select setval('ring_slot_mirror', ring_slot, true) from p";
+    // Planted bug: the mirror set isn't guarded on the pointer. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let guarded = if crate::plant::fires(crate::plant::Plant::RotationMirrorUnguarded, true) {
+        "select setval('ring_slot_mirror', $1::smallint, true)"
+    } else {
+        guarded
+    };
+    let set = crate::fence::execute(client, guarded, &[&active_slot]).await?;
     if set == 0 {
         return Ok(());
     }

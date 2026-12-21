@@ -405,6 +405,62 @@ async fn a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot() {
     assert_eq!(times(&batches, "late"), 1);
 }
 
+/// Rule 7's order in recovery (#2193 `c2`): a rotation cut after its flip
+/// leaves slot 0 `retiring` with no `rot_xid` and the mirror on it. The next
+/// rotation step finishes it, mirror set first. A writer that reads the
+/// mirror before that set reads slot 0 with an xid below the `rot_xid`
+/// recorded after it, so it holds the slot until it ends. Recorded before
+/// the set (`rot_xid_before_mirror_set`, the model's `recover_xid_first`),
+/// the writer is younger than the rotation and retire frees the slot under
+/// it.
+#[tokio::test]
+async fn a_writer_that_reads_the_mirror_while_a_cut_rotation_is_finished_holds_the_old_slot() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut sealer = setup(&db).await;
+    let writer = connect_raw(db.dsn()).await;
+    let gate = connect_raw(db.dsn()).await;
+
+    // The cut: the flip committed, the mirror set and `rot_xid` did not.
+    seal::rotate(&mut sealer).await.expect("rotate");
+    sealer
+        .batch_execute(
+            "update ring_slots set rot_xid = null where slot = 0; \
+             select setval('ring_slot_mirror', 0, true)",
+        )
+        .await
+        .expect("cut the rotation after its flip");
+
+    gate.execute("select pg_advisory_lock($1)", &[&GATE])
+        .await
+        .expect("hold the gate");
+    let scope = PauseScope::new();
+    let reached = scope.arm(PausePoint::BeforeMirrorSet, "seg_0", GATE);
+    let (finished, slot) =
+        tokio::join!(with_scope(scope, seal::finish_rotations(&sealer)), async {
+            reached.await.expect("recovery reached the mirror set");
+            writer.batch_execute("begin").await.expect("begin");
+            let (_, slot) = read_mirror(&writer).await;
+            gate.execute("select pg_advisory_unlock($1)", &[&GATE])
+                .await
+                .expect("release the gate");
+            slot
+        });
+    finished.expect("finish the cut rotation");
+    assert_eq!(slot, 0, "the writer read the rotated slot");
+    seal::seal(&mut sealer, "wake").await.expect("seal"); // segment 1
+    let mut batches = vec![drain(&sealer, 1).await];
+    let retired = retire_pass(&mut sealer).await;
+    assert!(retired.is_empty(), "the writer holds slot 0: {retired:?}");
+
+    write_ring(&writer, slot, "late").await;
+    writer.batch_execute("commit").await.expect("commit");
+    seal_and_fence(&mut sealer).await; // segment 2: claims the row
+    batches.push(drain(&sealer, 2).await);
+    assert_eq!(retire_pass(&mut sealer).await, vec![0, 1]);
+    assert_eq!(times(&batches, "late"), 1);
+}
+
 /// (a) matches `pg_locks`' 32-bit xids against full ones, on both sides of
 /// the 32-bit epoch boundary. A writer that took its xid below the boundary,
 /// read slot 0, and stays open while the rotation's `rot_xid` lands past

@@ -151,14 +151,18 @@ pub enum PlantPath {
     /// batches drain; every other tier lists these in its `not_gated` with
     /// [`NO_RING_STALL`].
     RingStall,
-    /// Retire's writer test and its applied-rows check
-    /// (`staging::retire`), the rotation's `rot_xid` (rule 7), and the idle
-    /// rule's tagged arm (rule 17). A plant here goes wrong only when a
-    /// writer stays open across a rotation, or on a ring an older release
-    /// left mid-batch, neither of which a sweep tier draws, so every tier
-    /// lists them in its `not_gated` with [`NO_RETIRE`]; `trellis`'s
-    /// `retire`, `retire_writers`, `sealing` and `ring_decoupling`
-    /// interleavings pin them.
+    /// The ring's maintenance against its writers and readers: retire's
+    /// writer test and applied-rows check (`staging::retire`), the
+    /// rotation's `rot_xid` and mirror guard (rule 7), the idle rule (rules 5
+    /// and 17), and an absolute write's stamp against a seal's commit (R5).
+    /// A plant here goes wrong only when a writer stays open across a
+    /// rotation, a writer in flight at the newest fence commits on a quiet
+    /// ring, a rotation stalls, an absolute write reads inside a seal, or on
+    /// a ring an older release left mid-batch. No sweep tier forces any of
+    /// these, so every tier lists them in its `not_gated` with
+    /// [`NO_RETIRE`]; `trellis`'s `retire`, `retire_writers`, `sealing`,
+    /// `ring_decoupling` and `group_basis_interleavings` interleavings pin
+    /// them.
     Retire,
     /// The build start's predate test (#2193 rules 29 and 32): a page below a
     /// start, drained after it, re-derives, and a page reads its definitions
@@ -179,9 +183,11 @@ pub const NO_DRAIN_ORDER: &str = "no sweep tier reorders drains across a truncat
      join truncate_barrier property does (the GitHub nightly runs it), and its pins gate it";
 
 /// Why no sweep tier gates a [`PlantPath::Retire`] plant.
-pub const NO_RETIRE: &str = "no sweep tier holds a writer open across a rotation or starts \
-     from an older release's ring; staging's retire, retire_writers, sealing and \
-     ring_decoupling interleavings pin them";
+pub const NO_RETIRE: &str = "no sweep tier forces the ring maintenance interleaving it needs \
+     (a writer open across a rotation, a straddler committing on a quiet ring, a stalled \
+     rotation, an absolute write inside a seal, an older release's ring); staging's retire, \
+     retire_writers, sealing and ring_decoupling interleavings and group_basis_interleavings \
+     pin them";
 /// Why no sweep tier gates a [`PlantPath::BuildStart`] plant.
 pub const NO_BUILD_START: &str = "no sweep tier orders a drain around a build start on purpose; \
      trellis's one_to_one_build_start and join_star_truncate pins gate it";
@@ -313,7 +319,11 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         | Plant::RetireNoRowsCheck
         | Plant::RetireNoXipArm
         | Plant::RotXidBeforeMirrorSet
-        | Plant::IdleUntagged => PlantPath::Retire,
+        | Plant::RotationMirrorUnguarded
+        | Plant::IdleUntagged
+        | Plant::IdleByChangeId
+        | Plant::IdleNoXmaxArm
+        | Plant::SealStampPlus0 => PlantPath::Retire,
         Plant::PredateNever | Plant::PredateNewestFence | Plant::DefinitionsBeforeClaim => {
             PlantPath::BuildStart
         }

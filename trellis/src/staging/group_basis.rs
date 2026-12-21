@@ -3342,7 +3342,7 @@ impl GroupTargetPlan {
         };
         let probes = format!("cross join lateral (select {}) as p", probes.join(", "));
         self.absolute_write_sql(
-            SNAPSHOT_AND_STAMP,
+            &snapshot_and_stamp(),
             &self.probed,
             &self.hidden_read_sql(
                 "h.*, p.*",
@@ -3427,7 +3427,7 @@ impl GroupTargetPlan {
         };
         self.absolute_write_sql(
             // Spaced as written before the constant, so the text is unchanged.
-            &format!(" {SNAPSHOT_AND_STAMP} "),
+            &format!(" {} ", snapshot_and_stamp()),
             &self.recomputed,
             &r,
             &self.absolute_sets(),
@@ -3936,7 +3936,7 @@ impl GroupTargetPlan {
             ),
         };
         #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_mut))]
-        let mut snap = SNAPSHOT_AND_STAMP.to_string();
+        let mut snap = snapshot_and_stamp().into_owned();
         #[cfg(any(test, feature = "test-util"))]
         if let RebuildRead::Early(early) = read {
             snap = format!("select __snap, __seg from {early} limit 1");
@@ -4043,8 +4043,8 @@ impl GroupTargetPlan {
         }
         let keyed: Vec<String> = cols.iter().map(|c| format!("c.{c}")).collect();
         let snap = match pause {
-            Some(pause) => format!("{SNAPSHOT_AND_STAMP} from {pause}"),
-            None => SNAPSHOT_AND_STAMP.to_string(),
+            Some(pause) => format!("{} from {pause}", snapshot_and_stamp()),
+            None => snapshot_and_stamp().into_owned(),
         };
         #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_mut))]
         let (mut ae, mut conflict) = (
@@ -4109,8 +4109,9 @@ impl GroupTargetPlan {
     fn planted_early_read_sql(&self, early: &str, from: &str) -> String {
         format!(
             "create temporary table {early} on commit drop as \
-             with snap as materialized ({SNAPSHOT_AND_STAMP}) \
+             with snap as materialized ({snap}) \
              select snap.*, a.* from snap left join ({fresh}) as a on true",
+            snap = snapshot_and_stamp(),
             fresh = self.fresh_select(&self.group_values(), from, false),
         )
     }
@@ -5445,6 +5446,18 @@ const SNAPSHOT_AND_STAMP: &str = concat!(
     super::seal::stamp_sql!(),
     " as __seg"
 );
+
+/// [`SNAPSHOT_AND_STAMP`], or without R5's `+ 1` when the `seal_stamp_plus0`
+/// plant is armed.
+fn snapshot_and_stamp() -> std::borrow::Cow<'static, str> {
+    // Planted bug: the stamp is the newest segment the snapshot sees. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    if crate::plant::fires(crate::plant::Plant::SealStampPlus0, true) {
+        return SNAPSHOT_AND_STAMP.replace("0) + 1)", "0) + 0)").into();
+    }
+    SNAPSHOT_AND_STAMP.into()
+}
 
 /// How an absolute write's `up` finds each group's hidden row: by `r`'s
 /// `__hc`, which the recompute and the probe also give as an array of

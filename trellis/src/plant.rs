@@ -916,7 +916,9 @@ pub enum Plant {
     ///
     /// Pinned by `staging`'s `apply`
     /// `next_claimable_segments_stops_at_the_first_undrained_truncate` and
-    /// `only_the_truncated_tables_batches_wait_for_the_truncate`, `join`'s
+    /// `only_the_truncated_tables_batches_wait_for_the_truncate`,
+    /// `ring_stall_interleavings`'
+    /// `a_stuck_page_holds_back_no_later_truncate_of_another_table`, `join`'s
     /// `truncate_barrier` `a_batch_of_the_truncated_table_waits_for_the_truncate`,
     /// and caught by that module's property.
     DrainBarrierOff,
@@ -946,8 +948,11 @@ pub enum Plant {
     /// is in no batch and its rows are never applied. Fires on each window
     /// whose predecessor fence lists a transaction in progress.
     ///
-    /// Pinned by `staging`'s `sealing::the_straddler_is_claimed_exactly_once`,
-    /// and gated by the concurrent tier's `ring_stall` sweep (its held
+    /// Pinned by `staging`'s `sealing::the_straddler_is_claimed_exactly_once`
+    /// and `ring_decoupling`'s
+    /// `a_writer_open_across_three_seals_and_rotations_is_one_batch` and
+    /// `a_truncate_writer_frozen_across_a_rotation_raises_the_barrier`, and
+    /// gated by the concurrent tier's `ring_stall` sweep (its held
     /// writers straddle seals).
     WindowWithoutXip,
     /// R9 (#2193 `a3b`): the seal decides a batch's `has_truncate` and
@@ -958,7 +963,9 @@ pub enum Plant {
     /// in one bucket. Fires when the window holds such a truncate row.
     ///
     /// Pinned by `capture_install`'s
-    /// `a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier`.
+    /// `a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier` and
+    /// `staging`'s `ring_decoupling`
+    /// `a_truncate_writer_frozen_across_a_rotation_raises_the_barrier`.
     TruncSlotOnly,
     /// ADR-0002 I2 (#2193 `i2_no_lsn`): a plain 1-1 page skips a change only
     /// when the entry's Re-derive basis shows it
@@ -1031,8 +1038,12 @@ pub enum Plant {
     /// between reads the old slot with an xid above `rot_xid`, and retire
     /// frees the slot under it.
     ///
+    /// The same function finishes a rotation cut after its flip, so this is
+    /// also #2193's `recover_xid_first`.
+    ///
     /// Pinned by `staging`'s `retire_writers`
-    /// `a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot`.
+    /// `a_writer_that_reads_the_mirror_before_the_set_holds_the_old_slot` and
+    /// `a_writer_that_reads_the_mirror_while_a_cut_rotation_is_finished_holds_the_old_slot`.
     RotXidBeforeMirrorSet,
     /// The idle rule (`staging::seal`'s `seal_due`) ignores a tagged active
     /// row (#2193 rule 17): a row an older release's phase gap left in the
@@ -1041,6 +1052,48 @@ pub enum Plant {
     ///
     /// Pinned by `staging`'s `ring_decoupling` `idle_untagged`.
     IdleUntagged,
+    /// The idle rule (`staging::seal`'s `seal_due`) asks a change-id
+    /// high-water mark (#2193 `c3`): a seal is due only for a ring row whose
+    /// `change_id` is above every row the newest fence shows. A writer in
+    /// flight at that fence drew its change ids before a later writer the
+    /// fence shows, so once it commits on a quiet ring no seal comes and its
+    /// rows are never applied.
+    ///
+    /// Pinned by `staging`'s `ring_decoupling`
+    /// `a_transaction_open_across_a_seal_holds_no_later_seal` and
+    /// `a_writer_open_across_three_seals_and_rotations_is_one_batch`.
+    IdleByChangeId,
+    /// The idle rule (`staging::seal`'s `seal_due`) without its
+    /// `row_txid >= xmax(S_N)` arm (#2193 `c3b`, the `xmax` trap): a writer
+    /// whose xid is above every xid finished at the newest fence is neither
+    /// shown by it nor in its in-progress list, so once it commits on a
+    /// quiet ring no seal comes.
+    ///
+    /// Pinned by `staging`'s `ring_decoupling`
+    /// `a_writer_past_the_fences_xmax_makes_a_seal_due_once_it_commits`, and
+    /// by its other idle-rule tests, whose fresh writers are past `xmax` too.
+    IdleNoXmaxArm,
+    /// A rotation's mirror set (`staging::seal`'s `finish_rotations`) is not
+    /// guarded on the pointer (#2193 `c2b`): a rotation stalled before its
+    /// set, which a later rotation finished and rotated past, sets the
+    /// mirror back to its slot, and writers land in a `retiring` slot with
+    /// xids above its `rot_xid`.
+    ///
+    /// Pinned by `staging`'s `sealing`
+    /// `a_stalled_rotation_does_not_move_the_mirror_backwards`.
+    RotationMirrorUnguarded,
+    /// ADR-0002 R5 (#2193 `a1`): a group-basis absolute write's stamp
+    /// (`staging::group_basis`'s `snapshot_and_stamp`) is the newest segment
+    /// its snapshot sees, without the `+ 1`. A seal is one transaction that
+    /// fences `S_k` and inserts batch `k + 1`'s row, so a snapshot taken
+    /// before it commits sees `k` as the newest while a change committed
+    /// after `S_k` is in `k + 1`. The zero group is collected once `k`
+    /// drains, and that change then applies to a fresh group.
+    ///
+    /// Pinned by `group_basis`'s `group_basis_interleavings`
+    /// `a_seal_held_open_across_a_recompute_stamps_the_next_batch` and
+    /// `an_image_less_change_recomputes_the_groups_it_names`.
+    SealStampPlus0,
     /// #2193 rule 29: no page predates a build
     /// (`staging::ledger::page_may_predate_build` answers no), so a page
     /// below the start applies a change whose later change a page drained
@@ -1184,6 +1237,10 @@ impl Plant {
         Plant::RetireNoXipArm,
         Plant::RotXidBeforeMirrorSet,
         Plant::IdleUntagged,
+        Plant::IdleByChangeId,
+        Plant::IdleNoXmaxArm,
+        Plant::RotationMirrorUnguarded,
+        Plant::SealStampPlus0,
         Plant::PredateNever,
         Plant::PredateNewestFence,
         Plant::DefinitionsBeforeClaim,
@@ -1308,6 +1365,10 @@ impl Plant {
             Plant::RetireNoXipArm => "retire_no_xip_arm",
             Plant::RotXidBeforeMirrorSet => "rot_xid_before_mirror_set",
             Plant::IdleUntagged => "idle_untagged",
+            Plant::IdleByChangeId => "idle_by_change_id",
+            Plant::IdleNoXmaxArm => "idle_no_xmax_arm",
+            Plant::RotationMirrorUnguarded => "rotation_mirror_unguarded",
+            Plant::SealStampPlus0 => "seal_stamp_plus0",
             Plant::PredateNever => "predate_never",
             Plant::PredateNewestFence => "predate_newest_fence",
             Plant::DefinitionsBeforeClaim => "definitions_before_claim",
@@ -1345,6 +1406,10 @@ impl Plant {
                 | Plant::RetireNoXipArm
                 | Plant::RotXidBeforeMirrorSet
                 | Plant::IdleUntagged
+                | Plant::IdleByChangeId
+                | Plant::IdleNoXmaxArm
+                | Plant::RotationMirrorUnguarded
+                | Plant::SealStampPlus0
                 | Plant::PredateNewestFence
                 | Plant::DefinitionsBeforeClaim
         )
