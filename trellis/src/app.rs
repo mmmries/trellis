@@ -2522,8 +2522,8 @@ pub enum BuildWait {
     /// `xid` is the fence's transaction id (`pg_current_xact_id()`). The
     /// wait is for the transactions in this database with a `backend_xid`
     /// below `xid` that hold a lock on the instance's `seam_marker` sequence
-    /// (`pg_locks`); each is a Trellis worker's apply or build transaction,
-    /// and no other transaction holds the fence. It clears on its own when
+    /// (`pg_locks`); each is a Trellis transaction that writes a target, and
+    /// no other transaction holds the fence. It clears on its own when
     /// they end.
     Fence {
         /// The fence's transaction id.

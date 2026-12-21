@@ -403,7 +403,7 @@ target when the fence was taken, and `status().build_wait` names the fence
 (`BuildWait::Fence { xid }`; the Elixir and Ruby bindings report the `xid` as
 `build_wait_xid`) until they have ended
 ([builds — A seam-fed source takes a fence](staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence)).
-Each holder is a Trellis worker's apply or build transaction in this database
+Each holder is a Trellis transaction in this database that writes a target,
 with a `backend_xid` below `xid` and a lock on the instance's `seam_marker`
 sequence in `pg_locks`. No other transaction holds the fence.
 
