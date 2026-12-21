@@ -3,7 +3,8 @@
 ← [The staging ring](02-the-staging-ring.md) · next → [Claiming and the fold](04-claiming-and-the-fold.md)
 
 **What this stage owns:** cutting the continuous append stream into immutable
-batches, and proving every appended row belongs to exactly one.
+batches, proving every appended row belongs to exactly one, and rotating
+writers from slot to slot.
 
 **The guarantee:** *every staged row is claimed by exactly one batch — none in
 two (a double apply), none in zero (lost work).* Both failure modes are silent,
@@ -15,48 +16,42 @@ so this is the part most likely to be got subtly wrong.
 stateDiagram-v2
     [*] --> active : the pointer's segment
     active --> active : producers append blind
-    active --> sealed : seal (2-phase flip)\nguards: next slot free + seal-gate holds
+    active --> sealed : seal (one transaction, no guard)
     sealed --> draining : claim
     draining --> draining : heartbeat
     draining --> sealed : reclaim (heartbeat stale)
     draining --> drained : apply ∪ mark, one txn
-    drained --> [*] : TRUNCATE, registry row removed
+    drained --> [*] : pruned below the drained prefix
 ```
 
 One function is the single source of truth for which edges are legal. Keep that
 function; a state machine whose transitions are spread across call sites cannot
 be reviewed.
 
-## Why a naïve cut does not work
+## Why a batch is not a table
 
 The instinct is: flip the pointer to a new slot, and declare the old slot a
-complete batch. It is not:
-
-> A writer may have read the pointer *before* the flip, and commit its insert
-> into the old slot *after* the flip.
-
-Call that row a **straddler**: physically in the sealed slot, but not there when
-the seal happened. If the batch is "the rows in this table", the straddler is
-applied twice or zero times — both silently.
-
-You cannot fix this by locking the pointer — that is exactly the coordination
-[02](02-the-staging-ring.md) refuses to pay for. So the batch boundary is defined
-in **transaction-visibility space**, not table space.
+complete batch. A writer may have read the pointer *before* the flip and commit
+its insert into the old slot *after* it. That row is applied twice or never,
+both silently. Locking the pointer is exactly the coordination
+[02](02-the-staging-ring.md) refuses to pay for. So a batch is defined in
+**transaction-visibility space**, not table space, and the seal never moves the
+pointer at all.
 
 ## The fence
 
 Every ring row carries `row_txid`, force-assigned by `DEFAULT pg_current_xact_id()` —
-the writer's real top-level transaction id. The seal captures a **transaction
-snapshot** `S_k` onto the registry row (the `fence_snapshot` column; this page
-calls it `seal_snapshot`). The batch is then:
+the writer's real top-level transaction id. The seal records a **transaction
+snapshot** `S_k` on the registry row (`fence_snapshot`). The batch is then:
 
 > **Batch *k*** = every ring row, in any slot, **visible in `S_k`** and **not**
 > visible in `S_{k-1}`.
 
-Apart from the two-phase terms below, a row belongs to the first fence that
-shows it. Fences are taken in order and only grow, so no two batches claim a
-row, and every committed row is claimed by the first fence taken after its
-commit.
+A row belongs to the first fence that shows it. Fences are taken in order and
+only grow, so no two batches claim a row, and every committed row is claimed by
+the first fence taken after its commit. A writer still open at `S_k`, whether
+in its in-progress list or at or above its `xmax`, is in no fence yet and lands
+in a later batch.
 
 A slot is read by `row_txid`: from `xmax(S_{k-1})` up to `xmax(S_k)`, plus the
 ids in progress at `S_{k-1}`, inlined as `xid8` literals, through the slot's
@@ -64,82 +59,151 @@ ids in progress at `S_{k-1}`, inlined as `xid8` literals, through the slot's
 sequential scan where it doesn't. The ring has no planner statistics, so a long
 in-progress list would plan a sequential scan even with the index: a read
 with any such literal turns `enable_seqscan` off for its one statement. The two
-visibility tests then decide. With no batch below *k* (genesis, a restore) `S_{k-1}` is
-empty. A predecessor row that is gone while an older one is live fails loud
-([T0258](../errors.md#t0258-missingpredecessor)).
+visibility tests then decide. With no batch below *k* (genesis, a restore)
+`S_{k-1}` is empty. A fence the window needs that isn't there fails loud
+([T0258](../errors.md#t0258-missingfence)).
 
 ### The scoping bug worth knowing about
 
-A two-phase seal records its slot on the registry row (`ring_slot`). Such a
-batch keeps the read it was sealed under: its own slot **without** the `NOT
-visible in S_{k-1}` filter, and nothing from the slot its successor owns. Every
-other slot is read as above. Every batch a release before 0.5.0 sealed is such a batch, so an
-upgrade reads each one as it was sealed.
+A release before 0.5.0 sealed in two phases and recorded the batch's slot on
+its registry row (`ring_slot`). Such a batch keeps the read it was sealed
+under: its own slot **without** the `NOT visible in S_{k-1}` filter, and
+nothing from the slot its successor owns. Every other slot is read as above.
+An upgrade reads each such batch as it was sealed; a batch this release seals
+has no tag.
 
-The two terms go together. A writer that resolves the pointer between the
+The two terms go together. A writer that resolved the pointer between the old
 flip's `COMMIT` and the capture of `S_k` writes into the *new* slot and can
 commit before `S_k` is taken. Batch *k* skips that slot, and batch *k+1* reads
 it with no lower filter, so the row is *k+1*'s. Filter the new slot uniformly
 and *k+1* discards the row as visible in `S_k`, while *k* never reads it: the
 work is gone. Drop the skip instead and both batches claim it.
 
-## The two-phase seal
+## The seal
 
-The seal is **two transactions** — the split fixes the deepest hole in the naïve
-version.
+The seal is **one transaction**:
 
-**Phase 1** (one transaction):
-1. lock the pointer row `FOR UPDATE` and read it, then check the guards
-   (below). The pointer comes first, before any `segments` row, as a restore's
-   response takes it
+1. lock the pointer row `FOR UPDATE`, so two sealers take turns. The pointer
+   comes first, before any `segments` row, as a restore's response takes it
    ([lock order](05-apply-and-exactly-once-deltas.md#lock-ordering-because-parallel-workers-will-overlap));
-2. stamp `seal_step1 = pg_current_xact_id()`;
-3. rotate the slots: this slot `retiring`, the next one `active`;
-4. allocate the next `seg_seq` into the next slot as `active`;
-5. build the next slot's [`row_txid` index](02-the-staging-ring.md#the-objects)
-   if it has none: the slot is free, so empty, and no writer reaches it before
-   the mirror set. Under `SHARE NOWAIT`, so a lock someone else holds on it
-   skips the build rather than holding the flip;
-6. flip the pointer — last write, its row already locked;
-7. `COMMIT`.
+2. fence the active row with the statement's own snapshot `S_k`, and size the
+   batch over that window **in the same statement** (below);
+3. insert the next active row, untagged;
+4. move `active_seq` to it.
 
-**Phase 2** (separate autocommit statements, after the flip has committed and is
-visible):
-1. set the pointer's mirror to the new slot (below);
-2. bump the xid horizon (the `xmax` trap, below), and record the bump as the
-   sealed slot's `rot_xid`, write-once
-   ([06](06-cleanup-and-reclaim.md#retiring-a-batch));
-3. capture `S_k`, then publish it and **size the batch in one statement** (below).
+It needs no free slot and waits on no writer: a row committed after `S_k`, in
+any slot, is in a later batch's window. Nothing about rotation is read, so a
+full ring, a dump or a long transaction never holds a seal back.
 
-**`seal_snapshot` must never be taken inside the flip transaction.** Taken after
-the flip commits, no writer holding an old-pointer read can have an xid at or
-above `xmax(S_k)` — which is what makes the fence sound. Taken inside, it can,
-and the fence silently admits or drops rows depending on timing.
+The fence is written only on a row still `active` with no fence, so it is
+immutable once published. A seal that matches zero rows is **`Raced`**: another
+writer of the registry changed the row first.
+
+> **Invariant:** a fence is written once, by the statement that sizes its batch.
+
+A row an older release left `sealed` without a fence (its crash between the two
+phases) is completed first, as that call's seal: fenced and sized the same way,
+over its tagged window. The drain never claims it before then
+([04](04-claiming-and-the-fold.md#partitioning-a-batch-across-workers)).
+
+### The batch is sized when its fence is published
+
+A batch's sizing is `row_count`, `has_truncate` (the truncate barrier,
+[truncate-propagation-spec.md](truncate-propagation-spec.md)),
+`has_schema_change`, the window's source tables, and `bucket_count` (the
+partition, [04](04-claiming-and-the-fold.md)). All describe the batch's
+**contents**, which only its fenced window fixes. So the statement that
+publishes `S_k` also sizes the batch:
+
+```sql
+WITH snap AS MATERIALIZED (SELECT pg_current_snapshot() AS s),
+batch AS (<fenced window of batch k, under snap.s>),
+decided AS (SELECT count(*) AS row_count,
+                   coalesce(bool_or(op = 'truncate'), false) AS has_truncate, ...
+            FROM batch)
+UPDATE segments SET state = 'sealed', fence_snapshot = snap.s,
+       row_count = decided.row_count, has_truncate = decided.has_truncate,
+       bucket_count = CASE WHEN decided.has_truncate THEN 1
+                           WHEN decided.row_count >= MIN_ROWS_TO_SPLIT THEN SEG_BUCKETS
+                           ELSE 1 END, ...
+FROM decided
+WHERE seg_seq = k AND state = 'active' AND fence_snapshot IS NULL;
+```
+
+Every row in the window committed before `S_k`, so the answer is final.
+Whoever sees the fence sees the sizing. `bucket_count` comes from the row count
+and configuration alone, never from the live-worker registry.
+
+The same statement queues a `truncated` partition correction for each
+`node_truncate` marker in the window (a leaf or middle of a partitioned source
+truncated, [01](01-capture-by-triggers.md#a-partitioned-sources-truncate)),
+unless an unstarted correction of the node is already queued. The fence is
+published once, so each marker is read once.
+
+> **Invariant:** a batch's sizing is decided over its fenced window, in the
+> statement that publishes its fence.
+
+## Who seals, and when
+
+The staging worker's maintenance loop calls `seal_if_due` on every tick (300 ms
+by default, `maintenance_interval`). It seals when the **idle rule** holds: some
+committed ring row is in no fence. Against the newest fence `S_N`, each slot is
+asked for a row with `row_txid` at or above `xmax(S_N)`, or in `xip(S_N)`,
+through its `row_txid` index. A tick with nothing new adds no fence, and an
+open writer's rows make nothing due until it commits.
+
+The `xmax` arm is load-bearing. `xmax` is `latestCompletedXid + 1`, not the
+next unassigned id, and the in-progress list holds only xids below it. A writer
+that took the highest xid around before `S_N` is neither shown by `S_N` nor in
+its list; once it commits, only the range finds it.
+
+While the active row is tagged (the batch an upgrade inherited), any row in its
+own slot makes a seal due: a tagged batch reads its slot whole.
+
+**A batch is not a transaction** — it is everything committed since the last
+fence, so a trickle seals on the next tick and a bulk workload accumulates
+larger batches. Batch size adapts to load without a knob.
+
+## Rotation
+
+Rotation moves writers to the next slot so that old slots can be truncated
+([06](06-cleanup-and-reclaim.md#retiring-a-batch)). It is a maintenance step of
+its own, run on the tick after the seal, and nothing waits on it. It is due
+when the active slot holds a row and has been active for `RING_ROTATE_AGE`
+(1 s). It runs in three steps, each committed on its own:
+
+1. **The flip.** The active slot goes `retiring`, the next one `active`, and
+   the pointer's slot moves to it. The next slot's `row_txid` index is built
+   first if it has none: the slot is free, so empty, and no writer reaches it
+   before the mirror set.
+2. **The mirror set** (below), guarded on the pointer row locked `FOR UPDATE`.
+3. **`rot_xid`**: a fresh xid, recorded write-once on the old slot.
+
+A rotation cut between its steps leaves a `retiring` slot with no `rot_xid`.
+Every rotation first finishes such slots with steps 2 and 3, and a flip is
+refused while one exists. One transaction can't do steps 2 and 3: its row lock
+would assign its xid before the set.
+
+When the next slot isn't `free`, rotation is **deferred**: it runs one
+retirement pass and tries again. Still deferred, writers stay on the active
+slot, which grows, and the staging worker reports
+[T0185](../errors.md#t0185-ringfull) once it persists. Seals and drains go on.
 
 ### The pointer writers read is a mirror
 
-"No writer holding an old-pointer read has an xid at or above `xmax(S_k)`" makes
-two assumptions about the writer. Its xid exists when it reads the pointer, and
-the read returns the latest committed flip. At `READ COMMITTED` a plain
-`SELECT` from `segment_pointer` meets the second. At `REPEATABLE READ` or
-`SERIALIZABLE` it does not: the read answers from the transaction's snapshot,
-which a first statement can have fixed any number of seals ago. Such a writer
-lands in `slot_k` with `row_txid >= xmax(S_k)`. Batch *k* can't see it, the gate
-for *k+1* doesn't wait for it, batch *k+1* misses it if `S_{k+1}` is captured
-while it is still open, and no later batch reads `slot_k`. One seal between the
-transaction's first statement and its first write is enough.
+Writers never read `segment_pointer`. They read `ring_slot_mirror`, a sequence
+holding the same slot, with `pg_sequence_last_value()`, in the statement that
+first assigns their xid (`pg_current_xact_id()`). Sequence reads are not
+transactional, so the value is the latest one at every isolation level. A
+plain `SELECT` at `REPEATABLE READ` or `SERIALIZABLE` answers from the
+transaction's snapshot, which can be any number of rotations old. The capture
+trigger runs at whatever level the application chose.
 
-So writers never read the table. They read `ring_slot_mirror`, a sequence
-holding the same slot, with `pg_sequence_last_value()`. Sequence reads are not
-transactional, so the value is the latest one at every isolation level. The
-same statement assigns the writer's xid first. Phase 2 sets the mirror
-**after phase 1 commits and before the xid bump**, which restates the argument
-for the mirror:
+Rotation sets the mirror before it takes `rot_xid`, which is what retire relies
+on:
 
-> A writer that read the old slot did so before the set, hence before the
-> bump's xid was assigned, hence with an xid below `xmax(S_k)`. It is visible in
-> `S_k` (batch *k* claims it) or in its in-progress list (the gate blocks
-> `S_{k+1}` until it settles; batch *k+1* claims it).
+> A writer that read the old slot did so before the set, hence before `rot_xid`
+> was assigned, hence with an xid below `rot_xid`.
 
 **The writer contract.** Every transaction that inserts into a slot assigns
 its xid, then reads the mirror, in that transaction, before the insert, at
@@ -149,214 +213,32 @@ top-level transaction ends, which is how retire recognises a writer still in
 progress ([06](06-cleanup-and-reclaim.md#retiring-a-batch)). A writer that
 skips the mirror is invisible to retire.
 
-Between phase 1's commit and the set, writers keep landing in the sealed slot.
-That is the phase gap with the pointer's side of it moved, and the argument
-covers it. `segment_pointer` stays the registry's authority: the seal's own
-reads, `Raced`, and convergence read the table, since they run at
-`READ COMMITTED`.
+The set is guarded to the pointer still naming the slot read before it. It
+always matches, because a flip is refused until every earlier rotation has its
+`rot_xid`; the guard keeps a stalled call from dragging the mirror back.
+`segment_pointer` stays the registry's authority for the seal, rotation and
+convergence, which run at `READ COMMITTED`.
 
-The set is guarded to the pointer still naming this seal's successor, with the
-pointer row locked for the statement. A normal phase 2 always matches, because
-the successor cannot seal before this fence is published. The guard is for a
-phase 2 that stalls past the recovery age gate (below): recovery publishes
-`S_k`, the successor seals and moves the mirror on, and the stalled call must not
-drag the mirror back to a slot that is already sealed.
-
-### The `xmax` trap
-
-`pg_snapshot_xmax` is **not** "the next unassigned transaction id". Postgres
-sets `xmax = latestCompletedXid + 1`, and the in-progress list holds only running
-xids *below* that. A transaction whose xid was assigned but not committed — with
-nothing above it completed — sits at or above `xmax` and is **absent from the
-in-progress list**. The snapshot cannot distinguish it from a transaction that
-does not exist yet.
-
-That is exactly the straddling writer. It read the pointer as *k* and holds a
-`slot_k` row, but if it is the highest xid around when `S_k` is captured then
-`row_txid >= xmax(S_k)`: invisible in `S_k`, so batch *k* skips it — and the seal
-gate `xmin(now) >= xmax(S_k)` is *already true* while it runs, so `S_{k+1}` is
-captured without it and batch *k+1* skips it too. No batch folds the row, the
-segment marks drained, and the slot is reclaimed.
-
-The fix is one statement, run in autocommit immediately before the snapshot:
-
-```sql
-SELECT pg_current_xact_id();   -- assigns an xid AND commits it, raising latestCompletedXid
-```
-
-Now `xmax(S_k)` is strictly above every xid assigned before it — hence above
-every writer that read the pointer as *k*. Still-running such writers land in the
-in-progress list: batch *k* skips them, the gate correctly **blocks** `S_{k+1}`
-until they settle, and batch *k+1* claims them. One extra round trip per seal,
-off the append path.
-
-It only works in autocommit. Inside an open transaction the `SELECT` does not
-commit and `latestCompletedXid` does not move.
-
-### `seal_snapshot` is write-once
-
-The phase-2 write is scoped `AND state = 'sealed' AND seal_snapshot IS NULL`, so
-the first writer wins and `S_k` is immutable once published. Without that guard,
-phase 2 could stomp a snapshot crash recovery had already reconstructed — two
-unsynchronized writers to the published fence, meaning silent double-count or
-loss. A raced phase 2 matches zero rows — a **benign no-op**.
-
-> **Invariant:** `seal_snapshot` is written exactly once and never inside the flip
-> transaction — a published fence, and a mutable one is corruption.
-
-### The batch is sized when its fence is published
-
-A batch's sizing is three registry columns: `row_count`, `has_truncate` (the
-truncate barrier, [truncate-propagation-spec.md](truncate-propagation-spec.md))
-and `bucket_count` (the partition, [04](04-claiming-and-the-fold.md)). All three
-describe the batch's **contents**, and those are fixed by its fenced window, not
-by what the slot held at the flip.
-The flip does not stop appends: a straddler that resolved slot *k* before the
-flip commits into it afterwards. If it commits before `S_k` its rows are batch
-*k*'s; if it is still open at `S_k` they are batch *k+1*'s. Sizing at the flip
-would miss both, so a truncate could escape `has_truncate` and a
-truncate-bearing batch could seal multi-bucket.
-
-So the statement that publishes `S_k` also sizes the batch, over the fenced
-window:
-
-```sql
-WITH batch AS (<fenced window of batch k, under the S_k being published>),
-decided AS (SELECT count(*) AS row_count,
-                   coalesce(bool_or(op = 'truncate'), false) AS has_truncate
-            FROM batch)
-UPDATE segments SET seal_snapshot = S_k,
-       row_count = decided.row_count, has_truncate = decided.has_truncate,
-       bucket_count = CASE WHEN decided.has_truncate THEN 1
-                           WHEN decided.row_count >= MIN_ROWS_TO_SPLIT THEN SEG_BUCKETS
-                           ELSE 1 END
-FROM decided
-WHERE seg_seq = k AND state = 'sealed' AND seal_snapshot IS NULL;
-```
-
-Every row in the window committed before `S_k` was taken, so the answer is final.
-Nothing reads the sizing before the fence exists: a drain checks the fence before
-it claims, and `next_claimable_segments` skips unfenced segments. Because one
-statement writes the fence and the sizing, whoever sees one sees the other, and a
-raced phase 2 writes neither. `bucket_count` comes from the row count and
-configuration alone, never from the live-worker registry.
-
-The same statement queues a `truncated` partition correction for each
-`node_truncate` marker in the window (a leaf or middle of a partitioned source
-truncated, [01](01-capture-by-triggers.md#a-partitioned-sources-truncate)),
-unless an unstarted correction of the node is already queued. The fence is
-published once, so each marker is read once, and a raced phase 2 queues
-nothing.
-
-> **Invariant:** a batch's `row_count`, `has_truncate` and `bucket_count` are
-> decided over its fenced window, in the statement that publishes its fence.
-
-## The two guards — both are backpressure, never overwrite
-
-A refused seal is always the correct outcome:
-
-- **`RingFull`** — the next slot is not `free`. Sealing would lap it and destroy
-  un-applied work. Cleared by retire freeing the slot
-  ([06](06-cleanup-and-reclaim.md#retiring-a-batch)), so a seal that hits
-  `RingFull` runs retirement and retries once. Without the retry, a ring full of
-  retirable slots wedges the whole system.
-- **The seal gate** — `xmin(now) < xmax(predecessor's S_k)` means a writer in
-  flight at the previous seal has not yet committed or aborted. Advancing the
-  epoch now could admit a straggler spanning **two** batch boundaries, outside
-  the both-slots footprint. A predecessor whose `seal_snapshot` is not yet
-  captured *holds* the gate until published — you can't prove settlement against a
-  snapshot you can't read. A predecessor that doesn't exist does not.
-
-A third outcome, **`Raced`**, means another worker sealed this active segment
-first. The pointer's row lock serializes two workers' phase 1; the loser
-re-reads the flipped pointer. Its `state = 'active'` update still guards against
-inserting an already-taken `seg_seq`.
-
-## Who seals, and when
-
-The client's maintenance loop seals the active segment on its tick (300 ms by
-default, `maintenance_interval`) through `seal_if_active_nonempty`. The
-busy-loop guard is structural: it seals only a *non-empty* active segment — **or**
-an empty one whose predecessor's slot still needs a successor read — at most one
-seal per tick. An empty active segment seals in two cases, both decided by asking
-the predecessor's slot:
-
-- **The idle seal.** The predecessor is `drained` and its slot still holds any row
-  (`exists (select 1 from seg_N)`, which stops at the first row). A writer still
-  open at the predecessor's fence holds its slot until a later fence drains
-  ([06](06-cleanup-and-reclaim.md#retiring-a-batch)), so without this seal the
-  last batch of a burst can stay resident for as long as the ring is idle, and
-  every check that asks the slot reads it whole on every tick. Sealing the empty
-  active segment lets that later fence drain and the slot retire.
-- **The straggler seal.** The predecessor isn't drained yet and its slot holds a
-  phase-gap straggler (below).
-
-Both are self-limiting: after the seal, the new active segment's predecessor is the
-empty segment just sealed, whose slot holds a row only if a write landed in it. A
-quiet ring seals one empty segment when it goes idle and then stops. The cost is
-that one seal, with its xid bump, each time the ring goes idle.
-
-### The phase-gap straggler
-
-A writer that lands in `slot_k` *before* `S_k` is captured is batch *k*'s. A
-writer can also land in `slot_k` **after** `S_k` is captured — it read the pointer as *k* under the plain unlocked
-read, and a concurrent seal flipped the pointer away before its row committed.
-Such a row can never be visible in the now-immutable `S_k`, so the only read that
-folds it in is the successor's window — which runs only once `slot_{k+1}`
-itself gets sealed.
-
-If the ring goes quiet right after the straggler lands, the plain "non-empty"
-guard never fires, `slot_k` reaches `drained` with the straggler still in it, and
-nothing revisits the slot. The empty-segment seals above cover it. While the
-predecessor isn't drained, the straggler seal fires when its slot holds a row not
-visible in its own fence. Once it is drained, the straggler is a row in its slot,
-so the idle seal fires; its successor read folds the straggler exactly as the
-straggler seal's does. Either way, once the straggler is folded in, the next
-predecessor no longer qualifies.
-[07](07-convergence-and-await.md)'s pending predicate is the matching half: a
-row's owner is the first fence that shows it, so a drained batch does not clear a
-row its own fence never showed.
-
-**A batch is not a transaction** — it is everything appended since the last
-seal, so a trickle seals on the next tick and a bulk workload accumulates
-larger batches. Batch size adapts to load without a knob.
-
-## Crash recovery: the one window that wedges
+## Crash recovery
 
 | Crash point | Left behind | Recovery |
 |---|---|---|
 | producer mid-append | nothing (rolls back with its transaction) | — |
-| **sealer between phase 1 and phase 2**, including before the mirror set | `state = 'sealed'`, `seal_step1` set, `seal_snapshot` NULL, and possibly the mirror still naming the sealed slot, so writers keep landing there. The batch is unclaimable (a claim needs a snapshot) **and** its successor cannot seal (the gate blocks on the absent snapshot). **The ring wedges.** | a recovery pass runs phase 2 again: it sets the mirror, bumps, and reconstructs `S_k`. Every writer that landed in the sealed slot took its xid before recovery's bump, so the mirror argument holds unchanged. It is **age-gated** (10 s) so it can never stomp a healthy in-flight seal's sub-millisecond phase gap, and the write is scoped to the still-incomplete state, so a concurrent recoverer or a normal completion matches zero rows |
-| sealer after phase 2 | complete seal | — |
-
-Without the age gate, recovery races every normal seal — back to two
-unsynchronized writers to the published fence.
-
-## A deliberately-skipped case
-
-A `sealed` batch with no snapshot is **skipped by the claim, not claimed
-carefully.** It has no fence, so folding it would silently drop rows. Failing
-loud on "sealed but unfenced" — rather than treating a missing snapshot as "admit
-everything" or "admit nothing" — turns that crash window into a brief stall
-instead of a data-loss event.
+| sealer mid-seal | nothing (one transaction) | the next tick seals |
+| rotation after the flip, before the mirror set or `rot_xid` | a `retiring` slot with no `rot_xid`, and possibly the mirror still naming it, so writers keep landing there | the next rotation step finishes it first; every writer that landed there took its xid before the set |
+| an older release's sealer between its two phases | a `sealed` row with no fence | the drain skips it, and the first seal of this release completes it |
 
 ## What is load-bearing here
 
 - **A per-row writer identity the store assigns**, not one the client supplies —
   `pg_current_xact_id()` in a column default. The fence window depends on it.
-- **Snapshot isolation with an inspectable snapshot.** Under "read committed" the
-  fence window has no meaning; Trellis relies on `pg_snapshot`.
-- **The two-phase split is not optional.** Capturing the boundary snapshot inside
-  the transaction that moves the boundary is the `xmax` trap.
-- **A snapshot-independent pointer read, after the writer's xid exists.** A
-  writer at `REPEATABLE READ` or `SERIALIZABLE` reads a table from its
-  snapshot, so it can be told a slot several seals old. Writers read the
-  pointer from a sequence, whose reads are not transactional, and the seal
-  sets that mirror before its xid bump.
-- **The crash window is designed for, not discovered.** Phase 1 without phase 2
-  wedges the ring on purpose, so the age-gated recovery pass is written alongside
-  the seal.
-- **The boundary is tested directly.** Named tests for the straddler, the
-  phase-gap writer, the `xmax` case, and the snapshot-isolation writer — those
-  four writers are the entire risk surface, and none appears unless a test
-  deliberately holds a transaction open across a seal.
+- **Snapshot isolation with an inspectable snapshot.** Trellis relies on
+  `pg_snapshot`; under "read committed" alone the window has no meaning.
+- **The fence and the sizing in one statement**, so whoever sees one sees the
+  other.
+- **A snapshot-independent pointer read, after the writer's xid exists**, and
+  the mirror set before `rot_xid`, so retire can tell every writer of a slot.
+- **The boundary is tested directly.** Named tests hold a writer open across a
+  seal, across a full wrap of the ring, past a fence's `xmax`, and at
+  `REPEATABLE READ`; none of these writers appears unless a test holds one
+  open on purpose.

@@ -74,7 +74,7 @@ one its stage owns: the seal fence in stage 03, the install fence in stage 01.
 
 | Term | Means | Owner |
 |---|---|---|
-| **segment** | One ring slot's append-only rows, `ACTIVE` until sealed. | [02](staging-and-claiming/02-the-staging-ring.md#the-objects), `staging::seal` |
+| **segment** | A batch's registry row: `ACTIVE` until sealed, then its fence and sizing. Its rows can lie in any ring slot. | [02](staging-and-claiming/02-the-staging-ring.md#the-objects), `staging::seal` |
 | **batch** | A sealed segment's fenced rows: the unit of batching, not always of work. | [04](staging-and-claiming/04-claiming-and-the-fold.md#partitioning-a-batch-across-workers), `staging::claim` |
 | **bucket** | A slice of a batch, split by key route at seal time; the unit of a claim. | [04](staging-and-claiming/04-claiming-and-the-fold.md#partitioning-a-batch-across-workers), `staging::claim` |
 | **share** | The buckets one claim takes: `ceil(free buckets / live workers)`. | [04](staging-and-claiming/04-claiming-and-the-fold.md#partitioning-a-batch-across-workers), `staging::claim` |

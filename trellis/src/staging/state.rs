@@ -40,7 +40,7 @@ impl SegmentState {
         use SegmentState::*;
         matches!(
             (self, next),
-            (Active, Sealed)     // seal: the two-phase flip
+            (Active, Sealed)     // seal: the fence (stage 03)
                 | (Sealed, Draining) // claim (stage 04)
                 | (Draining, Sealed) // reclaim: heartbeat went stale
                 | (Draining, Drained) // apply ∪ mark, one txn (stage 05)

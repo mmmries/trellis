@@ -61,9 +61,9 @@ the claim fence, so no stale write lands after it. A pause freezes the build
 where it is.
 
 Drain threads take build work only after their segments, and a chunk only
-while the ring's undrained backlog is under its bound and the next seal has a
-slot (`chunk_allowed`), so a build never starves the drain or holds off a
-seal.
+while the ring's undrained backlog is under its bound and the next rotation
+has a slot (`chunk_allowed`), so a build never starves the drain or grows the
+active slot while rotation is deferred.
 
 **Rebuild and resume.** A paused or quarantined definition keeps its ledger.
 Its resume, `request_backfill` and a capture re-install start a Re-derive build
@@ -106,15 +106,23 @@ applying definitions inside its own transaction. A writer that read it before
 the build started can commit after a chunk's snapshot, with its rows staged
 for no one. So the plan job first takes a fence, the id of a transaction begun
 after the start commit (`backfill_chunks.fence_xid`), and enqueues no chunk
-until the oldest running transaction in the cluster began after it. The seam's
-check takes the writer's transaction id before it reads the list, so every
-writer that read it too early has an id below the fence. An aggregate over
-another definition's target, and a `JOIN` either of whose tables is one, wait
-on the same fence before their one transaction. While it waits,
-`status().build_wait` reads `BuildWait::Fence { xid }`, naming the id to look
-for in `pg_stat_activity`
-([observability](../observability.md#a-builds-fence-on-a-seam-fed-source)). Only these builds wait, and only on
-transactions older than the fence.
+while a seam writer with an id below the fence is in progress.
+
+Before it reads the list, every seam writer takes its transaction id and reads
+the instance's `seam_marker` sequence with `pg_sequence_last_value`, in one
+statement. That takes a lock Postgres holds until the transaction ends, even
+through a rolled-back savepoint. The fence finds the writers by that lock in
+`pg_locks`, each matched by its id against a snapshot taken after the fence
+committed, as retire finds ring writers
+([cleanup](06-cleanup-and-reclaim.md#retiring-a-batch)). A writer that read the
+list too early holds the marker with an id below the fence; one below the
+fence that hasn't read it yet will see the new reader. A transaction that
+never checked the seam doesn't hold the fence.
+
+An aggregate over another definition's target, and a `JOIN` either of whose
+tables is one, wait on the same fence before their one transaction. While it
+waits, `status().build_wait` reads `BuildWait::Fence { xid }`
+([observability](../observability.md#a-builds-fence-on-a-seam-fed-source)).
 
 ## An aggregate's or a `JOIN`'s build
 

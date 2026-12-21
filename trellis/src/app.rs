@@ -213,8 +213,9 @@ pub struct TrellisOptions {
     /// The ring size, in bytes, above which [`Trellis::status`],
     /// [`Trellis::ring_status`] and a `self_check` report warn of a backlog
     /// ([`RingStatus::warning`]). Default 1 GiB. `0` checks no size; a ring
-    /// whose oldest undrained change is more than 5 minutes old warns
-    /// whatever its size. Report-only: nothing is paused, dropped or slowed.
+    /// whose oldest undrained change is more than 5 minutes old, or whose
+    /// rotation waits on a slot unreclaimed for that long, warns whatever its
+    /// size. Report-only: nothing is paused, dropped or slowed.
     /// Only the handle that reads the status uses it, so set it on the handle
     /// your health check or `trellis status` runs with.
     pub ring_warn_bytes: u64,
@@ -1334,7 +1335,7 @@ impl Trellis {
                             (select bc.fence_xid::text::bigint from backfill_chunks bc \
                              where bc.definition_id = d.id and bc.kind = 'plan' \
                                and not bc.done and bc.fence_xid is not null \
-                               and pg_snapshot_xmin(pg_current_snapshot()) <= bc.fence_xid \
+                               and not {fence_settled} \
                              limit 1) as build_fence, \
                             (select count(*) from poison p where p.transform_id = d.id) \
                               as held_count, \
@@ -1351,6 +1352,7 @@ impl Trellis {
                         due = quarantine::retry_due_sql(2, 3),
                         matches = defs::catalog::target_match_sql("d.target_table", 1),
                         joined = defs::catalog::joined_tables_array_sql("d"),
+                        fence_settled = crate::staging::build::seam_writers_finished_sql("bc.fence_xid"),
                     ),
                     &[
                         &target_table,
@@ -2066,8 +2068,9 @@ impl Trellis {
 
     /// The staging ring as it is now: its bytes, the age of its oldest
     /// undrained change, and, when the ring is over
-    /// [`TrellisOptions::ring_warn_bytes`] or that change is more than 5
-    /// minutes old, a backlog warning that names the likely cause
+    /// [`TrellisOptions::ring_warn_bytes`], that change is more than 5
+    /// minutes old, or rotation waits on a slot unreclaimed for 5 minutes, a
+    /// backlog warning that names the likely cause
     /// ([`RingWarning`](crate::RingWarning)). One cheap statement over the
     /// catalog and the ring slots' sizes, read from the database, so it is
     /// right while no Trellis process runs; [`DefinitionStatus::ring`]
@@ -2515,15 +2518,15 @@ fn backfill_failure(row: &tokio_postgres::Row) -> Option<BackfillFailure> {
 pub enum BuildWait {
     /// The build's source is another definition's target, fed by the
     /// target-mutation seam, and no chunk of the build runs until every
-    /// transaction that was open when its fence was taken has ended: a
-    /// writer of that target could otherwise commit after a chunk's snapshot
-    /// without the build seeing its rows. `xid` is the fence's transaction id
-    /// (`pg_current_xact_id()`): the wait ends once the oldest running
-    /// transaction in the cluster, `pg_snapshot_xmin(pg_current_snapshot())`,
-    /// is past it, so the transaction to look for in `pg_stat_activity` is
-    /// one with a `backend_xid` at or below `xid` (a transaction gets one
-    /// when it first writes or locks a row; a read-only one holds no fence).
-    /// It clears on its own when that transaction ends.
+    /// Trellis writer through that seam, of any target, with a transaction
+    /// id below the fence has ended: a writer of the source could otherwise
+    /// commit after a chunk's snapshot without the build seeing its rows.
+    /// `xid` is the fence's transaction id (`pg_current_xact_id()`). The
+    /// wait is for the transactions in this database with a `backend_xid`
+    /// below `xid` that hold a lock on the instance's `seam_marker` sequence
+    /// (`pg_locks`); each is a Trellis transaction that writes a target, and
+    /// no other transaction holds the fence. It clears on its own when
+    /// they end.
     Fence {
         /// The fence's transaction id.
         xid: i64,

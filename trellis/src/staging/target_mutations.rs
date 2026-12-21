@@ -17,10 +17,12 @@
 //!
 //! The seam stages only for readers already applying when the writer checks.
 //! A new reader's build waits on a fence for the writers that checked earlier
-//! (docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence). The
-//! check therefore takes the transaction's id first, in a statement of its
-//! own, so its snapshot is taken after the id: a writer that checked before
-//! its first write would otherwise get an id above the fence.
+//! (docs/staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence),
+//! found by their lock on the seam marker. The check therefore first takes
+//! the transaction's id and the marker, in a statement of its own, so its
+//! snapshot is taken after both: a writer that checked before its first
+//! write would otherwise get an id above the fence, and one without the
+//! marker would be invisible to it.
 //!
 //! # The image feed
 //!
@@ -66,6 +68,15 @@ use super::apply::{
 use super::fold::earliest_origin;
 use super::keyset::{ArmSql, Keyset};
 use crate::defs::ddl::{self, PrimaryKeyColumn};
+
+/// The sequence a seam writer reads before its check, whose lock names it
+/// to a seam-fed build's fence (`super::build`'s `fence_settled`).
+pub(crate) const SEAM_MARKER: &str = "seam_marker";
+
+/// A seam writer's first statement: its transaction id and the seam
+/// marker's lock, which Postgres holds until the transaction ends, through
+/// a rolled-back savepoint (`super::retire::lock_writers_sql`).
+const SEAM_CHECK_SQL: &str = "select pg_current_xact_id(), pg_sequence_last_value('seam_marker')";
 
 /// One changed key's accumulated state — see [`TargetMutations::record`].
 #[derive(Debug, Clone)]
@@ -237,11 +248,22 @@ impl TargetMutations {
                 });
         }
         if !self.targets.contains_key(target) {
-            // The transaction's id before the first check, in a statement
-            // of its own (module doc, "Why it is structural"). A no-op once
-            // it has one.
-            if self.targets.is_empty() {
+            // The transaction's id and the seam marker before the first
+            // check, in a statement of its own (module doc, "Why it is
+            // structural"). A no-op once it has both.
+            let first = self.targets.is_empty();
+            #[allow(unused_mut)]
+            let mut marker_late = false;
+            // Planted bug: the marker taken after the check. See
+            // `crate::plant`.
+            #[cfg(any(test, feature = "test-util"))]
+            if first {
+                marker_late = crate::plant::fires(crate::plant::Plant::SeamMarkerAfterCheck, true);
+            }
+            if marker_late {
                 txn.execute("select pg_current_xact_id()", &[]).await?;
+            } else if first {
+                txn.execute(SEAM_CHECK_SQL, &[]).await?;
             }
             // Mirrors `catalog::dependents_of`'s own status filter: a reader
             // apply doesn't maintain yet is excluded from applies anyway, and
@@ -272,6 +294,12 @@ impl TargetMutations {
             } else {
                 Vec::new()
             };
+            #[cfg(any(test, feature = "test-util"))]
+            super::interleave::pause_at(txn, super::interleave::PausePoint::AfterSeamCheck, target)
+                .await?;
+            if marker_late {
+                txn.execute(SEAM_CHECK_SQL, &[]).await?;
+            }
             self.targets.insert(
                 target.to_string(),
                 TargetInfo {

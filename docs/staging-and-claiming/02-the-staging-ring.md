@@ -71,7 +71,7 @@ planner.
 
 **The pointer** is a single pinned row (`id bool PRIMARY KEY DEFAULT true CHECK
 (id)`) naming which ring slot is `active`. Writers don't read the row itself:
-they read **its mirror**, a sequence (`ring_slot_mirror`) the seal sets to the
+they read **its mirror**, a sequence (`ring_slot_mirror`) rotation sets to the
 same slot. They read it inside their writing transaction and do not lock it —
 see below.
 
@@ -98,7 +98,7 @@ the *table definition* rather than the producer, which makes them free:
 | Column | How it is populated | Why not client-side |
 |---|---|---|
 | `row_txid` | `DEFAULT pg_current_xact_id()` | it must be the writer's real top-level xid at statement time — this is the fence ([03](03-sealing-and-the-fence.md)) |
-| `appended_at` | `DEFAULT now()` | the latency origin. Stamping it on the registry row instead would make an in-flight writer hold the row a seal must flip, converting clean backpressure into a hard block |
+| `appended_at` | `DEFAULT now()` | the latency origin. Stamping it on the registry row instead would make an in-flight writer hold the row a seal must fence, so every seal would wait on every writer |
 | `route` | `GENERATED ALWAYS AS (hash(src_table ‖ 0x1f ‖ key) & 0x7fffffff) STORED` | the partition key ([04](04-claiming-and-the-fold.md)) |
 
 All three ride the insert that is happening anyway: no extra statement, no round
@@ -139,28 +139,18 @@ immutable, the foundation of [05](05-apply-and-exactly-once-deltas.md).
 
 ## Why the pointer is read but not locked
 
-The instinct is to lock the pointer so a writer cannot read it while a seal flips
-it. Do not: that serializes every append against every seal, and the pointer is
-the hottest row in the system.
+The instinct is to lock the pointer so a writer cannot read it while rotation
+flips it. Do not: that serializes every append against every rotation, and the
+pointer is the hottest row in the system.
 
-Instead, **a stale read is expected, and the fence accounts for it.** The writer
-resolves the pointer inside its writing transaction — tying its `row_txid` to the
-value it read — then writes into that slot. If a seal flipped in between, the row
-lands in what is now the sealed *predecessor* slot: a **straddler**, and picking
-it up exactly once is what [03](03-sealing-and-the-fence.md) exists to do.
-
-The fence accounts for a read that is stale by **one seal, and only one**, and
-only if two things hold. The writer must already have its xid when it reads, and
-the read must return the latest value the seal has set. A plain `SELECT` from
-the pointer row fails the second test at `REPEATABLE READ` and `SERIALIZABLE`,
-where it answers from the transaction's snapshot. A writer whose snapshot is two
-seals old lands two slots behind with an xid above both fences, and no batch
-ever reads it. So writers read the mirror instead, with
-`pg_sequence_last_value('ring_slot_mirror')`. Sequence reads are not
-transactional, so they return the latest value at every isolation level. The
-same statement assigns the writer's xid first (`pg_current_xact_id()`). None of
-Trellis's own writers runs at a snapshot level, but a capture trigger runs in
-the application's transaction, at whatever level the application chose.
+Instead, **a stale read is expected, and the fence accounts for it.** A row
+that lands in the slot rotation just moved away from is still read: a batch is
+the rows its fence shows first, in any slot
+([03](03-sealing-and-the-fence.md#the-fence)). What a stale read costs is
+reclaim's: the old slot can't be truncated until that writer ends. Writers read
+the [mirror](03-sealing-and-the-fence.md#the-pointer-writers-read-is-a-mirror)
+after taking their xid, so retire can tell which ones might still land in a
+slot.
 
 The central trade: *pay for stale reads once, in a read-time fence, instead of
 paying for coordination on every append.*
@@ -170,7 +160,7 @@ paying for coordination on every append.*
 | Table | Written how | Vacuum posture |
 |---|---|---|
 | ring tables | INSERT + TRUNCATE only | `autovacuum_enabled = off`, `fillfactor = 100` |
-| pointer | UPDATE once per seal | aggressive autovacuum, `fillfactor = 90` |
+| pointer | UPDATE once per seal and per rotation | aggressive autovacuum, `fillfactor = 90` |
 | registry | UPDATE per state transition | aggressive autovacuum, `fillfactor = 70` |
 | slot table | UPDATE per rotation and retire | aggressive autovacuum, `fillfactor = 70` |
 | claims | INSERT per claim, DELETE per completion | aggressive autovacuum, `fillfactor = 70` |
@@ -178,15 +168,14 @@ paying for coordination on every append.*
 Bloat lives on four small tables where vacuum is effective. A high-volume table
 that is also the hot-update table needs constant vacuum tuning forever.
 
-## Ring size and backpressure
+## Ring size and growth
 
-The ring is finite (default 4 slots). A seal whose next slot is not `free`
-**fails with `RingFull` and blocks** rather than overwrite un-applied work.
-Backpressure is the correct response to consumers falling behind; silent loss is
-not. Retire marks a slot `free` in the transaction that truncates it
+The ring is finite (default 4 slots). Rotation into a slot that is not `free` is
+**deferred**, never forced: it would truncate un-applied work. Seals and drains
+go on, and writers stay on the active slot, which grows until retire frees the
+next one in the transaction that truncates it
 ([06](06-cleanup-and-reclaim.md#retiring-a-batch)).
 
-The slots bound the number of segments, not their bytes. While a seal is refused,
-the capture triggers keep appending to the active segment, so the ring grows with
-the backlog; [recommendations — Ring sizing](../recommendations.md#ring-sizing)
-sizes the disk for it.
+The slots bound their number, not their bytes, so the ring grows while reclaim
+waits; [recommendations — Ring sizing](../recommendations.md#ring-sizing) sizes
+the disk for it.
