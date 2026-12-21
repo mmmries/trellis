@@ -691,6 +691,80 @@ async fn r4_a_zero_group_with_a_basis_stays_until_the_prefix_passes_its_stamp() 
     assert_oracle(&mut d).await;
 }
 
+/// R5 against the one-transaction seal (#2193 `a1`): a seal of batch `k`
+/// fences `S_k` and inserts batch `k + 1`'s row in one transaction. Held
+/// open there, it lets a delete of group 5's only row commit after `S_k`,
+/// so into batch `k + 1`, and a recompute page empty group 5 with a basis
+/// that sees the delete, from a snapshot whose newest segment is `k`. The
+/// stamp must be `k + 1`: once `k` drains, the GC keeps the zero group, and
+/// the delete's page is refused by its basis. Stamped `k`, the group is
+/// collected and the delete applies to a fresh one: `n = -1`.
+///
+/// The seal is held by a session that inserted batch `k + 1`'s row first,
+/// uncommitted: the seal's own insert of it queues on the key.
+#[tokio::test]
+async fn a_seal_held_open_across_a_recompute_stamps_the_next_batch() {
+    let mut d = start().await;
+    d.step("insert into public.src values (1, 5, 4), (2, 6, 1)")
+        .await;
+    d.stage_recomputes_with_prior(
+        SRC,
+        &[("1", Some(r#"{"id": 1, "g": 5, "v": 4}"#.to_string()))],
+    )
+    .await;
+    let recompute = d.seal().await;
+    d.write("update public.src set v = 2 where id = 2").await;
+
+    let k: i64 = d
+        .ctl
+        .query_one(
+            &format!("select active_seq from {DEFAULT_SCHEMA}.segment_pointer"),
+            &[],
+        )
+        .await
+        .expect("the active batch")
+        .get(0);
+    let blocker = d.user().await;
+    let blocker_pid: i32 = blocker
+        .query_one("select pg_backend_pid()", &[])
+        .await
+        .expect("pid")
+        .get(0);
+    blocker
+        .batch_execute(&format!(
+            "begin; insert into {DEFAULT_SCHEMA}.segments (seg_seq, ring_slot, state) \
+             values ({}, null, 'active')",
+            k + 1
+        ))
+        .await
+        .expect("take batch k + 1's key");
+    let mut sealer = d.user().await;
+    let held = tokio::spawn(async move {
+        trellis::staging::seal::seal(&mut sealer, drain_driver::WAKE)
+            .await
+            .map(|outcome| outcome.sealed_seg_seq)
+    });
+    d.wait_blocked_behind(blocker_pid).await;
+
+    d.write("delete from public.src where id = 1").await;
+    d.drain(recompute, "r").await;
+    assert_eq!(partials(&d, 5).await, ["(0,0,0,t)"]);
+    blocker.batch_execute("rollback").await.expect("release");
+    assert_eq!(held.await.expect("seal task").expect("seal"), k);
+    let delete = d.seal().await;
+    assert_eq!(delete, k + 1);
+
+    d.drain(k, "a").await;
+    assert_eq!(
+        d.collect_tombstones().await,
+        0,
+        "the stamp is the delete's batch, above the drained prefix"
+    );
+    d.drain(delete, "b").await;
+    assert_eq!(partials(&d, 5).await, ["(0,0,0,t)"], "the delete refused");
+    assert_oracle(&mut d).await;
+}
+
 /// R4: a basis with no stamp protects its group for good, since nothing
 /// says when the changes it saw have drained.
 #[tokio::test]
