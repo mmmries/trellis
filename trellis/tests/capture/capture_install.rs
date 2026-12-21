@@ -1171,9 +1171,9 @@ async fn a_prepared_transaction_straddling_a_seal_is_claimed_once_committed() {
 
 /// A6's trigger-fed half (through the truncate trigger): the
 /// writer's `TRUNCATE` stages its sentinel into slot 0 and stays open across
-/// a seal, so batch 2 claims it through its predecessor half. Batch 2's own
-/// slot holds enough rows to split, and the barrier must still see the
-/// truncate: batch 2 seals single-bucket with `has_truncate`.
+/// a seal, in its fence's in-progress list, so batch 2 claims it through
+/// that arm. Batch 2 holds enough rows to split, and the barrier must still
+/// see the truncate: batch 2 seals single-bucket with `has_truncate`.
 #[tokio::test]
 async fn a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier() {
     let cluster = TestCluster::start();
@@ -1190,6 +1190,12 @@ async fn a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier() {
         .batch_execute("begin; truncate public.t")
         .await
         .expect("an open truncate");
+    // A later xid, committed, puts the open truncate in S_1's in-progress
+    // list: batch 2 reads it through that arm.
+    sealer
+        .batch_execute("select pg_current_xact_id()")
+        .await
+        .expect("complete a later xid");
 
     assert_eq!(seal_batch(&mut sealer).await, 1);
     writer.batch_execute("commit").await.expect("commit");

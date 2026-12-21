@@ -319,8 +319,9 @@ order; resuming while the cause persists halts it again.
 Set while the definition holds source keys in quarantine, whatever its status,
 `live` included: how many, and when the one held longest was poisoned. A key
 whose change kept failing in this definition's apply (a value its target
-refuses, say) is left out of its apply, and its target row stays as it was;
-every other definition reading the key keeps applying it. A key with changes
+refuses, say) is left out of its apply; what that leaves stale depends on the
+target's shape ([transforms — Held keys](transforms.md#held-keys)). Every
+other definition reading the key keeps applying it. A key with changes
 parked holds back every watermark token taken since, so `await_converged` and
 `self_check` don't converge past it until it is released. A finished
 `self_check` job's report carries the same `held_keys`, so a `live` definition

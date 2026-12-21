@@ -2062,6 +2062,9 @@ async fn txn_attempt(
             );
         }
     }
+    if !wrap.linger.is_zero() {
+        tokio::time::sleep(wrap.linger).await;
+    }
     match wrap.prepare.filter(|p| p.commit || p.hold) {
         None => {
             step!(raw.batch_execute("commit").await);
@@ -2121,6 +2124,7 @@ pub(super) async fn finish_prepared(
         return Ok(super::TxnApplied::default());
     }
     let again = TxnWrap {
+        linger: std::time::Duration::ZERO,
         prepare: None,
         rehearse: false,
         ..wrap.clone()

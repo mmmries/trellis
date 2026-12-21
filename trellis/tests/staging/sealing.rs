@@ -235,12 +235,37 @@ async fn the_straddler_is_claimed_exactly_once() {
         )
         .await
         .expect("insert straddler");
+    complete_a_later_xid(&sealer).await;
 
     assert_eq!(seal_batch(&mut sealer).await, 1);
     writer_txn.commit().await.expect("commit straddler");
     assert_eq!(seal_batch(&mut sealer).await, 2);
 
+    assert!(in_fence_xip(&sealer, 1, "straddler").await);
     assert_claimed_exactly_once(&sealer, &[1, 2], "straddler").await;
+}
+
+/// Commits a transaction with an xid, so a writer open since before it sits
+/// below the next fence's `xmax`, in its in-progress list (a seal takes no
+/// xid of its own before its fence).
+async fn complete_a_later_xid(client: &Client) {
+    client
+        .batch_execute("select pg_current_xact_id()")
+        .await
+        .expect("complete a later xid");
+}
+
+/// Whether ring row `key` is in batch `seg_seq`'s fence's in-progress list.
+async fn in_fence_xip(client: &Client, seg_seq: i64, key: &str) -> bool {
+    client
+        .query_one(
+            "select exists (select 1 from seg_0 r join segments s on s.seg_seq = $1 \
+             where r.key = $2 and r.row_txid in (select pg_snapshot_xip(s.fence_snapshot)))",
+            &[&seg_seq, &key],
+        )
+        .await
+        .expect("read the fence's in-progress list")
+        .get(0)
 }
 
 /// A writer that reads the mirror while a rotation waits to move it lands

@@ -200,10 +200,14 @@ pub async fn seal(client: &mut Client, wake_channel: &str) -> Result<SealOutcome
     };
     let registry = txn.query_one(WINDOW_REGISTRY_SQL, &[&seg_seq]).await?;
     let shape = window_shape(seg_seq, &registry)?;
+    #[cfg(any(test, feature = "test-util"))]
+    let columns = planted_sizing_columns(&*txn, &shape).await?;
+    #[cfg(not(any(test, feature = "test-util")))]
+    let columns = SIZING_COLUMNS.to_string();
     let window = Window {
         sql: window_arms(
             &shape,
-            "op, src_table, new_image",
+            &columns,
             "(select s from snap)",
             "$1::text::pg_snapshot",
             "pg_snapshot_xmax((select s from snap))",
@@ -248,6 +252,48 @@ pub async fn seal(client: &mut Client, wake_channel: &str) -> Result<SealOutcome
     txn.commit().await?;
     Ok(SealOutcome {
         sealed_seg_seq: seg_seq,
+    })
+}
+
+/// The columns the seal's sizing reads from its window.
+const SIZING_COLUMNS: &str = "op, src_table, new_image";
+
+/// [`SIZING_COLUMNS`], or with the `trunc_slot_only` plant armed, those
+/// columns with a truncate row the window holds through its straddler half
+/// (`row_txid < xmax(S_{k-1})`) read as no truncate, when the window holds
+/// one. The probe spells `S_k` as its own snapshot, which the seal's later
+/// statement only extends, so a row it finds is in the seal's window.
+#[cfg(any(test, feature = "test-util"))]
+async fn planted_sizing_columns(
+    client: &impl GenericClient,
+    shape: &WindowShape,
+) -> Result<String, StagingError> {
+    use crate::plant::{Plant, fires, visit};
+    let Some(pred) = shape.pred.as_ref().filter(|_| visit(Plant::TruncSlotOnly)) else {
+        return Ok(SIZING_COLUMNS.to_string());
+    };
+    let straddler = format!(
+        "op = 'truncate' and row_txid < {}",
+        xid8_literal(pred.bounds.xmax)
+    );
+    let probe = window_arms(
+        shape,
+        &format!("({straddler}) as straddler"),
+        "pg_current_snapshot()",
+        "$1::text::pg_snapshot",
+        "pg_snapshot_xmax(pg_current_snapshot())",
+    );
+    let found: bool = client
+        .query_one(
+            &format!("select exists (select 1 from ({probe}) w where straddler)"),
+            &[&pred.text],
+        )
+        .await?
+        .get(0);
+    Ok(if fires(Plant::TruncSlotOnly, found) {
+        format!("case when {straddler} then 'planted' else op end as op, src_table, new_image")
+    } else {
+        SIZING_COLUMNS.to_string()
     })
 }
 
@@ -842,6 +888,17 @@ struct WindowShape {
 fn window_arms(shape: &WindowShape, columns: &str, s_k: &str, s_prev: &str, xmax: &str) -> String {
     let w = shape;
     let visible = format!("pg_visible_in_snapshot(row_txid, {s_k})");
+    // Planted bug: the window without the `xip(S_{k-1})` arm. See
+    // `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let without_xip = crate::plant::fires(
+        crate::plant::Plant::WindowWithoutXip,
+        w.pred
+            .as_ref()
+            .is_some_and(|pred| !pred.bounds.xip.is_empty()),
+    );
+    #[cfg(not(any(test, feature = "test-util")))]
+    let without_xip = false;
     let mut arms = Vec::new();
     for slot in 0..RING_SIZE {
         let table = format!("seg_{slot}");
@@ -859,7 +916,7 @@ fn window_arms(shape: &WindowShape, columns: &str, s_k: &str, s_prev: &str, xmax
                     "row_txid >= {} and row_txid < {xmax}",
                     xid8_literal(pred.bounds.xmax)
                 );
-                if pred.bounds.xip.is_empty() {
+                if pred.bounds.xip.is_empty() || without_xip {
                     range
                 } else {
                     let xip: Vec<String> =
