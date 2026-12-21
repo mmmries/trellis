@@ -397,24 +397,21 @@ reads under its own short snapshot after locking the ledger entries it
 rewrites, so a long transaction elsewhere doesn't hold it, and it holds no long
 snapshot of its own. The one exception is a build that reads another
 transform's target (its source, or a `JOIN`'s joined table), which takes one
-fence, after it starts, before its first chunk or its one-transaction build: a
-transaction that held a transaction id then (one that had
-written or locked a row) holds it, and `status().build_wait` names the fence
-(`BuildWait::Fence { xid }`, a `backend_xid` at or below it in
-`pg_stat_activity`; the Elixir and Ruby bindings report the `xid` as
-`build_wait_xid`) until every such transaction has ended
-([builds — A seam-fed source takes a fence](staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence)). Because
-the wait is on transactions older than the fence anywhere in the cluster, an
-unrelated long-running transaction holds such a build in `backfilling` until
-it ends.
+fence, after it starts, before its first chunk or its one-transaction build.
+It waits for the Trellis transactions that were writing any transform's
+target when the fence was taken, and `status().build_wait` names the fence
+(`BuildWait::Fence { xid }`; the Elixir and Ruby bindings report the `xid` as
+`build_wait_xid`) until they have ended
+([builds — A seam-fed source takes a fence](staging-and-claiming/builds.md#a-seam-fed-source-takes-a-fence)).
+Each holder is a Trellis transaction in this database that writes a target,
+with a `backend_xid` below `xid` and a lock on the instance's `seam_marker`
+sequence in `pg_locks`. No other transaction holds the fence.
 
 This wait is **safe, not a fault**: the apply loop and every `live` transform are
 unaffected, and the new definition applies from its start. So we deliberately
 emit no stall metric, warning log, or timeout; `build_wait` is the whole
-signal. The remedy is documentation, not a signal: an operator clears the wait
-by ending the pinning transaction (idle-in-transaction connections, long
-analytics queries, `pg_dump`, or workload on another database sharing the
-cluster).
+signal. It clears when those transactions end; a long one is usually another
+definition's build.
 
 ### Another version owns the instance
 
