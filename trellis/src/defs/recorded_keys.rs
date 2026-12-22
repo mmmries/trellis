@@ -1965,6 +1965,51 @@ mod tests {
         assert_eq!(names, ["B", "a"]);
     }
 
+    /// All-lower-case names collate differently under `C` and ICU too
+    /// (`line1` vs `line_id`), so the recorded key still finds its index.
+    #[tokio::test]
+    async fn a_recorded_composite_key_over_underscore_and_digit_columns_has_its_index() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let client = connect(db.dsn()).await;
+        client
+            .batch_execute(
+                "create table public.t (line1 integer not null, line_id integer not null, \
+                     primary key (line1, line_id)); \
+                 insert into public.definition_keys values \
+                     ('public.t', '{line1,line_id}', 'public.t'::regclass, \
+                      'public.definition_keys'::regclass)",
+            )
+            .await
+            .expect("the table");
+        assert_eq!(key(&client, "public.t").await, ["line1", "line_id"]);
+    }
+
+    /// The declared-key counterpart of the all-lower-case case above.
+    #[tokio::test]
+    async fn a_declared_composite_key_over_underscore_and_digit_columns_has_a_backing_index() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let client = connect(db.dsn()).await;
+        client
+            .batch_execute(
+                "create table public.t (line1 integer not null, line_id integer not null, \
+                     primary key (line1, line_id)); \
+                 insert into public.definition_keys values \
+                     ('public.t', '{line_id,line1}', 'public.t'::regclass, \
+                      'public.definition_keys'::regclass)",
+            )
+            .await
+            .expect("the table");
+        let columns = vec!["line_id".to_string(), "line1".to_string()];
+        let backing = super::super::source_key::backing(&client, "public.t", &columns)
+            .await
+            .expect("query")
+            .expect("backed");
+        let names: Vec<_> = backing.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["line_id", "line1"]);
+    }
+
     /// With the recorded key's index gone, the table has no identity rather
     /// than another index's, and the refusal names the table, the recorded
     /// key and every unique index it has, with what keeps each one from
