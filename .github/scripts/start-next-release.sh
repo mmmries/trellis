@@ -43,7 +43,7 @@ tokens() { # <file>: "line:text" for each non-comment line naming DEVELOPING
 }
 stamps="$(
   tokens "$root/trellis/src/defs/registry.rs" | sed 's/^/registry.rs:/'
-  tokens "$floor_rs" | grep -vE '^[0-9]+:[[:space:]]*(pub const DEVELOPING|DEVELOPING,?[[:space:]]*$)|assert|BINARY_VERSION, DEVELOPING,' |
+  tokens "$floor_rs" | grep -vE '^[0-9]+:[[:space:]]*(pub const DEVELOPING|DEVELOPING,?[[:space:]]*$|assert(_eq|_ne)?!|Self::new\(.*BINARY_VERSION, DEVELOPING,)' |
     sed 's/^/floor.rs:/' || true
 )"
 if [ -n "$stamps" ]; then

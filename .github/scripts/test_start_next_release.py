@@ -83,6 +83,20 @@ class GuardTest(unittest.TestCase):
         r, _ = self.run_script(REGISTRY_OK + "A => B, // not DEVELOPING\n/// DEVELOPING\n")
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_floor_rs_exclusions_are_anchored(self):
+        for line in ("fn g() { X(BINARY_VERSION, DEVELOPING, y) }", "let a = not_assert(DEVELOPING);"):
+            with self.subTest(line=line):
+                r, _ = self.run_script(REGISTRY_OK, FLOOR_OK + line + "\n")
+                self.assertEqual(r.returncode, 1, r.stderr)
+
+    def test_strings_and_block_comments_fail_closed(self):
+        # Not parsed: a mention in a string or block comment blocks the script
+        # (early feedback only; check-floors.py and the manifest test decide).
+        for line in ('X => "DEVELOPING",', "/* DEVELOPING */"):
+            with self.subTest(line=line):
+                r, _ = self.run_script(REGISTRY_OK + line + "\n")
+                self.assertEqual(r.returncode, 1, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
