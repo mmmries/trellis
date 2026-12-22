@@ -910,6 +910,20 @@ pub enum Plant {
     /// No sweep tier gates it: only the source-DDL property draws a disabled
     /// trigger (`generative::plant_sweep`'s `PlantPath::SourceDdl`).
     CaptureSkipTriggerState,
+    /// A 1-1 write compares the target row with the new one by value, not by
+    /// text (`staging::one_to_one_render`'s `by_text`): `row(...) is distinct
+    /// from row(...)` without the `::text`, in the upsert's `on conflict` and
+    /// the build's merge. A cell whose text changes while its value doesn't
+    /// (`10.00` to `10.0` under a scale narrowing) keeps the old text,
+    /// against ADR-0020. Fires on every rendered comparison.
+    ///
+    /// Pinned by `generative`'s `source_ddl` tests
+    /// `a_narrower_scale_that_only_re_renders_rewrites_the_one_to_one_text`
+    /// and `narrowing_one_column_re_renders_its_one_to_one_passthrough`.
+    /// No sweep tier gates it: only the source-DDL property changes a cell's
+    /// text without its value (`generative::plant_sweep`'s
+    /// `PlantPath::SourceDdl`).
+    OneToOneByValue,
     /// The drain hands out every undrained fenced segment: no truncate
     /// barrier (R9), so a batch drains before an earlier truncate of its own
     /// table, or a truncate before an earlier batch of its table.
@@ -1253,6 +1267,7 @@ impl Plant {
         Plant::NullKeyAsEmpty,
         Plant::HeartbeatOnEngineClock,
         Plant::CaptureSkipTriggerState,
+        Plant::OneToOneByValue,
         Plant::DrainBarrierOff,
         Plant::Join1TruncateKeepsLaterJoined,
         Plant::JoinTruncateRaisesFromFloor,
@@ -1385,6 +1400,7 @@ impl Plant {
             Plant::NullKeyAsEmpty => "null_key_as_empty",
             Plant::HeartbeatOnEngineClock => "heartbeat_on_engine_clock",
             Plant::CaptureSkipTriggerState => "capture_skip_trigger_state",
+            Plant::OneToOneByValue => "one_to_one_by_value",
             Plant::DrainBarrierOff => "drain_barrier_off",
             Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
             Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",

@@ -132,10 +132,12 @@ pub enum PlantPath {
     /// them.
     DbAdmin,
     /// The capture audit's read of a capture trigger's state (disabled, or
-    /// altered by a disable and an enable). Only the source-DDL property
-    /// (`tests/source_ddl.rs`) disables a capture trigger, and it is no
-    /// planted-bug sweep tier, so no tier gates these: every tier lists them
-    /// in its `not_gated` with [`NO_SOURCE_DDL`].
+    /// altered by a disable and an enable), and a 1-1 write's comparison by
+    /// text. Only the source-DDL property (`tests/source_ddl.rs`) disables a
+    /// capture trigger or re-renders a cell without changing its value (a
+    /// scale narrowing), and it is no planted-bug sweep tier, so no tier
+    /// gates these: every tier lists them in its `not_gated` with
+    /// [`NO_SOURCE_DDL`].
     SourceDdl,
     /// The drain's claim order around a `TRUNCATE` (the per-table barrier,
     /// R9) and the truncate faults only a cross-table reorder exposes. Only
@@ -205,8 +207,9 @@ pub const NO_BUILD_FENCE: &str = "no sweep tier starts a build while a seam writ
      before it is open; staging's target_mutation_seam interleavings pin them";
 
 /// Why no sweep tier gates a [`PlantPath::SourceDdl`] plant.
-pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger; the source_ddl \
-     property does, and its capture_disabled_* pins gate it";
+pub const NO_SOURCE_DDL: &str = "no sweep tier disables a capture trigger or re-renders a 1-1 \
+     cell without changing its value; the source_ddl property does, and the pins the plant \
+     names gate it";
 
 /// Why no sweep tier gates a [`PlantPath::DbAdmin`] plant.
 pub const NO_DB_ADMIN: &str = "only the db_admin property's actions reach it (xid aging, engine \
@@ -316,7 +319,7 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         Plant::IsolationPausesEveryReader => PlantPath::Isolation,
         Plant::FenceXid32 | Plant::HeartbeatOnEngineClock => PlantPath::DbAdmin,
         Plant::NullKeyAsEmpty => PlantPath::SourceKey,
-        Plant::CaptureSkipTriggerState => PlantPath::SourceDdl,
+        Plant::CaptureSkipTriggerState | Plant::OneToOneByValue => PlantPath::SourceDdl,
         Plant::DrainBarrierOff
         | Plant::Join1TruncateKeepsLaterJoined
         | Plant::JoinTruncateRaisesFromFloor => PlantPath::DrainOrder,

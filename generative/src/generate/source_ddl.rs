@@ -179,7 +179,7 @@ enum Menu {
 impl Menu {
     fn actions(self) -> u8 {
         match self {
-            Menu::Maintenance => 27,
+            Menu::Maintenance => 29,
             Menu::Privilege => 11,
         }
     }
@@ -355,6 +355,9 @@ fn fit(program: &Program, draws: &[Draw], menu: Menu) -> SourceDdlPlan {
             (Menu::Maintenance, 19..=22) => whole_table(action, table),
             (Menu::Maintenance, 23..=25) => key_index(action, program, table, pick),
             (Menu::Maintenance, 26) => shadow_virtual(table, &numeric, pick),
+            (Menu::Maintenance, 27 | 28) => narrow_passthrough(program, table, &declared, pick)
+                .or_else(|| retype(program, table, &declared, None, false, op + 1 == ops, pick))
+                .unwrap_or(SourceDdl::VacuumFull),
             (Menu::Maintenance, _) => maintenance(action, column, pick),
             (Menu::Privilege, _) => privilege(action, target),
         };
@@ -879,6 +882,67 @@ fn retype(
         using,
         shape,
     })
+}
+
+/// A scale narrowing of a `numeric` column a 1-1 definition over `table`
+/// passes through ([`with_numeric_passthrough`]): a cell's text changes and
+/// its value doesn't, which only the exact-text oracle sees (#2376). Drawn
+/// apart from [`retype`], which narrows a scale too rarely for a run to meet
+/// one on such a column. `None` where the table has no such column.
+fn narrow_passthrough(
+    program: &Program,
+    table: &Table,
+    declared: &dyn Fn(&str) -> Option<SqlType>,
+    pick: usize,
+) -> Option<SourceDdl> {
+    let columns: Vec<(&str, u8, u8)> = passed_through(program, table)
+        .into_iter()
+        .filter_map(|c| match declared(c)? {
+            SqlType::Numeric { precision, scale } if scale > 0 => Some((c, precision, scale)),
+            _ => None,
+        })
+        .collect();
+    let (column, precision, scale) = *columns.get(pick % columns.len().max(1))?;
+    let unique = table.unique_cols.iter().any(|u| u == column)
+        || table
+            .unique_sets
+            .iter()
+            .any(|set| set.iter().any(|u| u == column));
+    Some(SourceDdl::Retype {
+        column: column.to_string(),
+        to: SqlType::Numeric {
+            precision,
+            scale: scale - 1,
+        },
+        using: (pick / columns.len()) % 2 == 1 && !unique,
+        shape: RetypeShape::Narrow,
+    })
+}
+
+/// `table`'s `numeric` columns, other than its key and its partition key
+/// (which Postgres won't re-type), that a 1-1 definition passes through.
+fn passed_through<'a>(program: &Program, table: &'a Table) -> Vec<&'a str> {
+    table
+        .columns
+        .iter()
+        .filter(|c| c.name != table.pk_col && c.value_type == ValueType::Numeric)
+        .filter(|c| {
+            table
+                .partitioning
+                .as_ref()
+                .is_none_or(|p| p.column != c.name)
+        })
+        .filter(|c| {
+            program.defs.iter().any(|d| {
+                d.source == table.name
+                    && d.key_space == KeySpace::OneToOne
+                    && d.fields
+                        .iter()
+                        .any(|f| f.expr == Expr::Column(c.name.clone()))
+            })
+        })
+        .map(|c| c.name.as_str())
+        .collect()
 }
 
 /// The column values one write names.
