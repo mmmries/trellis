@@ -408,8 +408,9 @@ In Rust they are `TrellisOptions::max_call_pool_size` and
 `TrellisOptions::claim_grace_period`, `claim_grace_period_ms:` and
 `:claim_grace_period_ms`; `trellis run` takes `--claim-grace-period <seconds>`.
 The ring's bound is `TrellisOptions::ring_warn_bytes`, and `trellis status`
-and `trellis self-check` take `--ring-warn-bytes <bytes>`; the Ruby and Elixir
-bindings don't take it.
+and `trellis self-check` take `--ring-warn-bytes <bytes>`; Ruby's
+`Trellis.connect` and Elixir's `Trellis.connect` take `ring_warn_bytes:` and
+`:ring_warn_bytes`.
 
 A schema name that is empty, holds a NUL byte or is over 63 bytes is a
 configuration error at startup, as is a target schema name that holds a `.`;

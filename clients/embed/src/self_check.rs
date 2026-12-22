@@ -17,7 +17,10 @@ use trellis::{
     SelfCheckReport,
 };
 
-use crate::{PlainDrainFailure, PlainError, PlainHeldKeys, encode_watermark, transform_status};
+use crate::{
+    PlainDrainFailure, PlainError, PlainHeldKeys, PlainRingStatus, encode_watermark,
+    transform_status,
+};
 
 /// Every word [`PlainSelfCheckJob::state`] can be.
 pub const SELF_CHECK_STATES: [&str; 5] = ["queued", "running", "done", "failed", "cancelled"];
@@ -125,6 +128,9 @@ pub struct PlainSelfCheckReport {
     /// oldest first, whatever the outcome; see
     /// [`SelfCheckReport::drain_failures`].
     pub drain_failures: Vec<PlainDrainFailure>,
+    /// The staging ring when the job was polled, whatever the outcome; see
+    /// [`SelfCheckReport::ring`].
+    pub ring: Option<PlainRingStatus>,
 }
 
 /// One [`Divergence`] flattened to plain data. `kind` is one of
@@ -180,6 +186,7 @@ impl From<&SelfCheckReport> for PlainSelfCheckReport {
                 .iter()
                 .map(PlainDrainFailure::from)
                 .collect(),
+            ring: report.ring.as_ref().map(PlainRingStatus::from),
         }
     }
 }
@@ -269,6 +276,7 @@ mod tests {
                 divergences: Vec::new(),
                 held_keys: None,
                 drain_failures: Vec::new(),
+                ring: None,
             }
         );
         // The position is a real watermark token, so a host can wait on it.

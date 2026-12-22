@@ -14,6 +14,7 @@ class ForkTest < Minitest::Test
   # accept. The last test below keeps it complete.
   SURFACE = {
     "status" => -> { Trellis.status("no_such_target") },
+    "ring_status" => -> { Trellis.ring_status },
     "migrate" => -> { Trellis.migrate },
     "define" => -> { Trellis.define("TRANSFORM t FROM no_such_source SELECT a AS a") },
     "apply" => -> { Trellis.apply("PAUSE TRANSFORM t") },

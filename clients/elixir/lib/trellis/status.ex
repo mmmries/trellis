@@ -112,6 +112,10 @@ defmodule Trellis.Status do
   than `TRUE`: the target holds only the source rows it is `TRUE` for. `nil`
   for an unfiltered transform.
 
+  `ring` is the staging ring, the same on every transform (a
+  `Trellis.RingStatus`; `Trellis.ring_status/1` reads it without a
+  transform), or `nil` when it can't be read.
+
   Every process sees them, whichever one runs the staging worker.
   """
 
@@ -136,7 +140,8 @@ defmodule Trellis.Status do
           maintenance_refusals: [Trellis.RefusedStep.t()],
           join: Trellis.JoinStatus.t() | nil,
           floor: String.t(),
-          filter: String.t() | nil
+          filter: String.t() | nil,
+          ring: Trellis.RingStatus.t() | nil
         }
 
   @enforce_keys [
@@ -156,7 +161,8 @@ defmodule Trellis.Status do
     :maintenance_refusals,
     :join,
     :floor,
-    :filter
+    :filter,
+    :ring
   ]
   defstruct @enforce_keys
 
@@ -178,7 +184,8 @@ defmodule Trellis.Status do
         maintenance_refusals: maintenance_refusals,
         join: join,
         floor: floor,
-        filter: filter
+        filter: filter,
+        ring: ring
       }) do
     %__MODULE__{
       status: status,
@@ -198,7 +205,8 @@ defmodule Trellis.Status do
       maintenance_refusals: Enum.map(maintenance_refusals, &Trellis.RefusedStep.from_native/1),
       join: join && Trellis.JoinStatus.from_native(join),
       floor: floor,
-      filter: filter
+      filter: filter,
+      ring: ring && Trellis.RingStatus.from_native(ring)
     }
   end
 end
@@ -749,5 +757,69 @@ defmodule Trellis.BackfillFailure do
       last_error: failure.last_error,
       next_attempt_at: Trellis.Time.from_micros(micros)
     }
+  end
+end
+
+defmodule Trellis.RingStatus do
+  @moduledoc """
+  The staging ring, as `Trellis.ring_status/1` and a `Trellis.Status`'s
+  `ring` report it: its size in bytes (`bytes`), the age of its oldest
+  undrained change in milliseconds (`oldest_undrained_age_ms`, `nil` when
+  none is waiting), the bound `bytes` is checked against (`warn_bytes`, the
+  handle's `:ring_warn_bytes`) and a `warning` (a `Trellis.RingWarning`,
+  `nil` when there is none). Report-only: nothing is paused or slowed. The
+  [status reference](docs/status-reference.md#ring) owns the meanings.
+  """
+
+  @type t :: %__MODULE__{
+          bytes: non_neg_integer(),
+          oldest_undrained_age_ms: non_neg_integer() | nil,
+          warn_bytes: non_neg_integer(),
+          warning: Trellis.RingWarning.t() | nil
+        }
+
+  @enforce_keys [:bytes, :oldest_undrained_age_ms, :warn_bytes, :warning]
+  defstruct @enforce_keys
+
+  @doc false
+  def from_native(%{
+        bytes: bytes,
+        oldest_undrained_age_ms: age,
+        warn_bytes: warn_bytes,
+        warning: warning
+      }) do
+    %__MODULE__{
+      bytes: bytes,
+      oldest_undrained_age_ms: age,
+      warn_bytes: warn_bytes,
+      warning: warning && Trellis.RingWarning.from_native(warning)
+    }
+  end
+end
+
+defmodule Trellis.RingWarning do
+  @moduledoc """
+  Why the ring is large or old, in a `Trellis.RingStatus`'s `warning`:
+  `kind` is `:drain_behind` (`tables` names the source tables of the oldest
+  pending changes), `:reclaim_waiting` (`writers` and `lockers` name what
+  holds the slot rotation waits on) or `:over_bound`. Each list is empty for
+  the kinds that don't carry it.
+  """
+
+  @type kind :: :drain_behind | :reclaim_waiting | :over_bound
+
+  @type t :: %__MODULE__{
+          kind: kind(),
+          tables: [String.t()],
+          writers: [String.t()],
+          lockers: [String.t()]
+        }
+
+  @enforce_keys [:kind, :tables, :writers, :lockers]
+  defstruct @enforce_keys
+
+  @doc false
+  def from_native(%{kind: kind, tables: tables, writers: writers, lockers: lockers}) do
+    %__MODULE__{kind: kind, tables: tables, writers: writers, lockers: lockers}
   end
 end

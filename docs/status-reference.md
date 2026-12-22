@@ -649,7 +649,10 @@ It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-w
 says what to do. `self_check` reports it with every audit, as `ring`.
 `trellis status` prints a `Ring:` line after the definitions, with the warning
 under it, and takes `--ring-warn-bytes <BYTES>`. The Elixir and Ruby bindings
-don't report it.
+report it as `ring` on a status and a `self_check` report, and as
+`ring_status`, each `RingStatus` with a `RingWarning`; the age is
+`oldest_undrained_age_ms`, in whole milliseconds, and the warning's `kind` is a
+word (`drain_behind`, `reclaim_waiting`, `over_bound`).
 
 ### `floor`
 

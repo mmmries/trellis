@@ -9,6 +9,7 @@ module Trellis
   # rather than failing to convert in the extension.
   MAX_LIMIT = (2**63) - 1
   MAX_TIMEOUT_MS = (2**64) - 1
+  MAX_U64 = MAX_TIMEOUT_MS
   SELF_CHECK_MODES = %i[standard strict].freeze
 
   # The argument checks every call makes before it reaches the extension.
@@ -65,7 +66,7 @@ module Trellis
   #   TRANSFORM) and reports what it did
   #   as an Applied. define is the one guarded convenience: an apply that
   #   refuses anything but a TRANSFORM statement before applying it.
-  # - Reads: status, definitions, schema_dump, filter_schema_dump,
+  # - Reads: status, ring_status, definitions, schema_dump, filter_schema_dump,
   #   dump_definitions_sql.
   # - Quarantine: quarantined, quarantine_status, sample_quarantined,
   #   poisoned_since, release_key. Pausing and resuming are statements:
@@ -145,6 +146,9 @@ module Trellis
       #   before a standing-by background process of another version claims
       #   the instance (ADR-0023, rule 6; sized in docs/embedding.md).
       #   Default 600_000 (10 minutes).
+      # - ring_warn_bytes: the ring size past which this instance's status and
+      #   ring_status warn (docs/status-reference.md#ring); 0 checks no size.
+      #   Report-only. Default 1 GiB.
       #
       # The defaults (staging: false, drain_threads: 0) run nothing in the
       # background, which is what a migration step or a console wants. The
@@ -152,7 +156,7 @@ module Trellis
       # connect to an unmigrated schema fails: migrate first.
       def connect(url:, schema: "trellis", target_schema: "public", staging: false,
                   drain_threads: 0, worker_threads: 2, max_call_pool_size: 20,
-                  call_pool_wait_timeout_ms: 30_000, claim_grace_period_ms: 600_000)
+                  call_pool_wait_timeout_ms: 30_000, claim_grace_period_ms: 600_000, ring_warn_bytes: 1 << 30)
         string_option!(:url, url)
         string_option!(:schema, schema)
         string_option!(:target_schema, target_schema)
@@ -186,10 +190,15 @@ module Trellis
                 "#{claim_grace_period_ms.inspect}"
         end
 
+        unless ring_warn_bytes.is_a?(Integer) && ring_warn_bytes.between?(0, MAX_U64)
+          raise ValidationError,
+                "ring_warn_bytes must be a non-negative Integer, got: #{ring_warn_bytes.inspect}"
+        end
+
         LogBridge.ensure_running
         handle = Native.connect(url, schema, target_schema, staging, drain_threads, worker_threads,
                                 max_call_pool_size, call_pool_wait_timeout_ms,
-                                claim_grace_period_ms)
+                                claim_grace_period_ms, ring_warn_bytes)
         instance = new(handle, schema)
         register(instance)
         instance
@@ -330,6 +339,14 @@ module Trellis
       string!("the target table", target_table)
       hash = handle.status(target_table)
       hash && Status.from_native(hash)
+    end
+
+    # The staging ring as a RingStatus, without a definition: the same
+    # reading every Status's ring carries, read from the database on each
+    # call, so it is right with no Trellis process running. Fields and
+    # warnings: docs/status-reference.md#ring.
+    def ring_status
+      RingStatus.from_native(handle.ring_status)
     end
 
     # Every registered transform definition, oldest first, as

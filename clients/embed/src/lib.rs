@@ -14,7 +14,7 @@
 //! |---|---|---|
 //! | any error's `code()` + `Display` | `(code, message)` | [`PlainError`] |
 //! | [`trellis::DefinitionSummary`] | summary fields + backfill failure + halt | [`PlainDefinitionSummary`] |
-//! | [`trellis::DefinitionStatus`] | status word + backfill failure + capture wait + capture failure + held keys + drain failure + source index gaps + MIN/MAX probe index gaps + correcting nodes + build wait xid + version handover + catalog floor + maintenance refusals + join status | [`PlainDefinitionStatus`] |
+//! | [`trellis::DefinitionStatus`] | status word + backfill failure + capture wait + capture failure + held keys + drain failure + source index gaps + MIN/MAX probe index gaps + correcting nodes + build wait xid + version handover + catalog floor + maintenance refusals + join status + ring status | [`PlainDefinitionStatus`] |
 //! | [`trellis::HeldKeys`] | count + oldest poison time | [`PlainHeldKeys`] |
 //! | [`trellis::DrainFailure`] | fields + first and latest failure times | [`PlainDrainFailure`] |
 //! | [`trellis::SourceIndexGap`] | fields + its role as a word + the fix as a `create index` statement | [`PlainSourceIndexGap`] |
@@ -23,6 +23,7 @@
 //! | [`trellis::NotOwner`] / [`trellis::OtherProcess`] | this version + the owner + the rollback flag + the owner's processes by worker id and version + the self-claim time | [`PlainVersionHandover`] / [`PlainOtherProcess`] |
 //! | [`trellis::BelowCatalogFloor`] | the floor + this version | [`PlainBelowCatalogFloor`] |
 //! | [`trellis::RefusedStep`] | fields | [`PlainRefusedStep`] |
+//! | [`trellis::RingStatus`] / [`trellis::RingWarning`] | fields, the age in milliseconds + the warning as a kind word and its lists | [`PlainRingStatus`] / [`PlainRingWarning`] |
 //! | [`trellis::JoinStatus`] | hidden table sizes + the `P` warning + the fan-out warnings per position + the build step as words and data | [`PlainJoinStatus`] / [`PlainJoinBuildStep`] |
 //! | [`trellis::CaptureFailureKind`] | its `as_str()` word | [`PlainCaptureFailure::kind`] / [`capture_failure_kind_names`] |
 //! | `SystemTime` | epoch microseconds | [`epoch_micros`] / [`system_time_from_epoch_micros`] |
@@ -35,7 +36,7 @@
 //! | a page of [`trellis::PoisonSample`] | the rows + the next page's cursor | [`PlainSamplePage`] |
 //! | `watermark_token`'s `PgLsn` | an opaque string | [`encode_watermark`] / [`decode_watermark`] |
 //! | [`trellis::SelfCheckJob`] | id + target + mode and state words + progress + the report once done + the error | [`PlainSelfCheckJob`] |
-//! | [`trellis::SelfCheckReport`] | fields + outcome word + divergences tagged by kind word + held keys + drain failures | [`PlainSelfCheckReport`] |
+//! | [`trellis::SelfCheckReport`] | fields + outcome word + divergences tagged by kind word + held keys + drain failures + ring status | [`PlainSelfCheckReport`] |
 //! | [`trellis::SelfCheckMode`] (an argument) | its word | [`self_check_mode`] |
 //! | [`trellis::Config`], with the handle's call pool | its fields but the DSN (which can carry a password), the call pool's size and its wait in milliseconds | [`PlainConfig`] |
 //!
@@ -59,6 +60,7 @@ mod definition;
 mod error;
 mod log;
 mod quarantine;
+mod ring;
 mod self_check;
 mod statement;
 mod status;
@@ -86,6 +88,7 @@ pub use quarantine::{
     PlainHeldKeys, PlainPoisonEntry, PlainPoisonSample, PlainQuarantineEntry, PlainSamplePage,
     quarantine_address,
 };
+pub use ring::{PlainRingStatus, PlainRingWarning, RING_WARNING_KINDS};
 pub use self_check::{
     DIVERGENCE_KINDS, PlainDivergence, PlainSelfCheckJob, PlainSelfCheckReport, SELF_CHECK_MODES,
     SELF_CHECK_OUTCOMES, SELF_CHECK_STATES, self_check_mode,

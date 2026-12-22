@@ -67,11 +67,12 @@ use trellis_embed::{
     PlainDefinitionSummary, PlainDivergence, PlainDrainFailure, PlainError, PlainExtremeIndexGap,
     PlainFanOutWarning, PlainHeldKeys, PlainHiddenTable, PlainJoinBuildStep, PlainJoinStatus,
     PlainOtherProcess, PlainPartialsWarning, PlainPoisonEntry, PlainQuarantineEntry,
-    PlainRefusedStep, PlainSamplePage, PlainSelfCheckJob, PlainSelfCheckReport,
-    PlainSourceIndexGap, PlainVersionHandover, SELF_CHECK_MODES, SELF_CHECK_OUTCOMES,
-    SELF_CHECK_STATES, capture_failure_kind_names, decode_cursor, decode_watermark,
-    encode_watermark, index_role_names, quarantine_state_names, require_transform_statement,
-    self_check_mode, system_time_from_epoch_micros, transform_status_names,
+    PlainRefusedStep, PlainRingStatus, PlainRingWarning, PlainSamplePage, PlainSelfCheckJob,
+    PlainSelfCheckReport, PlainSourceIndexGap, PlainVersionHandover, RING_WARNING_KINDS,
+    SELF_CHECK_MODES, SELF_CHECK_OUTCOMES, SELF_CHECK_STATES, capture_failure_kind_names,
+    decode_cursor, decode_watermark, encode_watermark, index_role_names, quarantine_state_names,
+    require_transform_statement, self_check_mode, system_time_from_epoch_micros,
+    transform_status_names,
 };
 
 /// What a blocking call produces: its value, or the engine's error as plain
@@ -208,6 +209,12 @@ impl Handle {
             .call(ruby, |trellis| trellis.start_status(&target_table))?
             .map(|status| PlainDefinitionStatus::from(&status));
         status.map(|status| status_hash(ruby, status)).transpose()
+    }
+
+    /// The staging ring as `status`'s `ring` reads it, without a definition.
+    fn ring_status(ruby: &Ruby, rb_self: &Self) -> Result<RHash, Error> {
+        let ring = rb_self.call(ruby, BlockingTrellis::start_ring_status)?;
+        ring_status_hash(ruby, PlainRingStatus::from(&ring))
     }
 
     /// Runs one statement of Trellis's grammar, whatever its form, and
@@ -508,6 +515,7 @@ fn connect(
     max_call_pool_size: usize,
     call_pool_wait_timeout_ms: u64,
     claim_grace_period_ms: u64,
+    ring_warn_bytes: u64,
 ) -> Result<Handle, Error> {
     engine::check().map_err(|err| forked_handle_error(ruby, forked_while_running(&err)))?;
     // Connecting can wait on the database (a staging worker installs its
@@ -530,6 +538,7 @@ fn connect(
                     max_call_pool_size,
                     call_pool_wait_timeout: Duration::from_millis(call_pool_wait_timeout_ms),
                     claim_grace_period: Duration::from_millis(claim_grace_period_ms),
+                    ring_warn_bytes,
                     ..Default::default()
                 };
                 // Can't fail after `check` passed (a process's answer never
@@ -899,6 +908,7 @@ fn symbol_words() -> impl Iterator<Item = &'static str> {
         .chain(JOIN_BUILD_STEPS)
         .chain(JOIN_SIDES)
         .chain(JOIN_SIDE_PARTS)
+        .chain(RING_WARNING_KINDS)
         .chain(LOG_LEVELS)
 }
 
@@ -1031,6 +1041,10 @@ fn status_hash(ruby: &Ruby, status: PlainDefinitionStatus) -> Result<RHash, Erro
         .join
         .map(|join| join_status_hash(ruby, join))
         .transpose()?;
+    let ring = status
+        .ring
+        .map(|ring| ring_status_hash(ruby, ring))
+        .transpose()?;
     record(
         ruby,
         [
@@ -1054,6 +1068,42 @@ fn status_hash(ruby: &Ruby, status: PlainDefinitionStatus) -> Result<RHash, Erro
             ("join", ruby.into_value(join)),
             ("floor", ruby.into_value(status.floor)),
             ("filter", ruby.into_value(status.filter)),
+            ("ring", ruby.into_value(ring)),
+        ],
+    )
+}
+
+/// The staging ring: its size, the age of its oldest undrained change in
+/// milliseconds, the bound checked and the warning.
+fn ring_status_hash(ruby: &Ruby, ring: PlainRingStatus) -> Result<RHash, Error> {
+    let warning = ring
+        .warning
+        .map(|warning| ring_warning_hash(ruby, warning))
+        .transpose()?;
+    record(
+        ruby,
+        [
+            ("bytes", ruby.into_value(ring.bytes)),
+            (
+                "oldest_undrained_age_ms",
+                ruby.into_value(ring.oldest_undrained_age_ms),
+            ),
+            ("warn_bytes", ruby.into_value(ring.warn_bytes)),
+            ("warning", ruby.into_value(warning)),
+        ],
+    )
+}
+
+/// A ring warning. `kind` is one of [`RING_WARNING_KINDS`]; each list is
+/// empty for the kinds that don't carry it.
+fn ring_warning_hash(ruby: &Ruby, warning: PlainRingWarning) -> Result<RHash, Error> {
+    record(
+        ruby,
+        [
+            ("kind", word_symbol(ruby, warning.kind).as_value()),
+            ("tables", ruby.ary_from_iter(warning.tables).as_value()),
+            ("writers", ruby.ary_from_iter(warning.writers).as_value()),
+            ("lockers", ruby.ary_from_iter(warning.lockers).as_value()),
         ],
     )
 }
@@ -1414,6 +1464,10 @@ fn self_check_hash(ruby: &Ruby, report: PlainSelfCheckReport) -> Result<RHash, E
         .map(|held| held_keys_hash(ruby, held))
         .transpose()?;
     let drain_failures = array(ruby, report.drain_failures, drain_failure_hash)?;
+    let ring = report
+        .ring
+        .map(|ring| ring_status_hash(ruby, ring))
+        .transpose()?;
     let status = report
         .status
         .map(|status| word_symbol(ruby, status).as_value());
@@ -1429,6 +1483,7 @@ fn self_check_hash(ruby: &Ruby, report: PlainSelfCheckReport) -> Result<RHash, E
             ("divergences", divergences.as_value()),
             ("held_keys", ruby.into_value(held_keys)),
             ("drain_failures", drain_failures.as_value()),
+            ("ring", ruby.into_value(ring)),
         ],
     )
 }
@@ -1514,6 +1569,11 @@ fn join_sides(ruby: &Ruby) -> RArray {
 /// Every part symbol a `JOIN` build's side step can carry.
 fn join_side_parts(ruby: &Ruby) -> RArray {
     word_symbols(ruby, JOIN_SIDE_PARTS)
+}
+
+/// Every kind symbol a ring warning can carry.
+fn ring_warning_kinds(ruby: &Ruby) -> RArray {
+    word_symbols(ruby, RING_WARNING_KINDS)
 }
 
 /// Every statement kind `trellis`'s grammar has, for the test asserting
@@ -1629,7 +1689,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     }
 
     let native = ruby.define_module("Trellis")?.define_module("Native")?;
-    native.define_module_function("connect", function!(connect, 9))?;
+    native.define_module_function("connect", function!(connect, 10))?;
     native.define_module_function("error_codes", function!(error_codes, 0))?;
     native.define_module_function("status_names", function!(status_names, 0))?;
     native.define_module_function("quarantine_states", function!(quarantine_states, 0))?;
@@ -1642,6 +1702,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_module_function("index_roles", function!(index_roles, 0))?;
     native.define_module_function("join_build_steps", function!(join_build_steps, 0))?;
     native.define_module_function("join_sides", function!(join_sides, 0))?;
+    native.define_module_function("ring_warning_kinds", function!(ring_warning_kinds, 0))?;
     native.define_module_function("join_side_parts", function!(join_side_parts, 0))?;
     native.define_module_function("statement_kinds", function!(statement_kinds, 0))?;
     native.define_module_function("render_prometheus", function!(render_prometheus, 0))?;
@@ -1657,6 +1718,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     handle.define_method("define", method!(Handle::define, 1))?;
     handle.define_method("apply", method!(Handle::apply, 1))?;
     handle.define_method("status", method!(Handle::status, 1))?;
+    handle.define_method("ring_status", method!(Handle::ring_status, 0))?;
     handle.define_method("definitions", method!(Handle::definitions, 0))?;
     handle.define_method(
         "dump_definitions_sql",

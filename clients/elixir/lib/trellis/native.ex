@@ -104,6 +104,7 @@ defmodule Trellis.Native do
   def define(_handle, _text), do: :erlang.nif_error(:nif_not_loaded)
   def apply(_handle, _text), do: :erlang.nif_error(:nif_not_loaded)
   def status(_handle, _target_table), do: :erlang.nif_error(:nif_not_loaded)
+  def ring_status(_handle), do: :erlang.nif_error(:nif_not_loaded)
   def definitions(_handle), do: :erlang.nif_error(:nif_not_loaded)
   def dump_definitions_sql(_handle), do: :erlang.nif_error(:nif_not_loaded)
   def schema_dump(_handle), do: :erlang.nif_error(:nif_not_loaded)
@@ -150,6 +151,7 @@ defmodule Trellis.Native do
   def join_build_steps, do: :erlang.nif_error(:nif_not_loaded)
   def join_sides, do: :erlang.nif_error(:nif_not_loaded)
   def join_side_parts, do: :erlang.nif_error(:nif_not_loaded)
+  def ring_warning_kinds, do: :erlang.nif_error(:nif_not_loaded)
   def log_levels, do: :erlang.nif_error(:nif_not_loaded)
   def render_prometheus, do: :erlang.nif_error(:nif_not_loaded)
 

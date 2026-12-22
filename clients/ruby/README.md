@@ -66,7 +66,11 @@ Nothing in the binding uses it.
   `Trellis::CorrectingNode`, `Trellis::VersionHandover`,
   `Trellis::BelowCatalogFloor`, `Trellis::RefusedStep`, `Trellis::JoinStatus`
   and the like) whose fields are named and defined in the
-  [status reference](../../docs/status-reference.md).
+  [status reference](../../docs/status-reference.md). Its `ring` is the staging
+  ring (`Trellis::RingStatus`, with a `Trellis::RingWarning`), also on a
+  `self_check` report; `Trellis.ring_status` reads the same without a
+  definition ([status reference: `ring`](../../docs/status-reference.md#ring)).
+  The ring's age is `oldest_undrained_age_ms`, in whole milliseconds.
 - `Trellis.quarantined`, `Trellis.quarantine_status(target)`,
   `Trellis.sample_quarantined(target, limit:, after:)`,
   `Trellis.poisoned_since(time)`: the quarantine reads. Resuming is a
@@ -142,6 +146,7 @@ Trellis.shutdown
 | `max_call_pool_size:` | `20` | the most connections the handle's call pool opens; the background pool is sized by `staging:` and `drain_threads:` |
 | `call_pool_wait_timeout_ms:` | `30_000` | how long a call waits for a free call-pool connection before a `ConnectivityError` |
 | `claim_grace_period_ms:` | `600_000` | how long the owner version may be silent before a standing-by process of another version claims the instance ([sizing it](../../docs/embedding.md#configuration-from-the-environment)) |
+| `ring_warn_bytes:` | `1_073_741_824` | the ring size past which `status` and `ring_status` warn; `0` checks no size; report-only ([status reference: `ring`](../../docs/status-reference.md#ring)) |
 
 The defaults run nothing in the background. Some process in a fleet must set
 `staging: true` and some process must run drain threads, or no definition ever
@@ -340,7 +345,7 @@ default one included.
   has `{:ok, value}` / `{:error, error}` and bang variants, every Ruby
   method returns its value or raises.
 - **Words are symbols** (statuses, quarantine states, cardinalities,
-  `Applied` kinds, `self_check` modes, states and outcomes, and divergence kinds), each from a
+  `Applied` kinds, `self_check` modes, states and outcomes, divergence kinds and ring warning kinds), each from a
   closed set: none is ever made from a string the database returned.
 - **Times are `Time`s** in UTC, at microsecond precision. They cross the
   extension as epoch microseconds.

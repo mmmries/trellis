@@ -24,7 +24,8 @@ module Parity
     "index_role" => -> { Trellis::Native.index_roles },
     "join_build_step" => -> { Trellis::Native.join_build_steps },
     "join_side" => -> { Trellis::Native.join_sides },
-    "join_side_part" => -> { Trellis::Native.join_side_parts }
+    "join_side_part" => -> { Trellis::Native.join_side_parts },
+    "ring_warning_kind" => -> { Trellis::Native.ring_warning_kinds }
   }.freeze
 
   # The fixture's operations, each as a call on this binding. `args` are the
@@ -37,6 +38,7 @@ module Parity
     "define" => ->(args, _opts) { Trellis.define(*args) },
     "apply" => ->(args, _opts) { Trellis.apply(*args) },
     "status" => ->(args, _opts) { Trellis.status(*args) },
+    "ring_status" => ->(_args, _opts) { Trellis.ring_status },
     "definitions" => ->(_args, _opts) { Trellis.definitions },
     "request_backfill" => ->(args, _opts) { Trellis.request_backfill(*args) },
     "release_key" => ->(args, _opts) { Trellis.release_key(*args) },

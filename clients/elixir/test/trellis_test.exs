@@ -39,7 +39,7 @@ defmodule TrellisTest do
     assert {:ok, "public.widget_prices"} =
              Trellis.define(trellis, "TRANSFORM widget_prices FROM widgets SELECT price AS price")
 
-    assert %Status{status: :live, backfill_failure: nil} =
+    assert %Status{status: :live, backfill_failure: nil, ring: %Trellis.RingStatus{}} =
              eventually("widget_prices to reach :live", fn ->
                case Trellis.status!(trellis, "widget_prices") do
                  %Status{status: :live} = status -> {:done, status}
@@ -150,6 +150,17 @@ defmodule TrellisTest do
     refute inspect(config) =~ password
     refute inspect(Map.from_struct(config)) =~ password
     refute inspect(trellis) =~ password
+  end
+
+  test "ring_warn_bytes reaches ring_status/1 and the ring of a status" do
+    trellis = Trellis.connect!(url: TestCluster.info()["dsn"], ring_warn_bytes: 12_345)
+    on_exit(fn -> Trellis.shutdown(trellis) end)
+
+    assert {:ok, %Trellis.RingStatus{warn_bytes: 12_345, oldest_undrained_age_ms: nil} = ring} =
+             Trellis.ring_status(trellis)
+
+    assert ring.bytes >= 0
+    assert %Trellis.RingStatus{warn_bytes: 12_345} = Trellis.ring_status!(trellis)
   end
 
   test "a table no transform writes has no status" do

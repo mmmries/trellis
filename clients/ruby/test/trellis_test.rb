@@ -25,12 +25,17 @@ class TrellisTest < Minitest::Test
     assert_equal "public.widget_prices", target_table
 
     status = await_status("widget_prices")
+    # The ring is read from the live database, so only its shape is fixed.
+    assert_instance_of Trellis::RingStatus, status.ring
+    assert_equal 1 << 30, status.ring.warn_bytes
+    assert_equal Trellis.ring_status.warn_bytes, status.ring.warn_bytes
+    status = status.with(ring: nil)
     assert_equal Trellis::Status.new(status: :live, backfill_failure: nil, capture_wait: nil,
                                      capture_failure: nil, held_keys: nil, drain_failure: nil,
                                      source_index_gaps: [], extreme_index_gaps: [], correcting: [], paused_upstream_columns: [],
                                      build_wait_xid: nil, version_handover: nil,
                                      below_catalog_floor: nil, maintenance_refusals: [], join: nil,
-                                     floor: "0.2.0", filter: nil),
+                                     floor: "0.2.0", filter: nil, ring: nil),
                  status
 
     # The backfill carried the existing row across.
@@ -85,6 +90,17 @@ class TrellisTest < Minitest::Test
     # A malformed statement of another form is the same parse error, not a
     # validation refusal naming a form it never managed to be.
     assert_raises(Trellis::ParseError) { Trellis.define("DROP gadget_prices") }
+  end
+
+  def test_ring_warn_bytes_reaches_the_ring_status_and_each_status_that_carries_it
+    Trellis.connect(url: TestCluster.dsn, ring_warn_bytes: 12_345)
+    Trellis.migrate
+
+    ring = Trellis.ring_status
+    assert_instance_of Trellis::RingStatus, ring
+    assert_equal 12_345, ring.warn_bytes
+    assert_operator ring.bytes, :>=, 0
+    assert_nil ring.oldest_undrained_age_ms
   end
 
   def test_config_reads_back_the_options_the_handle_connected_with_but_never_the_url
@@ -168,7 +184,9 @@ class TrellisTest < Minitest::Test
       [{ url: TestCluster.dsn, max_call_pool_size: 0 }, "max_call_pool_size must be a positive"],
       [{ url: TestCluster.dsn, call_pool_wait_timeout_ms: -1 }, "call_pool_wait_timeout_ms must be a non-negative"],
       [{ url: TestCluster.dsn, claim_grace_period_ms: -1 }, "claim_grace_period_ms must be a non-negative"],
-      [{ url: TestCluster.dsn, claim_grace_period_ms: 1.5 }, "claim_grace_period_ms must be a non-negative"]
+      [{ url: TestCluster.dsn, claim_grace_period_ms: 1.5 }, "claim_grace_period_ms must be a non-negative"],
+      [{ url: TestCluster.dsn, ring_warn_bytes: -1 }, "ring_warn_bytes must be a non-negative"],
+      [{ url: TestCluster.dsn, ring_warn_bytes: "1GB" }, "ring_warn_bytes must be a non-negative"]
     ].each do |options, message|
       error = assert_raises(Trellis::ValidationError, options.inspect) { Trellis.connect(**options) }
       assert_match message, error.message
