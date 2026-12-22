@@ -1423,7 +1423,10 @@ fi
 # instance. From a release before the claim (ADR-0023 rule 11) it raises the
 # catalog floor, the old instance stands by below it and stays up, and once
 # the old registry rows age out and its drains end the candidate migrates and
-# claims. The writes made across the yield converge.
+# claims. The writes made across the yield converge. The step expects the
+# candidate's migrations to raise the floor above the old release (from 0.4.0
+# that is the only floor raise): a candidate whose migrations leave it fails
+# the floor checks here and in mixed_embedded.
 mixed_trellis_run() {
   local t0 secs floor out
   sql "$port" mixed -c "create table m(id bigint primary key, g bigint not null)" -c "create index on m(g)" -c "insert into m select g, g % 5 from generate_series(1,200) g"
@@ -1559,9 +1562,10 @@ mixed_paged() {
   xids=$(scalar "$port" "$db" "select count(distinct xid) from audit.w where usr = 'trellis_old' and tbl = 'public.p_copy' and app is distinct from 'trellis build chunk'")
   if [ "$(ver_cmp "$old_rel" 0.4.0)" -ge 0 ]; then
     # A release with the claim (ADR-0023 rule 11 is for those before it) is
-    # fenced by the owner check, not told to yield: the migration that raises
-    # the floor waits for its in-flight transaction, so none commits between
-    # the floor and the claim, and the audit below is the check.
+    # fenced (rule 8), not told to yield: the claim takes the handover lock
+    # exclusive, which waits for the in-flight page, and raises the floor in
+    # that same hold, so the floor-to-claim window is empty. The audit below
+    # is the check.
     if [ "$xids" -ge 1 ]; then
       record PASS mixed "paged: $old_tag's in-flight drain page ($xids transactions on p_copy) ended before the claim"
     else
