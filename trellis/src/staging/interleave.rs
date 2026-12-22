@@ -255,32 +255,40 @@ pub enum PausePoint {
     /// pass holds no transaction, so a node it read, or a node's triggers,
     /// can be dropped here.
     BeforeLiveTriggerRead,
-    /// Between the two statements of a group-basis rebuild's or a `JOIN`
-    /// build step's enumeration, for the definition's target
-    /// (`super::group_basis::rebuild`, `super::group_basis::enumerate_cells`):
-    /// the first has read the hidden table, the visible target and the source
-    /// (or leaf, or side) and holds the source's lock; the ring is not read
-    /// yet. A `JOIN` build reaches it at each side it enumerates.
+    /// Between a group-basis build's first statement and its ring statement,
+    /// for the definition's target (`super::group_basis::rebuild`, its
+    /// write-once form, `super::group_basis::enumerate_cells`): the first has
+    /// read the source (or leaf, or side), and outside the write-once form
+    /// the hidden table and the visible target, and holds the source's lock;
+    /// the ring is not read yet. In the write-once form no group is locked.
+    /// A `JOIN` build reaches it at each side it enumerates.
     BeforeBuildRingRead,
+    /// Between a fresh build's ring statement and its insert-or-lock
+    /// statement in its write-once form, for the definition's target
+    /// (`super::group_basis::rebuild`): the source is read and the ring's
+    /// groups are named, and no group is locked.
+    AfterBuildRingRead,
     /// After a group-basis build or rebuild has enumerated the groups it
     /// covers, before the statement that locks them, for the definition's
     /// target (`super::group_basis::rebuild`). No group is locked
     /// here: a page of any of them applies now, and a group a page creates
     /// is not enumerated. A fresh build's write-once form fires it before
-    /// its first statement, which enumerates and locks.
+    /// its first statement, its read of the source.
     AfterRebuildEnumerate,
-    /// Inside a fresh build's first statement in its write-once form, for
-    /// the definition's target (`super::group_basis::rebuild`): its
-    /// snapshot is taken, and its insert has inserted or locked no group
-    /// yet. A page that commits now is missed by the snapshot, and the
-    /// insert finds the row it made. Fired by [`pause_in_statement`].
+    /// Inside a fresh build's first statement in its write-once form, its
+    /// read of the source, for the definition's target
+    /// (`super::group_basis::rebuild`): its snapshot is taken, and no group
+    /// is locked. A page that commits now is missed by the snapshot, and the
+    /// insert-or-lock statement finds the row it made. Fired by
+    /// [`pause_in_statement`].
     InsideBuildWrite,
     /// After a group-basis build or rebuild has locked every group it covers, before
     /// the statement that takes its snapshot and replaces them, for the
     /// definition's target (`super::group_basis::rebuild`). Pages of
     /// those groups queue on their locks here; a group a page creates now
-    /// isn't locked. In a fresh build's write-once form, after its first
-    /// statement: every group it enumerated is written or locked.
+    /// isn't locked. In a fresh build's write-once form, after its
+    /// insert-or-lock statement: every group it enumerated is written or
+    /// locked.
     AfterRebuildLock,
     /// After a group-basis rebuild has replaced every group and marked its
     /// job done, just before it commits, for the definition's target
@@ -555,9 +563,9 @@ static STALL_MAX_MICROS: AtomicU64 = AtomicU64::new(0);
 /// [`PausePoint::AfterRebuildEnumerate`], where a page that commits is seen
 /// by a snapshot taken after the locks and missed by one taken before them
 /// (the `gb_build_snapshot_before_locks` plant). A fresh build's write-once
-/// form also sleeps inside its first statement
-/// ([`PausePoint::InsideBuildWrite`]), after its snapshot and before its
-/// insert, so pages apply to groups the snapshot missed.
+/// form also sleeps inside its read of the source
+/// ([`PausePoint::InsideBuildWrite`]), after its snapshot, so pages apply to
+/// groups the snapshot missed.
 pub fn set_stall(max: Option<Duration>) {
     let micros = max.map_or(0, |max| u64::try_from(max.as_micros()).unwrap_or(u64::MAX));
     STALL_MAX_MICROS.store(micros, Ordering::Relaxed);

@@ -243,6 +243,8 @@ pub fn plant_path(plant: Plant) -> PlantPath {
         | Plant::GbBuildNullKeyByEquality
         | Plant::GbBuildStragglerUnlocked
         | Plant::GbBuildLeafUnrouted
+        | Plant::GbBuildBasisFromLockStatement
+        | Plant::GbBuildRingBeforeRead
         | Plant::GbWhereOldImage
         | Plant::GbWhereNullAsTrue
         | Plant::GbWhereBuildUnfiltered

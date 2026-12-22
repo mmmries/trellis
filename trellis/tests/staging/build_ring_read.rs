@@ -1,4 +1,4 @@
-//! An aggregate's rebuild and a `JOIN`'s build read the ring's images in a
+//! An aggregate's build and a `JOIN`'s build read the ring's images in a
 //! statement of their own, after the one that reads the hidden table, the
 //! target and the source, between a savepoint and its rollback
 //! (`docs/staging-and-claiming/builds.md#an-aggregates-or-a-joins-build`).
@@ -7,8 +7,10 @@
 //!
 //! The slot tests freeze a build at each of its pause points and try
 //! retire's lock on every slot. The interleaving tests freeze a fresh `JOIN`
-//! build between its two enumeration statements
-//! ([`PausePoint::BeforeBuildRingRead`]) and commit, apply or retire there.
+//! or aggregate build between its first statement and its ring statement
+//! ([`PausePoint::BeforeBuildRingRead`]), or an aggregate's between its ring
+//! statement and its insert-or-lock statement
+//! ([`PausePoint::AfterBuildRingRead`]), and commit, apply or retire there.
 //! None sleeps or polls for convergence: the one wait is for a statement to
 //! queue on a lock the frozen build holds.
 
@@ -130,6 +132,264 @@ async fn an_aggregate_rebuild_in_place_holds_no_slot() {
             .await,
         d.rows("select g, total from public.t_sum order by g").await
     );
+}
+
+/// [`AGG_DEF`] over `t` seeded before capture, its fresh build registered
+/// and not run. Group 70 has one row, id 9000.
+async fn unbuilt_aggregate() -> Driver {
+    Driver::start_unbuilt(
+        &[],
+        &format!("{AGG_DDL} insert into public.t values (9000, 70, 7);"),
+        &[
+            ("id", drain_driver::int4()),
+            ("g", ValueType::Numeric),
+            ("v", ValueType::Numeric),
+        ],
+        &[AGG_DEF],
+        &["public.t"],
+    )
+    .await
+}
+
+/// `t_sum` matches `t`, settled, before and after a new row in group 70
+/// (which a wrong partial of that group would miscount).
+async fn assert_aggregate_exact(d: &mut Driver) {
+    for step in ["", "insert into public.t values (9002, 70, 5)"] {
+        if step.is_empty() {
+            d.settle().await;
+        } else {
+            d.step_settle(step).await;
+        }
+        assert_eq!(
+            d.rows("select g, total from public.t_sum order by g").await,
+            d.rows("select g, sum(v) from public.t group by g order by g")
+                .await,
+            "t_sum (left) differs from t (right) after {step:?}"
+        );
+    }
+}
+
+/// An aggregate's fresh build (the plan job, the write-once form) holds no
+/// slot at any of its pause points, with an undrained change in the ring for
+/// its ring statement to find. At its commit it may hold the active one,
+/// which its seam flush appends to.
+#[tokio::test]
+async fn a_fresh_aggregate_build_holds_no_slot() {
+    let mut d = unbuilt_aggregate().await;
+    d.write("update public.t set v = v + 1 where id = 1").await;
+    let blocked = blocked_at_each(
+        &d,
+        KIND_PLAN,
+        "public.t_sum",
+        &[
+            PausePoint::AfterRebuildEnumerate,
+            PausePoint::BeforeBuildRingRead,
+            PausePoint::AfterBuildRingRead,
+            PausePoint::AfterRebuildLock,
+            PausePoint::BeforeRebuildCommit,
+        ],
+    )
+    .await;
+    let (last, before) = blocked.split_last().expect("points");
+    assert!(before.iter().all(|(_, b)| b.is_empty()), "{blocked:?}");
+    assert!(last.1.len() <= 1, "{blocked:?}");
+    assert_aggregate_exact(&mut d).await;
+}
+
+/// Starts the fresh aggregate build and freezes it at `point`.
+async fn aggregate_build_at(d: &Driver, point: PausePoint) -> (drain_driver::Running<()>, i32) {
+    let mut building = d
+        .run_frozen(&[(point, "public.t_sum")], |pool| async move {
+            claim_and_run(pool, KIND_PLAN).await;
+            Ok(())
+        })
+        .await;
+    let reached = building.reached(point).await;
+    (building, reached.backend_pid)
+}
+
+/// Starts the fresh aggregate build and freezes it between its first
+/// statement and its ring statement.
+async fn aggregate_build_between_statements(d: &Driver) -> (drain_driver::Running<()>, i32) {
+    aggregate_build_at(d, PausePoint::BeforeBuildRingRead).await
+}
+
+/// A delete of group 70's only row, committed before the build's first
+/// statement, whose read therefore has no such group. Its page
+/// applies between the two statements, and its slot is retired before the
+/// ring statement, which no longer finds the delete. It finds the hidden
+/// row the page left with no basis, so the build locks and rewrites the
+/// group; without that read the page's `-1` would stand.
+#[tokio::test]
+async fn a_change_applied_and_retired_between_a_fresh_aggregates_statements_is_enumerated() {
+    let mut d = unbuilt_aggregate().await;
+    d.write("delete from public.t where id = 9000").await;
+    let deleted_slot: i16 = d
+        .ctl
+        .query_one(
+            &format!(
+                "select ring_slot from {}.segment_pointer",
+                trellis::config::DEFAULT_SCHEMA
+            ),
+            &[],
+        )
+        .await
+        .expect("the delete's slot")
+        .get(0);
+    let deleted = d.seal().await;
+    // A sealed successor, so retire can take the delete's slot once both
+    // drain, sealed before the build (see the `JOIN` form of this test). Its
+    // group has no row when the first statement runs, so the build doesn't
+    // lock it and its page doesn't wait.
+    d.write("insert into public.t values (9001, 90, 1); delete from public.t where id = 9001")
+        .await;
+    let successor = d.seal().await;
+    let (mut building, _) = aggregate_build_between_statements(&d).await;
+    d.drain(deleted, "delete").await;
+    d.drain(successor, "successor").await;
+    let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
+        .await
+        .expect("retire");
+    assert!(
+        retired.contains(&deleted_slot),
+        "the delete's slot is retired under the build: {retired:?}"
+    );
+    d.release(&mut building, PausePoint::BeforeBuildRingRead)
+        .await;
+    building.finish().await;
+    assert_aggregate_exact(&mut d).await;
+}
+
+/// A delete of group 70's only row committed between the two statements:
+/// the first read the group, the insert-or-lock statement writes it with
+/// that read's snapshot as its basis, and the delete's page applies against
+/// it. With the insert's own snapshot as the basis the page would refuse
+/// the delete; had the ring been read first, neither read would name the
+/// group, and the page would drive a group the build never wrote below
+/// zero.
+#[tokio::test]
+async fn a_delete_committed_between_a_fresh_aggregates_statements_is_counted() {
+    let mut d = unbuilt_aggregate().await;
+    let (mut building, _) = aggregate_build_between_statements(&d).await;
+    d.write("delete from public.t where id = 9000").await;
+    d.release(&mut building, PausePoint::BeforeBuildRingRead)
+        .await;
+    building.finish().await;
+    assert_aggregate_exact(&mut d).await;
+}
+
+/// A same-type `USING` rewrite of the source between the two statements
+/// waits for the build's commit: the first statement took the source's
+/// lock, and the savepoint's rollback releases only what the ring statement
+/// took.
+#[tokio::test]
+async fn a_rewrite_between_a_fresh_aggregates_statements_waits_for_the_build() {
+    let d = unbuilt_aggregate().await;
+    let (mut building, pid) = aggregate_build_between_statements(&d).await;
+    let user = d.user().await;
+    let rewrite = tokio::spawn(async move {
+        user.batch_execute("alter table public.t alter column v type numeric using v + 0")
+            .await
+            .expect("rewrite");
+    });
+    d.wait_blocked_behind(pid).await;
+    assert!(!rewrite.is_finished(), "the rewrite waits for the build");
+    d.release(&mut building, PausePoint::BeforeBuildRingRead)
+        .await;
+    building.finish().await;
+    rewrite.await.expect("the rewrite's task");
+    assert_eq!(
+        d.rows("select status from transform_definitions where target_table = 'public.t_sum'")
+            .await,
+        ["(live)"],
+        "the build committed before the rewrite"
+    );
+}
+
+/// The review's case against two lock statements (#2441): a row moves from
+/// group 60, which it leaves empty, to group 70 before the build, and its
+/// page drains while the build is frozen at `point`. Both groups are in the
+/// build's one insert-or-lock statement, sorted, so the page either runs
+/// before it, locking nothing the build holds, or queues behind it. No
+/// deadlock, either way.
+async fn a_page_moving_a_groups_only_row_meets_a_frozen_build(point: PausePoint) {
+    let mut d = Driver::start_unbuilt(
+        &[],
+        &format!("{AGG_DDL} insert into public.t values (9000, 70, 7), (9100, 60, 3);"),
+        &[
+            ("id", drain_driver::int4()),
+            ("g", ValueType::Numeric),
+            ("v", ValueType::Numeric),
+        ],
+        &[AGG_DEF],
+        &["public.t"],
+    )
+    .await;
+    d.write("update public.t set g = 70 where id = 9100").await;
+    let moved = d.seal().await;
+    let (mut building, pid) = aggregate_build_at(&d, point).await;
+    if point == PausePoint::AfterRebuildLock {
+        let page = d.drain_frozen(moved, "page", &[]).await;
+        d.wait_blocked_behind(pid).await;
+        assert!(!page.is_finished(), "the page waits on the build's locks");
+        d.release(&mut building, point).await;
+        page.finish().await;
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(60), d.drain(moved, "page"))
+            .await
+            .expect("the page waits on no lock of the frozen build");
+        d.release(&mut building, point).await;
+    }
+    building.finish().await;
+    assert_eq!(d.deadlocks_logged(), Vec::<String>::new());
+    assert_eq!(
+        d.rows("select status from transform_definitions where target_table = 'public.t_sum'")
+            .await,
+        ["(live)"],
+        "the build committed on its first attempt"
+    );
+    assert_aggregate_exact(&mut d).await;
+}
+
+#[tokio::test]
+async fn a_page_moving_a_groups_only_row_runs_before_the_ring_read() {
+    a_page_moving_a_groups_only_row_meets_a_frozen_build(PausePoint::BeforeBuildRingRead).await;
+}
+
+#[tokio::test]
+async fn a_page_moving_a_groups_only_row_runs_before_the_insert_or_lock() {
+    a_page_moving_a_groups_only_row_meets_a_frozen_build(PausePoint::AfterBuildRingRead).await;
+}
+
+#[tokio::test]
+async fn a_page_moving_a_groups_only_row_queues_behind_the_insert_or_lock() {
+    a_page_moving_a_groups_only_row_meets_a_frozen_build(PausePoint::AfterRebuildLock).await;
+}
+
+/// A delete of group 70's only row, committed after the ring statement:
+/// the read counted the row, and the ring statement didn't see the delete.
+/// Its page applies before the insert-or-lock statement, leaving a hidden
+/// row with no basis, so that statement only locks the group, and the
+/// stragglers' rewrite takes it to zero from a snapshot that sees the
+/// delete. Inserting it from the read would count the row twice over:
+/// once in the values, and the page's `-1` gone.
+#[tokio::test]
+async fn a_delete_applied_between_the_ring_read_and_the_insert_or_lock_is_rewritten() {
+    let mut d = unbuilt_aggregate().await;
+    let (mut building, _) = aggregate_build_at(&d, PausePoint::AfterBuildRingRead).await;
+    d.write("delete from public.t where id = 9000").await;
+    let deleted = d.seal().await;
+    d.drain(deleted, "delete").await;
+    d.release(&mut building, PausePoint::AfterBuildRingRead)
+        .await;
+    building.finish().await;
+    assert_eq!(
+        d.rows("select g, total from public.t_sum where g = 70")
+            .await,
+        Vec::<String>::new(),
+        "group 70 rewritten to zero"
+    );
+    assert_aggregate_exact(&mut d).await;
 }
 
 const JOIN_DDL: &str = "create table public.a (id integer primary key, k integer, x integer); \

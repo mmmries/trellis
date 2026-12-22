@@ -3690,24 +3690,6 @@ impl GroupTargetPlan {
         )
     }
 
-    /// A write-once build's enumeration, read in its one statement
-    /// ([`Self::write_once_sql`]): [`Self::own_groups_select`] without the
-    /// source's (or leaf's) own rows, which its `GROUP BY` reads, and the
-    /// ring's images ([`Self::ring_images_select`]) for the source `source`
-    /// (the SQL of its ring name).
-    fn write_once_groups_select(
-        &self,
-        scope: Option<&RebuildScope>,
-        source: &str,
-        record: &ImageColumns,
-    ) -> String {
-        format!(
-            "{} union all {}",
-            self.own_groups_select(scope, false),
-            self.ring_images_select(scope, source, false, record)
-        )
-    }
-
     /// The groups an enumeration names without the ring: the hidden table's,
     /// the visible target's, and with `own` the source's (or leaf's) rows'.
     /// With a `scope` (one structure of a partitioned source's rebuild) only
@@ -3843,14 +3825,32 @@ impl GroupTargetPlan {
     /// and its slot can be retired before this one: the hidden row the page
     /// left is then the change's only trace, so it is read here, in the
     /// ring's statement (ADR-0017's one-statement argument).
-    fn ring_groups_select(&self, scope: Option<&RebuildScope>, record: &ImageColumns) -> String {
+    ///
+    /// `own` is false for a write-once build's ([`write_once`]), whose read
+    /// takes the source by its `GROUP BY` rather than as groups, and whose
+    /// insert-or-lock statement follows this one.
+    fn ring_groups_select(
+        &self,
+        scope: Option<&RebuildScope>,
+        own: bool,
+        record: &ImageColumns,
+    ) -> String {
         let hidden_filter = match scope {
             Some(scope) => format!(" and {}", scope.hidden),
             None => String::new(),
         };
+        // Planted bug: a write-once build's enumeration without its hidden
+        // rows, here and in its insert-or-lock statement. See `crate::plant`.
+        #[cfg(any(test, feature = "test-util"))]
+        let hidden_filter =
+            if !own && crate::plant::fires(crate::plant::Plant::GbBuildNoHiddenBranch, true) {
+                " and false".to_string()
+            } else {
+                hidden_filter
+            };
         format!(
             "{} union all select {} from {} h where h.__basis is null{hidden_filter}",
-            self.ring_images_select(scope, "$1", true, record),
+            self.ring_images_select(scope, "$1", own, record),
             quoted(&self.shape.group_cols).join(", "),
             self.hidden_ident,
         )
@@ -3939,7 +3939,7 @@ impl GroupTargetPlan {
         let mut snap = snapshot_and_stamp().into_owned();
         #[cfg(any(test, feature = "test-util"))]
         if let RebuildRead::Early(early) = read {
-            snap = format!("select __snap, __seg from {early} limit 1");
+            snap = format!("select __snap, __seg from {early} where __rn is null limit 1");
         }
         self.absolute_write_sql(
             &snap,
@@ -3952,42 +3952,64 @@ impl GroupTargetPlan {
         )
     }
 
-    /// The first statement of a fresh build's write-once form ([`rebuild`]):
-    /// takes the snapshot and the stamp, runs the source's `GROUP BY` and
-    /// enumerates the groups the hidden table, the target and the ring's old
-    /// images name (R8; the source's own are the `GROUP BY`'s), all in that
-    /// snapshot. In key order, one `insert … on conflict do update … where
-    /// false` then inserts each group that has no hidden row with its
-    /// partials and extremes (zero for a group with no source row, R4), the
-    /// snapshot as its basis and the stamp (R5, Rx6), and locks each group
-    /// that has one without writing it (I5). The visible rows of the inserted
-    /// groups are written as [`Self::rebuild_sql`]'s are; each group locked
-    /// and not written goes into [`Self::recomputed`] for the rebuild's
-    /// statement. `$1` is the ring's name for the source; `pause` is a test's
-    /// pause inside the statement (`super::interleave::pause_in_statement`).
+    /// The first statement of a fresh build's write-once form ([`write_once`]):
+    /// creates the temporary table `read` (`pg_temp.`-qualified, dropped at
+    /// commit) holding the `GROUP BY` of `from` (the source, or a leaf), one
+    /// row per group, and before them one row holding the statement's
+    /// snapshot and the stamp, the only row whose `__rn` is `NULL`. The group
+    /// rows leave those two columns `NULL`, so they take no more room than
+    /// the groups and their partials. It locks no group and reads no ring
+    /// slot. A `create … as select` reads in parallel where Postgres can.
+    /// `pause` is a test's pause inside the statement
+    /// (`super::interleave::pause_in_statement`).
+    fn write_once_read_sql(&self, read: &str, from: &str, pause: Option<&str>) -> String {
+        let snap = match pause {
+            Some(pause) => format!("{} from {pause}", snapshot_and_stamp()),
+            None => snapshot_and_stamp().into_owned(),
+        };
+        // The first branch names the columns; its `NULL`s take the types of
+        // the `GROUP BY`'s.
+        let mut nulls: Vec<String> = quoted(&self.shape.group_cols)
+            .into_iter()
+            .chain(self.shape.each_partial(|p| p.name("__r")))
+            .chain(self.shape.extremes().iter().map(|x| x.named("__r")))
+            .map(|c| format!("null as {c}"))
+            .collect();
+        nulls.insert(0, "snap.__snap, snap.__seg".to_string());
+        format!(
+            "create temporary table {read} on commit drop as \
+             with snap as materialized ({snap}) \
+             select {nulls} from snap \
+             union all select null, null, a.* from ({fresh}) as a",
+            nulls = nulls.join(", "),
+            fresh =
+                self.planted_unfiltered_build(self.fresh_select(&self.group_values(), from, false)),
+        )
+    }
+
+    /// The insert-or-lock statement of a fresh build's write-once form
+    /// ([`write_once`]), the write's one lock statement (I5): over the groups
+    /// of `read` ([`Self::write_once_read_sql`]), of `ring` (the ring's, from
+    /// [`read_ring_groups`]) and of the hidden table and the target, in key
+    /// order, one `insert … on conflict do update … where false` inserts each
+    /// group that has no hidden row with its partials and extremes from
+    /// `read` (zero for a group with no source row, R4), `read`'s snapshot as
+    /// its basis and its stamp (R5, Rx6), and locks each group that has one
+    /// without writing it. The visible rows of the inserted groups are
+    /// written as [`Self::rebuild_sql`]'s are; each group locked and not
+    /// written goes into [`Self::recomputed`] for the rebuild's statement.
     ///
     /// With `leaf` (a leaf of a tree as recorded, [`RebuildScope::read_node`])
-    /// the `GROUP BY` reads the leaf, and the enumeration names only the
-    /// groups the leaf's route predicates route to it; the caller runs it
-    /// under [`set_leaf_settings`].
+    /// the enumeration names only the groups the leaf's route predicates
+    /// route to it; the caller runs it under [`set_leaf_settings`].
     fn write_once_sql(
         &self,
         image_columns: Option<&[String]>,
         leaf: Option<&RebuildScope>,
-        pause: Option<&str>,
-        record: &ImageColumns,
+        read: &str,
+        ring: &str,
     ) -> String {
-        let from = leaf
-            .and_then(|leaf| leaf.node.as_deref())
-            .unwrap_or(&self.source_row);
-        // Planted bug: a leaf's enumeration not routed to the leaf. See
-        // `crate::plant`.
-        #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_mut))]
-        let mut routed = leaf;
-        #[cfg(any(test, feature = "test-util"))]
-        if crate::plant::fires(crate::plant::Plant::GbBuildLeafUnrouted, leaf.is_some()) {
-            routed = None;
-        }
+        let routed = write_once_routing(leaf);
         let cols = quoted(&self.shape.group_cols);
         let extremes = self.shape.extremes();
         // Planted bug: the write leaves the extremes and their basis as they
@@ -4042,10 +4064,8 @@ impl GroupTargetPlan {
             values.extend(["snap.__snap", "snap.__seg"].map(String::from));
         }
         let keyed: Vec<String> = cols.iter().map(|c| format!("c.{c}")).collect();
-        let snap = match pause {
-            Some(pause) => format!("{} from {pause}", snapshot_and_stamp()),
-            None => snapshot_and_stamp().into_owned(),
-        };
+        #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_mut))]
+        let mut snap = format!("select __snap, __seg from {read} where __rn is null limit 1");
         #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_mut))]
         let (mut ae, mut conflict) = (
             self.group_match("a", "e"),
@@ -4067,11 +4087,15 @@ impl GroupTargetPlan {
             if fires(Plant::GbBuildStragglerUnlocked, true) {
                 conflict = "do nothing";
             }
+            if fires(Plant::GbBuildBasisFromLockStatement, true) {
+                snap = snapshot_and_stamp().into_owned();
+            }
         }
         format!(
             "with snap as materialized ({snap}), \
-             a as ({fresh}), \
-             e as (select distinct {col_list} from ({enumeration}) as e0), \
+             a as (select * from {read} where __rn is not null), \
+             e as (select distinct {col_list} from \
+                 ({own} union all select {col_list} from {ring}) as e0), \
              c as (select {c_cols} from a full join e on {ae}), \
              up as ( \
                  insert into {hidden} as u ({insert_cols}) \
@@ -4084,10 +4108,8 @@ impl GroupTargetPlan {
                  select {keyed} from c where not exists (select from up where {uc}) \
              ), \
              {tail}",
-            fresh =
-                self.planted_unfiltered_build(self.fresh_select(&self.group_values(), from, false)),
             col_list = cols.join(", "),
-            enumeration = self.write_once_groups_select(routed, "$1", record),
+            own = self.own_groups_select(routed, false),
             c_cols = c_cols.join(", "),
             hidden = self.hidden_ident,
             insert_cols = insert_cols.join(", "),
@@ -4097,22 +4119,6 @@ impl GroupTargetPlan {
             recomputed = self.recomputed,
             uc = self.group_match("up", "c"),
             tail = self.held_tail_sql(image_columns, false),
-        )
-    }
-
-    /// Planted bug `gb_build_snapshot_before_locks` (`crate::plant`):
-    /// creates `early`, a temporary table holding [`Self::rebuild_sql`]'s
-    /// `GROUP BY` of `from` (the source, or a leaf) and its snapshot and
-    /// stamp, all from this one statement's snapshot (one row of `NULL`s
-    /// past the snapshot when it is empty).
-    #[cfg(any(test, feature = "test-util"))]
-    fn planted_early_read_sql(&self, early: &str, from: &str) -> String {
-        format!(
-            "create temporary table {early} on commit drop as \
-             with snap as materialized ({snap}) \
-             select snap.*, a.* from snap left join ({fresh}) as a on true",
-            snap = snapshot_and_stamp(),
-            fresh = self.fresh_select(&self.group_values(), from, false),
         )
     }
 
@@ -4871,8 +4877,8 @@ pub(super) async fn restore_settings(
     Ok(())
 }
 
-/// Whether a leaf's write-once first statement may run under
-/// [`set_leaf_settings`]: the session's `DateStyle` and `TimeZone` are the
+/// Whether a leaf's write-once read and insert-or-lock statement may run
+/// under [`set_leaf_settings`]: the session's `DateStyle` and `TimeZone` are the
 /// pinned values, its `search_path` is `catalog_schema` alone (as
 /// `crate::pool` sets it), and none of the objects that argument excludes
 /// exists: an operator in `catalog_schema`, a function there named like one
@@ -4917,8 +4923,8 @@ async fn leaf_settings_agree(
         .get(0))
 }
 
-/// Sets a leaf's write-once first statement's settings ([`pin_settings`],
-/// then `search_path` =
+/// Sets a leaf's write-once read's and insert-or-lock statement's settings
+/// ([`pin_settings`], then `search_path` =
 /// [`crate::capture::partitions::pinned_then_session_path`] of the
 /// session's path) and returns what [`restore_settings`] restores. The
 /// caller has checked [`leaf_settings_agree`].
@@ -5016,7 +5022,7 @@ pub(super) async fn enumerate_cells(
     read_ring_groups(
         txn,
         cells,
-        &plan.ring_groups_select(scope, &record),
+        &plan.ring_groups_select(scope, true, &record),
         &plan.source,
     )
     .await?;
@@ -5483,9 +5489,9 @@ enum RebuildRead {
     /// One index probe of the source per group.
     Probe,
     /// Planted bug `gb_build_snapshot_before_locks` (`crate::plant`): the
-    /// `GROUP BY` of the whole source and its snapshot, read into this
+    /// `GROUP BY` of the source (or leaf) and its snapshot, read into this
     /// temporary table before the groups were locked
-    /// ([`GroupTargetPlan::planted_early_read_sql`]).
+    /// ([`GroupTargetPlan::write_once_read_sql`]).
     #[cfg(any(test, feature = "test-util"))]
     Early(String),
 }
@@ -5565,7 +5571,7 @@ pub(crate) async fn rebuild(
         let early = "pg_temp.trellis_planted_early_read".to_string();
         txn.batch_execute(&format!(
             "drop table if exists {early}; {}",
-            plan.planted_early_read_sql(&early, &plan.source_row)
+            plan.write_once_read_sql(&early, &plan.source_row, None)
         ))
         .await?;
         Some(early)
@@ -5586,7 +5592,7 @@ pub(crate) async fn rebuild(
     read_ring_groups(
         txn,
         &plan.recomputed,
-        &plan.ring_groups_select(scope, &record),
+        &plan.ring_groups_select(scope, true, &record),
         &plan.source,
     )
     .await?;
@@ -5633,6 +5639,16 @@ pub(crate) async fn rebuild(
     Ok((written, deleted))
 }
 
+/// The scope a write-once build's enumeration routes by: `leaf`, or, under
+/// planted bug `gb_build_leaf_unrouted` (`crate::plant`), none.
+fn write_once_routing(leaf: Option<&RebuildScope>) -> Option<&RebuildScope> {
+    #[cfg(any(test, feature = "test-util"))]
+    if crate::plant::fires(crate::plant::Plant::GbBuildLeafUnrouted, leaf.is_some()) {
+        return None;
+    }
+    leaf
+}
+
 /// The share of a write-once build's groups at or below which its second
 /// statement reads the stragglers by one index probe of the source each,
 /// rather than by one `GROUP BY` of the source ([`write_once`]). Over 1M
@@ -5642,23 +5658,37 @@ pub(crate) async fn rebuild(
 /// probes that read the source from disk.
 const STRAGGLER_PROBE_SHARE: f64 = 0.1;
 
+/// The temporary tables of a write-once build ([`write_once`]): the
+/// source's read and the ring's groups. Each build drops any a build earlier
+/// in its transaction left.
+const WRITE_ONCE_READ: &str = "pg_temp.trellis_build_read";
+const WRITE_ONCE_RING: &str = "pg_temp.trellis_build_ring";
+
 /// [`rebuild`]'s write-once form: a fresh build or a resume of a plain
 /// aggregate over an unpartitioned source, or over one `leaf` of a
 /// partitioned source's tree as recorded, which writes each group once
 /// (ADR-0002, ADR-0028 W1). The zero-group GC collects nothing of the
 /// definition from the build's start to its commit
 /// (`super::retire::collect_zero_groups`), so a group with no hidden row at
-/// the insert's uniqueness check is one no page has applied to.
+/// the insert's uniqueness check is one no page has applied to, whichever
+/// statement took the snapshot it is written from.
 ///
-/// 1. One statement ([`GroupTargetPlan::write_once_sql`]) takes the
-///    snapshot, reads the source's (the leaf's) groups and the enumeration
-///    (routed to the leaf), inserts each group that has no hidden row with
-///    its final values, and locks each that has one: a group a page made or
-///    applied to since the build started, a **straggler**. A leaf's runs
-///    under [`set_leaf_settings`].
-/// 2. If there are stragglers, the rebuild's replace
+/// 1. The read ([`GroupTargetPlan::write_once_read_sql`]) takes the
+///    snapshot and copies the source's (the leaf's) `GROUP BY` into a
+///    temporary table, locking no group. A leaf's runs under
+///    [`set_leaf_settings`].
+/// 2. The ring statement ([`read_ring_groups`]) names the groups of the
+///    ring's images and every hidden row with no basis, in a savepoint it
+///    rolls back, so the build holds no slot. It follows the read: a change
+///    committed between them is in the ring or in the read.
+/// 3. One sorted statement ([`GroupTargetPlan::write_once_sql`]) covers the
+///    read's groups, the ring's and the hidden table's and target's (routed
+///    to the leaf): it inserts each group that has no hidden row with its
+///    values from the read, and locks each that has one: a group a page made
+///    or applied to since the build started, a **straggler**.
+/// 4. If there are stragglers, the rebuild's replace
 ///    ([`GroupTargetPlan::rebuild_sql`]) rewrites them from a snapshot of its
-///    own, never the first: a page may have applied to one after it. It
+///    own, never the read's: a page may have applied to one after it. It
 ///    runs under the session's settings, and reads them by an index probe
 ///    of the source (the root) each when they are at most
 ///    [`STRAGGLER_PROBE_SHARE`] of the groups and the source has an index on
@@ -5673,22 +5703,8 @@ async fn write_once(
     mutations: &mut TargetMutations,
 ) -> Result<(usize, usize), ApplyError> {
     let node = leaf.and_then(|leaf| leaf.node.as_deref());
-    // Planted bug: rewrite the stragglers from a snapshot taken before the
-    // groups were locked. See `crate::plant`.
-    #[cfg(any(test, feature = "test-util"))]
-    let early = if crate::plant::armed() == Some(crate::plant::Plant::GbBuildSnapshotBeforeLocks) {
-        let early = "pg_temp.trellis_planted_early_read".to_string();
-        txn.batch_execute(&format!(
-            "drop table if exists {early}; {}",
-            plan.planted_early_read_sql(&early, node.unwrap_or(&plan.source_row))
-        ))
-        .await?;
-        Some(early)
-    } else {
-        None
-    };
-    // Test-only pause point: before the first statement, which enumerates
-    // and locks. See `super::interleave`.
+    // Test-only pause point: before the first statement. See
+    // `super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
     super::interleave::pause_at(
         txn,
@@ -5698,6 +5714,28 @@ async fn write_once(
     .await?;
     let image_columns = mutations.image_columns(txn, &plan.target).await?;
     let record = plan.image_columns(txn).await?;
+    txn.batch_execute(&format!(
+        "drop table if exists {WRITE_ONCE_READ}, {WRITE_ONCE_RING}; \
+         create temporary table {WRITE_ONCE_RING} (like {}) on commit drop",
+        plan.recomputed
+    ))
+    .await?;
+    // Planted bug: the ring read before the source's, the test's pause
+    // between them. See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    let ring_first = crate::plant::fires(crate::plant::Plant::GbBuildRingBeforeRead, true);
+    #[cfg(any(test, feature = "test-util"))]
+    if ring_first {
+        write_once_ring_read(txn, plan, leaf, &record).await?;
+        super::interleave::pause_at(
+            txn,
+            super::interleave::PausePoint::BeforeBuildRingRead,
+            &plan.target,
+        )
+        .await?;
+    }
+    #[cfg(not(any(test, feature = "test-util")))]
+    let ring_first = false;
     // Test-only pause point inside the first statement. See
     // `super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
@@ -5728,12 +5766,12 @@ async fn write_once(
         Some(_) => Some(set_leaf_settings(txn).await?),
         None => None,
     };
-    let rows = txn
-        .query(
-            &collated.write_once_sql(image_columns.as_deref(), leaf, pause_sql, &record),
-            &[&plan.source],
-        )
-        .await?;
+    txn.batch_execute(&collated.write_once_read_sql(
+        WRITE_ONCE_READ,
+        node.unwrap_or(&plan.source_row),
+        pause_sql,
+    ))
+    .await?;
     if let Some(session) = session {
         restore_settings(txn, &session).await?;
     }
@@ -5741,10 +5779,49 @@ async fn write_once(
     if let Some(pause) = pause {
         pause.end(txn).await?;
     }
+    if !ring_first {
+        // Test-only pause point: the source is read, and the ring is not.
+        // See `super::interleave`.
+        #[cfg(any(test, feature = "test-util"))]
+        super::interleave::pause_at(
+            txn,
+            super::interleave::PausePoint::BeforeBuildRingRead,
+            &plan.target,
+        )
+        .await?;
+        write_once_ring_read(txn, plan, leaf, &record).await?;
+    }
+    // Test-only pause point: every group is named, and none is locked. See
+    // `super::interleave`.
+    #[cfg(any(test, feature = "test-util"))]
+    super::interleave::pause_at(
+        txn,
+        super::interleave::PausePoint::AfterBuildRingRead,
+        &plan.target,
+    )
+    .await?;
+    let session = match leaf {
+        Some(_) => Some(set_leaf_settings(txn).await?),
+        None => None,
+    };
+    let rows = txn
+        .query(
+            &collated.write_once_sql(
+                image_columns.as_deref(),
+                leaf,
+                WRITE_ONCE_READ,
+                WRITE_ONCE_RING,
+            ),
+            &[],
+        )
+        .await?;
+    if let Some(session) = session {
+        restore_settings(txn, &session).await?;
+    }
     let inserted = rows.len();
     let (_, mut written, mut deleted) = written_groups(plan, rows, mutations);
     // Test-only pause point: every group is written or locked, and the
-    // second statement's snapshot is not yet taken. See `super::interleave`.
+    // straggler replace's snapshot is not yet taken. See `super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
     super::interleave::pause_at(
         txn,
@@ -5769,14 +5846,13 @@ async fn write_once(
             RebuildRead::Node(node.to_string())
         })
     };
+    // Planted bug: rewrite the stragglers from the read, whose snapshot
+    // was taken before the groups were locked. See `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]
-    let read = match early {
-        Some(early)
-            if crate::plant::fires(crate::plant::Plant::GbBuildSnapshotBeforeLocks, true) =>
-        {
-            RebuildRead::Early(early)
-        }
-        _ => read,
+    let read = if crate::plant::fires(crate::plant::Plant::GbBuildSnapshotBeforeLocks, true) {
+        RebuildRead::Early(WRITE_ONCE_READ.to_string())
+    } else {
+        read
     };
     txn.batch_execute(REBUILD_PLAN_SETTINGS).await?;
     let rows = txn
@@ -5787,6 +5863,32 @@ async fn write_once(
     written += w;
     deleted += d;
     Ok((written, deleted))
+}
+
+/// A write-once build's ring statement ([`write_once`]): the groups
+/// [`GroupTargetPlan::ring_groups_select`] names, routed to `leaf`, into
+/// [`WRITE_ONCE_RING`].
+async fn write_once_ring_read(
+    txn: &Transaction<'_>,
+    plan: &GroupTargetPlan,
+    leaf: Option<&RebuildScope>,
+    record: &ImageColumns,
+) -> Result<(), ApplyError> {
+    let session = match leaf {
+        Some(_) => Some(pin_settings(txn).await?),
+        None => None,
+    };
+    read_ring_groups(
+        txn,
+        WRITE_ONCE_RING,
+        &plan.ring_groups_select(write_once_routing(leaf), false, record),
+        &plan.source,
+    )
+    .await?;
+    if let Some(session) = session {
+        restore_settings(txn, &session).await?;
+    }
+    Ok(())
 }
 
 /// [`rebuild`] of `definition`'s target in `txn`, then the seam's rows for
@@ -5991,8 +6093,8 @@ pub async fn explain_apply(pool: &crate::pool::Pool, target: &str) -> Result<Str
 /// [`GroupTargetPlan::recompute_sql`] (a `JOIN` side's build, `RESUME` and
 /// rebuild), [`GroupTargetPlan::rebuild_sql`]'s source read (a plain
 /// aggregate's) and [`GroupTargetPlan::write_once_sql`] (a plain
-/// aggregate's fresh build), for `target`'s group-basis definition, each
-/// read from the whole source. Planned with nested loops disabled, so a
+/// aggregate's fresh build, over an empty copy of its read), for `target`'s
+/// group-basis definition, each read from the whole source. Planned with nested loops disabled, so a
 /// nested loop that matches the groups shows only where the match can't be
 /// hashed or merged; the lateral lookups of the hidden rows stay nested
 /// loops. The rebuild's is planned under its own settings too
@@ -6017,12 +6119,14 @@ pub async fn explain_whole_source_reads(
     let plan = GroupTargetPlan::read(&**client, pool.schema(), &definition, shape).await?;
     let txn = client.transaction().await?;
     txn.batch_execute(&format!(
-        "{}; {}; set local enable_nestloop = off",
+        "{}; {}; {} with no data; create temporary table {WRITE_ONCE_RING} (like {}); \
+         set local enable_nestloop = off",
         plan.staged_ddl(),
-        plan.recomputed_ddl()
+        plan.recomputed_ddl(),
+        plan.write_once_read_sql(WRITE_ONCE_READ, &plan.source_row, None),
+        plan.recomputed,
     ))
     .await?;
-    let record = plan.image_columns(&txn).await?;
     let statements = [
         (plan.recompute_sql(None, Some(plan.source_row())), ""),
         (
@@ -6030,7 +6134,7 @@ pub async fn explain_whole_source_reads(
             REBUILD_PLAN_SETTINGS,
         ),
         (
-            plan.write_once_sql(None, None, None, &record),
+            plan.write_once_sql(None, None, WRITE_ONCE_READ, WRITE_ONCE_RING),
             REBUILD_PLAN_RESET,
         ),
     ];

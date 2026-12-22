@@ -109,7 +109,7 @@ database's or role's default, and a transaction that needs one snapshot for
 several reads asks for its level explicitly.
 
 Two writes read first, each the insert of a row that doesn't exist yet, from a
-read in the same statement.
+read in the same transaction.
 
 The first is a 1-1 `JOIN` build chunk's insert of the `R` entries of rows that
 have none, from a read of `a` in the same statement, with that statement's
@@ -125,18 +125,22 @@ then is locked and read afresh.
 
 The second is a fresh aggregate build's insert of a group that has no row
 ([ADR-0002](0002-async-data-flow.md#an-aggregates-build-is-one-absolute-write-per-structure)).
-One statement takes the snapshot, reads the groups and their partials, and in
-key order inserts each absent group with its final values and that snapshot as
-its basis, and locks each group that has a row without writing it. That one
-pass is the build's lock statement (I5). Finding no row at the uniqueness check
-means no page has applied a change to the group, because nothing removes a
-group's row between the build's snapshot and its commit: the zero-group GC
-collects nothing of a definition under a build, and the build's read holds the
-source's lock against a truncate. A page that reaches the group later waits on
-the uncommitted row, then reads the basis. A group that has a row by then is
-locked by the same pass and read afresh in a later statement, as the rule
-requires. Inserting the absent groups and locking the others in two passes
-takes the locks out of key order and is not allowed.
+One statement takes the snapshot and reads the groups and their partials,
+locking none: the snapshot and the read share a statement, as the rule
+requires. A later statement of the same transaction, in key order, inserts
+each absent group with those values and that snapshot as its basis, and
+locks each group that has a row without writing it. That one pass is the
+build's lock statement (I5). Finding no row at the uniqueness check means
+no page has applied a change to the group that the snapshot doesn't see:
+the zero-group GC collects nothing of a definition under a build, and a
+source truncate commits before the build's read, which holds the source's
+lock, so its page, which every later page waits for, empties no change the
+snapshot doesn't see. A page that reaches the group later
+waits on the uncommitted row, then reads the basis. A group that has a row
+by then, made before the read or after it, is locked by the same pass and
+read afresh in a later statement, as the rule requires. Inserting the
+absent groups and locking the others in two passes takes the locks out of
+key order and is not allowed.
 
 In my interleaving experiment (seventeen hand-driven scenarios of Apply racing
 a Re-derive and other producers), the scenarios where a stalled Re-derive

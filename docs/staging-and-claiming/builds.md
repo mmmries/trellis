@@ -130,11 +130,12 @@ An aggregate and a `JOIN` keep each group's partials in hidden tables, not a
 per-row ledger, so the plan job is the whole build: one absolute write per
 structure, applied while pages apply. Its statements are in
 [the group basis](group-basis.md#absolute-writes): a fresh build or a resume
-inserts each group with no hidden row from its own read and locks the rest,
-which a later statement rewrites from a new snapshot; a rebuild in place locks
-every group, then replaces them all from one snapshot. A rebuild in place and
-every `JOIN` step read the ring after the source, in a savepoint they roll
-back, so they hold no ring slot to their commit. The zero-group GC
+reads the source, then inserts each group with no hidden row from that read
+and locks the rest in one sorted statement, and a later statement rewrites the
+locked groups from a new snapshot; a rebuild in place locks
+every group, then replaces them all from one snapshot. Every build reads the
+ring after the source, in a savepoint it rolls back, so it holds no ring slot
+to its commit. The zero-group GC
 collects nothing of the definition from the build's start to its commit.
 
 - **Over a partitioned source**, or a partitioned table of a `JOIN`, the write
