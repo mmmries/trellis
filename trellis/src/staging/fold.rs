@@ -259,6 +259,14 @@ pub struct PageKey {
     pub key: String,
 }
 
+/// SQL for a ring row's page route: `-1` for a truncate, whatever its key
+/// hashes to, else its `route`. `alias` is the row's table alias with a
+/// trailing dot, or empty. Every comparison against a page key or drain
+/// cursor must use this, never the raw `route`.
+pub(crate) fn page_route_sql(alias: &str) -> String {
+    format!("(case when {alias}op = 'truncate' then -1::bigint else {alias}route end)")
+}
+
 /// Pushes `after` onto `params` and returns the `and ...` clause keeping a
 /// ring row only if its page key sorts strictly after `after`. Pushes
 /// nothing and returns an empty clause when `after` is `None`.
@@ -271,9 +279,9 @@ fn push_after<'a>(params: &mut Vec<&'a (dyn ToSql + Sync)>, after: Option<&'a Pa
     params.push(&after.key);
     let i = params.len() - 2;
     format!(
-        " and (case when op = 'truncate' then -1::bigint else route end, \
-               src_table collate \"C\", key collate \"C\") \
+        " and ({}, src_table collate \"C\", key collate \"C\") \
              > (${i}::bigint, ${}::text collate \"C\", ${}::text collate \"C\")",
+        page_route_sql(""),
         i + 1,
         i + 2
     )
