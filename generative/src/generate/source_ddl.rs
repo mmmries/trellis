@@ -903,18 +903,15 @@ fn narrow_passthrough(
         })
         .collect();
     let (column, precision, scale) = *columns.get(pick % columns.len().max(1))?;
-    let unique = table.unique_cols.iter().any(|u| u == column)
-        || table
-            .unique_sets
-            .iter()
-            .any(|set| set.iter().any(|u| u == column));
+    // Without `USING`, whose `+ 1` changes every value: a write by value
+    // would make the same change.
     Some(SourceDdl::Retype {
         column: column.to_string(),
         to: SqlType::Numeric {
             precision,
             scale: scale - 1,
         },
-        using: (pick / columns.len()) % 2 == 1 && !unique,
+        using: false,
         shape: RetypeShape::Narrow,
     })
 }
