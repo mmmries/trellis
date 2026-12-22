@@ -36,6 +36,7 @@ mod retire_writers;
 mod ring_decoupling;
 mod ring_index;
 mod ring_stall_interleavings;
+mod rotation_kill_points;
 mod sealing;
 mod staging_ring;
 mod table_catch_ups;

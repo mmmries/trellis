@@ -1244,6 +1244,12 @@ SCENARIOS = {
             "wait-caught-up:300",
         ],
     ),
+    # A dump-length ACCESS SHARE hold on the ring (#2200): retire waits, and drain lag stays at
+    # its normal level throughout, gated by the run's peak oldest-undrained age.
+    "ring-dump-stall": (
+        {"load_secs": 780, "tps": 1000, "max_age_secs": 30},
+        ["sleep:60", "ring-share-lock:600", "wait-caught-up:120"],
+    ),
     "soak": ({"load_secs": 10800, "tps": 1000}, []),
     # Load profiles (#2189). Steps at an idle point address it with until:SEGMENT:OFFSET.
     "profiles-short": (

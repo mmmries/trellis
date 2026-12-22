@@ -2017,6 +2017,12 @@ async fn txn_attempt(
     let begin = async |raw: &mut tokio_postgres::Client| -> Result<(), ApplyOpError> {
         raw.batch_execute(&format!("begin isolation level {}", wrap.isolation.sql()))
             .await?;
+        // An xid on no captured table, then the wait: the mirror is read by
+        // the first op's capture, rotations after this xid.
+        if wrap.early_xid {
+            raw.batch_execute("select pg_current_xact_id()").await?;
+            think(wrap).await;
+        }
         if wrap.read_first {
             first_read(raw, tables, &ops[0]).await?;
             think(wrap).await;
@@ -2152,6 +2158,7 @@ pub(super) async fn finish_prepared(
     }
     let again = TxnWrap {
         linger: std::time::Duration::ZERO,
+        early_xid: false,
         prepare: None,
         rehearse: false,
         ..wrap.clone()
