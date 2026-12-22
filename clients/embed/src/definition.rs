@@ -21,7 +21,7 @@ use trellis::{
     OneToOneBuildStep, OtherProcess, PartialsWarning, RefusedStep, SourceIndexGap,
 };
 
-use crate::{PlainHeldKeys, epoch_micros, transform_status};
+use crate::{PlainHeldKeys, PlainRingStatus, epoch_micros, transform_status};
 
 /// A [`DefinitionSummary`] flattened to plain data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +113,9 @@ pub struct PlainDefinitionStatus {
     /// The definition's `WHERE` when it is other than `TRUE`; see
     /// [`DefinitionStatus::filter`].
     pub filter: Option<String>,
+    /// The staging ring, read from the database; see
+    /// [`DefinitionStatus::ring`]. `None` when it can't be read.
+    pub ring: Option<PlainRingStatus>,
 }
 
 /// A [`JoinStatus`] flattened to plain data: how big a `JOIN` transform's
@@ -497,6 +500,7 @@ impl From<&DefinitionStatus> for PlainDefinitionStatus {
             join: status.join.as_ref().map(PlainJoinStatus::from),
             floor: status.floor.clone(),
             filter: status.filter.clone(),
+            ring: status.ring.as_ref().map(PlainRingStatus::from),
         }
     }
 }
@@ -820,6 +824,7 @@ mod tests {
                 join: None,
                 floor: "0.3.1".to_string(),
                 filter: None,
+                ring: None,
             }
         );
     }
@@ -1051,6 +1056,7 @@ mod tests {
                 join: None,
                 floor: "0.2.0".to_string(),
                 filter: None,
+                ring: None,
             }
         );
     }

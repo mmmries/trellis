@@ -74,6 +74,9 @@ defmodule Trellis.ConversionsTest do
                 :unknown
               ]}
 
+    assert Trellis.Native.ring_warning_kinds() ==
+             {:ok, [:drain_behind, :reclaim_waiting, :over_bound, :unknown]}
+
     assert Trellis.Native.join_sides() == {:ok, [:from, :joined, :unknown]}
 
     assert Trellis.Native.join_side_parts() ==
@@ -91,6 +94,7 @@ defmodule Trellis.ConversionsTest do
         status: nil,
         held_keys: nil,
         drain_failures: [],
+        ring: nil,
         divergences: [
           %{
             kind: :cell,
@@ -141,7 +145,8 @@ defmodule Trellis.ConversionsTest do
                }
              ],
              held_keys: nil,
-             drain_failures: []
+             drain_failures: [],
+             ring: nil
            }
   end
 
@@ -156,7 +161,8 @@ defmodule Trellis.ConversionsTest do
         status: :backfilling,
         divergences: [],
         held_keys: nil,
-        drain_failures: []
+        drain_failures: [],
+        ring: nil
       })
 
     assert report.outcome == :not_live
@@ -175,7 +181,8 @@ defmodule Trellis.ConversionsTest do
         status: nil,
         divergences: [],
         held_keys: %{count: 1, oldest_poisoned_at_micros: 1_727_222_400_654_321},
-        drain_failures: []
+        drain_failures: [],
+        ring: nil
       })
 
     assert report.held_keys == %Trellis.HeldKeys{
@@ -205,7 +212,8 @@ defmodule Trellis.ConversionsTest do
             last_seen_micros: 1_727_222_400_654_321,
             attempts: 1
           }
-        ]
+        ],
+        ring: nil
       })
 
     assert report.drain_failures == [
@@ -262,7 +270,8 @@ defmodule Trellis.ConversionsTest do
           status: nil,
           divergences: [],
           held_keys: nil,
-          drain_failures: []
+          drain_failures: [],
+          ring: nil
         }
       })
 

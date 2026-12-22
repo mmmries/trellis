@@ -45,7 +45,7 @@ class ValuesTest < Minitest::Test
       source_index_gaps: [], extreme_index_gaps: [],
       correcting: [], paused_upstream_columns: [], build_wait_xid: nil, version_handover: nil,
       below_catalog_floor: nil, maintenance_refusals: [], join: nil,
-      floor: "0.2.0", filter: nil
+      floor: "0.2.0", filter: nil, ring: nil
     ), status
   end
 
@@ -79,7 +79,7 @@ class ValuesTest < Minitest::Test
       source_index_gaps: [], extreme_index_gaps: [],
       correcting: [], paused_upstream_columns: [], build_wait_xid: nil, version_handover: nil,
       below_catalog_floor: nil, maintenance_refusals: [], join: nil,
-      floor: "0.2.0", filter: nil
+      floor: "0.2.0", filter: nil, ring: nil
     ), status
   end
 
@@ -242,6 +242,41 @@ class ValuesTest < Minitest::Test
                                            object: "seg_0", missing: ["TRUNCATE"],
                                            error: "permission denied for table seg_0")],
                  status.maintenance_refusals
+  end
+
+  def test_a_ring_becomes_a_value_with_its_age_in_milliseconds_and_its_warning
+    status = Trellis::Status.from_native(
+      status: :live, backfill_failure: nil, capture_wait: nil, capture_failure: nil,
+      held_keys: nil, drain_failure: nil, source_index_gaps: [], extreme_index_gaps: [],
+      correcting: [], paused_upstream_columns: [], build_wait_xid: nil,
+      version_handover: nil, below_catalog_floor: nil, maintenance_refusals: [], join: nil,
+      floor: "0.2.0", filter: nil,
+      ring: { bytes: 3_221_225_472, oldest_undrained_age_ms: 540_000, warn_bytes: 1_073_741_824,
+              warning: { kind: :drain_behind, tables: ["public.orders"], writers: [], lockers: [] } }
+    )
+    assert_equal Trellis::RingStatus.new(
+      bytes: 3_221_225_472, oldest_undrained_age_ms: 540_000, warn_bytes: 1_073_741_824,
+      warning: Trellis::RingWarning.new(kind: :drain_behind, tables: ["public.orders"],
+                                        writers: [], lockers: [])
+    ), status.ring
+  end
+
+  def test_a_ring_with_no_warning_and_nothing_waiting_has_nil_for_both
+    ring = Trellis::RingStatus.from_native(bytes: 8192, oldest_undrained_age_ms: nil,
+                                           warn_bytes: 0, warning: nil)
+    assert_nil ring.oldest_undrained_age_ms
+    assert_nil ring.warning
+  end
+
+  def test_a_self_check_report_carries_the_ring
+    report = Trellis::SelfCheckReport.from_native(
+      target: "order_totals", outcome: :converged, status: nil, divergences: [], rows_compared: 1,
+      truncated: false, checked_through: "0/1", held_keys: nil, drain_failures: [],
+      ring: { bytes: 8192, oldest_undrained_age_ms: nil, warn_bytes: 1,
+              warning: { kind: :reclaim_waiting, tables: [], writers: ["pid 7"], lockers: ["pid 9"] } }
+    )
+    assert_equal %w[pid\ 7], report.ring.warning.writers
+    assert_equal :reclaim_waiting, report.ring.warning.kind
   end
 
   def test_a_join_status_keeps_its_tables_warnings_and_build_step
