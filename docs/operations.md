@@ -577,7 +577,7 @@ so it doesn't fail an application transaction.
 * **A logical dump (`pg_dump`) that includes Trellis's schema** holds `ACCESS
   SHARE` on the ring slots for its whole run, so no slot can be truncated.
   Seals and drains go on and targets don't lag, but once rotation reaches a
-  held slot it defers: `seal_refused_total` climbs, a
+  held slot it defers: `rotation_deferred_total` climbs, a
   [T0185](errors.md#t0185-ringfull) `WARN` follows after a minute, and after
   5 minutes the [`ring`](status-reference.md#ring) warning reads
   `ReclaimWaiting`, with the dump among its `lockers`. The active slot grows with every captured change until

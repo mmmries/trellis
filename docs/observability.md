@@ -120,12 +120,14 @@ below, and the histograms above, also carries the `trellis_instance` label
   cleanly and left quarantine. The difference is the retries that were poisoned again, or
   have not drained yet. The first counts a pass's attempts; the second counts on the page that
   clears the key, in whichever process drains it.
-* `seal_refused_total` — rotations deferred because the next ring slot was not
+* `rotation_deferred_total` — rotations deferred because the next ring slot was not
   yet retired, after the retirement the rotation answers that with. Seals go
   on; the active slot grows meanwhile. A steady rate means something holds a
   slot (a dump, a stuck batch, an old ring writer), which the
   [`ring`](status-reference.md#ring) warning names after 5 minutes; see
   [recommendations](recommendations.md) for the ring's disk growth.
+* `seal_refused_total` — deprecated alias of `rotation_deferred_total`, incremented
+  with it; removed in 1.0.
 * `build_statement_seconds{class}` — worker time a Re-derive build spends in each
   class of statement: `chunk_setup` (the chunk's catalog reads, pooled
   connection, begin and claim fence), `chunk_keys` (the read of the keys in its

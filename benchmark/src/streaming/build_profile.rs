@@ -216,7 +216,7 @@ impl BuildProfile {
             rows_built: after.since(before, "trellis_build_rows_total") as u64,
             chunk_lock_timeouts: after.since(before, "trellis_build_chunk_lock_timeouts_total")
                 as u64,
-            seal_refusals: after.since(before, "trellis_seal_refused_total") as u64,
+            seal_refusals: after.since(before, "trellis_rotation_deferred_total") as u64,
             chunks: chunks as u64,
             chunk_p50_ms: quantile(0.5),
             chunk_p99_ms: quantile(0.99),
@@ -316,7 +316,7 @@ trellis_build_chunk_seconds_max 2.5
 trellis_build_statement_seconds_sum{class=\"chunk_write\"} 10.5
 trellis_build_statement_seconds_count{class=\"chunk_write\"} 101
 trellis_build_rows_total 20100
-trellis_seal_refused_total 2
+trellis_rotation_deferred_total 2
 ";
 
     /// The engine labels every series with its instance; the profile
