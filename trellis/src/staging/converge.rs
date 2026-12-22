@@ -1704,11 +1704,11 @@ mod tests {
 
     /// Every batch read of a multi-million-row slot stays an index scan
     /// (#2200): the await check's statements, a batch's window, the
-    /// pending read, the idle rule's probe and the gauges' unfenced arm
-    /// each reach slot 0, which
-    /// holds 3,000,000 rows of drained batches, through its `row_txid`
-    /// index. No statistics on the slot, as on a real ring. Asserts the
-    /// plans' shape, never their timing.
+    /// pending read, the idle rule's probe, the gauges' unfenced arm,
+    /// retire's applied-rows check and a build chunk's backlog bound each
+    /// reach slot 0, which holds 3,000,000 rows of drained batches, through
+    /// its `row_txid` index. No statistics on the slot, as on a real ring.
+    /// Asserts the plans' shape, never their timing.
     #[tokio::test]
     async fn every_batch_read_of_a_multi_million_row_slot_is_an_index_scan() {
         use crate::staging::page::{
@@ -1796,5 +1796,10 @@ mod tests {
             gauges.contains("seg_0_row_txid_idx") && !gauges.contains("Seq Scan on seg_0 seg_0_1"),
             "the gauges' unfenced arm reads slot 0 through its row_txid index:\n{gauges}"
         );
+
+        let retire = crate::staging::retire::free_plan(&mut client, 0).await;
+        by_index("retire's applied-rows check", &retire);
+        let chunk = crate::staging::build::chunk_allowed_plan(&mut client).await;
+        by_index("a build chunk's backlog bound", &chunk);
     }
 }

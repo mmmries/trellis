@@ -99,7 +99,7 @@ async fn slot_states(d: &Driver) -> Vec<String> {
 /// drained before the next is written, past the point where the ring is
 /// full and the rotation defers. Retire alone waits (its `NOWAIT` lock
 /// skips every slot), and catches up once the hold ends. The bench-style
-/// form under timed load is `soak/chaos.py`'s `ring-stalls` scenario.
+/// form under timed load is `soak/chaos.py`'s `ring-dump-stall` scenario.
 #[tokio::test]
 async fn a_dump_length_share_lock_on_the_ring_holds_back_no_drain() {
     let mut d = Driver::start(

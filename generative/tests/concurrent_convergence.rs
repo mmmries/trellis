@@ -2274,6 +2274,11 @@ fn ring_stall_not_gated() -> Vec<(&'static str, &'static str)> {
                     "it needs a TRUNCATE held open across a seal, and the tier's held writers \
                      are drawn transactions, which never wrap one; capture_install's \
                      a_trigger_fed_truncate_straddling_a_seal_reaches_the_barrier gates it"
+                } else if plant.name() == "retire_no_writer_test" {
+                    "a writer that inserted holds ROW EXCLUSIVE on its slot, which retire's \
+                     NOWAIT lock skips, so the plant bites only between the trigger's mirror \
+                     read and its insert, a window no draw holds open; staging's retire and \
+                     retire_writers pin it"
                 } else {
                     "the ring_stall tier gates the ring's reads under a stall; the plant's own \
                      path is gated by the tier its comment names"
