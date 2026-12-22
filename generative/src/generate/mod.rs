@@ -3739,6 +3739,217 @@ mod strategy {
             )
     }
 
+    /// The most group moves [`held_key_group_program`] adds to its aggregate's
+    /// table.
+    const HELD_KEY_GROUP_MOVES: usize = 2;
+
+    /// The held-key tier's group-basis family: [`held_key_program`] with a
+    /// plain aggregate in place of its first definition, grouped by the grain,
+    /// its drawn fields plus a raising one, `SUM`, `AVG` or `COUNT` of
+    /// `dividend / (c2 - K)` ([`held_keys::with_raising_aggregate`]). Its
+    /// table also draws up to [`HELD_KEY_GROUP_MOVES`] [`Mutate::MoveGroup`]s,
+    /// and half the programs hold a key with a contribution, then delete it
+    /// or move it to another group ([`held_keys::hold_then_move`]).
+    ///
+    /// The table's first seed never raises: the aggregate's build, which
+    /// runs alongside the first op, reads the source in one `GROUP BY`, and
+    /// a raising row there pauses the definition rather than hold the key.
+    pub fn held_key_group_program() -> impl Strategy<Value = Program> {
+        prop::collection::vec(table_spec(true), 1..=MAX_TABLES)
+            .prop_flat_map(|tables| {
+                let table_count = tables.len();
+                let op_count = tables
+                    .iter()
+                    .map(|t| t.seed_values.len() + t.mutates.len())
+                    .sum();
+                let hits: Vec<_> = tables
+                    .iter()
+                    .map(|t| {
+                        prop::collection::vec(
+                            prop::bool::weighted(HELD_KEY_HIT_RATE),
+                            t.seed_values.len() + t.mutates.len(),
+                        )
+                    })
+                    .collect();
+                (
+                    Just(tables),
+                    interleave_schedule(op_count),
+                    (0..table_count, numeric_dividend(), raising_aggregate()),
+                    aggregate_functions(),
+                    prop::collection::vec(def_draw(table_count), 0..MAX_DEFS),
+                    prop::collection::vec(
+                        (
+                            prop::bool::weighted(HELD_KEY_OTHER_RAISING_RATE),
+                            numeric_dividend(),
+                        ),
+                        MAX_DEFS,
+                    ),
+                    prop::collection::vec(0..=VALUE_MAX, table_count),
+                    hits,
+                    (
+                        prop::option::weighted(
+                            HELD_KEY_DELETE_RATE,
+                            (
+                                0..MAX_SEED_ROWS,
+                                1..=MAX_MUTATES + 1,
+                                prop::option::of(0..=GRAIN_MAX),
+                            ),
+                        ),
+                        prop::collection::vec(
+                            (0..=MAX_MUTATES, 1..=MAX_SEED_ROWS as i64, 0..=GRAIN_MAX),
+                            0..=HELD_KEY_GROUP_MOVES,
+                        ),
+                    ),
+                )
+            })
+            .prop_map(
+                |(
+                    mut tables,
+                    schedule,
+                    (first, dividend, func),
+                    functions,
+                    draws,
+                    raise_others,
+                    triggers,
+                    mut hits,
+                    (hold, moves),
+                )| {
+                    use held_keys::{
+                        DivisorSlot, aim_rows, hold_then_delete, hold_then_move, raising_shape,
+                    };
+                    hits[first][0] = false;
+                    for ((spec, trigger), hits) in tables.iter_mut().zip(&triggers).zip(&hits) {
+                        aim_rows(spec, DivisorSlot::C2, *trigger, hits);
+                    }
+                    for (at, pk, grain) in moves {
+                        let spec = &mut tables[first];
+                        let at = at.min(spec.mutates.len());
+                        spec.mutates.insert(
+                            at,
+                            Mutate::MoveGroup {
+                                pk,
+                                grain: Some(grain),
+                            },
+                        );
+                    }
+                    match hold {
+                        Some((seed, at, None)) => {
+                            hold_then_delete(&mut tables[first], triggers[first], seed, at);
+                        }
+                        Some((seed, at, Some(grain))) => {
+                            hold_then_move(&mut tables[first], triggers[first], seed, at, grain);
+                        }
+                        None => {}
+                    }
+                    let mut defs = vec![(first, DefShape::Aggregate { functions })];
+                    let mut derived = vec![None];
+                    for ((idx, shape, drawn), (raise, dividend)) in
+                        draws.into_iter().zip(raise_others)
+                    {
+                        let drawn = match (&shape, raise) {
+                            (DefShape::OneToOne, true) => {
+                                Some(raising_shape(dividend, DivisorSlot::C2, triggers[idx]))
+                            }
+                            _ => drawn,
+                        };
+                        defs.push((idx, shape));
+                        derived.push(drawn);
+                    }
+                    let mut program =
+                        build_program_multi_with_shapes_and_derived(&tables, &defs, &derived);
+                    held_keys::with_raising_aggregate(
+                        &mut program,
+                        0,
+                        func,
+                        dividend,
+                        triggers[first],
+                    );
+                    interleave_tables(program, &schedule)
+                },
+            )
+    }
+
+    /// The fewest and most rows [`held_key_group_fuse_program`] seeds:
+    /// [`crate::run::TRANSFORM_FUSE`] raising ones after a first that doesn't.
+    const GROUP_FUSE_SEED_ROWS: std::ops::RangeInclusive<usize> = 6..=8;
+
+    /// The group-basis fuse family: one table of [`GROUP_FUSE_SEED_ROWS`] seeds
+    /// (awkward values off) read by [`held_key_group_program`]'s raising
+    /// aggregate, and optionally one more definition drawn as usual. Between
+    /// [`crate::run::TRANSFORM_FUSE`] and every seed but the first raise, so
+    /// the whole-transform fuse trips (an aggregate has no column fuse). No
+    /// mutate aims at `K`.
+    pub fn held_key_group_fuse_program() -> impl Strategy<Value = Program> {
+        GROUP_FUSE_SEED_ROWS
+            .prop_flat_map(|seed_count| {
+                (
+                    prop::collection::vec((value(false), value(false)), seed_count),
+                    prop::collection::vec(text_value(false), seed_count),
+                    prop::collection::vec(bool_value(false), seed_count),
+                    prop::collection::vec(uuid_value(false), seed_count),
+                    prop::collection::vec(grain_value(), seed_count),
+                    prop::collection::vec(mutate(seed_count, false), 0..=MAX_MUTATES),
+                    crate::run::TRANSFORM_FUSE..seed_count,
+                    Just((1..seed_count).collect::<Vec<_>>()).prop_shuffle(),
+                    (0..=VALUE_MAX, numeric_dividend(), raising_aggregate()),
+                    aggregate_functions(),
+                    prop::option::of(def_draw(1)),
+                )
+            })
+            .prop_map(
+                |(
+                    seed_values,
+                    text_values,
+                    bool_values,
+                    uuid_values,
+                    grain_values,
+                    mutates,
+                    raising,
+                    order,
+                    (trigger, dividend, func),
+                    functions,
+                    other,
+                )| {
+                    use held_keys::{DivisorSlot, aim_rows};
+                    let mut spec = TableSpec {
+                        seed_values,
+                        text_values,
+                        bool_values,
+                        uuid_values,
+                        grain_values,
+                        mutates,
+                    };
+                    let hits: Vec<bool> = (0..spec.seed_values.len())
+                        .map(|i| order[..raising].contains(&i))
+                        .collect();
+                    aim_rows(&mut spec, DivisorSlot::C2, trigger, &hits);
+                    let mut defs = vec![(0, DefShape::Aggregate { functions })];
+                    let mut derived = vec![None];
+                    if let Some((_, shape, drawn)) = other {
+                        defs.push((0, shape));
+                        derived.push(drawn);
+                    }
+                    let mut program = build_program_multi_with_shapes_and_derived(
+                        std::slice::from_ref(&spec),
+                        &defs,
+                        &derived,
+                    );
+                    held_keys::with_raising_aggregate(&mut program, 0, func, dividend, trigger);
+                    program
+                },
+            )
+    }
+
+    /// Which aggregate wraps a group-basis definition's raising field.
+    fn raising_aggregate() -> impl Strategy<Value = held_keys::RaisingAggregate> {
+        use held_keys::RaisingAggregate;
+        prop_oneof![
+            Just(RaisingAggregate::Sum),
+            Just(RaisingAggregate::Avg),
+            Just(RaisingAggregate::Count),
+        ]
+    }
+
     /// One hot-key mutate against `seed_count` seeded rows:
     /// half the draws pick a pk from the first [`HOT_CORE_KEYS`], so a few
     /// keys are much hotter than the rest. Mostly value updates, with enough
@@ -4923,10 +5134,11 @@ pub use strategy::{
     COOLING_BACKFILL_AT, COOLING_BACKFILL_LAG, LOAD_CHUNK_ROWS, LOAD_PACE_MICROS, LOAD_STALL_SEALS,
     MAX_ACTION_DRAWS, bulk_insert_program, checkpoint_plan_for, cooling_backfill_case,
     cooling_key_case, db_admin_plan_for, db_admin_plan_with_clock_for, held_key_fuse_program,
-    held_key_program, hot_key_case, mid_burst_case, noise_plan_for, partitioned_hot_key_case,
-    partitioned_program, program_with_client_restart, program_with_mid_stream_def_install,
-    program_with_scale_out, restore_plan_for, steady_load_case, trivial_one_to_one_program_with,
-    trivial_program, trivial_program_with,
+    held_key_group_fuse_program, held_key_group_program, held_key_program, hot_key_case,
+    mid_burst_case, noise_plan_for, partitioned_hot_key_case, partitioned_program,
+    program_with_client_restart, program_with_mid_stream_def_install, program_with_scale_out,
+    restore_plan_for, steady_load_case, trivial_one_to_one_program_with, trivial_program,
+    trivial_program_with,
 };
 
 #[cfg(test)]

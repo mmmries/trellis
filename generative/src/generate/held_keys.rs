@@ -12,7 +12,9 @@
 //!
 //! The 1-1 `JOIN` and star programs do the same with one more field
 //! ([`raising_join_definition`]) and aim the writes of the column it divides
-//! by ([`aim_ops`]).
+//! by ([`aim_ops`]). A plain aggregate's raising field wraps the quotient in
+//! `SUM`, `AVG` or `COUNT` ([`with_raising_aggregate`]), and its programs
+//! move held keys between groups ([`hold_then_move`]).
 
 use trellis::dev::defs::ast::{Expr, Operator};
 
@@ -107,6 +109,28 @@ pub fn aim_rows(spec: &mut TableSpec, divisor: DivisorSlot, trigger: i64, hits: 
 /// (clamped to the end). Its delete is parked like every change to a held
 /// key, so the target row stays. Does nothing when every seed hits.
 pub fn hold_then_delete(spec: &mut TableSpec, trigger: i64, seed: usize, at: usize) {
+    hold_then(spec, trigger, seed, at, |pk| Mutate::Delete { pk });
+}
+
+/// [`hold_then_delete`] with a move to group `grain` in place of the
+/// delete: the move is parked too, so the held key's contribution stays in
+/// its old group and the new group lacks it.
+pub fn hold_then_move(spec: &mut TableSpec, trigger: i64, seed: usize, at: usize, grain: i64) {
+    hold_then(spec, trigger, seed, at, |pk| Mutate::MoveGroup {
+        pk,
+        grain: Some(grain),
+    });
+}
+
+/// Updates the `seed`th seed whose `c2` misses `trigger` onto it as the
+/// first mutate, and inserts `then(pk)` at mutate `at` (clamped).
+fn hold_then(
+    spec: &mut TableSpec,
+    trigger: i64,
+    seed: usize,
+    at: usize,
+    then: impl FnOnce(i64) -> Mutate,
+) {
     let misses: Vec<usize> = (0..spec.seed_values.len())
         .filter(|&i| spec.seed_values[i].1 != Some(trigger))
         .collect();
@@ -124,10 +148,64 @@ pub fn hold_then_delete(spec: &mut TableSpec, trigger: i64, seed: usize, at: usi
         },
     );
     let at = at.clamp(1, spec.mutates.len());
-    spec.mutates.insert(at, Mutate::Delete { pk });
+    spec.mutates.insert(at, then(pk));
 }
 
-/// The name of a 1-1 `JOIN` definition's raising field ([`with_raising_field`]).
+/// The aggregate a group-basis definition's raising field wraps
+/// ([`with_raising_aggregate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaisingAggregate {
+    Sum,
+    Avg,
+    Count,
+}
+
+impl RaisingAggregate {
+    fn name(self) -> &'static str {
+        match self {
+            RaisingAggregate::Sum => "SUM",
+            RaisingAggregate::Avg => "AVG",
+            RaisingAggregate::Count => "COUNT",
+        }
+    }
+}
+
+/// Gives `program`'s definition `def`, a plain aggregate, one more field,
+/// [`RAISED_FIELD`]: `func(dividend / (c2 - trigger))` over its source's
+/// columns, so a row whose `c2` is `trigger` makes the group's aggregate
+/// raise `division by zero`, and the engine holds its key.
+pub fn with_raising_aggregate(
+    program: &mut crate::model::Program,
+    def: usize,
+    func: RaisingAggregate,
+    dividend: Expr,
+    trigger: i64,
+) {
+    let source = &program.defs[def].source;
+    let table = program
+        .tables
+        .iter()
+        .find(|table| &table.name == source)
+        .unwrap_or_else(|| panic!("{source:?} is no table of the program"));
+    let columns: Vec<&str> = table.columns[1..=4]
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    let argument = raising_shape(dividend, DivisorSlot::C2, trigger)
+        .build_expr(columns[0], columns[1], columns[2], columns[3]);
+    program.defs[def]
+        .fields
+        .push(trellis::dev::defs::ast::FieldDef {
+            name: RAISED_FIELD.to_string(),
+            expr: Expr::FunctionCall {
+                name: func.name().to_string(),
+                args: vec![argument],
+            },
+        });
+}
+
+/// The name of a 1-1 `JOIN` or aggregate definition's raising field
+/// ([`raising_join_definition`], [`with_raising_aggregate`]).
 pub const RAISED_FIELD: &str = "raised";
 
 /// The column a 1-1 `JOIN` or star's raising field divides by at `position`:
@@ -275,6 +353,57 @@ mod tests {
         let before = all_hit.mutates.clone();
         hold_then_delete(&mut all_hit, 5, 0, 1);
         assert_eq!(all_hit.mutates, before);
+    }
+
+    #[test]
+    fn hold_then_move_parks_a_move_of_the_held_key() {
+        let mut held = spec();
+        hold_then_move(&mut held, 5, 0, 2, 1);
+        assert!(matches!(
+            held.mutates[0],
+            Mutate::Update {
+                pk: 2,
+                c2: Some(5),
+                ..
+            }
+        ));
+        assert_eq!(
+            held.mutates[2],
+            Mutate::MoveGroup {
+                pk: 2,
+                grain: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn a_raising_aggregate_wraps_the_quotient_over_its_sources_columns() {
+        let mut spec = spec();
+        spec.mutates.clear();
+        let mut program = super::super::build_program_multi_with_shapes_and_derived(
+            &[spec],
+            &[(
+                0,
+                super::super::DefShape::Aggregate {
+                    functions: vec![super::super::AggregateFn::Count],
+                },
+            )],
+            &[None],
+        );
+        with_raising_aggregate(
+            &mut program,
+            0,
+            RaisingAggregate::Avg,
+            Expr::NumberLiteral("1".to_string()),
+            7,
+        );
+        let raised = program.defs[0].fields.last().expect("the raising field");
+        assert_eq!(raised.name, RAISED_FIELD);
+        let c2 = &program.tables[0].columns[2].name;
+        assert_eq!(
+            crate::expr_gen::render_text(&raised.expr, Default::default()),
+            format!("AVG(1 / ({c2} - 7))")
+        );
     }
 
     #[test]

@@ -854,44 +854,52 @@ async fn sql_oracle_exact(
             Ok((rows, exact))
         }
         KeySpace::Aggregate { group_by } => {
-            let mut rows: Rows = BTreeMap::new();
-            for db_row in db_rows {
-                let values: Vec<Option<String>> = (0..def.fields.len())
-                    .map(|i| db_row.get::<_, Option<String>>(i))
-                    .collect();
-                let group_values: Vec<Option<String>> = group_by
-                    .iter()
-                    .map(|key| {
-                        let column = key.as_str();
-                        let index = def
-                            .fields
-                            .iter()
-                            .position(|f| f.name == column)
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "oracle: GROUP BY column {column:?} has no matching \
-                                     passthrough field on {:?} — a generator bug, or a \
-                                     definition that should have failed validation",
-                                    def.target
-                                )
-                            });
-                        values[index].clone()
-                    })
-                    .collect();
-                let key = group_key(&group_values);
-                let mut by_column = BTreeMap::new();
-                for (field, value) in def.fields.iter().zip(values) {
-                    if group_by.iter().any(|k| k.as_str() == field.name) {
-                        continue;
-                    }
-                    by_column.insert(field.name.clone(), value);
-                }
-                rows.insert(key, by_column);
-            }
+            let mut rows = group_rows(def, group_by, &db_rows);
             evaluate_exact(&client, &mut rows, &exact).await?;
             Ok((rows, exact))
         }
     }
+}
+
+/// An aggregate's `GROUP BY` result rows ([`render_select`]'s) keyed by
+/// their group key, the grouping columns' passthrough fields left out of
+/// each row (see [`sql_oracle`]).
+fn group_rows(def: &TransformDef, group_by: &[String], db_rows: &[tokio_postgres::Row]) -> Rows {
+    let mut rows: Rows = BTreeMap::new();
+    for db_row in db_rows {
+        let values: Vec<Option<String>> = (0..def.fields.len())
+            .map(|i| db_row.get::<_, Option<String>>(i))
+            .collect();
+        let group_values: Vec<Option<String>> = group_by
+            .iter()
+            .map(|key| {
+                let column = key.as_str();
+                let index = def
+                    .fields
+                    .iter()
+                    .position(|f| f.name == column)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "oracle: GROUP BY column {column:?} has no matching \
+                             passthrough field on {:?} — a generator bug, or a \
+                             definition that should have failed validation",
+                            def.target
+                        )
+                    });
+                values[index].clone()
+            })
+            .collect();
+        let key = group_key(&group_values);
+        let mut by_column = BTreeMap::new();
+        for (field, value) in def.fields.iter().zip(values) {
+            if group_by.iter().any(|k| k.as_str() == field.name) {
+                continue;
+            }
+            by_column.insert(field.name.clone(), value);
+        }
+        rows.insert(key, by_column);
+    }
+    rows
 }
 
 /// A plain 1-1 `def`'s rows computed one source row at a time, as the engine
@@ -1021,6 +1029,92 @@ pub async fn join_one_to_one_sql_oracle_per_row(
         }
     }
     Ok((rows, raised))
+}
+
+/// Every row of a plain aggregate `def`'s source as `row_to_json` text,
+/// keyed by its primary key: the images [`group_sql_oracle_over`] groups.
+pub async fn source_row_images(
+    pool: &Pool,
+    def: &TransformDef,
+    pk_column: &str,
+) -> Result<BTreeMap<String, String>, OracleError> {
+    let client = pool.get().await?;
+    let def = &as_persisted(&client, def).await?;
+    let source = table_sql(&def.source, def.explicit_source_schema.as_deref());
+    let rows = client
+        .query(
+            format!(
+                "select t.{}::text, row_to_json(t)::text from {source} t",
+                quote_ident(pk_column)
+            )
+            .as_str(),
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+/// A plain aggregate `def`'s rows ([`sql_oracle`]'s) computed over `images`
+/// (rows of its source as [`source_row_images`] reads them) instead of the
+/// source's live rows: the held-key run's group-basis oracle, whose model
+/// says which image each key contributes.
+pub async fn group_sql_oracle_over(
+    pool: &Pool,
+    def: &TransformDef,
+    images: &[&str],
+) -> Result<Rows, OracleError> {
+    let KeySpace::Aggregate { group_by } = &def.key_space else {
+        panic!("the group-basis oracle models a plain aggregate");
+    };
+    let client = pool.get().await?;
+    let def = &as_persisted(&client, def).await?;
+    let source = table_sql(&def.source, def.explicit_source_schema.as_deref());
+    let exact = exact_fields(&client, def, &render_expr, &source).await?;
+    // The images stand in for the source under its own name, so the
+    // definition's text reads them unchanged.
+    let mut over = def.clone();
+    over.explicit_source_schema = None;
+    let images_json = format!("[{}]", images.join(","));
+    let sql = format!(
+        "with {} as (select * from json_populate_recordset(null::{source}, $1::text::json)) {}",
+        quote_ident(&def.source),
+        render_select(&over, "", &exact)
+    );
+    let db_rows = client.query(sql.as_str(), &[&images_json]).await?;
+    let mut rows = group_rows(def, group_by, &db_rows);
+    evaluate_exact(&client, &mut rows, &exact).await?;
+    Ok(rows)
+}
+
+/// The keys of `images` whose row alone makes a plain aggregate `def`'s
+/// query raise a data exception (SQLSTATE class `22`), as the engine
+/// computes a row's contribution on its own: one `SELECT` over every image
+/// first, then one per image only when that raises.
+pub async fn group_raised_keys(
+    pool: &Pool,
+    def: &TransformDef,
+    images: &BTreeMap<String, String>,
+) -> Result<std::collections::BTreeSet<String>, OracleError> {
+    let mut raised = std::collections::BTreeSet::new();
+    let all: Vec<&str> = images.values().map(String::as_str).collect();
+    match group_sql_oracle_over(pool, def, &all).await {
+        Ok(_) => return Ok(raised),
+        Err(err) if !is_data_exception(&err) => return Err(err),
+        Err(_) => {}
+    }
+    for (key, image) in images {
+        match group_sql_oracle_over(pool, def, &[image.as_str()]).await {
+            Ok(_) => {}
+            Err(err) if is_data_exception(&err) => {
+                raised.insert(key.clone());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raised)
 }
 
 /// Diffs a 1-1 `JOIN`'s `target` (its fields, keyed by the `FROM` table's
