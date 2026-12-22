@@ -166,19 +166,13 @@ impl Config {
     }
 
     /// Returns `self` with its target schema overridden to `target_schema`,
-    /// validated like the instance schema. A name that holds a `.` is
-    /// refused too: a target's identity is the unquoted `schema.table`
-    /// string, split on its first `.`, and every define into such a schema
-    /// fails (`IntakeError::DottedIdentifierComponent`).
+    /// validated like the instance schema (a `.` is refused: a target's
+    /// identity is the unquoted `schema.table` string, split on its first
+    /// `.`, and every define into such a schema fails with
+    /// `IntakeError::DottedIdentifierComponent`).
     pub fn with_target_schema(mut self, target_schema: impl Into<String>) -> Result<Self, Error> {
         let target_schema = target_schema.into();
         validate_schema_name(&target_schema)?;
-        if target_schema.contains('.') {
-            return Err(Error::Config(format!(
-                "target schema name {target_schema:?} holds a '.', which is not supported, \
-                 since Trellis addresses a table as '<schema>.<table>'"
-            )));
-        }
         self.target_schema = target_schema;
         Ok(self)
     }
@@ -533,6 +527,9 @@ impl fmt::Display for Config {
 ///   configured names could collide under truncation without anyone
 ///   noticing, which is exactly the failure mode instance identity exists to
 ///   prevent.
+/// - **A `.`.** Trellis builds unquoted `<schema>.<table>` strings and
+///   splits them on the first `.`, so a dotted schema would address the
+///   wrong table.
 /// - **An embedded NUL byte.** Postgres (via libpq) treats a C string's NUL
 ///   as its terminator, so a name containing one would be interpreted as
 ///   something shorter and different than what was configured.
@@ -546,6 +543,12 @@ fn validate_schema_name(name: &str) -> Result<(), Error> {
         return Err(Error::Config(
             "schema name must not contain a NUL byte".to_string(),
         ));
+    }
+    if name.contains('.') {
+        return Err(Error::Config(format!(
+            "schema name {name:?} holds a '.', which is not supported, \
+             since Trellis addresses a table as '<schema>.<table>'"
+        )));
     }
     if name.len() > 63 {
         return Err(Error::Config(format!(
@@ -897,6 +900,14 @@ mod tests {
             .expect("a plain instance schema");
         assert!(matches!(
             config.with_target_schema("tgt.s"),
+            Err(Error::Config(_))
+        ));
+    }
+
+    #[test]
+    fn instance_schema_name_with_a_dot_is_rejected() {
+        assert!(matches!(
+            Config::with_schema("host=localhost dbname=app", "a.b"),
             Err(Error::Config(_))
         ));
     }
