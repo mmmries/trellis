@@ -3,11 +3,15 @@
 //! cause (`docs/status-reference.md#ring`): the drain, or reclaim holding
 //! rotation back.
 //!
+//! The age is the registry's, as the `ring_oldest_undrained_age_seconds` gauge
+//! reads it ([`oldest_undrained_age_sql`]): a held rotation or an open ring
+//! writer leaves old rows in a slot without the drain being behind.
+//!
 //! One statement reads it from the database, so it is right while no Trellis
 //! process runs, and it stays cheap on a ring of any size: the bytes are
 //! `pg_total_relation_size` of each slot, the reclaim age is the slot
-//! table's, and the age is read from the first [`AGE_PAGES`] pages of each
-//! undrained slot, never from a scan of one. The heap runs in append order,
+//! table's, and the tables are read from the first [`AGE_PAGES`] pages of
+//! each undrained slot, never from a scan of one. The heap runs in append order,
 //! so those pages hold its oldest rows; they are named by a TID range, not a
 //! `LIMIT`, which a synchronized sequential scan would start mid-slot. A slot
 //! is undrained while it holds a row the drained prefix's fence doesn't show
@@ -37,6 +41,7 @@ use super::page::{
     PendingFence, pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql,
     shown_by_prefix_sql,
 };
+use super::ring_gauges::{NEWEST_FENCE_CTE, oldest_undrained_age_sql};
 use super::session::{OWNER_LEADS_SQL, producer_singleton_lock_key};
 
 /// The default [`crate::TrellisOptions::ring_warn_bytes`]: 1 GiB.
@@ -46,11 +51,11 @@ pub const DEFAULT_RING_WARN_BYTES: u64 = 1 << 30;
 /// whatever its size.
 pub(crate) const AGE_HINT: Duration = Duration::from_secs(300);
 
-/// The pages at the start of an undrained slot that its age is read from,
+/// The pages at the start of an undrained slot that its tables are read from,
 /// 256 KiB at the default page size.
 const AGE_PAGES: u32 = 32;
 
-/// The rows the age is read from when the first [`AGE_PAGES`] pages hold no
+/// The rows the tables are read from when the first [`AGE_PAGES`] pages hold no
 /// visible row.
 const AGE_ROWS: u32 = 1000;
 
@@ -66,15 +71,15 @@ pub struct RingStatus {
     /// TOAST) of every ring slot, drained segments awaiting retirement
     /// included.
     pub bytes: u64,
-    /// The age of the oldest change still to drain (by its writer's
-    /// transaction start), read from the first rows of each segment that has
-    /// not fully drained. `None` when nothing is waiting.
+    /// How long the oldest batch not fully drained has waited, as the
+    /// `ring_oldest_undrained_age_seconds` gauge reads it from the segment
+    /// registry. `None` when nothing is waiting.
     pub oldest_undrained_age: Option<Duration>,
     /// The bound [`Self::bytes`] is checked against
     /// ([`crate::TrellisOptions::ring_warn_bytes`]); `0` checks none.
     pub warn_bytes: u64,
     /// Set when the ring is over [`Self::warn_bytes`], its oldest undrained
-    /// change is more than 5 minutes old, or rotation waits on a slot
+    /// batch has waited more than 5 minutes, or rotation waits on a slot
     /// unreclaimed for more than 5 minutes. Report-only: nothing is paused, dropped or
     /// slowed.
     pub warning: Option<RingWarning>,
@@ -206,8 +211,9 @@ fn sql(fence: &PendingFence) -> String {
         )
     });
     let prefix = pending_prefix_sql();
+    let age = oldest_undrained_age_sql();
     format!(
-        "with pfx as materialized ({prefix}) \
+        "with pfx as materialized ({prefix}), {NEWEST_FENCE_CTE} \
          select r.bytes, r.age, r.tables, r.slot, r.holds_row, \
                 (select ring_slot from segment_pointer), \
                 exists (select 1 from segment_pointer a \
@@ -215,7 +221,7 @@ fn sql(fence: &PendingFence) -> String {
                         where n.state <> 'free'), \
                 (select extract(epoch from now() - min(k.rotated_at))::float8 \
                  from ring_slots k where k.state = 'retiring'), \
-                {OWNER_LEADS_SQL} \
+                {OWNER_LEADS_SQL}, {age} \
          from ({slots}) r"
     )
 }
@@ -287,7 +293,8 @@ async fn read_reading(client: &mut Client, schema: &str) -> Result<Reading, Stag
     let rows = txn.query_typed(&sql(&fence), &[(&key, Type::INT8)]).await?;
     txn.commit().await?;
     let mut reading = Reading::default();
-    let mut oldest: Option<(f64, Vec<String>)> = None;
+    let mut tables: Option<(f64, Vec<String>)> = None;
+    let mut registry_age: Option<f64> = None;
     for row in &rows {
         reading.bytes += row.get::<_, i64>(0).max(0) as u64;
         let (slot, holds_row, active_slot): (i16, bool, i16) = (row.get(3), row.get(4), row.get(5));
@@ -300,16 +307,20 @@ async fn read_reading(client: &mut Client, schema: &str) -> Result<Reading, Stag
             .get::<_, Option<f64>>(7)
             .map(|age| Duration::from_secs_f64(age.max(0.0)));
         reading.staging_leads = row.get(8);
-        if let Some(age) = row.get::<_, Option<f64>>(1)
-            && oldest.as_ref().is_none_or(|(seen, _)| age > *seen)
+        registry_age = row.get(9);
+        // The tables are those of the slot whose undrained rows are oldest.
+        if let Some(at) = row.get::<_, Option<f64>>(1)
+            && tables.as_ref().is_none_or(|(seen, _)| at > *seen)
         {
-            oldest = Some((
-                age,
-                row.get::<_, Option<Vec<String>>>(2).unwrap_or_default(),
-            ));
+            tables = Some((at, row.get::<_, Option<Vec<String>>>(2).unwrap_or_default()));
         }
     }
-    reading.oldest = oldest.map(|(age, tables)| (Duration::from_secs_f64(age.max(0.0)), tables));
+    reading.oldest = registry_age.map(|age: f64| {
+        (
+            Duration::from_secs_f64(age.max(0.0)),
+            tables.map(|(_, tables)| tables).unwrap_or_default(),
+        )
+    });
     Ok(reading)
 }
 
@@ -560,7 +571,9 @@ mod tests {
         conn.batch_execute(
             "delete from segments; \
              insert into segments (seg_seq, ring_slot, state) \
-             values (2, 2, 'drained'), (3, 1, 'sealed'), (4, 0, 'active')",
+             values (2, 2, 'drained'), (3, 1, 'sealed'), (4, 0, 'active'); \
+             update segments set sealed_at = now() - interval '20 minutes' where seg_seq = 3; \
+             update segments set created_at = now() - interval '1 minute' where seg_seq = 4",
         )
         .await
         .expect("segments");
@@ -605,6 +618,49 @@ mod tests {
         assert_eq!(status.warning, None);
     }
 
+    /// The age is the segment registry's, as the gauge reads it: rows an
+    /// open ring writer or a held rotation left old in a slot don't make a
+    /// batch sealed seconds ago old, while a batch that sealed long ago and
+    /// is still undrained does.
+    #[tokio::test]
+    async fn the_age_is_the_batchs_not_its_rows() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = db.pool.get().await.expect("connection");
+        conn.batch_execute(
+            "delete from segments; \
+             insert into segments (seg_seq, ring_slot, state, sealed_at) \
+             values (3, 1, 'sealed', now() - interval '30 seconds'), (4, 0, 'active', null)",
+        )
+        .await
+        .expect("segments");
+        seed(&conn, 1, "public.orders", 10, "2 hours").await;
+
+        let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
+            .await
+            .expect("read");
+        assert!(near(age_of(&status), Duration::from_secs(30)), "{status:?}");
+        assert!(age_of(&status) < MIN, "{status:?}");
+        assert_eq!(status.warning, None, "{status:?}");
+
+        conn.batch_execute(
+            "update segments set sealed_at = now() - interval '10 minutes' where seg_seq = 3",
+        )
+        .await
+        .expect("age the seal");
+        let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
+            .await
+            .expect("read");
+        assert!(near(age_of(&status), 10 * MIN), "{status:?}");
+        assert_eq!(
+            status.warning,
+            Some(RingWarning::DrainBehind {
+                tables: vec!["public.orders".to_string()]
+            }),
+            "{status:?}"
+        );
+    }
+
     /// The tables named are those of the oldest changes' transaction, all of
     /// them.
     #[tokio::test]
@@ -613,7 +669,9 @@ mod tests {
         let db = cluster.create_isolated_database().await;
         let mut conn = db.pool.get().await.expect("connection");
         conn.batch_execute(
-            "insert into segments (seg_seq, ring_slot, state) values (2, 1, 'sealed')",
+            "delete from segments; \
+             insert into segments (seg_seq, ring_slot, state, sealed_at) \
+             values (2, 1, 'sealed', now() - interval '10 minutes')",
         )
         .await
         .expect("segments");
@@ -807,8 +865,9 @@ mod tests {
             .expect("commit a later transaction");
         conn.batch_execute(
             "delete from segments; \
-             insert into segments (seg_seq, ring_slot, state, fence_snapshot) \
-             values (4, 3, 'drained', pg_current_snapshot()), (5, 0, 'active', null)",
+             insert into segments (seg_seq, ring_slot, state, fence_snapshot, created_at) \
+             values (4, 3, 'drained', pg_current_snapshot(), now() - interval '11 minutes'), \
+                    (5, 0, 'active', null, now() - interval '10 minutes')",
         )
         .await
         .expect("segments");
@@ -871,6 +930,11 @@ mod tests {
         let leader = db.pool.get().await.expect("connection");
         lead(&leader).await;
         park(&conn).await;
+        conn.batch_execute(
+            "update segments set created_at = now() - interval '10 minutes' where seg_seq = 6",
+        )
+        .await
+        .expect("age the active batch");
         seed(&conn, 0, "public.late", 10, "10 minutes").await;
         assert_eq!(
             read(&mut conn, SCHEMA, 0).await.expect("read").warning,
@@ -933,8 +997,10 @@ mod tests {
         // Segment 2 fenced over both rows, two buckets, the bucket of
         // `public.drained`'s row drained.
         conn.batch_execute(
-            "insert into segments (seg_seq, ring_slot, state, fence_snapshot, bucket_count) \
-             values (2, 1, 'draining', pg_current_snapshot(), 2); \
+            "delete from segments; \
+             insert into segments (seg_seq, ring_slot, state, fence_snapshot, bucket_count, \
+                                   sealed_at) \
+             values (2, 1, 'draining', pg_current_snapshot(), 2, now() - interval '20 minutes'); \
              update segments set drained_mask = 1::bigint << ( \
                  (select route from seg_1 where src_table = 'public.drained') % 2)::int \
              where seg_seq = 2",

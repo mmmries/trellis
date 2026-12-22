@@ -619,8 +619,9 @@ The Elixir and Ruby bindings report it as `maintenance_refusals`, each a
 
 The staging ring, the same on every definition: `bytes` (`pg_total_relation_size`
 of the ring slots, drained segments awaiting retirement included),
-`oldest_undrained_age` (the oldest change still to drain, by its writer's
-transaction start; unset when none is), `warn_bytes` (the bound checked, the
+`oldest_undrained_age` (how long the oldest batch not fully drained has
+waited, as the `ring_oldest_undrained_age_seconds` gauge reads it; unset when
+none is), `warn_bytes` (the bound checked, the
 handle's `ring_warn_bytes`) and `warning`. `Trellis::ring_status` returns the
 same reading without a definition. Each call reads it from the database, so it
 is right with no Trellis process running; it is unset when the ring can't be
@@ -630,8 +631,8 @@ read, or a ring slot stays locked `ACCESS EXCLUSIVE` for a second.
 change is more than 5 minutes old, or rotation waits on a slot unreclaimed
 for more than 5 minutes, and names the likely cause:
 
-- `DrainBehind { tables }`: a change has waited more than 5 minutes: a batch
-  is still to drain, or nothing seals (no staging worker leads). `tables` are
+- `DrainBehind { tables }`: a batch has waited more than 5 minutes: it is
+  still to drain, or nothing seals (no staging worker leads). `tables` are
   the source tables of the oldest changes still pending.
 - `ReclaimWaiting { writers, lockers }`: no change has waited 5 minutes, a
   staging worker leads, and rotation is deferred behind a ring slot not
