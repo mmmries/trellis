@@ -300,9 +300,9 @@ mod tests {
     /// Rule 20's restored ring is never wedged: every slot but the pointer's
     /// is `retiring` with no `rot_xid` and no retired lifetime, and a seal
     /// goes through at once. Rotation takes a `rot_xid` of this cluster's
-    /// for every slot but defers until a batch has drained (retire proves
-    /// nothing without `S_P`); then it retires the next slot and moves
-    /// writers onto it.
+    /// for every slot. A slot a straggler wrote to after the response (it
+    /// read the mirror before the `setval`) defers rotation until a batch
+    /// holding the row has drained; then it retires and writers move onto it.
     #[tokio::test]
     async fn a_restored_ring_seals_at_once_and_rotates_once_a_batch_drains() {
         use crate::staging::Rotation;
@@ -340,6 +340,13 @@ mod tests {
                 (3, "retiring".to_string(), true, true),
             ]
         );
+        client
+            .batch_execute(
+                "insert into seg_1 (src_table, key, op, hop_gen) \
+                 values ('t', 'straggler', 'recompute', 0)",
+            )
+            .await
+            .expect("a straggler's row in a retiring slot");
         let sealed = seal::seal(&mut client, "wake")
             .await
             .expect("a seal needs no free slot")
@@ -369,6 +376,32 @@ mod tests {
             .expect("unfinished slots")
             .get(0);
         assert_eq!(held, 0, "rotation recovery took a rot_xid for every slot");
+    }
+
+    /// A restored ring nothing writes to never seals, so no batch drains to
+    /// give retire an `S_P`. Its emptied slots retire anyway: with no `S_P`
+    /// an empty slot is applied. Were they held `retiring`, the build chunk
+    /// gate (`staging::build::chunk_allowed`) would wait forever, and every
+    /// `RESUME` after the restore that rebuilds over chunks with it.
+    #[tokio::test]
+    async fn a_quiet_restored_ring_frees_its_empty_slots() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut client = testkit::connect_raw(db.dsn()).await;
+        assert!(super::respond(&mut client, false).await.expect("respond"));
+        assert_eq!(
+            crate::staging::seal::rotate(&mut client)
+                .await
+                .expect("rotate"),
+            crate::staging::Rotation::Rotated { from: 0, to: 1 },
+            "the next slot is empty, so it retires and the ring rotates"
+        );
+        assert!(
+            crate::staging::build::chunk_allowed(&mut client, 1)
+                .await
+                .expect("chunk gate"),
+            "the slot after the new pointer's is empty and retirable"
+        );
     }
 
     /// A seal and a restore's response, interleaved the way that deadlocked
