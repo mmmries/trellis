@@ -956,9 +956,9 @@ pub(crate) async fn identity_key_columns_over(
                  cross join recorded r
                  where r.key_columns is null
                     or (c.indisvalid
-                        and (select pg_catalog.array_agg(x order by x)
+                        and (select pg_catalog.array_agg(x order by x collate \"C\")
                              from unnest(c.key_columns) x)
-                            = (select pg_catalog.array_agg(x order by x)
+                            = (select pg_catalog.array_agg(x order by x collate \"C\")
                                from unnest(r.key_columns) x))
                  order by c.indisprimary desc, c.indexrelid asc
                  limit 1

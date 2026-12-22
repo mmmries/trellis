@@ -14,6 +14,7 @@ mod deferrable_key;
 mod include_key_upgrade;
 mod key_backing_index;
 mod key_encoding_record;
+mod mixed_case_key;
 mod not_valid_not_null_key;
 mod null_under_not_null;
 mod nullable_key_capture;
