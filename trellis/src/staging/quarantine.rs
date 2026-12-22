@@ -6683,8 +6683,8 @@ pub async fn retry_held_keys(
     now: Option<SystemTime>,
 ) -> Result<RetryPass, ApplyError> {
     let due = {
-        let client = pool.get().await?;
-        match super::build::chunk_allowed(&**client, drain_batch_cap).await {
+        let mut client = pool.get().await?;
+        match super::build::chunk_allowed(&mut client, drain_batch_cap).await {
             Ok(true) => {}
             Ok(false) => {
                 return Ok(RetryPass {

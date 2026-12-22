@@ -82,10 +82,13 @@ pub(super) fn oldest_undrained_age_sql() -> String {
     let tagged = per_ring_table(" or ", |slot, table| {
         format!("(s.ring_slot = {slot} and exists (select 1 from {table}))")
     });
+    // `max` rather than `exists`: a max reads the `row_txid` index's end
+    // whatever the slot's statistics, where `exists` over a slot that was
+    // never analyzed expects an early match and scans it whole.
     let unfenced = per_ring_table(" or ", |_, table| {
         format!(
-            "exists (select 1 from {table} \
-                     where row_txid >= coalesce((select x from newest), '0'::xid8))"
+            "coalesce((select max(row_txid) from {table}) \
+                      >= coalesce((select x from newest), '0'::xid8), false)"
         )
     });
     format!(
@@ -136,6 +139,19 @@ fn sql(sample_pages: u32) -> String {
                             coalesce(array_agg(n), '{{}}') as counts \
                      from (select state, count(*) as n from segments group by state) q) c"
     )
+}
+
+/// The plan the gauges' statement gets now, as `EXPLAIN (COSTS OFF)` text.
+#[cfg(test)]
+pub(crate) async fn plan(client: &Client) -> String {
+    client
+        .query(&format!("explain (costs off) {}", sql(SAMPLE_PAGES)), &[])
+        .await
+        .expect("explain the gauges")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Reads the ring's gauges and segment counts in one statement.

@@ -203,6 +203,9 @@ defmodule Trellis do
     before a standing-by background process of another version claims the
     instance (ADR-0023, rule 6; sized in `docs/embedding.md`). Default
     `600_000` (10 minutes).
+  - `:ring_warn_bytes`: the ring size past which `status/2` and
+    `ring_status/1` warn (`docs/status-reference.md#ring`); `0` checks no
+    size. Report-only. Default `1_073_741_824` (1 GiB).
 
   The defaults (`staging: false, drain_threads: 0`) run nothing in the
   background, which is right for a web process or a migration run. Some
@@ -219,6 +222,7 @@ defmodule Trellis do
           | {:max_call_pool_size, pos_integer()}
           | {:call_pool_wait_timeout_ms, non_neg_integer()}
           | {:claim_grace_period_ms, non_neg_integer()}
+          | {:ring_warn_bytes, non_neg_integer()}
 
   # The largest `limit` and `timeout_ms` the engine takes (an `i64` and a
   # `u64` millisecond count); anything larger is refused as `:validation`
@@ -235,7 +239,8 @@ defmodule Trellis do
     worker_threads: 2,
     max_call_pool_size: 20,
     call_pool_wait_timeout_ms: 30_000,
-    claim_grace_period_ms: 600_000
+    claim_grace_period_ms: 600_000,
+    ring_warn_bytes: 1_073_741_824
   }
 
   @doc """
@@ -400,6 +405,24 @@ defmodule Trellis do
   @doc "Like `status/2`, but raises `Trellis.Error`."
   @spec status!(trellis(), String.t()) :: Status.t() | nil
   def status!(trellis, target_table), do: bang(status(trellis, target_table))
+
+  @doc """
+  The staging ring as a `Trellis.RingStatus`, without a transform: the same
+  reading every `Trellis.Status` carries as `ring`, read from the database on
+  each call, so it is right with no Trellis process running. Fields and
+  warnings: `docs/status-reference.md#ring`.
+  """
+  @spec ring_status(trellis()) :: {:ok, Trellis.RingStatus.t()} | {:error, Error.t()}
+  def ring_status(trellis) when is_trellis(trellis) do
+    case native(run(trellis, :ring_status, [])) do
+      {:ok, ring} -> {:ok, Trellis.RingStatus.from_native(ring)}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "Like `ring_status/1`, but raises `Trellis.Error`."
+  @spec ring_status!(trellis()) :: Trellis.RingStatus.t()
+  def ring_status!(trellis), do: bang(ring_status(trellis))
 
   @doc """
   Runs one statement of Trellis's grammar, whatever its form, and reports
@@ -963,6 +986,13 @@ defmodule Trellis do
           invalid(
             ":claim_grace_period_ms must be a non-negative integer, got: " <>
               inspect(options.claim_grace_period_ms)
+          )
+
+        not (is_integer(options.ring_warn_bytes) and
+                 options.ring_warn_bytes in 0..@max_timeout_ms) ->
+          invalid(
+            ":ring_warn_bytes must be a non-negative integer, got: " <>
+              inspect(options.ring_warn_bytes)
           )
 
         true ->

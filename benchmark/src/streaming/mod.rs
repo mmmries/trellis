@@ -94,6 +94,7 @@ pub mod one_to_one_join;
 pub mod one_to_one_join_seam;
 pub mod process_memory;
 pub mod rate;
+pub mod ring_stall;
 pub mod scrape;
 pub mod self_check_walk;
 pub mod server_cost;

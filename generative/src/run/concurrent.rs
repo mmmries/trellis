@@ -214,18 +214,28 @@ pub async fn run_convergence_concurrent_sampled<B: ConcurrentBackend>(
         // Set once the burst's lanes have all finished, which ends its
         // stalls (each after its own hold).
         let lanes_done = Arc::new(watch::channel(false).0);
+        // Set once the burst's quiesce returned and its other stalls ended:
+        // an unrelated-transaction stall, still open, then checks retire.
+        let settled = Arc::new(watch::channel(false).0);
         let _held_page = plan
             .stalls
             .iter()
             .any(|s| s.burst == index && s.stall == RingStall::HeldPage)
             .then_some(HeldPageGuard);
         let mut stalls = JoinSet::new();
+        let mut unrelated = JoinSet::new();
         for timed in plan.stalls.iter().filter(|s| s.burst == index) {
-            stalls.spawn(hold_stall(
+            let (set, settled) = if timed.stall.holds_until_settled() {
+                (&mut unrelated, Some(settled.subscribe()))
+            } else {
+                (&mut stalls, None)
+            };
+            set.spawn(hold_stall(
                 timed.clone(),
                 pool.clone(),
                 progress.subscribe(),
                 lanes_done.subscribe(),
+                settled,
             ));
         }
         let mut tasks = JoinSet::new();
@@ -452,6 +462,15 @@ pub async fn run_convergence_concurrent_sampled<B: ConcurrentBackend>(
         // it out; every stall has ended by the time the quiesce returns or
         // soon after.
         while let Some(joined) = stalls.join_next().await {
+            if let Err(error) = joined.expect("a stall task panicked") {
+                return Err(RunError::Stall {
+                    burst: index,
+                    error,
+                });
+            }
+        }
+        settled.send_replace(true);
+        while let Some(joined) = unrelated.join_next().await {
             if let Err(error) = joined.expect("a stall task panicked") {
                 return Err(RunError::Stall {
                     burst: index,
@@ -702,6 +721,7 @@ async fn hold_stall(
     pool: Pool,
     mut progress: watch::Receiver<usize>,
     mut lanes_done: watch::Receiver<bool>,
+    settled: Option<watch::Receiver<bool>>,
 ) -> Result<(), String> {
     // A lane that stops at a failure counts its other ops as applied, so
     // this ends; a dropped sender means the burst is over.
@@ -710,6 +730,10 @@ async fn hold_stall(
         RingStall::HeldPage => {
             trellis::dev::interleave::hold_next_page(timed.hold);
             return Ok(());
+        }
+        RingStall::UnrelatedXid | RingStall::UnrelatedPrepared => {
+            let settled = settled.expect("an unrelated stall holds until settled");
+            return hold_unrelated(timed, pool, lanes_done, settled).await;
         }
         RingStall::ShareLockRing | RingStall::LongSnapshot => {
             pool.get().await.map_err(|e| format!("{e:?}"))?
@@ -734,7 +758,9 @@ async fn hold_stall(
         // The snapshot is taken by the first statement and kept; reading no
         // table, it locks nothing a lane or the engine waits on.
         RingStall::LongSnapshot => "begin isolation level repeatable read; select 1".to_string(),
-        RingStall::HeldPage => unreachable!("armed above"),
+        RingStall::HeldPage | RingStall::UnrelatedXid | RingStall::UnrelatedPrepared => {
+            unreachable!("held above")
+        }
     };
     client
         .batch_execute(&take)
@@ -746,6 +772,177 @@ async fn hold_stall(
         .batch_execute("rollback")
         .await
         .map_err(|e| format!("{e:?}"))
+}
+
+/// How often an unrelated-transaction stall forces a rotation while it
+/// holds: several rotations a second, where the engine's own wait a second
+/// per slot ([`trellis::dev::staging::rotate_if_due`]).
+const FORCED_ROTATION_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The longest an unrelated-transaction stall waits for its burst's quiesce
+/// once its lanes have ended. A run whose quiesce fails never sends it.
+const SETTLED_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How many rotate-and-retire rounds the settled check makes before it
+/// fails: a retire pass skips a slot whose lock a reader of the engine holds
+/// at that moment (`NOWAIT`), so one pass may free nothing.
+const SETTLED_RETIRE_ROUNDS: usize = 20;
+
+/// A prepared transaction a stall made, rolled back when dropped if the
+/// stall didn't end it, so a cancelled run leaves nothing prepared.
+struct PreparedStall {
+    pool: Pool,
+    gid: Option<String>,
+}
+
+impl PreparedStall {
+    async fn rollback(&mut self) -> Result<(), String> {
+        let Some(gid) = self.gid.take() else {
+            return Ok(());
+        };
+        let client = self.pool.get().await.map_err(|e| format!("{e:?}"))?;
+        client
+            .batch_execute(&format!("rollback prepared '{gid}'"))
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+}
+
+impl Drop for PreparedStall {
+    fn drop(&mut self) {
+        if let Some(gid) = self.gid.take() {
+            let pool = self.pool.clone();
+            tokio::spawn(async move {
+                if let Ok(client) = pool.get().await {
+                    let _ = client
+                        .batch_execute(&format!("rollback prepared '{gid}'"))
+                        .await;
+                }
+            });
+        }
+    }
+}
+
+/// An unrelated-transaction stall (#2426 rule 4): takes an xid on no
+/// captured table (and, for [`RingStall::UnrelatedPrepared`], prepares
+/// it), forces a rotation every [`FORCED_ROTATION_EVERY`] for its `hold`,
+/// stays open until its lanes end and the burst settles, then checks
+/// [`retired_past`] before it ends.
+async fn hold_unrelated(
+    timed: TimedStall,
+    pool: Pool,
+    mut lanes_done: watch::Receiver<bool>,
+    mut settled: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let holder = pool.get().await.map_err(|e| format!("{e:?}"))?;
+    holder
+        .batch_execute("begin")
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let xid: String = holder
+        .query_one("select pg_current_xact_id()::text", &[])
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .get(0);
+    let mut prepared = PreparedStall {
+        pool: pool.clone(),
+        gid: None,
+    };
+    if timed.stall == RingStall::UnrelatedPrepared {
+        // Not the suite's prefix: the oracle fails a case that leaves one of
+        // those prepared, and this one is prepared through the quiesce on
+        // purpose. `PreparedStall` ends it.
+        let gid = format!("trellis_stall_{}_{xid}", std::process::id());
+        holder
+            .batch_execute(&format!("prepare transaction '{gid}'"))
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        prepared.gid = Some(gid);
+    }
+    let mut ring = pool.get().await.map_err(|e| format!("{e:?}"))?;
+    let rotations = async {
+        loop {
+            trellis::dev::staging::rotate(&mut ring)
+                .await
+                .map_err(|e| format!("forced rotation: {e:?}"))?;
+            tokio::time::sleep(FORCED_ROTATION_EVERY).await;
+        }
+    };
+    let held = tokio::select! {
+        failed = rotations => failed,
+        () = tokio::time::sleep(timed.hold) => Ok(()),
+    };
+    let _ = tokio::time::timeout(STALL_RELEASE_MAX, lanes_done.wait_for(|&done| done)).await;
+    let checked = match held {
+        Err(e) => Err(e),
+        Ok(()) => {
+            let reached = matches!(
+                tokio::time::timeout(SETTLED_MAX, settled.wait_for(|&s| s)).await,
+                Ok(Ok(_))
+            );
+            // Unreached: the run failed before the burst settled, so
+            // there is nothing to check.
+            if reached {
+                retired_past(&mut ring, &xid).await
+            } else {
+                Ok(())
+            }
+        }
+    };
+    let ended = if prepared.gid.is_some() {
+        prepared.rollback().await
+    } else {
+        holder
+            .batch_execute("rollback")
+            .await
+            .map_err(|e| format!("{e:?}"))
+    };
+    checked.and(ended)
+}
+
+/// #2426 rule 4's property, at the op boundary after a burst settled, with
+/// the unrelated transaction of xid `xid` still open: retire frees a slot
+/// whose rotation came after `xid`. Every row of the ring is drained, so
+/// only the writer test could hold such a slot, and the open transaction is
+/// no writer of the ring. Each round forces a rotation, so a slot rotated
+/// after `xid` is `retiring`, then runs a retire pass.
+async fn retired_past(ring: &mut tokio_postgres::Client, xid: &str) -> Result<(), String> {
+    for _ in 0..SETTLED_RETIRE_ROUNDS {
+        trellis::dev::staging::rotate(ring)
+            .await
+            .map_err(|e| format!("forced rotation: {e:?}"))?;
+        trellis::dev::staging::retire_drained_segments(ring)
+            .await
+            .map_err(|e| format!("retire: {e:?}"))?;
+        let retired: bool = ring
+            .query_one(
+                "select exists (select 1 from ring_slots \
+                                where retired_rot_xid > $1::text::xid8)",
+                &[&xid],
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?
+            .get(0);
+        if retired {
+            return Ok(());
+        }
+        tokio::time::sleep(FORCED_ROTATION_EVERY).await;
+    }
+    let slots: Vec<String> = ring
+        .query(
+            "select format('%s %s rot_xid=%s retired_rot_xid=%s', slot, state, rot_xid, \
+                           retired_rot_xid) from ring_slots order by slot",
+            &[],
+        )
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    Err(format!(
+        "with only an unrelated transaction (xid {xid}) open and the ring drained, no slot \
+         rotated after it was retired: {slots:?}"
+    ))
 }
 
 /// Whether a transaction of the suite is in `pg_prepared_xacts` now.

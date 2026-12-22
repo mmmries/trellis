@@ -33,7 +33,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert %Trellis.Status{
@@ -81,7 +82,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert %Trellis.Status{
@@ -136,7 +138,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.drain_failure == %Trellis.DrainFailure{
@@ -177,7 +180,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.source_index_gaps == [
@@ -218,7 +222,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.extreme_index_gaps == [struct!(Trellis.ExtremeIndexGap, gap)]
@@ -246,7 +251,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.paused_upstream_columns == ["t.total"]
@@ -284,7 +290,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.build_wait_xid == 4_294_967_301
@@ -319,7 +326,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.build_wait_xid == nil
@@ -355,7 +363,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.below_catalog_floor == %Trellis.BelowCatalogFloor{
@@ -391,7 +400,8 @@ defmodule Trellis.StatusTest do
         ],
         join: nil,
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.maintenance_refusals == [
@@ -442,7 +452,8 @@ defmodule Trellis.StatusTest do
           }
         },
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.join == %Trellis.JoinStatus{
@@ -515,7 +526,8 @@ defmodule Trellis.StatusTest do
           }
         },
         floor: "0.2.0",
-        filter: nil
+        filter: nil,
+        ring: nil
       })
 
     assert status.join == %Trellis.JoinStatus{
@@ -573,7 +585,8 @@ defmodule Trellis.StatusTest do
         maintenance_refusals: [],
         join: nil,
         floor: "0.3.1",
-        filter: "(qty > 0)"
+        filter: "(qty > 0)",
+        ring: nil
       })
 
     assert status.floor == "0.3.1"
@@ -607,5 +620,36 @@ defmodule Trellis.StatusTest do
                detected_at: ~U[2024-09-25 00:00:00.654321Z]
              }
            } = summary
+  end
+
+  test "a ring crosses as a struct with its age in milliseconds and its warning" do
+    ring = %{
+      bytes: 3_221_225_472,
+      oldest_undrained_age_ms: 5_400_000_000,
+      warn_bytes: 1_073_741_824,
+      warning: %{
+        kind: :drain_behind,
+        tables: ["public.orders"],
+        writers: [],
+        lockers: []
+      }
+    }
+
+    assert Trellis.RingStatus.from_native(ring) == %Trellis.RingStatus{
+             bytes: 3_221_225_472,
+             oldest_undrained_age_ms: 5_400_000_000,
+             warn_bytes: 1_073_741_824,
+             warning: %Trellis.RingWarning{
+               kind: :drain_behind,
+               tables: ["public.orders"],
+               writers: [],
+               lockers: []
+             }
+           }
+
+    idle = %{bytes: 8192, oldest_undrained_age_ms: nil, warn_bytes: 0, warning: nil}
+
+    assert %Trellis.RingStatus{oldest_undrained_age_ms: nil, warning: nil} =
+             Trellis.RingStatus.from_native(idle)
   end
 end

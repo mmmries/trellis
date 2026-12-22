@@ -1701,4 +1701,105 @@ mod tests {
             );
         }
     }
+
+    /// Every batch read of a multi-million-row slot stays an index scan
+    /// (#2200): the await check's statements, a batch's window, the
+    /// pending read, the idle rule's probe, the gauges' unfenced arm,
+    /// retire's applied-rows check and a build chunk's backlog bound each
+    /// reach slot 0, which holds 3,000,000 rows of drained batches, through
+    /// its `row_txid` index. No statistics on the slot, as on a real ring.
+    /// Asserts the plans' shape, never their timing.
+    #[tokio::test]
+    async fn every_batch_read_of_a_multi_million_row_slot_is_an_index_scan() {
+        use crate::staging::page::{
+            PendingFence, pending_prefix_sql, ring_pending_range_sql, ring_row_pending_sql,
+        };
+        let (_cluster, _db, mut client) = hand_built(&[], &[]).await;
+        client
+            .batch_execute(
+                "insert into segments (seg_seq, ring_slot, state, fence_snapshot) \
+                 select g, 0::int2, 'drained', \
+                        format('%s:%s:', g * 10, g * 10)::pg_snapshot \
+                 from generate_series(1, 998) g; \
+                 insert into segments (seg_seq, ring_slot, state, fence_snapshot) \
+                 values (999, 2, 'sealed', '9990:9995:9991'), \
+                        (1000, 3, 'sealed', '10000:10000:'); \
+                 insert into segments (seg_seq, ring_slot, state) values (1001, 1, 'active'); \
+                 insert into seg_0 (src_table, key, op, hop_gen, row_txid, origin_lsn) \
+                 select 'orders', g::text, 'recompute', 0, (g % 9000)::text::xid8, '0/50' \
+                 from generate_series(1, 3000000) g; \
+                 create index seg_0_row_txid_idx on seg_0 (row_txid); \
+                 analyze segments",
+            )
+            .await
+            .expect("a slot of 3,000,000 rows");
+        let by_index = |what: &str, plan: &str| {
+            assert!(
+                plan.contains("seg_0_row_txid_idx") && !plan.contains("Seq Scan on seg_0"),
+                "{what} reads slot 0 through its row_txid index:\n{plan}"
+            );
+        };
+        let explain = async |client: &tokio_postgres::Client, sql: &str| {
+            client
+                .query(&format!("explain (costs off) {sql}"), &[])
+                .await
+                .unwrap_or_else(|e| panic!("explain: {e}\n{sql}"))
+                .iter()
+                .map(|row| row.get::<_, String>(0))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let plan = read_plan(&client, &token_literal(token()), HeldScope::All, None)
+            .await
+            .expect("a plan");
+        for statement in plan
+            .batches
+            .iter()
+            .map(|b| b.1.clone())
+            .chain([plan.last.clone()])
+        {
+            if statement.contains("from seg_0 ") {
+                let text = run_statement(&client, None, &format!("explain {statement}"), true)
+                    .await
+                    .expect("explain");
+                let text: Vec<&str> = text.iter().filter_map(|r| r.get(0)).collect();
+                by_index("the await check", &text.join("\n"));
+            }
+        }
+
+        let (window, _) = crate::staging::seal::fenced_window_plan(&mut client, 999)
+            .await
+            .expect("batch 999's window");
+        by_index("batch 999's window", &window);
+
+        let fence = PendingFence::read(&client).await.expect("read S_P");
+        let pending = explain(
+            &client,
+            &format!(
+                "with pfx as materialized ({}) select r.key from seg_0 r cross join pfx \
+                 where {} and {}",
+                pending_prefix_sql(),
+                ring_pending_range_sql(0, None, &fence),
+                ring_row_pending_sql(0, None),
+            ),
+        )
+        .await;
+        by_index("the pending read", &pending);
+
+        let (idle, pinned) = crate::staging::seal::idle_probe_plan(&mut client).await;
+        assert!(pinned, "the idle probe is pinned under a fence");
+        by_index("the idle rule's probe", &idle);
+
+        let gauges = crate::staging::ring_gauges::plan(&client).await;
+        assert!(
+            gauges.contains("seg_0_row_txid_idx") && !gauges.contains("Seq Scan on seg_0 seg_0_1"),
+            "the gauges' unfenced arm reads slot 0 through its row_txid index:\n{gauges}"
+        );
+
+        let retire = crate::staging::retire::free_plan(&mut client, 0).await;
+        by_index("retire's applied-rows check", &retire);
+        let chunk = crate::staging::build::chunk_allowed_plan(&mut client).await;
+        by_index("a build chunk's backlog bound", &chunk);
+    }
 }

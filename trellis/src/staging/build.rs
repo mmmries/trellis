@@ -1169,8 +1169,8 @@ pub async fn work_once(
     }
 
     let allowed = {
-        let client = pool.get().await?;
-        chunk_allowed(&**client, options.drain_batch_cap).await?
+        let mut client = pool.get().await?;
+        chunk_allowed(&mut client, options.drain_batch_cap).await?
     };
     if allowed {
         let claimed = {
@@ -1310,7 +1310,7 @@ pub async fn work_probe(pool: &Pool) -> Result<WorkProbe, ChunkQueueError> {
 /// would compete with the drains the backlog is waiting on, or grow the
 /// active slot while rotation is deferred.
 pub async fn chunk_allowed(
-    client: &impl GenericClient,
+    client: &mut tokio_postgres::Client,
     drain_batch_cap: usize,
 ) -> Result<bool, ChunkQueueError> {
     let bound = i64::try_from(drain_batch_cap.max(1))
@@ -1319,26 +1319,60 @@ pub async fn chunk_allowed(
     // A retirable slot counts as free without being retired here: on a
     // quiet ring nothing rotates, so nothing would retire it until the next
     // housekeeping pass, and a build would wait that long for nothing.
-    Ok(client
+    let txn = crate::fence::build(client).read_only(true).start().await?;
+    txn.batch_execute(super::retire::ROWS_APPLIED_PLAN_SETTINGS)
+        .await?;
+    let allowed = txn
         .query_typed_one(
-            &format!(
-                "select coalesce((select sum(row_count)::bigint from segments \
-                         where state in ('sealed', 'draining') \
-                           and drained_mask <> ((1::bigint << bucket_count) - 1)), 0) < $1 \
-                     and exists (with pfx as materialized ({prefix}) \
-                         select 1 from ring_slots r \
-                         where r.slot = ((select ring_slot from segment_pointer) + 1) % $2 \
-                           and (r.state = 'free' or {retirable}))",
-                prefix = super::page::pending_prefix_sql(),
-                retirable = super::retire::retirable_sql("r"),
-            ),
+            &chunk_allowed_sql(),
             &[
                 (&bound, Type::INT8),
                 (&i32::from(super::append::RING_SIZE), Type::INT4),
             ],
         )
         .await?
-        .get(0))
+        .get(0);
+    txn.commit().await?;
+    Ok(allowed)
+}
+
+/// [`chunk_allowed`]'s statement: `$1` is the row bound, `$2` the ring's
+/// size.
+fn chunk_allowed_sql() -> String {
+    format!(
+        "select coalesce((select sum(row_count)::bigint from segments \
+                 where state in ('sealed', 'draining') \
+                   and drained_mask <> ((1::bigint << bucket_count) - 1)), 0) < $1 \
+             and exists (with pfx as materialized ({prefix}) \
+                 select 1 from ring_slots r \
+                 where r.slot = ((select ring_slot from segment_pointer) + 1) % $2 \
+                   and (r.state = 'free' or {retirable}))",
+        prefix = super::page::pending_prefix_sql(),
+        retirable = super::retire::retirable_sql("r"),
+    )
+}
+
+/// The plan [`chunk_allowed`]'s statement gets now, under its pin, as
+/// `EXPLAIN (COSTS OFF)` text.
+#[cfg(test)]
+pub(crate) async fn chunk_allowed_plan(client: &mut tokio_postgres::Client) -> String {
+    let txn = crate::fence::begin(client).await.expect("begin");
+    txn.batch_execute(super::retire::ROWS_APPLIED_PLAN_SETTINGS)
+        .await
+        .expect("pin");
+    let plan = txn
+        .query_typed(
+            &format!("explain (costs off) {}", chunk_allowed_sql()),
+            &[(&2_i64, Type::INT8), (&4_i32, Type::INT4)],
+        )
+        .await
+        .expect("explain chunk_allowed")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    txn.rollback().await.expect("rollback");
+    plan
 }
 
 /// Runs a claimed plan job or chunk ([`chunk_queue::claim_chunks_of`]), and

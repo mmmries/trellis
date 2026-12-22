@@ -88,6 +88,8 @@ defmodule Trellis.SelfCheckReport do
     polled; `[]` when there is none. Each holds back the targets of the
     tables it holds changes to, and with them the convergence the audit
     waits on.
+  - `ring` is the `Trellis.RingStatus` read when the job is polled, whatever
+    the outcome; `nil` when the ring can't be read.
   """
 
   @typedoc "The verdict of a `Trellis.self_check/3` job."
@@ -102,7 +104,8 @@ defmodule Trellis.SelfCheckReport do
           truncated: boolean(),
           checked_through: Trellis.watermark(),
           held_keys: Trellis.HeldKeys.t() | nil,
-          drain_failures: [Trellis.DrainFailure.t()]
+          drain_failures: [Trellis.DrainFailure.t()],
+          ring: Trellis.RingStatus.t() | nil
         }
 
   @enforce_keys [
@@ -114,7 +117,8 @@ defmodule Trellis.SelfCheckReport do
     :truncated,
     :checked_through,
     :held_keys,
-    :drain_failures
+    :drain_failures,
+    :ring
   ]
   defstruct @enforce_keys
 
@@ -129,7 +133,8 @@ defmodule Trellis.SelfCheckReport do
       truncated: report.truncated,
       checked_through: report.checked_through,
       held_keys: report.held_keys && Trellis.HeldKeys.from_native(report.held_keys),
-      drain_failures: Enum.map(report.drain_failures, &Trellis.DrainFailure.from_native/1)
+      drain_failures: Enum.map(report.drain_failures, &Trellis.DrainFailure.from_native/1),
+      ring: report.ring && Trellis.RingStatus.from_native(report.ring)
     }
   end
 end

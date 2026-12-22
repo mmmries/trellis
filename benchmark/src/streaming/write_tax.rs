@@ -520,7 +520,7 @@ fn pg_cpu(postmaster: u32) -> f64 {
 
 /// Every physical ring table (`seg_0..`), read from `pg_tables` rather than
 /// hardcoding the ring size, a private staging constant.
-async fn ring_tables(raw: &RawClient) -> Vec<String> {
+pub(crate) async fn ring_tables(raw: &RawClient) -> Vec<String> {
     let tables: Vec<String> = raw
         .query(
             "select tablename from pg_tables where schemaname = $1 and tablename ~ '^seg_[0-9]+$'",
