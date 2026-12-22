@@ -45,6 +45,10 @@ use trellis::dev::pool::Pool;
 
 use crate::expr_gen::{Column, NearMiss};
 
+fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
 /// The throwaway table every expression is run against.
 pub const TABLE: &str = "x";
 
@@ -148,6 +152,21 @@ fn bases() -> Vec<Base> {
                 "zzz",
                 "  ",
             ],
+        },
+        // Names that need quoting: mixed case, and an embedded `"`. The
+        // parser, the renderers and the table DDL each owe them an exact
+        // spelling, which no lower-case name reaches.
+        Base {
+            stem: "Qt",
+            pg: "text",
+            ty: ValueType::Text,
+            pool: &["", "a", "it's", "a\\b", "''", "\\", "Qt"],
+        },
+        Base {
+            stem: "W\"",
+            pg: "integer",
+            ty: ValueType::Integer(IntWidth::Int4),
+            pool: &["0", "1", "-1", "2147483647", "-2147483648", "100"],
         },
         Base {
             stem: "b",
@@ -335,7 +354,7 @@ impl Fixture {
             .flat_map(|b| {
                 ["a", "b"]
                     .into_iter()
-                    .map(move |s| format!("{}{s} {}", b.stem, b.pg))
+                    .map(move |s| format!("{} {}", quote_ident(&format!("{}{s}", b.stem)), b.pg))
             })
             .collect();
         client
@@ -357,7 +376,10 @@ impl Fixture {
             state ^= state << 17;
             state
         };
-        let names: Vec<String> = columns().into_iter().map(|(n, _)| n).collect();
+        let names: Vec<String> = columns()
+            .into_iter()
+            .map(|(n, _)| quote_ident(&n))
+            .collect();
         let pools: Vec<&[&str]> = bases.iter().flat_map(|b| [b.pool, b.pool]).collect();
         for id in 0..rows {
             let cells: Vec<String> = pools

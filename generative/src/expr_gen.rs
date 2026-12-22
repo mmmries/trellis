@@ -462,7 +462,17 @@ pub fn typed_literal_samples(keyword: &str, magnitude: Magnitude) -> &'static [&
         ("MACADDR", _) => &["08:00:2b:01:02:03", "08:00:2b:01:02:04"],
         ("MACADDR8", _) => &["08:00:2b:01:02:03:04:05", "08:00:2b:01:02:03:04:06"],
         ("VARBIT", _) => &["", "101"],
-        ("JSONB", _) => &["{}", "[1, 2]", "null"],
+        // A `'` and a backslash inside the text: the escape the renderers
+        // owe the SQL literal, which a typed literal alone reaches.
+        ("JSONB", false) => &["{}", "[1, 2]", "null"],
+        ("JSONB", true) => &[
+            "{}",
+            "[1, 2]",
+            "null",
+            "\"it's\"",
+            "[\"a'b\", \"c\\\\d\"]",
+            "{\"k'\": \"'\"}",
+        ],
         _ => &[],
     }
 }
@@ -495,6 +505,12 @@ pub const TEXT_LITERALS: &[&str] = &[
     "", "a", "abc", "b", "o", "e", "wor", "it's", "x y", "é", "%",
 ];
 
+/// Strings the conformance profile adds to [`TEXT_LITERALS`]: a backslash,
+/// and quotes alone and doubled, which a renderer's SQL literal must escape
+/// exactly. Kept out of the end-to-end pool so those tiers' draws stay as
+/// they were.
+pub const TEXT_LITERALS_EXTREME: &[&str] = &["a\\b", "''", "\\", "'"];
+
 /// Every literal a tree can use at `ty`.
 pub fn literals(ty: ValueType, magnitude: Magnitude) -> Vec<Expr> {
     let mut out = Vec::new();
@@ -506,11 +522,18 @@ pub fn literals(ty: ValueType, magnitude: Magnitude) -> Vec<Expr> {
                     .map(|t| Expr::NumberLiteral(t.to_string())),
             );
         }
-        ValueType::Text => out.extend(
-            TEXT_LITERALS
-                .iter()
-                .map(|t| Expr::StringLiteral((*t).to_string())),
-        ),
+        ValueType::Text => {
+            let extra: &[&str] = match magnitude {
+                Magnitude::Small => &[],
+                Magnitude::Extreme => TEXT_LITERALS_EXTREME,
+            };
+            out.extend(
+                TEXT_LITERALS
+                    .iter()
+                    .chain(extra)
+                    .map(|t| Expr::StringLiteral((*t).to_string())),
+            );
+        }
         _ => {}
     }
     if let Some(spec) = TYPED_LITERALS.iter().find(|s| s.value_type == ty) {
@@ -692,11 +715,30 @@ fn write_operand(e: &Expr, wrap: bool, style: TextStyle, out: &mut String) {
     }
 }
 
+/// A column name as a user writes it: bare when Postgres would read it back
+/// unchanged (lower case, digits, `_`, not a reserved word), double-quoted,
+/// with `"` doubled, otherwise.
+pub fn column_spelling(name: &str) -> String {
+    let bare = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !registry::is_reserved_word(name);
+    if bare {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
 fn write_text(expr: &Expr, style: TextStyle, out: &mut String) {
     match expr {
-        Expr::Column(name) => out.push_str(name),
+        Expr::Column(name) => out.push_str(&column_spelling(name)),
         Expr::SourceColumn { table, column, .. } => {
-            out.push_str(&format!("{table}.{column}"));
+            out.push_str(&format!("{table}.{}", column_spelling(column)));
         }
         Expr::NumberLiteral(text) => out.push_str(text),
         Expr::StringLiteral(text) => out.push_str(&format!("'{}'", text.replace('\'', "''"))),
@@ -2091,6 +2133,23 @@ pub mod strategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is bare only where Postgres reads it back unchanged.
+    #[test]
+    fn column_spelling_quotes_what_postgres_would_fold_or_refuse() {
+        for (name, spelled) in [
+            ("c0", "c0"),
+            ("_x9", "_x9"),
+            ("C2", "\"C2\""),
+            ("9a", "\"9a\""),
+            ("W\"a", "\"W\"\"a\""),
+            ("é", "\"é\""),
+            ("select", "\"select\""),
+            ("", "\"\""),
+        ] {
+            assert_eq!(column_spelling(name), spelled, "{name}");
+        }
+    }
 
     /// Every typed-literal keyword has samples, and each passes the
     /// engine's own canonical-form check: a new allowlist row cannot be
