@@ -112,11 +112,32 @@ impl SealState {
 
 /// The idle rule
 /// (docs/staging-and-claiming/03-sealing-and-the-fence.md#who-seals-and-when):
-/// a seal is due iff some committed ring row is in no fence. One statement,
-/// over `state`'s `S_N`:
+/// a seal is due iff some committed ring row is in no fence. One statement
+/// ([`idle_probe_sql`]), over `state`'s `S_N`, run with `enable_seqscan` off
+/// for its message's implicit transaction only.
+///
+/// Nothing here reads rotation state: a seal is never held back by it.
+async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool, StagingError> {
+    let message = format!(
+        "select set_config('enable_seqscan', 'off', true); {}",
+        idle_probe_sql(state)?
+    );
+    let due = client
+        .simple_query(&message)
+        .await?
+        .into_iter()
+        .filter_map(|message| match message {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+            _ => None,
+        })
+        .next_back();
+    Ok(due.as_deref() == Some("true"))
+}
+
+/// [`seal_due`]'s probe:
 ///
 /// - Every slot is asked for a row `S_N` doesn't show, located by
-///   `row_txid` literals ([`unseen_by_fence_sql`]: `>= xmax(S_N)`, or in
+///   `row_txid` literals ([`FenceXids::unseen_arms`]: `>= xmax(S_N)`, or in
 ///   `xip(S_N)`) so the `row_txid` index serves it. The scan sees committed
 ///   rows only, so an open writer's rows make nothing due, and a writer that
 ///   took its xid before `S_N` but above its `xmax` is found by the range.
@@ -124,12 +145,17 @@ impl SealState {
 ///   tagged batch reads its slot whole, so a row `S_N` shows there can still
 ///   be the active batch's.
 ///
-/// Nothing here reads rotation state: a seal is never held back by it.
-async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool, StagingError> {
-    let unseen = state
-        .newest_fence
-        .as_deref()
-        .map_or_else(|| "true".to_string(), unseen_by_fence_sql);
+/// Each arm is an `exists` of its own, planned with `enable_seqscan` off.
+/// Without statistics an `exists` costs a sequential scan as finding a match
+/// at once, but the rows `S_N` doesn't show are the slot's newest, at the
+/// end of its heap, so that scan reads the whole slot. An `or` of the two
+/// literals in one `exists` plans no better: a full index scan that filters
+/// every entry.
+fn idle_probe_sql(state: &SealState) -> Result<String, StagingError> {
+    let unseen = state.newest_fence.as_deref().map_or_else(
+        || vec!["true".to_string()],
+        |fence| FenceXids::of(fence).unseen_arms("row_txid"),
+    );
     #[cfg(any(test, feature = "test-util"))]
     let unseen = planted_unseen(state, unseen);
     let mut arms = Vec::new();
@@ -144,47 +170,49 @@ async fn seal_due(client: &impl GenericClient, state: &SealState) -> Result<bool
     }
     for slot in 0..RING_SIZE {
         let table = ring_table_name(slot)?;
-        arms.push(format!("exists (select 1 from {table} where {unseen})"));
+        for pred in &unseen {
+            arms.push(format!("exists (select 1 from {table} where {pred})"));
+        }
     }
-    let probe = format!("select ({})::text", arms.join(" or "));
-    // A long in-progress list tips the `in` arm to a sequential scan, as it
-    // does a window's ([`pins_plan`]): pinned for the message's implicit
-    // transaction only.
-    let pin = state
-        .newest_fence
-        .as_deref()
-        .is_some_and(|fence| !Fence::new(fence.to_string()).bounds.xip.is_empty());
-    let message = if pin {
-        format!("select set_config('enable_seqscan', 'off', true); {probe}")
-    } else {
-        probe
-    };
-    let due = client
-        .simple_query(&message)
-        .await?
+    Ok(format!("select ({})::text", arms.join(" or ")))
+}
+
+/// The plan the idle rule's probe gets, as `EXPLAIN (COSTS OFF)` text,
+/// planned as [`seal_due`] plans it.
+#[cfg(any(test, feature = "internals"))]
+pub async fn idle_probe_plan(client: &mut Client) -> Result<String, StagingError> {
+    let txn = crate::fence::build(client).read_only(true).start().await?;
+    let state = SealState::from_row(&txn.query_one(SEAL_STATE_SQL, &[]).await?)?;
+    txn.execute("select set_config('enable_seqscan', 'off', true)", &[])
+        .await?;
+    let rows = txn
+        .query(
+            &format!("explain (costs off) {}", idle_probe_sql(&state)?),
+            &[],
+        )
+        .await?;
+    txn.rollback().await?;
+    Ok(rows
         .into_iter()
-        .filter_map(|message| match message {
-            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
-            _ => None,
-        })
-        .next_back();
-    Ok(due.as_deref() == Some("true"))
+        .map(|r| r.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// The idle rule's test for a row the newest fence doesn't show, or a
 /// planted wrong one: with `idle_no_xmax_arm`, its in-progress arm alone;
 /// with `idle_by_change_id`, a `change_id` above every row the fence shows.
 #[cfg(any(test, feature = "test-util"))]
-fn planted_unseen(state: &SealState, unseen: String) -> String {
+fn planted_unseen(state: &SealState, unseen: Vec<String>) -> Vec<String> {
     use crate::plant::{Plant, fires};
     let Some(fence) = state.newest_fence.as_deref() else {
         return unseen;
     };
     if fires(Plant::IdleNoXmaxArm, true) {
-        return format!(
+        return vec![format!(
             "(false{})",
             FenceXids::of(fence).in_progress_arm("row_txid")
-        );
+        )];
     }
     if fires(Plant::IdleByChangeId, true) {
         let shown = (0..RING_SIZE)
@@ -198,7 +226,9 @@ fn planted_unseen(state: &SealState, unseen: String) -> String {
             })
             .collect::<Vec<_>>()
             .join(" union all ");
-        return format!("change_id > (select coalesce(max(m), 0) from ({shown}) as shown(m))");
+        return vec![format!(
+            "change_id > (select coalesce(max(m), 0) from ({shown}) as shown(m))"
+        )];
     }
     unseen
 }
@@ -1033,6 +1063,17 @@ impl FenceXids {
         } else {
             format!(" or {column} in ({})", self.xip.join(", "))
         }
+    }
+
+    /// [`Self::unseen_sql`] as its separate tests, each one an index can
+    /// serve alone: `column >= xmax`, and `column` in the in-progress list
+    /// when it isn't empty.
+    pub(crate) fn unseen_arms(&self, column: &str) -> Vec<String> {
+        let mut arms = vec![format!("{column} >= {}", self.xmax)];
+        if !self.xip.is_empty() {
+            arms.push(format!("{column} in ({})", self.xip.join(", ")));
+        }
+        arms
     }
 
     /// SQL over the `xid8` `column`: true when the fence doesn't show it,
