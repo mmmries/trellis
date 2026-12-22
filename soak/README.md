@@ -36,7 +36,8 @@ soak/chaos.py stop                                     # after an interrupted ru
   unused for 2 s gets a `select 1` before its next write and is replaced if dead, so a Postgres
   restart during an idle doesn't count as load errors. A write that fails is never retried.
 - **Profiles.** A schedule is `PROFILE:SECS[:RATE],...`: `idle` (no writes), `trickle` (one
-  a minute), `steady` (`--tps`) and `spike` (10× `--tps`). `RATE` is `N` per second, `N/m`
+  a minute), `steady` (`--tps`), `spike` (10× `--tps`) and `saw` (a ramp from near zero up to
+  10× `--tps` over its segment; consecutive ones make a sawtooth). `RATE` is `N` per second, `N/m`
   per minute or `xN` times `--tps`.
 - **Steps.** Each `--step` runs in order while the load runs. `a+b` runs `a` and `b` at the
   same time. `until:SEGMENT:OFFSET` waits for a point in the schedule, which places the next
@@ -68,6 +69,19 @@ the run (outcome `fail`) with a message naming the metric and segment:
 - `backend_xmin` hold at most 2 s once settled, in every segment except one that starts a
   `long-txn`, `pg-dump` or `held-page` step (those hold the horizon on purpose);
 - no WARN or ERROR in an idle segment with no injected fault (neither is gated in a faulted idle).
+
+`--recovery-gates` (set by the `sawtooth`, `idle-actions` and `idle-fresh` scenarios; `daily` and
+`profiles-short` don't use it) adds, with provisional thresholds (`GATE_RECOVERY_*`, `GATE_FRESH_*`)
+until the baseline is signed off:
+
+- after a `spike` or a run of `saw` segments, worker RSS, Trellis connections and ring rows at the
+  end of the next segment are back near their values at the end of the segment before;
+- in an idle of an hour or more with no injected step, the ring and definition gauges are still
+  exported, and `changes_applied` advances once writes resume.
+
+Steps at an idle point: `source-ddl:NAME` (a routine DDL on `orders`), `define-new` (a new 1-1
+transform, checked against its source), `pause-resume:SECS[:TARGET]`. Each waits for every
+definition to be `live` again.
 
 ## Outcome
 

@@ -410,6 +410,140 @@ class Gates(unittest.TestCase):
         self.assertEqual((seg["xmin_hold_s_max"], seg["xmin_hold_s_settled_max"]), (30, 1))  # settle = 100 s
 
 
+class Sawtooth(unittest.TestCase):
+    def test_schedule_accepts_saw(self):
+        self.assertEqual(loadgen.parse_schedule("saw:300", 100), [("saw", 300.0, 1000.0)])
+        self.assertEqual(loadgen.parse_schedule("saw:300:x2", 100)[0][2], 200.0)
+
+    def test_rate_ramps_up_and_restarts_each_tooth(self):
+        p = loadgen.Pacer(loadgen.parse_schedule("saw:10:x1,saw:10:x1", 10), 1000.0)
+        times = []
+        while (slot := p.take(p.next)) is not None:
+            times.append(slot)
+        first = [t for t, i in times if i == 0]
+        second = [t for t, i in times if i == 1]
+        gaps = [b - a for a, b in zip(first, first[1:], strict=False)]
+        self.assertTrue(all(b <= a for a, b in zip(gaps, gaps[1:], strict=False)))  # slots get closer
+        self.assertGreater(gaps[0], 4 * gaps[-1])
+        self.assertAlmostEqual(second[0], 1010.0)  # the next tooth starts on time, from the bottom
+        self.assertAlmostEqual(second[1] - second[0], first[1] - first[0])
+        # About half the area of a steady segment at the peak rate.
+        self.assertTrue(35 < len(first) < 60, len(first))
+
+
+class RecoveryGates(unittest.TestCase):
+    @staticmethod
+    def seg(n, profile, secs=300, steps=(), **kw):
+        return {"segment": n, "profile": profile, "secs": secs, "steps": list(steps), **kw}
+
+    def run_of(self, **after):
+        state = {"rss_mb_end": 150, "trellis_conns_end": 6, "ring_rows_end": 200}
+        return {
+            "segments": [
+                self.seg(1, "steady", **state),
+                self.seg(2, "spike", rss_mb_end=900, trellis_conns_end=40, ring_rows_end=90000),
+                self.seg(3, "idle", **{**state, **after}),
+            ]
+        }
+
+    def test_back_at_baseline_passes(self):
+        self.assertEqual(chaos.check_recovery_gates(self.run_of()), [])
+
+    def test_each_metric_is_judged(self):
+        out = chaos.check_recovery_gates(self.run_of(rss_mb_end=800, trellis_conns_end=30, ring_rows_end=50000))
+        self.assertEqual(len(out), 3)
+        self.assertIn("RSS after spike (segments 2-2)", out[0])
+        self.assertIn("connections", out[1])
+        self.assertIn("ring rows", out[2])
+
+    def test_slack(self):
+        self.assertEqual(chaos.check_recovery_gates(self.run_of(trellis_conns_end=8, ring_rows_end=700)), [])
+        self.assertEqual(len(chaos.check_recovery_gates(self.run_of(trellis_conns_end=9))), 1)
+
+    def test_a_run_of_sawteeth_is_one_spike(self):
+        m = self.run_of()
+        m["segments"].insert(2, self.seg(3, "saw", rss_mb_end=900, ring_rows_end=90000))
+        m["segments"][3]["segment"] = 4
+        self.assertEqual(chaos.check_recovery_gates(m), [])  # not judged between the teeth
+        m["segments"][3]["ring_rows_end"] = 50000
+        (msg,) = chaos.check_recovery_gates(m)
+        self.assertIn("segments 2-3", msg)
+
+    def test_a_spike_at_either_end_is_not_judged(self):
+        m = {"segments": [self.seg(1, "spike", rss_mb_end=9999), self.seg(2, "idle", rss_mb_end=1)]}
+        self.assertEqual(chaos.check_recovery_gates(m), [])
+
+    def test_missing_values_are_not_judged(self):
+        m = self.run_of()
+        del m["segments"][2]["rss_mb_end"]
+        self.assertEqual(chaos.check_recovery_gates(m), [])
+
+    def fresh(self, **over):
+        idle = self.seg(2, "idle", secs=3900, changes_applied_end=100, gauges_missing=0, gauge_samples=700)
+        idle.update(over)
+        return {
+            "segments": [
+                self.seg(1, "steady", changes_applied_end=100),
+                idle,
+                self.seg(3, "steady", ok=500, changes_applied_end=900),
+            ]
+        }
+
+    def test_fresh_after_an_hour_idle(self):
+        self.assertEqual(chaos.check_recovery_gates(self.fresh()), [])
+
+    def test_missing_gauges_in_a_long_idle(self):
+        (msg,) = chaos.check_recovery_gates(self.fresh(gauges_missing=12))
+        self.assertIn("metrics stale in the idle (segment 2)", msg)
+        self.assertIn("12 of 700", msg)
+
+    def test_short_or_faulted_idle_is_not_judged(self):
+        self.assertEqual(chaos.check_recovery_gates(self.fresh(secs=1800, gauges_missing=12)), [])
+        self.assertEqual(chaos.check_recovery_gates(self.fresh(steps=["pg-restart"], gauges_missing=12)), [])
+
+    def test_counters_must_move_after_the_idle(self):
+        m = self.fresh()
+        m["segments"][2]["changes_applied_end"] = 100
+        (msg,) = chaos.check_recovery_gates(m)
+        self.assertIn("changes_applied did not advance", msg)
+
+    def test_summarize_counts_missing_gauges_after_settling(self):
+        start = 1000.0
+        segments = loadgen.parse_schedule("idle:3600", 10)
+
+        def sample(t, **kw):
+            return {"epoch": start + t, "workers": "2", "ring_rows": "5", "live": "6", "rss_kb": 1024, **kw}
+
+        samples = [sample(10, ring_rows="NA"), sample(500), sample(900, ring_rows="NA"), sample(1500, live="NA")]
+        samples.append(sample(2000, workers="0", ring_rows="NA"))  # no worker: nothing to export
+        m = chaos.summarize(start, segments, [["idle", 0, 0]], samples, [], [], [])
+        self.assertEqual((m["segments"][0]["gauges_missing"], m["segments"][0]["gauge_samples"]), (2, 3))
+
+
+class IdleActions(unittest.TestCase):
+    def test_usage(self):
+        chaos.parse_step("source-ddl:add-column")
+        chaos.parse_step("define-new")
+        chaos.parse_step("pause-resume:120+sleep:1")
+        chaos.parse_step("pause-resume:120:big_accts")
+        with self.assertRaises(chaos.UsageError):
+            chaos.parse_step("source-ddl")
+
+    def test_unknown_ddl(self):
+        with self.assertRaisesRegex(chaos.UsageError, "isn't one of"):
+            chaos.source_ddl(mock.Mock(), "drop-everything")
+
+    def test_new_scenarios_gate_recovery_and_old_ones_do_not(self):
+        for name in ("sawtooth", "idle-actions", "idle-fresh"):
+            self.assertTrue(chaos.SCENARIOS[name][0]["recovery_gates"])
+        for name in ("daily", "profiles-short", "idle-baseline"):
+            self.assertNotIn("recovery_gates", chaos.SCENARIOS[name][0])
+
+    def test_new_scenario_schedules_parse(self):
+        for name in ("sawtooth", "idle-actions", "idle-fresh"):
+            loadgen.parse_schedule(chaos.SCENARIOS[name][0]["schedule"], chaos.SCENARIOS[name][0]["tps"])
+
+
 class LoadgenRevive(unittest.TestCase):
     class Conn:
         def __init__(self, broken):

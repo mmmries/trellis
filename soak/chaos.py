@@ -645,6 +645,13 @@ def summarize(start, segments, loadgen_segments, samples, probes, log_lines, ste
         if within:
             seg["rss_mb_end"] = round(within[-1]["rss_kb"] / 1024)
             seg["trellis_conns_end"] = num(within[-1], "trellis_conns")
+            seg["ring_rows_end"] = num(within[-1], "ring_rows")
+            seg["changes_applied_end"] = num(within[-1], "changes_applied")
+        # Samples with a worker up whose gauges were missing (the recorder drops a gauge nothing
+        # refreshes), after the settling time.
+        alive = [x for x in within if x["epoch"] >= settle and (num(x, "workers") or 0) > 0]
+        seg["gauges_missing"] = sum(1 for x in alive if num(x, "ring_rows") is None or num(x, "live") is None)
+        seg["gauge_samples"] = len(alive)
         # WAL: the whole segment, and its rate after a settling time (the drain of what the
         # load before it left, and the autovacuum after it).
         wal = [(x["epoch"], num(x, "wal_bytes")) for x in within if num(x, "wal_bytes") is not None]
@@ -779,7 +786,70 @@ def check_gates(m, after_idle_floor_s=0.0):
     return out
 
 
-def record_metrics(h, start, segments, loadgen_segments, out_dir=None, log_offsets=None, after_idle_floor_s=0.0):
+# Gates of #2261, enabled per run (`--recovery-gates`, set by the scenarios that rely on them).
+# PROVISIONAL: these are not signed off; #2261 holds the baseline for the user's decision.
+RECOVERY_PROFILES = ("spike", "saw")  # a run of these is one spike; the segment after it must recover
+GATE_RECOVERY_RSS_RATIO = 1.5  # RSS after a spike, over the RSS before it ...
+GATE_RECOVERY_RSS_SLACK_MB = 64  # ... plus this
+GATE_RECOVERY_CONNS_SLACK = 2  # Trellis connections after, over those before
+GATE_RECOVERY_RING_RATIO = 2.0  # ring rows after, over those before ...
+GATE_RECOVERY_RING_SLACK = 500  # ... plus this
+GATE_FRESH_IDLE_SECS = 3600  # an idle at least this long must leave metrics fresh
+
+
+def check_recovery_gates(m):
+    """Breaches of the #2261 gates: after a spike (or a run of sawtooth ramps) memory, Trellis
+    connections and ring depth are back at their value in the segment before it, measured at the
+    end of the segment after it; and after an idle of an hour or more the gauges are still
+    exported and the counters move again once writes resume. A spike with no segment before or
+    after it, or an idle that has an injected step, isn't judged."""
+    segs = m["segments"]
+    out = []
+    i = 0
+    while i < len(segs):
+        if segs[i]["profile"] not in RECOVERY_PROFILES:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(segs) and segs[j + 1]["profile"] in RECOVERY_PROFILES:
+            j += 1
+        if i > 0 and j + 1 < len(segs):
+            before, after = segs[i - 1], segs[j + 1]
+            what = f"{segs[i]['profile']} (segments {segs[i]['segment']}-{segs[j]['segment']})"
+            rss0, rss1 = before.get("rss_mb_end"), after.get("rss_mb_end")
+            if (
+                rss0 is not None
+                and rss1 is not None
+                and rss1 > rss0 * GATE_RECOVERY_RSS_RATIO + GATE_RECOVERY_RSS_SLACK_MB
+            ):
+                out.append(f"RSS after {what} is {rss1:.0f} MB, not back near {rss0:.0f} MB before it")
+            c0, c1 = before.get("trellis_conns_end"), after.get("trellis_conns_end")
+            if c0 is not None and c1 is not None and c1 > c0 + GATE_RECOVERY_CONNS_SLACK:
+                out.append(f"Trellis connections after {what} are {c1:.0f}, not back near {c0:.0f} before it")
+            r0, r1 = before.get("ring_rows_end"), after.get("ring_rows_end")
+            if r0 is not None and r1 is not None and r1 > r0 * GATE_RECOVERY_RING_RATIO + GATE_RECOVERY_RING_SLACK:
+                out.append(f"ring rows after {what} are {r1:.0f}, not back near {r0:.0f} before it")
+        i = j + 1
+    for k, seg in enumerate(segs):
+        if seg["profile"] != "idle" or seg["secs"] < GATE_FRESH_IDLE_SECS or seg["steps"]:
+            continue
+        n = seg["segment"]
+        if seg.get("gauges_missing"):
+            out.append(
+                f"metrics stale in the idle (segment {n}): ring or definition gauges missing from"
+                f" {seg['gauges_missing']} of {seg['gauge_samples']} samples"
+            )
+        nxt = segs[k + 1] if k + 1 < len(segs) else None
+        c0 = seg.get("changes_applied_end")
+        c1 = nxt.get("changes_applied_end") if nxt else None
+        if nxt and nxt.get("ok") and c0 is not None and c1 is not None and c1 <= c0:
+            out.append(f"changes_applied did not advance after the idle (segment {n}) once writes resumed")
+    return out
+
+
+def record_metrics(
+    h, start, segments, loadgen_segments, out_dir=None, log_offsets=None, after_idle_floor_s=0.0, recovery_gates=False
+):
     """Write metrics.json (in `out_dir`, default the run's) and log the summary. Returns (the
     logbook's short form, gate breaches). Worker logs are read from `log_offsets` ({name: byte
     offset}) on. A failure to compute them is logged and doesn't fail the run."""
@@ -799,7 +869,10 @@ def record_metrics(h, start, segments, loadgen_segments, out_dir=None, log_offse
         lines, short = metrics_lines(m)
         for line in lines:
             h.event(f"metric: {line}")
-        return short, check_gates(m, after_idle_floor_s)
+        breaches = check_gates(m, after_idle_floor_s)
+        if recovery_gates:
+            breaches += check_recovery_gates(m)
+        return short, breaches
     except Exception as exc:
         h.event(f"metrics not recorded: {type(exc).__name__}: {exc}")
         return "metrics not recorded", []
@@ -863,6 +936,74 @@ def until(h, segment, offset="0"):
     if time.time() > at:
         h.event(f"until:{segment}:{offset} is already past by {time.time() - at:.0f}s")
     h.sleep(max(0.0, at - time.time()))
+
+
+# -- idle-point actions (#2261): what an operator does while nothing is writing ------------
+
+IDLE_DDL = {
+    "add-column": "alter table orders add column if not exists soak_note text",
+    "create-index": "create index if not exists soak_orders_status on orders (status)",
+    "drop-index": "drop index if exists soak_orders_status",
+    "drop-column": "alter table orders drop column if exists soak_note",
+    "vacuum-full": "vacuum full orders",
+}
+NEW_TARGET = "soak_new"
+NEW_DEF = f"TRANSFORM {NEW_TARGET} FROM accounts SELECT name AS uname"
+
+
+def apply_statement(h, statement):
+    r = h.sh([h.bin, "apply", "-d", h.dsn(), statement], check=False, capture_output=True)
+    if r.returncode:
+        raise RuntimeError(f"`{statement[:60]}` refused ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
+    h.event(f"applied {statement[:80]}")
+
+
+def wait_states_live(h, what, max_secs=300.0):
+    """Wait until every definition is `live`, or fail naming `what` was the action."""
+    deadline = time.time() + max_secs
+    while True:
+        not_live = {k: v for k, v in definition_states(h).items() if v != "live"}
+        if not not_live:
+            return
+        if time.time() > deadline:
+            raise RuntimeError(f"after {what}, not live in {max_secs:.0f}s: {not_live}")
+        h.sleep(2)
+
+
+@action("source-ddl:NAME")
+def source_ddl(h, name):
+    """Run a routine DDL on the source (see IDLE_DDL); every definition must stay live."""
+    if name not in IDLE_DDL:
+        raise UsageError(f"source-ddl: {name!r} isn't one of {', '.join(IDLE_DDL)}")
+    h.psql(IDLE_DDL[name], user=APP)
+    h.event(f"source DDL {name}: {IDLE_DDL[name]}")
+    wait_states_live(h, f"source DDL {name}")
+
+
+@action("define-new")
+def define_new(h):
+    """Define a new 1-1 transform of accounts, wait for it to go live and match its source."""
+    apply_statement(h, NEW_DEF)
+    wait_states_live(h, "defining " + NEW_TARGET)
+    check = (
+        f"select count(*) from ((select id, name from accounts except all select id, uname from public.{NEW_TARGET})"
+        f" union all (select id, uname from public.{NEW_TARGET} except all select id, name from accounts)) x"
+    )
+    deadline = time.time() + 120
+    while h.psql(check, user=ROLE) != "0":
+        if time.time() > deadline:
+            raise RuntimeError(f"{NEW_TARGET} still differs from accounts after 120s")
+        h.sleep(2)
+    h.event(f"{NEW_TARGET} is live and matches")
+
+
+@action("pause-resume:SECS:[TARGET=region_totals]")
+def pause_resume(h, n, target="region_totals"):
+    """PAUSE TRANSFORM TARGET, wait SECS, RESUME it and wait for it to be live."""
+    apply_statement(h, f"PAUSE TRANSFORM {target}")
+    h.sleep(secs(n))
+    apply_statement(h, f"RESUME TRANSFORM {target}")
+    wait_states_live(h, f"resuming {target}")
 
 
 @action("kill9:[WORKER|any][:RESTART_AFTER_SECS=2]")
@@ -1308,6 +1449,30 @@ SCENARIOS = {
     ),
     # The baselines for #2189's thresholds: a clean 2 h idle, the silence after a 100x spike,
     # a trickle, then an idle hour with a worker restart and a Postgres restart in it.
+    # #2261: the sawtooth, the operator actions at an idle point, and the gates after them.
+    # Thresholds of the recovery gates are provisional until the user signs off the baseline.
+    "sawtooth": (
+        {
+            "schedule": "steady:300,saw:300:x10,saw:300:x10,saw:300:x10,idle:600,steady:300",
+            "tps": 100,
+            "threads": 32,
+            "recovery_gates": True,
+        },
+        [],
+    ),
+    "idle-actions": (
+        {
+            "schedule": "steady:300,idle:1500,steady:300,idle:300,steady:120",
+            "tps": 100,
+            "threads": 16,
+            "recovery_gates": True,
+        },
+        ["until:2:60", "source-ddl:add-column", "source-ddl:create-index", "define-new", "pause-resume:120"],
+    ),
+    "idle-fresh": (
+        {"schedule": "steady:300,idle:3900,steady:300", "tps": 100, "threads": 16, "recovery_gates": True},
+        [],
+    ),
     "idle-baseline": (
         {
             "schedule": "steady:1200,idle:7200,spike:60:x100,idle:1800,trickle:3600,idle:3600,steady:600",
@@ -1631,7 +1796,9 @@ def cmd_run(args):
             h.fail(f"peak oldest-undrained age {h.peak_age:.0f}s > {args.max_age_secs}s")
         status = h.sh([h.bin, "status", "-d", h.dsn()], check=False, capture_output=True)
         open(os.path.join(run_dir, "status.txt"), "w").write(status.stdout + status.stderr)
-        short, breaches = record_metrics(h, start_at, segments, totals.get("segments", []))
+        short, breaches = record_metrics(
+            h, start_at, segments, totals.get("segments", []), recovery_gates=bool(args.recovery_gates)
+        )
         for b in breaches:
             h.fail(f"gate: {b}")
         oracle_failed = not converged
@@ -1702,6 +1869,13 @@ def main(argv=None):
     r.add_argument("--bin", help="trellis binary for the workers (default: build target/release/trellis)")
     r.add_argument("--converge-secs", type=int, default=900, help="how long the oracle may take to reach 0 diffs")
     r.add_argument("--max-rss-mb", type=float, help="fail if the workers' summed RSS ever exceeds this")
+    r.add_argument(
+        "--recovery-gates",
+        action="store_const",
+        const=True,
+        help="also gate recovery after a spike or sawtooth (RSS, connections, ring rows) and metrics freshness"
+        " after an idle of an hour or more (#2261)",
+    )
     r.add_argument("--max-age-secs", type=float, help="fail if the oldest undrained change ever gets this old")
 
     sub.add_parser("stop", help="stop the workers, the load and Postgres")
