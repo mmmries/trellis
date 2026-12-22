@@ -12,8 +12,8 @@ use crate::streaming::tuning::EngineTuning;
 use crate::streaming::write_tax::{self, CellOptions, ProbeMode, Shape, Variant};
 use crate::streaming::{
     build_under_load, capture_ceiling, disk_tier, fold_in, generator_reach, hop_latency, idle_cost,
-    join, load, one_to_one_apply, one_to_one_join, one_to_one_join_seam, self_check_walk, ssi_tax,
-    throughput,
+    join, load, one_to_one_apply, one_to_one_join, one_to_one_join_seam, ring_stall,
+    self_check_walk, ssi_tax, throughput,
 };
 
 /// Every scenario name this module handles, for `main.rs`'s usage message.
@@ -37,6 +37,7 @@ pub const SCENARIOS: &[&str] = &[
     "one-to-one-join-root",
     "one-to-one-join-poison",
     "one-to-one-join-seam",
+    "ring-stall",
 ];
 
 /// The latency ladder's defaults: a low offered rate (10
@@ -512,6 +513,26 @@ pub fn run(name: &str, args: &[String]) -> Option<bool> {
                 }
             }
             Some(ok)
+        }
+
+        "ring-stall" => {
+            // `--rate` (25,000 rows/s), `--rows-per-commit` (100), `--connections`,
+            // `--pre-secs` (60), `--stall-secs` (600), `--post-secs` (120),
+            // `--grace-secs` (3,600), `--long-tx`.
+            let cfg = ring_stall::RingStall {
+                rate: number(args, "--rate").unwrap_or(25_000.0),
+                rows_per_commit: number(args, "--rows-per-commit").map_or(100, |v| v as usize),
+                connections: connections(args).unwrap_or(load::DEFAULT_CONNECTIONS),
+                pre: secs(args, "--pre-secs").unwrap_or(Duration::from_secs(60)),
+                stall: secs(args, "--stall-secs").unwrap_or(Duration::from_secs(600)),
+                post: secs(args, "--post-secs").unwrap_or(Duration::from_secs(120)),
+                grace: secs(args, "--grace-secs").unwrap_or(Duration::from_secs(3600)),
+                long_tx: args.iter().any(|a| a == "--long-tx"),
+            };
+            let tuning = throughput_tuning(args);
+            let line = runtime().block_on(ring_stall::run(cfg, &tuning));
+            println!("{line}");
+            Some(line.contains("\"converged\": true") && line.contains("\"oracle_ok\": true"))
         }
 
         "throughput-ramp" => {

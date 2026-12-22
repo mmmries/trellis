@@ -998,14 +998,23 @@ def wait_caught_up(h, max_secs="900", age="10"):
     h.fail(f"not caught up (oldest undrained age >= {age}s) within {max_secs}s")
 
 
-@action("long-txn:SECS")
-def long_txn(h, n):
-    """Hold an application transaction that wrote a row open for SECS, then commit."""
+@action("long-txn:SECS[:unrelated]")
+def long_txn(h, n, table="source"):
+    """Hold an application transaction that wrote a row open for SECS, then commit; `unrelated`: a non-source table."""
     conn = psycopg2.connect(h.dsn(user=APP))
     try:
         with conn.cursor() as cur:
-            cur.execute("update accounts set balance = balance where id = 1")
-        h.event(f"long transaction open for {n}s")
+            if table == "unrelated":
+                cur.execute("create table if not exists soak_unrelated (x int); insert into soak_unrelated values (1)")
+            else:
+                # An id outside the load's range: a row the load deleted would update nothing,
+                # and the transaction would then take no xid and write no ring row.
+                cur.execute(
+                    "insert into accounts(id, region, name, balance) values (%s, 1, 'long txn', 0)"
+                    " on conflict (id) do update set balance = accounts.balance + 1",
+                    (probe_id(h) + 1,),
+                )
+        h.event(f"long transaction ({table}) open for {n}s")
         h.sleep(secs(n))
         conn.commit()
         h.event("long transaction committed")
@@ -1058,6 +1067,39 @@ def long_snapshot(h, n):
 def held_page(h, n):
     """Lock one acct_view row FOR UPDATE for SECS: the page that writes it waits, later batches drain past it."""
     hold_session(h, n, ["select 1 from public.acct_view order by 1 limit 1 for update"], "held acct_view row")
+
+
+@action("holdup:SECS")
+def holdup(h, n):
+    """Write two accounts in one statement and refuse the page that applies them for SECS: a drain holdup."""
+    # The page fails only while acct_view holds the first key and region_totals the second's region
+    # (51, which the load never writes). Each key alone, and each definition's share alone, applies,
+    # so isolation charges nobody (docs/operations.md#a-page-that-fails-only-for-several-definitions-together).
+    # The check reads the targets' state, which a rolled-back probe leaves untouched. Run it in an
+    # idle segment, so the page holds no other table's rows.
+    a, b = probe_id(h) + 2, probe_id(h) + 3
+    h.psql(
+        "create function public.soak_holdup_check() returns trigger language plpgsql as $$ begin "
+        f"if exists (select from public.acct_view where id = {a}) "
+        "and exists (select from public.region_totals where region = 51) then "
+        "raise exception 'acct_view and region_totals wrote together' using errcode = '23514'; end if; "
+        "return null; end $$; "
+        "create constraint trigger soak_holdup after insert or update on public.acct_view "
+        "deferrable initially deferred for each row execute function public.soak_holdup_check(); "
+        "create constraint trigger soak_holdup after insert or update on public.region_totals "
+        "deferrable initially deferred for each row execute function public.soak_holdup_check()"
+    )
+    h.psql(
+        f"insert into accounts(id, region, name, balance) values ({a}, 1, 'holdup a', 0), ({b}, 51, 'holdup b', 0)",
+        user=APP,
+    )
+    h.event(f"holdup on accounts {a} and {b} for {n}s")
+    h.sleep(secs(n))
+    h.psql(
+        "drop trigger soak_holdup on public.acct_view; drop trigger soak_holdup on public.region_totals; "
+        "drop function public.soak_holdup_check()"
+    )
+    h.event("holdup fixed")
 
 
 def fill_and_hold(h, tablespace, n, rows_per_insert):
