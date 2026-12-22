@@ -627,14 +627,14 @@ same reading without a definition. Each call reads it from the database, so it
 is right with no Trellis process running; it is unset when the ring can't be
 read, or a ring slot stays locked `ACCESS EXCLUSIVE` for a second.
 
-`warning` is set when `bytes` is over `warn_bytes`, the oldest undrained
-change is more than 5 minutes old, or rotation waits on a slot unreclaimed
-for more than 5 minutes, and names the likely cause:
+`warning` is set when `bytes` is over `warn_bytes`, `oldest_undrained_age`
+is over 5 minutes, or rotation waits on a slot unreclaimed for more than 5
+minutes, and names the likely cause:
 
 - `DrainBehind { tables }`: a batch has waited more than 5 minutes: it is
   still to drain, or nothing seals (no staging worker leads). `tables` are
   the source tables of the oldest changes still pending.
-- `ReclaimWaiting { writers, lockers }`: no change has waited 5 minutes, a
+- `ReclaimWaiting { writers, lockers }`: no batch has waited 5 minutes, a
   staging worker leads, and rotation is deferred behind a ring slot not
   reclaimed for more than 5 minutes (`ring_reclaim_age_seconds`). The active
   slot grows meanwhile. `writers` names each ring writer open since before the
@@ -644,7 +644,7 @@ for more than 5 minutes, and names the likely cause:
   names its blockers. Both empty means the holder let go since the read. A
   role without `pg_read_all_stats` sees another role's pid and xid, but not
   its query or start.
-- `OverBound`: the ring is over its bound, and its oldest change is young.
+- `OverBound`: the ring is over its bound, and no batch has waited 5 minutes.
 
 It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)
 says what to do. `self_check` reports it with every audit, as `ring`.

@@ -10,15 +10,13 @@
 //! One statement reads it from the database, so it is right while no Trellis
 //! process runs, and it stays cheap on a ring of any size: the bytes are
 //! `pg_total_relation_size` of each slot, the reclaim age is the slot
-//! table's, and the tables are read from the first [`AGE_PAGES`] pages of
-//! each undrained slot, never from a scan of one. The heap runs in append order,
-//! so those pages hold its oldest rows; they are named by a TID range, not a
-//! `LIMIT`, which a synchronized sequential scan would start mid-slot. A slot
-//! is undrained while it holds a row the drained prefix's fence doesn't show
-//! ([`shown_by_prefix_sql`]), found through its `row_txid` index. The
-//! tables named are those of
-//! the oldest of those rows still pending ([`ring_row_pending_sql`]), so a
-//! bucket that already drained is not named.
+//! table's, and the tables are read from at most [`TABLE_ROWS`] rows of each
+//! slot, never from a scan of one. Those are rows the drained prefix's fence
+//! doesn't show ([`shown_by_prefix_sql`]), found through the slot's
+//! `row_txid` index, so a slot whose first pages are drained batches' rows
+//! (a held rotation) still names the batch to drain. The tables named are
+//! those of the oldest of those rows still pending
+//! ([`ring_row_pending_sql`]), so a bucket that already drained is not named.
 //!
 //! The statement runs under a short `lock_timeout` ([`LOCK_WAIT`]): a slot
 //! held `ACCESS EXCLUSIVE` (retire's truncate, an operator's `VACUUM FULL`,
@@ -47,17 +45,12 @@ use super::session::{OWNER_LEADS_SQL, producer_singleton_lock_key};
 /// The default [`crate::TrellisOptions::ring_warn_bytes`]: 1 GiB.
 pub const DEFAULT_RING_WARN_BYTES: u64 = 1 << 30;
 
-/// The age of the oldest undrained change past which the ring warns,
+/// The age of the oldest undrained batch past which the ring warns,
 /// whatever its size.
 pub(crate) const AGE_HINT: Duration = Duration::from_secs(300);
 
-/// The pages at the start of an undrained slot that its tables are read from,
-/// 256 KiB at the default page size.
-const AGE_PAGES: u32 = 32;
-
-/// The rows the tables are read from when the first [`AGE_PAGES`] pages hold no
-/// visible row.
-const AGE_ROWS: u32 = 1000;
+/// The most rows of an undrained slot its tables are read from.
+const TABLE_ROWS: u32 = 1000;
 
 /// How long the read waits for a lock on a ring slot before it fails.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
@@ -90,15 +83,15 @@ pub struct RingStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RingWarning {
-    /// The oldest undrained change is more than 5 minutes old: the drain is
-    /// behind, no drain worker or staging worker runs, or a page is stuck
+    /// The oldest undrained batch has waited more than 5 minutes: the drain
+    /// is behind, no drain worker or staging worker runs, or a page is stuck
     /// (see [`crate::DefinitionStatus::drain_failure`]).
     DrainBehind {
-        /// The qualified source tables of the oldest changes still pending
-        /// in the oldest undrained segment's first rows.
+        /// The qualified source tables of the oldest changes still pending,
+        /// read from at most 1000 undrained rows of each slot.
         tables: Vec<String>,
     },
-    /// No change has waited 5 minutes, a staging worker runs, and rotation
+    /// No batch has waited 5 minutes, a staging worker runs, and rotation
     /// is deferred behind a ring slot that has waited more than 5 minutes to
     /// be reclaimed. The active slot grows meanwhile. What holds the slot is
     /// read with the warning; both lists empty means it let go since.
@@ -116,7 +109,7 @@ pub enum RingWarning {
         /// repeated here.
         lockers: Vec<String>,
     },
-    /// The ring is over its bound and its oldest change is young: capture is
+    /// The ring is over its bound and no batch has waited 5 minutes: capture is
     /// outrunning the drain, a large write just landed, or a stall began less
     /// than 5 minutes ago.
     OverBound,
@@ -126,7 +119,7 @@ pub enum RingWarning {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Reading {
     pub(crate) bytes: u64,
-    /// The oldest undrained change's age and the source tables of the
+    /// The oldest undrained batch's age and the source tables of the
     /// oldest changes still pending.
     pub(crate) oldest: Option<(Duration, Vec<String>)>,
     /// How long the oldest `retiring` slot has waited to be reclaimed, as
@@ -171,17 +164,16 @@ pub(crate) fn warning(reading: &Reading, warn_bytes: u64) -> Option<RingWarning>
     }
 }
 
-/// The statement: one row per ring slot (its bytes, its oldest undrained
-/// change's age, the tables of its oldest pending changes, its number and
+/// The statement: one row per ring slot (its bytes, the age of its oldest
+/// undrained row read, the tables of its oldest pending changes, its number and
 /// whether it holds a row), each with the pointer's slot, whether the next
-/// slot is taken, [`Reading::reclaim_age`] and [`Reading::staging_leads`].
+/// slot is taken, [`Reading::reclaim_age`], [`Reading::staging_leads`] and
+/// the oldest undrained batch's age.
 /// `$1` is the instance's [`producer_singleton_lock_key`].
 fn sql(fence: &PendingFence) -> String {
     let slots = per_ring_table("\n union all\n", |slot, table| {
-        let first = format!("ctid < '({AGE_PAGES},0)'::tid");
-        // The age is the oldest row's, as the gauge reads it; the tables are
-        // those of the oldest rows still pending, falling back to the
-        // oldest rows' when none of the rows read is.
+        // The tables are those of the oldest rows read still pending,
+        // falling back to the oldest rows' when none of them is.
         format!(
             "select pg_total_relation_size('{table}'::regclass)::bigint as bytes, \
                     extract(epoch from now() - o.at)::float8 as age, o.tables, \
@@ -199,12 +191,10 @@ fn sql(fence: &PendingFence) -> String {
                               min(v.appended_at) filter (where v.pending) over () \
                                   as oldest_pending \
                        from (select r.appended_at, r.src_table, {pending} as pending \
-                             from (select * from {table} where {first} \
-                                   union all \
-                                   select l.* from (select * from {table} limit {AGE_ROWS}) l \
-                                   where not exists (select 1 from {table} where {first})) r \
-                             cross join pfx \
-                             where u.undrained) v) w) o",
+                             from (select r.* from {table} r cross join pfx \
+                                   where u.undrained and {range} and not {shown} \
+                                   limit {TABLE_ROWS}) r \
+                             cross join pfx) v) w) o",
             range = ring_pending_range_sql(slot, None, fence),
             shown = shown_by_prefix_sql(slot, "r"),
             pending = ring_row_pending_sql(slot, None),
@@ -648,6 +638,51 @@ mod tests {
         )
         .await
         .expect("age the seal");
+        let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
+            .await
+            .expect("read");
+        assert!(near(age_of(&status), 10 * MIN), "{status:?}");
+        assert_eq!(
+            status.warning,
+            Some(RingWarning::DrainBehind {
+                tables: vec!["public.orders".to_string()]
+            }),
+            "{status:?}"
+        );
+    }
+
+    /// Under a held rotation the active slot's first pages are drained
+    /// batches' rows: the tables named are still those of the batch to
+    /// drain, read past them.
+    #[tokio::test]
+    async fn the_tables_are_the_undrained_batchs_past_a_drained_one_in_its_slot() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut conn = db.pool.get().await.expect("connection");
+        conn.batch_execute(
+            "delete from segments; \
+             insert into segments (seg_seq, ring_slot, state) values (2, null, 'drained')",
+        )
+        .await
+        .expect("segments");
+        // Well past the first 32 pages of slot 0.
+        seed(&conn, 0, "public.drained", 3000, "30 minutes").await;
+        conn.batch_execute(
+            "update segments set fence_snapshot = pg_current_snapshot() where seg_seq = 2",
+        )
+        .await
+        .expect("fence segment 2");
+        seed(&conn, 0, "public.orders", 10, "10 minutes").await;
+        conn.batch_execute(
+            "insert into segments (seg_seq, ring_slot, state, fence_snapshot, sealed_at, \
+                                   bucket_count) \
+             values (3, null, 'sealed', pg_current_snapshot(), \
+                     now() - interval '10 minutes', 1), \
+                    (4, null, 'active', null, null, 1)",
+        )
+        .await
+        .expect("seal segment 3");
+
         let status = read(&mut conn, SCHEMA, DEFAULT_RING_WARN_BYTES)
             .await
             .expect("read");
