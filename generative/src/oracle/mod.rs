@@ -1988,7 +1988,6 @@ mod tests {
     use super::*;
     use trellis::dev::defs::ast::Operator;
 
-    /// Each rendering of one `numeric` value keys one group.
     /// ADR-0020: a `numeric` group-key part re-keys to one text per value;
     /// a part not flagged stays exact.
     #[test]
@@ -2009,8 +2008,19 @@ mod tests {
             rekey_group_keys(&rows(key("3", "x.0")), &by_value),
             rekey_group_keys(&rows(key("3", "x")), &by_value)
         );
+        // Distinct values stay distinct groups.
+        assert_ne!(
+            rekey_group_keys(&rows(key("3.001", "x")), &by_value),
+            rekey_group_keys(&rows(key("3", "x")), &by_value)
+        );
+        let null_key = crate::model::group_key(&[None, Some("x".into())]);
+        assert_ne!(
+            rekey_group_keys(&rows(null_key), &by_value),
+            rekey_group_keys(&rows(key("0.00", "x")), &by_value)
+        );
     }
 
+    /// Each rendering of one `numeric` value keys one group.
     #[test]
     fn a_decimal_key_is_one_text_per_value() {
         assert_eq!(decimal_key("0.00"), "0");
