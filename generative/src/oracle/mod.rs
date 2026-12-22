@@ -1176,33 +1176,11 @@ pub fn compare(
                 .iter()
                 .any(|c| comparison_for(c) == Comparison::DecimalByValue) =>
         {
-            // Both sides hold one row per value (the target's key is its
-            // primary key, the oracle's a `GROUP BY`), so two rows keyed
-            // alike here is a harness bug that would hide one of them.
-            let rekey = |rows: &Rows| -> Rows {
-                let rekeyed: Rows = rows
-                    .iter()
-                    .map(|(key, columns)| {
-                        let parts = group_key_parts(key);
-                        assert_eq!(parts.len(), group_by.len(), "group key {key:?}");
-                        let values: Vec<Option<String>> = group_by
-                            .iter()
-                            .zip(parts)
-                            .map(|(c, part)| match comparison_for(c) {
-                                Comparison::DecimalByValue => Some(decimal_key(&part)),
-                                _ => Some(part),
-                            })
-                            .collect();
-                        (crate::model::group_key(&values), columns.clone())
-                    })
-                    .collect();
-                assert_eq!(
-                    rekeyed.len(),
-                    rows.len(),
-                    "two groups of one value: {rows:?}"
-                );
-                rekeyed
-            };
+            let by_value: Vec<bool> = group_by
+                .iter()
+                .map(|c| comparison_for(c) == Comparison::DecimalByValue)
+                .collect();
+            let rekey = |rows: &Rows| rekey_group_keys(rows, &by_value);
             (
                 std::borrow::Cow::Owned(rekey(target)),
                 std::borrow::Cow::Owned(rekey(sql)),
@@ -1219,6 +1197,35 @@ pub fn compare(
         definition_states: Vec::new(),
         program: format!("{program:#?}"),
     }
+}
+
+/// `rows` re-keyed so each group-key part flagged in `by_value` (a `numeric`
+/// key, ADR-0020) is one text per value. Both sides hold one row per value
+/// (the target's key is its primary key, the oracle's a `GROUP BY`), so two
+/// rows keyed alike here is a harness bug that would hide one of them.
+fn rekey_group_keys(rows: &Rows, by_value: &[bool]) -> Rows {
+    let rekeyed: Rows = rows
+        .iter()
+        .map(|(key, columns)| {
+            let parts = group_key_parts(key);
+            assert_eq!(parts.len(), by_value.len(), "group key {key:?}");
+            let values: Vec<Option<String>> = by_value
+                .iter()
+                .zip(parts)
+                .map(|(by_value, part)| match by_value {
+                    true => Some(decimal_key(&part)),
+                    false => Some(part),
+                })
+                .collect();
+            (crate::model::group_key(&values), columns.clone())
+        })
+        .collect();
+    assert_eq!(
+        rekeyed.len(),
+        rows.len(),
+        "two groups of one value: {rows:?}"
+    );
+    rekeyed
 }
 
 /// The parts [`crate::model::group_key`] joined into `key`, each
@@ -1703,7 +1710,7 @@ async fn join_sql_oracle(
     pool: &Pool,
     def: &TransformDef,
     relation: &dyn Fn(&str, Option<&str>) -> String,
-) -> Result<(Rows, ExactFields), OracleError> {
+) -> Result<(Rows, ExactFields, Vec<bool>), OracleError> {
     let KeySpace::Join(join) = &def.key_space else {
         unreachable!("join_sql_oracle is only called on a JOIN");
     };
@@ -1731,7 +1738,37 @@ async fn join_sql_oracle(
         rows.insert(group_key(&values), by_column);
     }
     evaluate_exact(&client, &mut rows, &exact).await?;
-    Ok((rows, exact))
+    // The keys' live types: a source re-type changes them under the
+    // program's recorded column types.
+    let key_types = join
+        .group_by
+        .iter()
+        .map(|key| {
+            format!(
+                "pg_typeof({}.{})::text",
+                quote_ident(&key.table),
+                quote_ident(&key.column)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let key_is_numeric = match client
+        .query_opt(
+            format!(
+                "select {key_types} from {} limit 1",
+                join_from(def, relation)
+            )
+            .as_str(),
+            &[],
+        )
+        .await?
+    {
+        Some(row) => (0..groups)
+            .map(|i| row.get::<_, String>(i) == "numeric")
+            .collect(),
+        None => vec![false; groups],
+    };
+    Ok((rows, exact, key_is_numeric))
 }
 
 /// Runs [`render_join_one_to_one_select`] and keys its rows the way
@@ -1903,17 +1940,29 @@ pub async fn check_over(
     let relation =
         |table: &str, schema: Option<&str>| chained_relation(program, &upstreams, table, schema);
     // A `JOIN`'s oracle is its own `JOIN … GROUP BY` query over the
-    // two tables, compared byte for byte.
+    // two tables; a cell compares exactly and a `numeric` group key by value.
     if matches!(def.key_space, KeySpace::Join(_)) {
-        let (sql, exact) = join_sql_oracle(pool, def, &relation).await?;
+        let (sql, exact, key_is_numeric) = join_sql_oracle(pool, def, &relation).await?;
         let comparison_for = |column: &str| {
             exact
                 .get(column)
                 .map(|(kind, func)| exact_comparison(*kind, *func))
                 .unwrap_or(Comparison::Exact)
         };
+        // ADR-0020: a `JOIN` group holds an equal value, so a `numeric` key
+        // whose text a re-type re-rendered (`3` and `3.00`) is one group.
+        let (target, sql) = match key_is_numeric.contains(&true) {
+            true => (
+                std::borrow::Cow::Owned(rekey_group_keys(target, &key_is_numeric)),
+                std::borrow::Cow::Owned(rekey_group_keys(&sql, &key_is_numeric)),
+            ),
+            false => (
+                std::borrow::Cow::Borrowed(target),
+                std::borrow::Cow::Owned(sql),
+            ),
+        };
         return Ok(OracleReport {
-            target_vs_sql: diff(&def.target, &sql, target, &comparison_for),
+            target_vs_sql: diff(&def.target, &sql, &target, &comparison_for),
             definition_states: Vec::new(),
             program: format!("{program:#?}"),
         });
@@ -1940,6 +1989,28 @@ mod tests {
     use trellis::dev::defs::ast::Operator;
 
     /// Each rendering of one `numeric` value keys one group.
+    /// ADR-0020: a `numeric` group-key part re-keys to one text per value;
+    /// a part not flagged stays exact.
+    #[test]
+    fn rekey_group_keys_equates_numeric_parts_only() {
+        let rows = |key: String| -> Rows {
+            BTreeMap::from([(
+                key,
+                BTreeMap::from([("n".to_string(), Some("1".to_string()))]),
+            )])
+        };
+        let key = |a: &str, b: &str| crate::model::group_key(&[Some(a.into()), Some(b.into())]);
+        let by_value = [true, false];
+        assert_eq!(
+            rekey_group_keys(&rows(key("3.00", "x.0")), &by_value),
+            rekey_group_keys(&rows(key("3", "x.0")), &by_value)
+        );
+        assert_ne!(
+            rekey_group_keys(&rows(key("3", "x.0")), &by_value),
+            rekey_group_keys(&rows(key("3", "x")), &by_value)
+        );
+    }
+
     #[test]
     fn a_decimal_key_is_one_text_per_value() {
         assert_eq!(decimal_key("0.00"), "0");

@@ -938,8 +938,11 @@ concurrency.
     day 24 hours): `MIN`/`MAX` keep one of a tie's spellings, and a
     `SUM`/`AVG` moving to an equal value (`30 days` to `1 mon`) keeps its old
     one.
-- **A `JOIN` aggregate compares exactly**, except a float or `interval`
-  `SUM`/`AVG` by value as above: its `numeric` sums carry Postgres's own scale.
+- **A `JOIN` aggregate holds an equal value** like any aggregate
+  ([ADR-0020](decisions/0020-type-identity.md#an-aggregate-or-join-target-holds-an-equal-value)):
+  a `numeric` group key compares by value, a float or `interval` `SUM`/`AVG` as
+  above, and every other cell exactly (its `numeric` sums carry Postgres's own
+  scale). A 1-1 `JOIN` compares exact text.
 - **A column present on one side and absent on the other is a divergence,** not a
   missing-key skip — this is how an unwritten derived cell surfaces.
 
