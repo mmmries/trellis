@@ -933,7 +933,7 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("\"a.b\" holds a '.'"), "{message}");
         assert!(
-            message.contains("run `trellis uninstall` with the release that owns it"),
+            message.contains("uninstall it with the release that owns it"),
             "{message}"
         );
         assert!(

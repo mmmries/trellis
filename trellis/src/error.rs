@@ -189,10 +189,9 @@ impl crate::error_code::Message for Error {
                 f,
                 "invalid trellis configuration: instance schema name {schema:?} holds a '.', \
                  which is not supported, since Trellis addresses a table as \
-                 '<schema>.<table>'; an instance already under this name can't be upgraded: \
-                 run `trellis uninstall` with the release that owns it (this drops its \
-                 targets), then migrate under a name without a '.' and define the \
-                 transforms again"
+                 '<schema>.<table>'; to leave an instance already under this name, \
+                 uninstall it with the release that owns it (this drops its targets), \
+                 then migrate under a name without a '.' and define the transforms again"
             ),
         }
     }

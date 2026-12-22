@@ -33,9 +33,10 @@ is on the path (sources and targets are always schema-qualified). Resolution and
 `Config`'s `Display` impl gives a one-line summary for logging.
 
 `config::validate_schema_name` rejects an unusable name before it reaches SQL:
-empty or all-whitespace, containing a NUL byte or a `.` (Trellis splits unquoted `<schema>.<table>` strings on the first dot), or longer than Postgres's
-63-byte `NAMEDATALEN` limit (which Postgres would silently truncate, risking a
-collision between two configured names). Beyond that the character set is
+empty or all-whitespace, containing a NUL byte or a `.` (Trellis splits
+unquoted `<schema>.<table>` strings on the first dot), or longer than
+Postgres's 63-byte `NAMEDATALEN` limit (which Postgres would silently
+truncate, risking a collision between two configured names). Beyond that the character set is
 unrestricted — every place the name reaches SQL goes through
 `pool::quote_ident` as a quoted identifier, so Postgres decides what's
 acceptable. `Config`'s `dsn` and `schema` fields are private, and every
