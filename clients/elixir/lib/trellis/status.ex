@@ -802,11 +802,12 @@ defmodule Trellis.RingWarning do
   Why the ring is large or old, in a `Trellis.RingStatus`'s `warning`:
   `kind` is `:drain_behind` (`tables` names the source tables of the oldest
   pending changes), `:reclaim_waiting` (`writers` and `lockers` name what
-  holds the slot rotation waits on) or `:over_bound`. Each list is empty for
-  the kinds that don't carry it.
+  holds the slot rotation waits on), `:over_bound`, or `:unknown` for a
+  warning added since this binding was built. Each list is empty for the
+  kinds that don't carry it.
   """
 
-  @type kind :: :drain_behind | :reclaim_waiting | :over_bound
+  @type kind :: :drain_behind | :reclaim_waiting | :over_bound | :unknown
 
   @type t :: %__MODULE__{
           kind: kind(),

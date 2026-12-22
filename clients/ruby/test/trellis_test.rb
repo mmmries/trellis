@@ -92,7 +92,9 @@ class TrellisTest < Minitest::Test
     assert_raises(Trellis::ParseError) { Trellis.define("DROP gadget_prices") }
   end
 
-  def test_ring_warn_bytes_reaches_the_ring_status_and_each_status_that_carries_it
+  # The shared cluster's ring holds whatever earlier tests left undrained, so
+  # only the bound is fixed.
+  def test_ring_warn_bytes_reaches_the_ring_status
     Trellis.connect(url: TestCluster.dsn, ring_warn_bytes: 12_345)
     Trellis.migrate
 
@@ -100,7 +102,6 @@ class TrellisTest < Minitest::Test
     assert_instance_of Trellis::RingStatus, ring
     assert_equal 12_345, ring.warn_bytes
     assert_operator ring.bytes, :>=, 0
-    assert_nil ring.oldest_undrained_age_ms
   end
 
   def test_config_reads_back_the_options_the_handle_connected_with_but_never_the_url
