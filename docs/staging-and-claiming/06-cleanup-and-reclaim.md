@@ -35,9 +35,9 @@ order:
 3. **(b) Every row is applied.** No row of the slot has a `row_txid` at or past
    `xmax(S_P)`, or in `xip(S_P)` below `rot_xid`, where `S_P` is the fence of
    the contiguous drained prefix `P`. Every other row is visible in `S_P`, so
-   its batch is drained. With no fence at or below `P` (a restore), `S_P` is
-   the empty snapshot: only an empty slot passes. The slot's `row_txid` index
-   answers both probes. The slot batch `P + 1` owns by its tag is excluded
+   its batch is drained. With no fence at or below `P` (genesis, a restore),
+   `S_P` is the empty snapshot: only an empty slot passes. The slot's
+   `row_txid` index answers both probes. The slot batch `P + 1` owns by its tag is excluded
    ([03](03-sealing-and-the-fence.md#the-scoping-bug-worth-knowing-about)).
 
 (b) never runs on a snapshot taken before (a) passed or (c) was granted: that
