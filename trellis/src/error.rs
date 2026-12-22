@@ -72,6 +72,11 @@ pub enum Error {
     /// release version, not older than this binary, or older than 0.2.0,
     /// the first release that restores a queue. Nothing changed.
     RollbackTarget(String),
+    /// The configured instance schema name holds a `.`. Trellis addresses a
+    /// table as the unquoted `<schema>.<table>` string, so the name is
+    /// refused before any connection, also for an instance that already
+    /// exists under it. Carries the configured name.
+    DottedInstanceSchema(String),
 }
 
 impl Error {
@@ -98,6 +103,7 @@ impl Error {
             Error::SchemaDump(_) => ErrorCode::Internal,
             Error::TakeoverTimeout { .. } => ErrorCode::Timeout,
             Error::RollbackTarget(_) => ErrorCode::Validation,
+            Error::DottedInstanceSchema(_) => ErrorCode::Validation,
         }
     }
 
@@ -118,6 +124,7 @@ impl Error {
             Error::SchemaDump(..) => ErrorId(232),
             Error::TakeoverTimeout { .. } => ErrorId(256),
             Error::RollbackTarget(..) => ErrorId(257),
+            Error::DottedInstanceSchema(..) => ErrorId(260),
         }
     }
 }
@@ -178,6 +185,14 @@ impl crate::error_code::Message for Error {
                 first = crate::takeover::FIRST_CLAIM_RELEASE,
             ),
             Error::RollbackTarget(msg) => write!(f, "refusing to roll back: {msg}"),
+            Error::DottedInstanceSchema(schema) => write!(
+                f,
+                "invalid trellis configuration: instance schema name {schema:?} holds a '.', \
+                 which is not supported, since Trellis addresses a table as \
+                 '<schema>.<table>'; to leave an instance already under this name, \
+                 uninstall it with the release that owns it (this drops its targets), \
+                 then migrate under a name without a '.' and define the transforms again"
+            ),
         }
     }
 }
@@ -211,7 +226,8 @@ impl std::error::Error for Error {
             | Error::RestoreDefinition { .. }
             | Error::SchemaDump(_)
             | Error::TakeoverTimeout { .. }
-            | Error::RollbackTarget(_) => None,
+            | Error::RollbackTarget(_)
+            | Error::DottedInstanceSchema(_) => None,
         }
     }
 }
