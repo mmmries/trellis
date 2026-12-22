@@ -40,6 +40,12 @@ fn main() {
     for file in ["trellis/Cargo.toml", "Cargo.lock", "testkit/src/cluster.rs"] {
         println!("cargo:rerun-if-changed={}", workspace.join(file).display());
     }
+    // Directory lines catch added files; per-file lines catch a rename that
+    // keeps its old mtime (`git mv`), which a directory scan can miss: the old
+    // path vanishing always reruns the script.
+    for file in &files {
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
     files.sort();
     // `DefaultHasher::new()` is unkeyed: the same input gives the same value on
     // every run of one toolchain, which is all a cache key needs. Paths are
