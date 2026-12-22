@@ -1787,8 +1787,9 @@ mod tests {
         .await;
         by_index("the pending read", &pending);
 
-        let (idle, pinned) = crate::staging::seal::idle_probe_plan(&mut client).await;
-        assert!(pinned, "the idle probe is pinned under a fence");
+        let idle = crate::staging::seal::idle_probe_plan(&mut client)
+            .await
+            .expect("the idle probe's plan");
         by_index("the idle rule's probe", &idle);
 
         let gauges = crate::staging::ring_gauges::plan(&client).await;

@@ -694,6 +694,52 @@ async fn the_window_reads_a_large_slot_through_the_index() {
     );
 }
 
+/// Every line of `plan` that reads `seg_{slot}`, and the index conditions
+/// under them: an index scan on `row_txid` with no filter, never a
+/// sequential scan.
+fn reads_slot_only_by_index_cond(plan: &str, slot: i16) -> bool {
+    let table = format!(" on seg_{slot} ");
+    let scans: Vec<&str> = plan
+        .lines()
+        .filter(|line| line.contains(&table) || line.ends_with(&format!(" on seg_{slot}")))
+        .collect();
+    !scans.is_empty()
+        && scans.iter().all(|line| line.contains("Index"))
+        && !plan.contains("Filter: ((row_txid")
+}
+
+/// The idle rule finds a row its newest fence doesn't show through the
+/// slot's `row_txid` index, never by reading the slot: without statistics
+/// an `exists` would plan a sequential scan that reads every older row
+/// first, a cost that grows with the slot. Both arms, the range and the
+/// in-progress list. Asserts plan shape only. ~200k rows.
+#[tokio::test]
+async fn the_idle_rule_probes_a_large_slot_through_the_index() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+
+    insert_rows(&c, 0, 200_000).await;
+    seal_and_fence(&mut c).await; // 1, slot 0 holds 200k rows, all fenced
+    assert!(pass(&mut c).await.contains(&0));
+
+    let plan = seal::idle_probe_plan(&mut c).await.expect("plan");
+    eprintln!("--- no in-progress list\n{plan}");
+    assert!(reads_slot_only_by_index_cond(&plan, 0), "{plan}");
+    assert!(plan.contains("Index Cond: (row_txid >= "), "{plan}");
+
+    fabricate_xip(&c, 1, 300).await;
+    let plan = seal::idle_probe_plan(&mut c).await.expect("plan");
+    eprintln!("--- 300 in-progress literals\n{plan}");
+    assert!(reads_slot_only_by_index_cond(&plan, 0), "{plan}");
+    assert!(plan.contains("Index Cond: (row_txid = ANY"), "{plan}");
+    assert_eq!(
+        enable_seqscan(&c).await,
+        "on",
+        "the pin outlived its transaction"
+    );
+}
+
 async fn enable_seqscan(c: &Client) -> String {
     c.query_one("select current_setting('enable_seqscan')", &[])
         .await
