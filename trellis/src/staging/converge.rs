@@ -217,9 +217,10 @@ fn last_statement(rows: &[RegistryRow], token: &str, held: HeldScope) -> String 
         .filter_map(|r| r.tag)
         .collect();
     // The rows `S_N` doesn't show are one `union all` arm per test
-    // ([`FenceXids::unseen_arms`]), not an `or` in one `where`: an `or` of the
-    // range and the in-progress list plans a full index scan that filters
-    // every entry, where each test alone is an index condition.
+    // ([`FenceXids::unseen_arms`]), not an `or` in one `where`: each test
+    // alone is a plain index scan the `exists` can stop on at the first gating
+    // row, where an `or` plans a `BitmapOr` that collects every unseen row
+    // first. Duplicates across arms don't matter under `exists`.
     let tail = per_ring_table(" union all ", |slot, table| match newest {
         Some(n) if !whole.contains(&slot) => {
             super::seal::FenceXids::of(n.fence.as_deref().expect("fenced"))

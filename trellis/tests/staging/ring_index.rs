@@ -740,13 +740,13 @@ async fn the_idle_rule_probes_a_large_slot_through_the_index() {
     );
 }
 
-/// The lines of `plan` that read `seg_{slot}`: an index scan on `row_txid`
-/// whose `row_txid` test is an `Index Cond` and never a `Filter`. A slot with
-/// no index yet (an empty one) is not asked.
+/// Whether every scan of `seg_0` in `plan` (each arm, aliased or not) is a
+/// plain index scan on `row_txid` whose `row_txid` test is an `Index Cond`,
+/// never a `Filter`.
 fn slot_zero_probed_by_index_cond(plan: &str) -> bool {
     let lines: Vec<&str> = plan.lines().collect();
     let scans: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].ends_with(" on seg_0"))
+        .filter(|&i| lines[i].ends_with(" on seg_0") || lines[i].contains(" on seg_0 "))
         .collect();
     !scans.is_empty()
         && scans.iter().all(|&i| {
@@ -765,9 +765,8 @@ fn slot_zero_probed_by_index_cond(plan: &str) -> bool {
 
 /// The convergence check's last statement finds the tail's rows the newest
 /// fence doesn't show through each fenced slot's `row_txid` index, as the
-/// idle rule does: one index condition per arm (the range, the in-progress
-/// list), never an `or` that filters a full index scan. Asserts plan shape
-/// only. ~200k rows.
+/// idle rule does: one plain index scan per arm (the range, the in-progress
+/// list), not an `or`'s `BitmapOr`. Asserts plan shape only. ~200k rows.
 #[tokio::test]
 async fn the_converge_tail_probes_a_large_slot_through_the_index() {
     let cluster = TestCluster::start();
