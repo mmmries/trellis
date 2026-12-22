@@ -474,8 +474,9 @@ beside them run on every `cargo test`.
   tables Trellis doesn't track, and `CHECKPOINT`s, interleaved with the program
   never change the converged state.
 - **Held keys** (`tests/held_keys.rs`). Programs whose rows make a plain 1-1
-  field or a 1-1 `JOIN` or star field raise, and the fuse that quarantines a
-  definition (§10, "The oracle and erroring rows").
+  field, a 1-1 `JOIN` or star field, or a plain aggregate's field raise, and
+  the fuse that quarantines a definition (§10, "The oracle and erroring
+  rows").
 - **Isolation** (`tests/held_keys.rs`,
   `property_a_definition_failing_in_combination_stalls_no_other`). A
   held-key program plus a table `iso` read by `iso_d` and a sibling `iso_s`
@@ -1442,6 +1443,17 @@ needs no restart. Linux only (the preload is `LD_PRELOAD`); on macOS set
   whole-transform fuse trip together at the fifth held row. Each op writes
   one table, so the row a hold freezes doesn't depend on paging. A held key
   of a joined table needs a failure outside class 22, which no tier draws.
+  Its group-basis family (`property_held_keys_of_a_group_target_follow_the_model`)
+  wraps the quotient in a plain aggregate's `SUM`, `AVG` or `COUNT` and adds
+  group moves. Its model tracks the source row each key contributes: a
+  held key keeps the row the last check read for it (none if it had
+  none) through later changes, moves, deletes and revivals, until a
+  `TRUNCATE` clears every group. The oracle groups those rows. The
+  programs reach no whole-group rewrite, which would count a held key's
+  live row ([held keys](transforms.md#held-keys)): no release, backfill,
+  partition or `MIN`/`MAX`. The table's first seed never raises, since the
+  build runs beside the first op. Its fuse family trips the
+  whole-transform fuse, the only one an aggregate has.
   Only these key spaces are modelled for a row that fails alone; every
   other tier keeps its draws raise-free. Rows that fail only in combination
   are the isolation family's, which needs no model of them: the definition

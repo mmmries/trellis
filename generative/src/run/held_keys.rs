@@ -12,9 +12,11 @@
 //! the key is parked, so the key stays held however its source row changes.
 //! Once the definition holds [`TRANSFORM_FUSE`] keys the whole-transform
 //! fuse trips: it goes `quarantined` and its target holds its current value.
-//! [`DefModel`] is that contract, step by step; the run compares each target
-//! with it after every op, and checks that `Trellis::status` and
-//! `Trellis::sample_quarantined` report exactly the keys it holds.
+//! [`DefModel`] is that contract, step by step; [`GroupModel`] is a plain
+//! aggregate's, where a held key's last applied contribution stays in its
+//! group. The run compares each target with its model after every op, and
+//! checks that `Trellis::status` and `Trellis::sample_quarantined` report
+//! exactly the keys it holds.
 //!
 //! A held key blocks every engine convergence wait, so the run quiesces with
 //! [`HeldKeys::Settle`]: everything but the held keys' parked changes drains.
@@ -97,15 +99,7 @@ impl DefModel {
     /// What the definition should report about its held keys, every one a
     /// key of `table`, its `FROM` table.
     pub fn expectation(&self, table: &str) -> HeldExpectation {
-        HeldExpectation {
-            status: if self.quarantined {
-                "quarantined"
-            } else {
-                "live"
-            },
-            keys: self.held.clone(),
-            table: table.to_string(),
-        }
+        HeldExpectation::new(self.quarantined, &self.held, table)
     }
 
     pub fn is_quarantined(&self) -> bool {
@@ -115,6 +109,119 @@ impl DefModel {
     pub fn held(&self) -> &BTreeSet<String> {
         &self.held
     }
+}
+
+/// One plain aggregate (group basis) definition's held keys, as the
+/// engine's contract has them after each settled check
+/// (`docs/transforms.md#held-keys`, "Aggregate"): a held key's changes are
+/// skipped, so its last applied contribution stays in the group it was in,
+/// and every other key keeps applying. The model tracks which source row
+/// each key contributes; the run groups those rows
+/// ([`oracle::group_sql_oracle_over`]) for the expected target.
+///
+/// Whole-group rewrites (another key's release, a page's `Recompute`, the
+/// `MIN`/`MAX` probe, partition correction, a backfill, a rebuild) count a
+/// held key's live row instead. The held-key programs reach none of them:
+/// they release nothing, request nothing, draw no partitions, and draw no
+/// `MIN`/`MAX` field, which [`GroupModel::step`] asserts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupModel {
+    /// The keys it holds.
+    held: BTreeSet<String>,
+    /// Each held key's source row (`row_to_json` text) when it was held,
+    /// its contribution since; a key that had none isn't here.
+    frozen: BTreeMap<String, String>,
+    /// The source rows the last check read.
+    last_images: BTreeMap<String, String>,
+    /// The target the last check expected.
+    last_expected: Rows,
+    /// Whether the whole-transform fuse tripped.
+    quarantined: bool,
+}
+
+impl GroupModel {
+    /// The source rows the target should aggregate once the source reads
+    /// `images`, with `raised` the keys whose row alone raises
+    /// ([`oracle::group_raised_keys`]), or `None` once the fuse tripped
+    /// before this check: the target then holds [`GroupModel::last_expected`].
+    ///
+    /// A raising key not yet held is held now, contributing the row the
+    /// last check read for it (nothing if it had none). A held key keeps
+    /// that contribution whatever its source row now reads, until a
+    /// `TRUNCATE` of the source (`truncated`) clears every group, its held
+    /// keys' contributions with them; the keys stay held. Every other key
+    /// contributes its row in `images`. Pass the expected target to
+    /// [`GroupModel::record`] before the next step.
+    pub fn step(
+        &mut self,
+        def: &trellis::dev::defs::ast::TransformDef,
+        images: BTreeMap<String, String>,
+        raised: BTreeSet<String>,
+        truncated: bool,
+    ) -> Option<Vec<String>> {
+        if self.quarantined {
+            return None;
+        }
+        if truncated {
+            self.frozen.clear();
+        }
+        for key in raised {
+            if self.held.insert(key.clone())
+                && let Some(image) = self.last_images.get(&key)
+            {
+                self.frozen.insert(key, image.clone());
+            }
+        }
+        assert!(
+            self.held.is_empty() || !reads_an_extreme(def),
+            "{:?} holds a key and has a MIN/MAX field, whose probe counts a held key's \
+             live row: the group-basis held-key model doesn't cover it",
+            def.target
+        );
+        let mut contributing: Vec<String> = images
+            .iter()
+            .filter(|(key, _)| !self.held.contains(*key))
+            .map(|(_, image)| image.clone())
+            .collect();
+        contributing.extend(self.frozen.values().cloned());
+        self.last_images = images;
+        self.quarantined = self.held.len() >= TRANSFORM_FUSE;
+        Some(contributing)
+    }
+
+    /// Records the target this check expected.
+    pub fn record(&mut self, expected: Rows) {
+        self.last_expected = expected;
+    }
+
+    /// The target the last check expected.
+    pub fn last_expected(&self) -> &Rows {
+        &self.last_expected
+    }
+
+    /// What the definition should report about its held keys, every one a
+    /// key of `table`, its source.
+    pub fn expectation(&self, table: &str) -> HeldExpectation {
+        HeldExpectation::new(self.quarantined, &self.held, table)
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined
+    }
+
+    pub fn held(&self) -> &BTreeSet<String> {
+        &self.held
+    }
+}
+
+/// Whether any of `def`'s fields calls `MIN` or `MAX`.
+fn reads_an_extreme(def: &trellis::dev::defs::ast::TransformDef) -> bool {
+    fn calls(expr: &trellis::dev::defs::ast::Expr) -> bool {
+        matches!(expr, trellis::dev::defs::ast::Expr::FunctionCall { name, .. }
+            if name == "MIN" || name == "MAX")
+            || expr.children().into_iter().any(calls)
+    }
+    def.fields.iter().any(|field| calls(&field.expr))
 }
 
 /// A definition's expected status and held keys.
@@ -129,6 +236,14 @@ pub struct HeldExpectation {
 }
 
 impl HeldExpectation {
+    fn new(quarantined: bool, held: &BTreeSet<String>, table: &str) -> Self {
+        HeldExpectation {
+            status: if quarantined { "quarantined" } else { "live" },
+            keys: held.clone(),
+            table: table.to_string(),
+        }
+    }
+
     /// Whether `reported` says exactly this: the status, `held_keys.count`,
     /// the keys `sample_quarantined` lists, and their table.
     pub fn matches(&self, reported: &HeldKeyReport) -> bool {
@@ -227,6 +342,7 @@ async fn run(
         }
     }
     let mut models: BTreeMap<String, DefModel> = BTreeMap::new();
+    let mut group_models: BTreeMap<String, GroupModel> = BTreeMap::new();
     // `iso_d`'s target as the last check before the pair read it.
     let mut before_pair: Option<Rows> = None;
     let mut paused_alone = 0;
@@ -272,7 +388,31 @@ async fn run(
                 def.key_space,
                 KeySpace::OneToOne | KeySpace::JoinOneToOne(_)
             ) && def.source_key.is_none();
-            let report = if modelled && !excused(&def.target) {
+            let grouped =
+                matches!(def.key_space, KeySpace::Aggregate { .. }) && def.source_key.is_none();
+            let report = if grouped && !excused(&def.target) {
+                let images = oracle::source_row_images(pool, def, &source.pk_col)
+                    .await
+                    .map_err(|e| RunError::Oracle(format!("{e:?}")))?;
+                let raised = oracle::group_raised_keys(pool, def, &images)
+                    .await
+                    .map_err(|e| RunError::Oracle(format!("{e:?}")))?;
+                let truncated = matches!(op, Op::Truncate { table, .. } if *table == def.source);
+                let model = group_models.entry(def.target.clone()).or_default();
+                let expected = match model.step(def, images, raised, truncated) {
+                    Some(contributing) => {
+                        let contributing: Vec<&str> =
+                            contributing.iter().map(String::as_str).collect();
+                        oracle::group_sql_oracle_over(pool, def, &contributing)
+                            .await
+                            .map_err(|e| RunError::Oracle(format!("{e:?}")))?
+                    }
+                    None => model.last_expected().clone(),
+                };
+                model.record(expected.clone());
+                let target = oracle::target_fields(target, &source.pk_col);
+                oracle::compare(program, def, &source_columns, &target, &expected)
+            } else if modelled && !excused(&def.target) {
                 let join = matches!(def.key_space, KeySpace::JoinOneToOne(_));
                 let (rows, raised) = if join {
                     oracle::join_one_to_one_sql_oracle_per_row(pool, def, &source.pk_col).await
@@ -351,6 +491,11 @@ async fn run(
             let expected = models
                 .get(&def.target)
                 .map(|model| model.expectation(&def.source))
+                .or_else(|| {
+                    group_models
+                        .get(&def.target)
+                        .map(|model| model.expectation(&def.source))
+                })
                 .unwrap_or(HeldExpectation {
                     status: "live",
                     keys: BTreeSet::new(),
@@ -392,8 +537,10 @@ async fn run(
     }
 
     Ok(HeldKeySummary {
-        held: models.values().map(|m| m.held().len()).sum(),
-        quarantined: models.values().filter(|m| m.is_quarantined()).count(),
+        held: models.values().map(|m| m.held().len()).sum::<usize>()
+            + group_models.values().map(|m| m.held().len()).sum::<usize>(),
+        quarantined: models.values().filter(|m| m.is_quarantined()).count()
+            + group_models.values().filter(|m| m.is_quarantined()).count(),
         paused_alone,
     })
 }
@@ -506,6 +653,84 @@ mod tests {
             at_trip
         );
         assert_eq!(model.held().len(), TRANSFORM_FUSE);
+    }
+
+    fn images(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, image)| (key.to_string(), image.to_string()))
+            .collect()
+    }
+
+    fn aggregate(fields: &[&str]) -> trellis::dev::defs::ast::TransformDef {
+        let text = format!(
+            "TRANSFORM g FROM t0 GROUP BY c6 SELECT c6 AS c6, {}",
+            fields.join(", ")
+        );
+        trellis::dev::defs::parse(&text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
+    }
+
+    #[test]
+    fn a_held_group_key_contributes_its_row_from_the_check_before_its_hold() {
+        let def = aggregate(&["SUM(c1) AS s"]);
+        let mut model = GroupModel::default();
+        let contributing = |model: &mut GroupModel, now, raised, truncated| {
+            let mut rows = model
+                .step(&def, images(now), keys(raised), truncated)
+                .expect("live");
+            rows.sort();
+            rows
+        };
+        // Key 2 raises on insert: held, contributing nothing.
+        assert_eq!(
+            contributing(&mut model, &[("1", "a"), ("2", "b!")], &["2"], false),
+            ["a"]
+        );
+        // Key 1 raises on update: its row from the last check stays, through
+        // a fix and a delete; key 2's later rows stay out.
+        assert_eq!(
+            contributing(&mut model, &[("1", "a!"), ("2", "b")], &["1"], false),
+            ["a"]
+        );
+        assert_eq!(
+            contributing(&mut model, &[("3", "c")], &[], false),
+            ["a", "c"]
+        );
+        assert_eq!(model.expectation("t0").keys, keys(&["1", "2"]));
+        // A truncate clears the held rows; the keys stay held.
+        assert_eq!(
+            contributing(&mut model, &[], &[], true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            contributing(&mut model, &[("1", "a2"), ("4", "d")], &[], false),
+            ["d"]
+        );
+        assert_eq!(model.expectation("t0").status, "live");
+    }
+
+    #[test]
+    fn a_group_targets_fuse_freezes_it_at_the_trip() {
+        let def = aggregate(&["COUNT(*) AS n"]);
+        let mut model = GroupModel::default();
+        let raised = ["1", "2", "3", "4", "5"];
+        let now: Vec<(&str, &str)> = raised.iter().map(|k| (*k, "x")).collect();
+        assert_eq!(
+            model.step(&def, images(&now), keys(&raised), false),
+            Some(Vec::new())
+        );
+        assert!(model.is_quarantined());
+        model.record(rows(&[("g", "0")]));
+        assert_eq!(model.step(&def, images(&[]), keys(&["6"]), false), None);
+        assert_eq!(model.last_expected(), &rows(&[("g", "0")]));
+        assert_eq!(model.held().len(), TRANSFORM_FUSE);
+    }
+
+    #[test]
+    #[should_panic(expected = "MIN/MAX")]
+    fn a_held_key_of_a_group_target_with_an_extreme_is_out_of_the_model() {
+        let def = aggregate(&["MAX(c1) AS m"]);
+        GroupModel::default().step(&def, images(&[("1", "a")]), keys(&["1"]), false);
     }
 
     #[test]
