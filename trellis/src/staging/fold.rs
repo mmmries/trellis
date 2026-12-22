@@ -1,5 +1,6 @@
 //! The claim-time fold (stage 04): collapsing a sealed batch's
-//! fenced window into one record per `(src_table, key)`, entirely in SQL —
+//! fenced window into one record per `(src_table, key)`, and one per
+//! truncated `src_table`, entirely in SQL —
 //! ordered aggregates run in Postgres, not Rust-side aggregation. See
 //! docs/staging-and-claiming/04-claiming-and-the-fold.md#the-claim-time-fold
 //! and
@@ -115,12 +116,11 @@ pub struct FoldedChange {
     /// rather than the batch's creation timestamp (an idle active batch's
     /// age is unbounded).
     pub first_seen: SystemTime,
-    /// Whether any row in this group is a truncate sentinel (`bool_or(op =
-    /// 'truncate')`). Only the sentinel-key group
-    /// (see `append::TRUNCATE_SENTINEL_KEY`) is ever `true`: no real key's
-    /// rows carry `op = 'truncate'`. `compute` (`staging::apply`) uses
-    /// this to find, per drain, which `src_table`s were truncated, without
-    /// filtering `op` anywhere upstream of this one flag.
+    /// Whether this is a truncate's record. The fold groups `op =
+    /// 'truncate'` rows apart from every other row, so a source key that
+    /// spells `append::TRUNCATE_SENTINEL_KEY` folds into a record of its
+    /// own, beside the truncate's. `compute` (`staging::apply`) uses this to
+    /// find, per drain, which `src_table`s were truncated.
     pub is_truncate: bool,
     /// The FIRST (lowest `(lsn, change_id)`) prior image any of
     /// the group's `recompute` rows carried — see
@@ -203,7 +203,7 @@ const FOLD_COLUMNS: &str = "src_table, key, old_image::text as old_image, \
 
 /// Runs the claim-time fold over `seg_seq`'s fenced window, restricted to
 /// `bucket`. One [`FoldedChange`] per `(src_table, key)` present in that
-/// window.
+/// window, plus one per truncated `src_table`.
 ///
 /// Takes a `&Transaction` rather than any `GenericClient` so `SET LOCAL
 /// work_mem` can't silently evaporate on a bare autocommit `Client`. The
@@ -245,10 +245,10 @@ pub(crate) async fn fold_limited(
 /// `route` is a function of `(src_table, key)` alone, so every ring row of a
 /// key has the same page key, and a key never splits across pages.
 ///
-/// A truncate sentinel's `route` is `-1`, below every real key's (a real
-/// route is masked to 31 bits, never negative), so the clear always lands on
-/// page 1, before any key of the segment applies. Truncate segments seal with
-/// one bucket, so one worker runs their pages in order.
+/// A truncate's page route is `-1` (by `op`, not by key), below every real
+/// key's (a real route is masked to 31 bits, never negative), so the clear
+/// always lands on page 1, before any key of the segment applies. Truncate
+/// segments seal with one bucket, so one worker runs their pages in order.
 ///
 /// Stored per bucket in `drain_cursor` as the last key a committed page
 /// covered; the next page starts strictly after it.
@@ -259,19 +259,10 @@ pub struct PageKey {
     pub key: String,
 }
 
-/// `TRUNCATE_SENTINEL_KEY` bound as a query parameter, in a `static` so the
-/// parameter list can borrow it for any lifetime.
-static PAGE_SENTINEL_KEY: &str = super::append::TRUNCATE_SENTINEL_KEY;
-
 /// Pushes `after` onto `params` and returns the `and ...` clause keeping a
-/// ring row only if its page key sorts strictly after `after`, with the
-/// truncate sentinel already bound at `sentinel_idx`. Pushes nothing and
-/// returns an empty clause when `after` is `None`.
-fn push_after<'a>(
-    params: &mut Vec<&'a (dyn ToSql + Sync)>,
-    sentinel_idx: usize,
-    after: Option<&'a PageKey>,
-) -> String {
+/// ring row only if its page key sorts strictly after `after`. Pushes
+/// nothing and returns an empty clause when `after` is `None`.
+fn push_after<'a>(params: &mut Vec<&'a (dyn ToSql + Sync)>, after: Option<&'a PageKey>) -> String {
     let Some(after) = after else {
         return String::new();
     };
@@ -280,7 +271,7 @@ fn push_after<'a>(
     params.push(&after.key);
     let i = params.len() - 2;
     format!(
-        " and (case when key = ${sentinel_idx}::text then -1::bigint else route end, \
+        " and (case when op = 'truncate' then -1::bigint else route end, \
                src_table collate \"C\", key collate \"C\") \
              > (${i}::bigint, ${}::text collate \"C\", ${}::text collate \"C\")",
         i + 1,
@@ -332,14 +323,10 @@ pub(crate) async fn materialize_share(
         .collect();
     params.push(&bucket.bucket_count);
     params.push(&bucket.buckets);
-    params.push(&PAGE_SENTINEL_KEY);
-    let sentinel_idx = params.len();
-    let range = push_after(&mut params, sentinel_idx, after);
-    let page_route = format!(
-        ", case when filtered.key = ${sentinel_idx}::text then -1::bigint \
-               else min(route) end as page_route"
-    );
-    let sql = fold_sql(&window.sql, window.params.len(), &range, &page_route, "");
+    let range = push_after(&mut params, after);
+    let page_route = ", case when bool_or(op = 'truncate') then -1::bigint \
+                      else min(route) end as page_route";
+    let sql = fold_sql(&window.sql, window.params.len(), &range, page_route, "");
 
     txn.batch_execute(&format!("drop table if exists pg_temp.{PAGE_TABLE}"))
         .await?;
@@ -545,6 +532,11 @@ fn fold_sql(
     // `node_truncate` marker: the seal queued its node's
     // correction from it.
     //
+    // The groups are `(src_table, key, op = 'truncate')`, not `(src_table,
+    // key)`: the truncate's ring key is text a source key can spell, and
+    // folding such a row's changes into the truncate's group would read
+    // them as the truncate, at their later `lsn`.
+    //
     // ADR-0002's fold rule under I8: an image-less `delete` is
     // the key's final state within the window, whatever precedes it. So the
     // post-image arg-extreme (`last`) ranks image-bearing rows *and* every
@@ -606,13 +598,13 @@ fn fold_sql(
              {last}[1][4] as last_row_txid, \
              {group_sides} as group_sides{extra} \
          from filtered \
-         group by src_table, key{tail}"
+         group by src_table, key, op = 'truncate'{tail}"
     )
 }
 
 /// Merges several segments' already-folded change lists. Each element of
 /// `per_segment` is one segment's [`fold`] output, unique per `(src_table,
-/// key)`; `per_segment` must be ordered **ascending by seg_seq** (oldest
+/// key, is_truncate)`; `per_segment` must be ordered **ascending by seg_seq** (oldest
 /// segment first), since [`merge_pair`] assumes its `earlier` argument
 /// sealed before its `later` one.
 ///
@@ -627,10 +619,14 @@ fn fold_sql(
 /// (`ON CONFLICT DO UPDATE command cannot affect row a second time`).
 pub fn merge_folded_changes(per_segment: Vec<Vec<FoldedChange>>) -> Vec<FoldedChange> {
     let mut merged: Vec<FoldedChange> = Vec::new();
-    let mut index: HashMap<(String, String), usize> = HashMap::new();
+    let mut index: HashMap<(String, String, bool), usize> = HashMap::new();
     for segment in per_segment {
         for change in segment {
-            let dedup_key = (change.src_table.clone(), change.key.clone());
+            let dedup_key = (
+                change.src_table.clone(),
+                change.key.clone(),
+                change.is_truncate,
+            );
             match index.get(&dedup_key) {
                 Some(&i) => {
                     let earlier = std::mem::replace(&mut merged[i], change.clone());
@@ -1388,6 +1384,83 @@ mod plan_tests {
         let mut sorted_keys = keys.clone();
         sorted_keys.sort();
         assert_eq!(sorted_seen, sorted_keys, "every key exactly once: {seen:?}");
+    }
+
+    /// A source row keyed as the truncate marker, written after the
+    /// truncate, pages as a record of its own: the truncate's record sorts
+    /// first and the row's sorts by its real route, so a walk one record per
+    /// page, re-materializing from every cursor, sees each exactly once.
+    #[tokio::test]
+    async fn a_row_keyed_as_the_truncate_marker_pages_apart_from_the_truncate() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(&format!("set search_path to {DEFAULT_SCHEMA}, public"))
+            .await
+            .expect("set search_path");
+        let marker = super::super::TRUNCATE_SENTINEL_KEY;
+        let rows: Vec<(&str, &str)> = vec![
+            (marker, "truncate"),
+            (marker, "insert"),
+            ("k1", "insert"),
+            ("k2", "insert"),
+            ("k3", "insert"),
+        ];
+        for (i, (key, op)) in rows.iter().enumerate() {
+            client
+                .execute(
+                    "insert into seg_0 (src_table, key, op, lsn, new_image, src_changed, hop_gen) \
+                     values ('orders', $1, $2, ('0/' || to_hex($3::bigint))::pg_lsn, \
+                             case when $2 = 'insert' then '{\"v\": 1}'::jsonb end, now(), 0)",
+                    &[key, op, &(i as i64 + 1)],
+                )
+                .await
+                .expect("stage row");
+        }
+        let outcome = seal::seal(&mut client, "wake").await.expect("seal");
+
+        let mut after: Option<PageKey> = None;
+        let mut seen: Vec<(bool, String)> = Vec::new();
+        loop {
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
+            materialize_share(
+                &txn,
+                outcome.sealed_seg_seq,
+                &BucketFilter::all(),
+                after.as_ref(),
+            )
+            .await
+            .expect("materialize from the cursor");
+            txn.commit().await.expect("commit");
+            let (page, next) = read_page(&client, after.as_ref(), 1).await.expect("page");
+            seen.extend(page.into_iter().map(|c| (c.is_truncate, c.key)));
+            match next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+            assert!(
+                seen.len() <= rows.len(),
+                "the walk repeats records: {seen:?}"
+            );
+        }
+        assert_eq!(seen[0], (true, marker.to_string()), "the truncate first");
+        let mut rest: Vec<String> = seen[1..]
+            .iter()
+            .map(|(truncate, key)| {
+                assert!(!truncate, "{seen:?}");
+                key.clone()
+            })
+            .collect();
+        rest.sort();
+        let mut expected = vec![marker, "k1", "k2", "k3"];
+        expected.sort();
+        assert_eq!(rest, expected, "every row exactly once");
     }
 
     /// A ring slot refilled after reclaim still carries

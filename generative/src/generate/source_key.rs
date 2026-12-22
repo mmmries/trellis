@@ -8,7 +8,8 @@
 //! names the key. Each insert on the table writes a drawn key, and each
 //! update may also move its row to another key. The key values are the ones
 //! the key encoding turns on ([`KEY_PART_VALUES`]): `NULL`, `''`, `chr(1)`,
-//! a doubled `chr(1)` and the composite separator `chr(31)`.
+//! a doubled `chr(1)`, the composite separator `chr(31)` and the truncate
+//! marker's ring key.
 //!
 //! Two rows can now collide on the key, so [`resimulate`] recomputes the
 //! table's expectations: an insert or key move onto a live row's key fails
@@ -25,9 +26,19 @@ use crate::model::{Column, Op, OpOutcome, Program, SourceKey};
 /// The text values a key part draws, beside `NULL` where the column is
 /// nullable: the empty string, `chr(1)` (the build's `NULL` stand-in, which
 /// it doubles), a doubled `chr(1)`, one inside a longer string, `chr(31)`
-/// (the composite key's separator) and two plain values.
-pub const KEY_PART_VALUES: &[&str] =
-    &["", "\u{1}", "\u{1}\u{1}", "a\u{1}\u{1}", "\u{1f}", "a", "b"];
+/// (the composite key's separator), two plain values, and the truncate
+/// marker's ring key and its tail (after `''`, a composite key spelling it).
+pub const KEY_PART_VALUES: &[&str] = &[
+    "",
+    "\u{1}",
+    "\u{1}\u{1}",
+    "a\u{1}\u{1}",
+    "\u{1f}",
+    "a",
+    "b",
+    "\u{1f}trellis-truncate-sentinel",
+    "trellis-truncate-sentinel",
+];
 
 /// The class of a drawn key part, as the coverage floors count them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

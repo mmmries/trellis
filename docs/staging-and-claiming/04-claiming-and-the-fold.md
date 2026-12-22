@@ -141,7 +141,9 @@ one anyway ([02](02-the-staging-ring.md)).
 ## The claim-time fold
 
 The merge happens at **read** time: group the
-claimed batch's fenced window by `(table, key)` into one record each.
+claimed batch's fenced window by `(table, key)` into one record each. A
+`truncate` row groups apart, by `op`: its ring key is text a source key can
+spell, and a source row with that key must not fold into the truncate.
 
 Four rules are load-bearing:
 
@@ -304,9 +306,9 @@ leads with an integer and `key` breaks ties. Three properties follow:
   key, so the fold's whole-window rules (first old image, last new image, an
   image-less delete ending the key, born-and-died images) and quarantine's
   `(src_table, key, seg_seq)` parking hold per page.
-- **The truncate sentinel sorts first** (its route is `-1`), so the clear always
-  lands on page 1, before any key of the segment applies. A truncate segment has
-  one bucket, so one worker runs its pages in order.
+- **The truncate sentinel sorts first** (a `truncate` row pages at route `-1`), so
+  the clear always lands on page 1, before any key of the segment applies. A
+  truncate segment has one bucket, so one worker runs its pages in order.
 - **Cross-key order is arbitrary.**
 
 A resume folds only the keys after its cursor, but still against the **whole**
