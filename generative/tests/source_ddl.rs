@@ -11,7 +11,8 @@
 use generative::backend::{CaseDatabase, ManualBackend};
 use generative::gaps::Gap;
 use generative::generate::source_ddl::{
-    calls_collation_refusing_function, source_ddl_plan_for, with_text_comparison,
+    calls_collation_refusing_function, source_ddl_plan_for, with_numeric_passthrough,
+    with_text_comparison,
 };
 use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
@@ -1226,6 +1227,33 @@ async fn a_narrower_scale_that_only_re_renders_rewrites_the_one_to_one_text() {
         lead: 0,
         race_pass: false,
         events: vec![narrow(1, c1(&program)), narrow(3, c2(&program))],
+    };
+    for verdicts in run_plan(&program, plan).await {
+        assert_eq!(verdicts, [Verdict::Exact, Verdict::Exact]);
+    }
+}
+
+/// A 1-1 that passes `c1` through ([`with_numeric_passthrough`]) re-renders
+/// when `c1` alone narrows: `total = c1 + c2` keeps `c2`'s scale, so only the
+/// passthrough shows the new text (#2376).
+#[tokio::test(flavor = "multi_thread")]
+async fn narrowing_one_column_re_renders_its_one_to_one_passthrough() {
+    let program = with_numeric_passthrough(one_to_one_and_aggregate_program());
+    let narrower = SqlType::Numeric {
+        precision: 14,
+        scale: 1,
+    };
+    let plan = SourceDdlPlan {
+        lanes: 1,
+        lead: 0,
+        race_pass: false,
+        events: vec![event(
+            &program,
+            1,
+            retype(&c1(&program), narrower, false, RetypeShape::Narrow),
+            1,
+            false,
+        )],
     };
     for verdicts in run_plan(&program, plan).await {
         assert_eq!(verdicts, [Verdict::Exact, Verdict::Exact]);

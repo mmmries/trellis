@@ -30,11 +30,44 @@ type Draw = (u16, u8, usize, usize, usize, bool);
 /// comparing the `text` column ([`with_text_comparison`]).
 pub fn source_ddl_program() -> impl Strategy<Value = Program> {
     prop_oneof![
-        2 => super::trivial_program().boxed(),
+        2 => super::trivial_program().prop_map(with_numeric_passthrough).boxed(),
         2 => super::source_key::keyed_program(false).boxed(),
         3 => super::partitioned_program().boxed(),
-        3 => super::trivial_program().prop_map(with_text_comparison).boxed(),
+        3 => super::trivial_program()
+            .prop_map(|p| with_text_comparison(with_numeric_passthrough(p)))
+            .boxed(),
     ]
+}
+
+/// `program` with every 1-1 definition also passing its source's
+/// `numeric` columns through (`c1 AS c1`). `total = c1 + c2` takes the larger
+/// of the two columns' scales, so narrowing one column's scale leaves its
+/// text alone; a passthrough re-renders when its own column's scale changes,
+/// so the oracle checks that the 1-1 target carries the new text (#2376).
+pub fn with_numeric_passthrough(mut program: Program) -> Program {
+    for def in &mut program.defs {
+        if def.key_space != KeySpace::OneToOne {
+            continue;
+        }
+        let Some(table) = program.tables.iter().find(|t| t.name == def.source) else {
+            continue;
+        };
+        let numeric: Vec<String> = table
+            .columns
+            .iter()
+            .filter(|c| c.name != table.pk_col && c.value_type == ValueType::Numeric)
+            .map(|c| c.name.clone())
+            .collect();
+        for name in numeric {
+            if def.fields.iter().all(|f| f.name != name) {
+                def.fields.push(FieldDef {
+                    name: name.clone(),
+                    expr: Expr::Column(name),
+                });
+            }
+        }
+    }
+    program
 }
 
 /// The text values [`with_text_comparison`] writes: two a case-insensitive
