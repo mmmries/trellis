@@ -1065,9 +1065,9 @@ impl FenceXids {
         }
     }
 
-    /// [`Self::unseen_sql`] as its separate tests, each one an index can
+    /// The tests for a row the fence doesn't show, each one an index can
     /// serve alone: `column >= xmax`, and `column` in the in-progress list
-    /// when it isn't empty.
+    /// when it isn't empty. Their disjunction is "unseen".
     pub(crate) fn unseen_arms(&self, column: &str) -> Vec<String> {
         let mut arms = vec![format!("{column} >= {}", self.xmax)];
         if !self.xip.is_empty() {
@@ -1075,23 +1075,6 @@ impl FenceXids {
         }
         arms
     }
-
-    /// SQL over the `xid8` `column`: true when the fence doesn't show it,
-    /// `column >= xmax` or `column` in the in-progress list, so a slot's
-    /// `row_txid` index serves it.
-    pub(crate) fn unseen_sql(&self, column: &str) -> String {
-        format!(
-            "({column} >= {}{})",
-            self.xmax,
-            self.in_progress_arm(column)
-        )
-    }
-}
-
-/// SQL over ring row `row_txid`: true when the fence `fence` doesn't show
-/// the row ([`FenceXids::unseen_sql`]).
-pub(crate) fn unseen_by_fence_sql(fence: &str) -> String {
-    FenceXids::of(fence).unseen_sql("row_txid")
 }
 
 fn xid8_literal(xid: u64) -> String {

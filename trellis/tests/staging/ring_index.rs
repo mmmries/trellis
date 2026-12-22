@@ -16,7 +16,7 @@ use tokio_postgres::Client;
 use trellis::staging::ring_index::{
     SlotIndex, bootstrap_ring_indexes, build_if_behind_every_writer, slot_states,
 };
-use trellis::staging::{retire, seal};
+use trellis::staging::{converge, retire, seal};
 
 /// Long enough for a loaded box, and reached only by a step that blocks.
 const NEVER_BLOCKS: Duration = Duration::from_secs(30);
@@ -737,6 +737,66 @@ async fn the_idle_rule_probes_a_large_slot_through_the_index() {
         enable_seqscan(&c).await,
         "on",
         "the pin outlived its transaction"
+    );
+}
+
+/// The lines of `plan` that read `seg_{slot}`: an index scan on `row_txid`
+/// whose `row_txid` test is an `Index Cond` and never a `Filter`. A slot with
+/// no index yet (an empty one) is not asked.
+fn slot_zero_probed_by_index_cond(plan: &str) -> bool {
+    let lines: Vec<&str> = plan.lines().collect();
+    let scans: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].ends_with(" on seg_0"))
+        .collect();
+    !scans.is_empty()
+        && scans.iter().all(|&i| {
+            let scan = lines[i].contains("Index Scan using seg_0_row_txid_idx");
+            let own: Vec<&str> = lines[i + 1..]
+                .iter()
+                .take_while(|l| !l.contains("->"))
+                .copied()
+                .collect();
+            scan && own.iter().any(|l| l.contains("Index Cond: (row_txid"))
+                && !own
+                    .iter()
+                    .any(|l| l.contains("Filter:") && l.contains("row_txid"))
+        })
+}
+
+/// The convergence check's last statement finds the tail's rows the newest
+/// fence doesn't show through each fenced slot's `row_txid` index, as the
+/// idle rule does: one index condition per arm (the range, the in-progress
+/// list), never an `or` that filters a full index scan. Asserts plan shape
+/// only. ~200k rows.
+#[tokio::test]
+async fn the_converge_tail_probes_a_large_slot_through_the_index() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut c = connect_raw(db.dsn()).await;
+    let token = "0/10".parse().expect("a token");
+
+    insert_rows(&c, 0, 200_000).await;
+    seal_and_fence(&mut c).await; // 1, slot 0 holds 200k rows, all fenced
+    assert!(pass(&mut c).await.contains(&0));
+
+    let plan = converge::last_statement_plan(&c, token)
+        .await
+        .expect("plan");
+    eprintln!("--- no in-progress list\n{plan}");
+    assert!(slot_zero_probed_by_index_cond(&plan), "{plan}");
+    assert!(plan.contains("Index Cond: (row_txid >= "), "{plan}");
+
+    fabricate_xip(&c, 1, 300).await;
+    let plan = converge::last_statement_plan(&c, token)
+        .await
+        .expect("plan");
+    eprintln!("--- 300 in-progress literals\n{plan}");
+    assert!(slot_zero_probed_by_index_cond(&plan), "{plan}");
+    assert!(plan.contains("Index Cond: (row_txid = ANY"), "{plan}");
+    assert_eq!(
+        enable_seqscan(&c).await,
+        "on",
+        "the pin outlived its statement"
     );
 }
 
