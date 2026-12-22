@@ -35,9 +35,19 @@ key() {
 }
 # A feature the tagged release shipped must be pinned to that release's
 # literal before the next one starts, or it reports <next> as its floor.
-if grep -nE '(=>|^\s*)\s*(super::floor::)?DEVELOPING\b' \
-  "$root/trellis/src/defs/registry.rs" "$floor_rs" |
-  grep -vE '^[^:]+:[0-9]+:\s*(//|pub const DEVELOPING|assert)' >&2; then
+# Any non-comment DEVELOPING token in registry.rs is a feature stamp, in
+# whatever form (path, alias, wrapped, multi-line). floor.rs names it for
+# its own non-feature uses, which are allowlisted.
+tokens() { # <file>: "line:text" for each non-comment line naming DEVELOPING
+  sed 's://.*$::' "$1" | grep -nw DEVELOPING || true
+}
+stamps="$(
+  tokens "$root/trellis/src/defs/registry.rs" | sed 's/^/registry.rs:/'
+  tokens "$floor_rs" | grep -vE '^[0-9]+:[[:space:]]*(pub const DEVELOPING|DEVELOPING,?[[:space:]]*$)|assert|BINARY_VERSION, DEVELOPING,' |
+    sed 's/^/floor.rs:/' || true
+)"
+if [ -n "$stamps" ]; then
+  echo "$stamps" >&2
   echo "start-next-release: the lines above stamp a feature with DEVELOPING; pin them to $current's literal first" >&2
   exit 1
 fi
