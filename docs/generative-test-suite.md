@@ -1272,18 +1272,20 @@ The actions, cheapest-first (every one below is built):
    rewrite when an attach follows, and a partitioned table's window ends
    before its partition maintenance. Some have a definition
    comparing the `text` column (`with_text_comparison`) and an aggregate
-   grouped by it. A virtual generated column renamed onto a read column
+   grouped by it. A plain program's 1-1 definitions also pass their
+   `numeric` columns through (`with_numeric_passthrough`), and a plan draws
+   a scale narrowing of one on purpose: it re-renders a 1-1 cell without
+   changing its value. A virtual generated column renamed onto a read column
    (PostgreSQL 18) is drawn with a window of updates that leave it alone;
    other servers add a plain column. A key's index dropped settles the
    changes before it, drains its window while it is gone, and ends the
-   window before a write the index would refuse. A column narrowed to
-   `integer` is drawn only where every plain definition over the table
-   reads it (#2313).
+   window before a write the index would refuse.
    `tests/coverage.rs` counts the verdicts per action and floors `listed_gap`,
    `resumed_exact` and `resume_refused`, for the `JOIN` key spaces per
-   space. The `capture_skip_trigger_state` plant (the capture
-   audit not reading a trigger's state) needs a disabled trigger, so no
-   planted-bug sweep tier runs it; the `capture_disabled_*` pins catch it.
+   space. The `capture_skip_trigger_state` plant (the capture audit not
+   reading a trigger's state) needs a disabled trigger, and
+   `one_to_one_by_value` (a 1-1 write compared by value) a re-rendered cell,
+   so no planted-bug sweep tier runs them; the pins each names catch them.
 
 8. **Privilege and ownership changes** (bucket 3) — `REVOKE`/`GRANT` of
    Trellis's `SELECT` or its schema's `USAGE`, the owner role revoked from
