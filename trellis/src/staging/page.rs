@@ -139,7 +139,10 @@ impl ClaimScope<'_> {
     /// SQL, over ring row `r`, true when `r` is in this claim, given its
     /// owning segment `owner` and its bucket there, `bucket` (both SQL).
     fn sql(&self, owner: &str, bucket: &str) -> String {
-        let key = "(r.route, r.src_table collate \"C\", r.key collate \"C\")";
+        let key = format!(
+            "({}, r.src_table collate \"C\", r.key collate \"C\")",
+            fold::page_route_sql("r.")
+        );
         let arms: Vec<String> = self
             .steps
             .iter()
@@ -340,7 +343,7 @@ pub(crate) fn ring_row_pending_sql(slot: i16, claim: Option<&ClaimScope<'_>>) ->
                                or o.drained_mask & (1::bigint << {bucket}) <> 0 \
                                or exists (select 1 from drain_cursor c \
                                           where c.seg_seq = o.seg_seq and c.bucket = {bucket} \
-                                            and (r.route, r.src_table collate \"C\", \
+                                            and ({page_route}, r.src_table collate \"C\", \
                                                  r.key collate \"C\") \
                                                 <= (c.after_route, \
                                                     c.after_src_table collate \"C\", \
@@ -356,6 +359,7 @@ pub(crate) fn ring_row_pending_sql(slot: i16, claim: Option<&ClaimScope<'_>>) ->
                    join segments o on o.seg_seq = coalesce(n.seg_seq, first.seg_seq)), \
                    true) end)",
         shown = shown_by_prefix_sql(slot, "r"),
+        page_route = fold::page_route_sql("r."),
     )
 }
 
@@ -479,6 +483,96 @@ mod tests {
             src_table: row.get(1),
             key: row.get(2),
         }
+    }
+
+    /// A truncate pages at route -1 whatever its key hashes to, so a cursor
+    /// or claimed page that has reached it has applied it, and the pending
+    /// read must say so.
+    #[tokio::test]
+    async fn an_applied_truncate_is_not_pending_mid_segment() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(&format!("set search_path to {DEFAULT_SCHEMA}, public"))
+            .await
+            .expect("set search_path");
+
+        client
+            .execute(
+                "insert into seg_0 (src_table, key, op, lsn, origin_lsn, src_changed, hop_gen) \
+                 values ('orders', 'tk', 'truncate', pg_current_wal_insert_lsn(), \
+                         pg_current_wal_insert_lsn(), now(), 0)",
+                &[],
+            )
+            .await
+            .expect("stage truncate");
+        let sealed = seal::seal(&mut client, WAKE).await.expect("seal");
+        let seg = sealed.sealed_seg_seq;
+        let row = client
+            .query_one("select route from seg_0 where key = 'tk'", &[])
+            .await
+            .expect("route");
+        let route: i64 = row.get(0);
+        assert!(route > 0, "the test needs a truncate whose route is not -1");
+        let bucket = (route % 2) as i16;
+        client
+            .execute(
+                "update segments set state = 'draining', bucket_count = 2 where seg_seq = $1",
+                &[&seg],
+            )
+            .await
+            .expect("split the sealed segment in two buckets");
+        assert_eq!(pending(&client, &["tk"], None).await, [true]);
+
+        let at_truncate = fold::PageKey {
+            route: -1,
+            src_table: "orders".into(),
+            key: "tk".into(),
+        };
+        client
+            .execute(
+                "insert into drain_cursor \
+                     (seg_seq, bucket, after_route, after_src_table, after_key) \
+                 values ($1, $2, $3, $4, $5)",
+                &[
+                    &seg,
+                    &bucket,
+                    &at_truncate.route,
+                    &at_truncate.src_table,
+                    &at_truncate.key,
+                ],
+            )
+            .await
+            .expect("cursor at the truncate");
+        assert_eq!(pending(&client, &["tk"], None).await, [false], "the cursor");
+        client
+            .execute("delete from drain_cursor where seg_seq = $1", &[&seg])
+            .await
+            .expect("drop the cursor");
+
+        let steps = [SegmentStep {
+            seg_seq: seg,
+            page: Some(PageClaim {
+                held: vec![bucket],
+                buckets: vec![bucket],
+                next: Some(at_truncate),
+            }),
+        }];
+        let claim = ClaimScope {
+            steps: &steps,
+            claimed_by: "me",
+        };
+        assert_eq!(
+            pending(&client, &["tk"], Some(&claim)).await,
+            [false],
+            "the claimed page"
+        );
     }
 
     /// A ring row is pending exactly until drain state says its
