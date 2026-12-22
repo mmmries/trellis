@@ -39,7 +39,7 @@ pub use coverage::{ConcurrentShape, Coverage, HOT_WRITES, key_space_name};
 pub use db_admin::run_convergence_with_db_admin;
 pub use epoch::run_epochs;
 pub use held_keys::{
-    DefModel, GroupModel, HeldExpectation, HeldKeySummary, TRANSFORM_FUSE,
+    DefModel, GroupModel, HeldExpectation, HeldKeySummary, SideRead, TRANSFORM_FUSE,
     run_convergence_with_held_keys, run_convergence_with_isolation,
 };
 pub use hidden::{HiddenReport, SETTLE, check_hidden};

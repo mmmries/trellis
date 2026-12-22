@@ -956,8 +956,37 @@ pub fn join_case(
 
 #[cfg(feature = "proptest")]
 pub use strategy::{
-    COMMIT_STALL_MS, MAX_OPS, RACING_COMMIT_STALL_MS, RACING_STALL_DIVISOR, join_case_strategy,
+    COMMIT_STALL_MS, MAX_OPS, RACING_COMMIT_STALL_MS, RACING_STALL_DIVISOR,
+    held_key_join_aggregate_fuse_program, held_key_join_aggregate_program, join_case_strategy,
 };
+
+/// Inserts a row of `side`'s table with a fresh id (past any the stream
+/// gives) and its raising column set to `trigger` before op `at` (clamped),
+/// for each `(at, side, key)` of `rows`: the held-key `JOIN` aggregate fuse
+/// family's distinct held keys. Its join key is `key`, so it may match.
+pub fn insert_raising_rows(
+    program: &mut Program,
+    rows: &[(usize, super::held_keys::RaisingSide, u8)],
+    trigger: impl Fn(super::held_keys::RaisingSide) -> i64,
+) {
+    for (i, (at, side, key)) in rows.iter().enumerate() {
+        let (table, column) = side.divisor();
+        let group = if table == FROM_TABLE { "ga" } else { "gb" };
+        let op = Op::Insert {
+            table: table.to_string(),
+            row: vec![
+                ("id".to_string(), Some((10_000 + i).to_string())),
+                ("t".to_string(), Some("0".to_string())),
+                ("k".to_string(), Some(key.to_string())),
+                (group.to_string(), Some((i % 4).to_string())),
+                (column.to_string(), Some(trigger(*side).to_string())),
+            ],
+            expect: OpOutcome::Succeeds,
+        };
+        let at = (*at).clamp(1, program.ops.len());
+        program.ops.insert(at, op);
+    }
+}
 
 #[cfg(feature = "proptest")]
 pub(crate) mod strategy {
@@ -1108,6 +1137,158 @@ pub(crate) mod strategy {
                     columns,
                 }
             })
+    }
+
+    /// How many ops a held-key `JOIN` aggregate program draws: each is
+    /// checked against the held-key model once it settles.
+    const HELD_JOIN_AGGREGATE_OPS: std::ops::RangeInclusive<usize> = 24..=60;
+
+    /// The share of each raising side's column writes
+    /// [`held_key_join_aggregate_program`] aims at its trigger.
+    const HELD_JOIN_AGGREGATE_HIT_RATE: f64 = 0.12;
+
+    /// Which side or sides a definition's raising fields read.
+    fn raising_sides() -> impl Strategy<Value = Vec<super::super::held_keys::RaisingSide>> {
+        use super::super::held_keys::RaisingSide;
+        prop_oneof![
+            2 => Just(vec![RaisingSide::From]),
+            2 => Just(vec![RaisingSide::Joined]),
+            1 => Just(vec![RaisingSide::From, RaisingSide::Joined]),
+        ]
+    }
+
+    fn raising_aggregate() -> impl Strategy<Value = super::super::held_keys::RaisingAggregate> {
+        use super::super::held_keys::RaisingAggregate;
+        prop_oneof![
+            Just(RaisingAggregate::Sum),
+            Just(RaisingAggregate::Avg),
+            Just(RaisingAggregate::Count),
+        ]
+    }
+
+    /// The held-key tier's `JOIN` aggregate family
+    /// ([`crate::run::run_convergence_with_held_keys`]): one or two
+    /// definitions ([`spec`]) over the empty tables under
+    /// [`KeyShape::Spread`], [`KeyShape::HotKey`] or [`KeyShape::FanOut`],
+    /// and [`HELD_JOIN_AGGREGATE_OPS`] single-statement writes, one in three
+    /// programs with a `TRUNCATE` of a drawn table among them. No join key
+    /// is `NULL`.
+    ///
+    /// The first definition, and the second half the time, gets raising
+    /// fields ([`super::super::held_keys::raising_join_aggregate_definition`])
+    /// over `ja.x`, `jb.y` or both, and the writes of each such column are
+    /// aimed at its side's trigger ([`super::super::held_keys::aim_ops`]),
+    /// the first write of each never: the definitions' builds run beside the
+    /// first op, and a raising row in a build pauses the definition rather
+    /// than hold the key. With `fuse`, [`crate::run::TRANSFORM_FUSE`] to
+    /// seven more rows of the raising sides, each a fresh key at its
+    /// trigger, are inserted after the first op
+    /// ([`super::insert_raising_rows`]), so the first definition's
+    /// whole-transform fuse trips on keys of one side or both.
+    fn held_key_join_aggregate(fuse: bool) -> impl Strategy<Value = Program> {
+        use super::super::held_keys::{RaisingSide, aim_ops, raising_join_aggregate_definition};
+        let hits = || {
+            proptest::collection::vec(
+                proptest::bool::weighted(HELD_JOIN_AGGREGATE_HIT_RATE),
+                *HELD_JOIN_AGGREGATE_OPS.end(),
+            )
+        };
+        let fuse_rows = if fuse {
+            proptest::collection::vec(
+                (any::<usize>(), any::<bool>(), 0..SPREAD_KEYS),
+                crate::run::TRANSFORM_FUSE..=7,
+            )
+            .boxed()
+        } else {
+            Just(Vec::new()).boxed()
+        };
+        (
+            prop_oneof![
+                Just(KeyShape::Spread),
+                Just(KeyShape::HotKey),
+                Just(KeyShape::FanOut)
+            ],
+            proptest::collection::vec(spec(), 1..=2),
+            proptest::collection::vec(draw(4, false), HELD_JOIN_AGGREGATE_OPS),
+            proptest::collection::vec((raising_sides(), raising_aggregate(), any::<bool>()), 2),
+            (-20i64..60, -20i64..60),
+            (hits(), hits()),
+            proptest::option::weighted(1.0 / 3.0, (any::<usize>(), any::<bool>())),
+            fuse_rows,
+        )
+            .prop_map(
+                move |(shape, specs, mut draws, raising, triggers, hits, truncate, fuse_rows)| {
+                    for draw in &mut draws {
+                        draw.key %= 250;
+                    }
+                    if let Some((at, joined)) = truncate {
+                        let at = at % draws.len();
+                        draws[at].kind = JoinOpKind::Truncate;
+                        draws[at].joined = joined;
+                    }
+                    let trigger = |side| match side {
+                        RaisingSide::From => triggers.0,
+                        RaisingSide::Joined => triggers.1,
+                    };
+                    let mut program = build_join_program(&specs, shape, &draws, &[]);
+                    let mut aimed = Vec::new();
+                    for (i, spec) in specs.iter().enumerate() {
+                        let (sides, func, raises) = &raising[i];
+                        if i > 0 && !raises {
+                            continue;
+                        }
+                        let fields: Vec<_> = sides
+                            .iter()
+                            .map(|&side| (side, *func, trigger(side)))
+                            .collect();
+                        program.defs[i] =
+                            raising_join_aggregate_definition(&format!("j{i}"), spec, &fields);
+                        for side in sides {
+                            if !aimed.contains(side) {
+                                aimed.push(*side);
+                            }
+                        }
+                    }
+                    for side in aimed.iter().copied() {
+                        let (table, column) = side.divisor();
+                        let mut hits = match side {
+                            RaisingSide::From => hits.0.clone(),
+                            RaisingSide::Joined => hits.1.clone(),
+                        };
+                        hits[0] = false;
+                        aim_ops(&mut program.ops, table, column, trigger(side), &hits);
+                    }
+                    let first = &raising[0].0;
+                    let rows: Vec<_> = fuse_rows
+                        .into_iter()
+                        .map(|(at, joined, key)| {
+                            let side = if first.len() == 2 {
+                                if joined {
+                                    RaisingSide::Joined
+                                } else {
+                                    RaisingSide::From
+                                }
+                            } else {
+                                first[0]
+                            };
+                            (1 + at % program.ops.len(), side, key)
+                        })
+                        .collect();
+                    super::insert_raising_rows(&mut program, &rows, trigger);
+                    program
+                },
+            )
+    }
+
+    /// [`held_key_join_aggregate`] without the fuse rows.
+    pub fn held_key_join_aggregate_program() -> impl Strategy<Value = Program> {
+        held_key_join_aggregate(false)
+    }
+
+    /// [`held_key_join_aggregate`] with the fuse rows: every case trips the
+    /// first definition's whole-transform fuse.
+    pub fn held_key_join_aggregate_fuse_program() -> impl Strategy<Value = Program> {
+        held_key_join_aggregate(true)
     }
 
     /// The longest commit stall a case draws, in milliseconds, for about

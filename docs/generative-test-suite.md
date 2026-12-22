@@ -470,9 +470,9 @@ beside them run on every `cargo test`.
   tables Trellis doesn't track, and `CHECKPOINT`s, interleaved with the program
   never change the converged state.
 - **Held keys** (`tests/held_keys.rs`). Programs whose rows make a plain 1-1
-  field, a 1-1 `JOIN` or star field, or a plain aggregate's field raise, and
-  the fuse that quarantines a definition (§10, "The oracle and erroring
-  rows").
+  field, a 1-1 `JOIN` or star field, or a plain or `JOIN` aggregate's field
+  raise, and the fuse that quarantines a definition (§10, "The oracle and
+  erroring rows").
 - **Isolation** (`tests/held_keys.rs`,
   `property_a_definition_failing_in_combination_stalls_no_other`). A
   held-key program plus a table `iso` read by `iso_d` and a sibling `iso_s`
@@ -1450,6 +1450,14 @@ needs no restart. Linux only (the preload is `LD_PRELOAD`); on macOS set
   partition or `MIN`/`MAX`. The table's first seed never raises, since the
   build runs beside the first op. Its fuse family trips the
   whole-transform fuse, the only one an aggregate has.
+  Its `JOIN` aggregate family
+  (`property_held_keys_of_a_join_aggregate_follow_the_model`) gives a
+  `JOIN … GROUP BY` the same quotient over `ja.x`, `jb.y` or both. The
+  model holds each side's keys apart, as the side's cells do, and joins
+  the rows each side contributes. A row raises whether or not it matches,
+  since each side is aggregated before the join. A `TRUNCATE` clears only
+  its side's held rows, and keys of both sides count toward the fuse. No
+  join key is `NULL`, and no definition has a `WHERE`.
   Only these key spaces are modelled for a row that fails alone; every
   other tier keeps its draws raise-free. Rows that fail only in combination
   are the isolation family's, which needs no model of them: the definition

@@ -14,7 +14,9 @@
 //! ([`raising_join_definition`]) and aim the writes of the column it divides
 //! by ([`aim_ops`]). A plain aggregate's raising field wraps the quotient in
 //! `SUM`, `AVG` or `COUNT` ([`with_raising_aggregate`]), and its programs
-//! move held keys between groups ([`hold_then_move`]).
+//! move held keys between groups ([`hold_then_move`]). A `JOIN` aggregate's
+//! raising fields do the same over one side's column each
+//! ([`raising_join_aggregate_definition`]).
 
 use trellis::dev::defs::ast::{Expr, Operator};
 
@@ -161,7 +163,7 @@ pub enum RaisingAggregate {
 }
 
 impl RaisingAggregate {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             RaisingAggregate::Sum => "SUM",
             RaisingAggregate::Avg => "AVG",
@@ -233,6 +235,55 @@ pub fn raising_join_definition(
         "{}, {dividend} / ({table}.{column} - {trigger}) AS {RAISED_FIELD}",
         super::join_one_to_one::one_to_one_definition_text(name, spec)
     );
+    trellis::dev::defs::parse(&text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
+}
+
+/// The name of a `JOIN` aggregate's raising field over its joined table
+/// ([`raising_join_aggregate_definition`]); the `FROM` table's is
+/// [`RAISED_FIELD`].
+pub const RAISED_JOINED_FIELD: &str = "raised_b";
+
+/// Which side of a `JOIN` aggregate a raising field reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaisingSide {
+    /// `ja.x`, as [`RAISED_FIELD`].
+    From,
+    /// `jb.y`, as [`RAISED_JOINED_FIELD`].
+    Joined,
+}
+
+impl RaisingSide {
+    /// The table and column its field divides by.
+    pub fn divisor(self) -> (&'static str, &'static str) {
+        match self {
+            RaisingSide::From => (super::join::FROM_TABLE, "x"),
+            RaisingSide::Joined => (super::join::JOINED_TABLE, "y"),
+        }
+    }
+}
+
+/// `spec`'s `JOIN` aggregate text targeting `name`, with one more field per
+/// entry of `raising`: `func(12.5 / (<table>.<column> - trigger))` over the
+/// side's column ([`RaisingSide::divisor`]), so a row of that side whose
+/// column is `trigger` makes the side's partial raise `division by zero`,
+/// and the engine holds that side's key.
+pub fn raising_join_aggregate_definition(
+    name: &str,
+    spec: &super::join::JoinDefSpec,
+    raising: &[(RaisingSide, RaisingAggregate, i64)],
+) -> trellis::dev::defs::ast::TransformDef {
+    let mut text = super::join::join_definition_text(name, spec);
+    for (side, func, trigger) in raising {
+        let (table, column) = side.divisor();
+        let field = match side {
+            RaisingSide::From => RAISED_FIELD,
+            RaisingSide::Joined => RAISED_JOINED_FIELD,
+        };
+        text.push_str(&format!(
+            ", {}(12.5 / ({table}.{column} - {trigger})) AS {field}",
+            func.name()
+        ));
+    }
     trellis::dev::defs::parse(&text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
 }
 
@@ -404,6 +455,30 @@ mod tests {
             crate::expr_gen::render_text(&raised.expr, Default::default()),
             format!("AVG(1 / ({c2} - 7))")
         );
+    }
+
+    #[test]
+    fn a_raising_join_aggregate_divides_by_each_sides_column() {
+        let spec = super::super::join::JoinDefSpec {
+            left: true,
+            key: super::super::join::JoinKey::Single,
+            groups: super::super::join::JoinGroups::Joined,
+            fields: vec![super::super::join::JoinField::SumX],
+        };
+        let def = raising_join_aggregate_definition(
+            "j0",
+            &spec,
+            &[
+                (RaisingSide::From, RaisingAggregate::Avg, 3),
+                (RaisingSide::Joined, RaisingAggregate::Count, -2),
+            ],
+        );
+        let field = |name: &str| {
+            let field = def.fields.iter().find(|f| f.name == name).expect(name);
+            crate::expr_gen::render_text(&field.expr, Default::default())
+        };
+        assert_eq!(field(RAISED_FIELD), "AVG(12.5 / (ja.x - 3))");
+        assert_eq!(field(RAISED_JOINED_FIELD), "COUNT(12.5 / (jb.y - -2))");
     }
 
     #[test]
