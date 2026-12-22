@@ -35,8 +35,6 @@ pub enum Gap {
     DefaultPartitionShortLeaf,
     /// `docs/known-correctness-gaps.md#leaf-reattach-around-upgrade`
     LeafReattachAroundUpgrade,
-    /// `docs/known-correctness-gaps.md#truncate-marker-key`
-    TruncateMarkerKey,
     /// `docs/known-correctness-gaps.md#owned-tables-written`
     OwnedTablesWritten,
     /// `docs/known-correctness-gaps.md#partial-restore`
@@ -47,6 +45,8 @@ pub enum Gap {
     TransactionPooler,
     /// `docs/known-correctness-gaps.md#pre-claim-build-chunk`
     PreClaimBuildChunk,
+    /// `docs/known-correctness-gaps.md#truncate-marker-key-across-upgrade`
+    TruncateMarkerKeyAcrossUpgrade,
 }
 
 /// The repair an entry documents, as the harness runs it: through library
@@ -83,12 +83,12 @@ impl Gap {
         Gap::SourceRenameRoundtrip,
         Gap::DefaultPartitionShortLeaf,
         Gap::LeafReattachAroundUpgrade,
-        Gap::TruncateMarkerKey,
         Gap::OwnedTablesWritten,
         Gap::PartialRestore,
         Gap::RepeatableReadOldKey,
         Gap::TransactionPooler,
         Gap::PreClaimBuildChunk,
+        Gap::TruncateMarkerKeyAcrossUpgrade,
     ];
 
     /// The entry's stable anchor in `docs/known-correctness-gaps.md`.
@@ -105,12 +105,12 @@ impl Gap {
             Gap::SourceRenameRoundtrip => "source-rename-roundtrip",
             Gap::DefaultPartitionShortLeaf => "default-partition-short-leaf",
             Gap::LeafReattachAroundUpgrade => "leaf-reattach-around-upgrade",
-            Gap::TruncateMarkerKey => "truncate-marker-key",
             Gap::OwnedTablesWritten => "owned-tables-written",
             Gap::PartialRestore => "partial-restore",
             Gap::RepeatableReadOldKey => "repeatable-read-old-key",
             Gap::TransactionPooler => "transaction-pooler",
             Gap::PreClaimBuildChunk => "pre-claim-build-chunk",
+            Gap::TruncateMarkerKeyAcrossUpgrade => "truncate-marker-key-across-upgrade",
         }
     }
 
@@ -134,9 +134,9 @@ impl Gap {
             | Gap::ColumnNameSwap
             | Gap::CaptureDisruptedBetweenPasses
             | Gap::UnloggedSourceReset
-            | Gap::TruncateMarkerKey
             | Gap::RepeatableReadOldKey
-            | Gap::PreClaimBuildChunk => Repair::RequestBackfill,
+            | Gap::PreClaimBuildChunk
+            | Gap::TruncateMarkerKeyAcrossUpgrade => Repair::RequestBackfill,
         }
     }
 }

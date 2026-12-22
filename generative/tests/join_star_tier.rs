@@ -56,6 +56,7 @@ fn digest(cases: &[JoinCase]) -> u64 {
             .replace(", wiring: []", "")
             .replace(", prepare: None", "")
             .replace(", linger: 0ns", "")
+            .replace(", early_xid: false", "")
             .replace(", stalls: []", "");
         for def in &case.program.defs {
             let mut def = def.clone();

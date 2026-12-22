@@ -269,6 +269,7 @@ async fn every_wiring_keeps_each_ops_outcome_and_its_shadows() {
         let ops = txn_ops();
         let wrap = TxnWrap {
             linger: std::time::Duration::ZERO,
+            early_xid: false,
             ops: (0..ops.len()).collect(),
             isolation: Isolation::ALL[index % 3],
             read_first: true,

@@ -1,13 +1,9 @@
 //! A source row whose key text equals the truncate marker's ring key
 //! (`trellis::staging::TRUNCATE_SENTINEL_KEY`).
 //!
-//! The fold groups ring rows by `(src_table, key)`, so such a row's changes
-//! share a group with a `TRUNCATE`'s marker. Alone, the row applies like any
-//! other. In one batch with a truncate that precedes its change, the group
-//! reads as the truncate, at the row's later position: the row's change is
-//! dropped, and the clear's floor, raised to the row's `lsn`, refuses every
-//! change from the truncate up to the row's statement
-//! (`docs/known-correctness-gaps.md#truncate-marker-key`).
+//! The fold groups a `TRUNCATE`'s marker apart from every source change, so
+//! such a row applies like any other, before or after a truncate in its
+//! batch.
 //!
 //! Capture is real and the ring is sealed and drained by hand
 //! (`support/trigger_pipeline.rs`); nothing waits for convergence.
@@ -122,11 +118,11 @@ async fn a_row_keyed_as_the_truncate_marker_applies_like_any_other() {
     }
 }
 
-/// The gap: the row's change follows a truncate in one batch. Both targets
-/// lose the row's change and `c`, written between the truncate and it;
-/// `self_check` reports both, and a backfill of the source repairs them.
+/// The row's change follows a truncate in one batch: the truncate folds
+/// apart from the row's change, so both targets keep the row and `c`,
+/// written between the truncate and it.
 #[tokio::test]
-async fn a_truncate_before_a_change_to_that_row_in_one_batch_loses_changes() {
+async fn a_truncate_before_a_change_to_that_row_in_one_batch_loses_nothing() {
     let (mut p, trellis) = start().await;
     write(
         &mut p,
@@ -142,36 +138,22 @@ async fn a_truncate_before_a_change_to_that_row_in_one_batch_loses_changes() {
         2,
         "the source holds c and the marker-keyed row"
     );
-    assert!(
-        p.rows("select k, v::text from public.t").await.is_empty(),
-        "t lost c and the marker-keyed row"
-    );
-    assert!(
-        p.rows("select r, s::text from public.g").await.is_empty(),
-        "g lost both groups written after the truncate"
-    );
+    assert!(targets_match(&p).await);
     for target in ["t", "g"] {
         assert!(
             matches!(
                 self_check(&trellis, target).await,
-                SelfCheckOutcome::Diverged(_)
+                SelfCheckOutcome::Converged
             ),
             "{target}"
         );
     }
-
-    trellis
-        .request_backfill("public.src")
-        .await
-        .expect("request_backfill");
-    settle(&mut p).await;
-    assert!(targets_match(&p).await, "the backfill repairs both targets");
 }
 
-/// The floor is the row's statement: a row that statement also writes is
-/// lost, one a later statement writes is kept.
+/// The row's statement also writes another row, and a later statement a
+/// third: all three reach both targets.
 #[tokio::test]
-async fn the_loss_ends_at_the_rows_statement() {
+async fn rows_written_with_and_after_the_marker_keyed_row_are_kept() {
     let (mut p, _trellis) = start().await;
     write(
         &mut p,
@@ -183,14 +165,5 @@ async fn the_loss_ends_at_the_rows_statement() {
     )
     .await;
     assert_eq!(p.rows("select k, v::text from public.src").await.len(), 3);
-    assert_eq!(
-        p.rows("select k, v::text from public.t").await,
-        p.rows("select k, v::text from public.src where k = 'd'")
-            .await
-    );
-    assert_eq!(
-        p.rows("select r, s::text from public.g").await,
-        p.rows("select r, sum(v)::text from public.src where r = 'z' group by r")
-            .await
-    );
+    assert!(targets_match(&p).await);
 }

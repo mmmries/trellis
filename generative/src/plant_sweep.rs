@@ -158,11 +158,12 @@ pub enum PlantPath {
     /// A plant here goes wrong only when a writer stays open across a
     /// rotation, a writer in flight at the newest fence commits on a quiet
     /// ring, a rotation stalls, an absolute write reads inside a seal, or on
-    /// a ring an older release left mid-batch. No sweep tier forces any of
+    /// a ring an older release left mid-batch. No sweep tier forces most of
     /// these, so every tier lists them in its `not_gated` with
     /// [`NO_RETIRE`]; `trellis`'s `retire`, `retire_writers`, `sealing`,
     /// `ring_decoupling` and `group_basis_interleavings` interleavings pin
-    /// them.
+    /// them. The `ring_stall` tier's forced rotations reach retire on check
+    /// (a) alone, so that tier gates `retire_no_rows_check`.
     Retire,
     /// The build start's predate test (#2193 rules 29 and 32): a page below a
     /// start, drained after it, re-derives, and a page reads its definitions

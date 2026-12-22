@@ -48,28 +48,20 @@ impl CdcOp {
 
 /// The sentinel key every [`StagedChange::Truncate`] row carries: a truncate
 /// is whole-keyspace, but the ring tables require a `key` on every row
-/// (`not null`), and the fold groups by `(src_table, key)`. Prefixed with
-/// U+001F (INFORMATION SEPARATOR ONE), not a NUL byte, which Postgres `text`
-/// cannot store. U+001F is the separator a capture trigger and
-/// `defs::ddl::join_pk_key` join composite-key parts on, but this sentinel
-/// never passes through that encoding: it is one fixed literal, compared
-/// (and grouped by the fold) as an opaque whole string.
+/// (`not null`). Prefixed with U+001F (INFORMATION SEPARATOR ONE), not a NUL
+/// byte, which Postgres `text` cannot store.
 ///
-/// `defs::ddl`'s escaping of an in-value U+001F does not narrow this
-/// sentinel, which collides with any key whose text *equals* this literal,
-/// in two ways: a single-column key whose value spells
-/// `"\u{1f}trellis-truncate-sentinel"` (arity-1 keys are verbatim, see
-/// `defs::ddl::push_escaped_composite_key_part`), and a composite key whose
-/// first declared-order component is an empty string and whose remaining
-/// components spell `"trellis-truncate-sentinel"` (the U+001F between them
-/// is a real, correctly-unescaped field boundary). Neither is refused; what a
-/// collision does is `docs/known-correctness-gaps.md#truncate-marker-key`.
+/// A source key can spell this text (a single-column key with this value,
+/// or a composite key whose first part is empty and whose rest spells
+/// `trellis-truncate-sentinel`), so nothing identifies a truncate row by
+/// its key: the fold groups and pages it by `op`, as every reader of the
+/// ring's marker rows does.
 pub const TRUNCATE_SENTINEL_KEY: &str = "\u{1f}trellis-truncate-sentinel";
 
 /// The ring key of a capture function's `schema_changed` marker:
 /// a row a capture trigger writes, in place of or ahead of its images, when a
 /// column it images has been renamed or dropped. Key-less like
-/// [`TRUNCATE_SENTINEL_KEY`], and with the same collision caveat. Its
+/// [`TRUNCATE_SENTINEL_KEY`], and likewise read by `op`, never by key. Its
 /// `new_image` says which columns went missing
 /// (`capture::sql::SCHEMA_CHANGED_OP`'s doc has the shape).
 pub const SCHEMA_CHANGED_SENTINEL_KEY: &str = "\u{1f}trellis-schema-changed";
@@ -77,8 +69,8 @@ pub const SCHEMA_CHANGED_SENTINEL_KEY: &str = "\u{1f}trellis-schema-changed";
 /// The ring key of a partitioned source's `node_truncate` marker (ADR-0017,
 /// "A leaf or middle `TRUNCATE` queues that node's correction"): the row a
 /// leaf's or middle's truncate writes in place of the root's truncate
-/// sentinel. Key-less like [`TRUNCATE_SENTINEL_KEY`], and with the
-/// same collision caveat. Its `new_image` names the node
+/// sentinel. Key-less like [`TRUNCATE_SENTINEL_KEY`], and likewise read by
+/// `op`, never by key. Its `new_image` names the node
 /// (`capture::sql::NODE_TRUNCATE_OP`'s doc has the shape).
 pub const NODE_TRUNCATE_SENTINEL_KEY: &str = "\u{1f}trellis-node-truncate";
 

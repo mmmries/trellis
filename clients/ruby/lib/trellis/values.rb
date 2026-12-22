@@ -142,11 +142,15 @@ module Trellis
   # filter is the definition's WHERE, as definition text, when it is other
   # than TRUE: the target holds only the source rows it is TRUE for. nil for
   # an unfiltered definition.
+  #
+  # ring is the staging ring, the same on every definition (a RingStatus; see
+  # Trellis.ring_status), or nil when it can't be read. Meanings:
+  # docs/status-reference.md#ring.
   Status = Data.define(:status, :backfill_failure, :capture_wait, :capture_failure,
                        :held_keys, :drain_failure, :source_index_gaps,
                        :extreme_index_gaps, :correcting, :paused_upstream_columns,
                        :build_wait_xid, :version_handover, :below_catalog_floor,
-                       :maintenance_refusals, :join, :floor, :filter) do
+                       :maintenance_refusals, :join, :floor, :filter, :ring) do
     def self.from_native(hash)
       failure = hash[:backfill_failure]
       wait = hash[:capture_wait]
@@ -172,9 +176,31 @@ module Trellis
           maintenance_refusals: hash.fetch(:maintenance_refusals, []).map { |r| RefusedStep.new(**r) },
           join: join && JoinStatus.from_native(join),
           floor: hash.fetch(:floor),
-          filter: hash[:filter])
+          filter: hash[:filter],
+          ring: hash[:ring] && RingStatus.from_native(hash[:ring]))
     end
   end
+
+  # The staging ring, as Trellis.ring_status and a Status's ring report it:
+  # its size in bytes (bytes), the age of its oldest undrained change in
+  # milliseconds (oldest_undrained_age_ms, nil when none is waiting), the
+  # bound bytes is checked against (warn_bytes, connect's ring_warn_bytes) and
+  # a warning (warning, a RingWarning, nil when there is none). Report-only:
+  # nothing is paused or slowed. docs/status-reference.md#ring owns the
+  # meanings.
+  RingStatus = Data.define(:bytes, :oldest_undrained_age_ms, :warn_bytes, :warning) do
+    def self.from_native(hash)
+      warning = hash.fetch(:warning)
+      new(**hash, warning: warning && RingWarning.new(**warning))
+    end
+  end
+
+  # Why the ring is large or old: kind is :drain_behind (tables names the
+  # source tables of the oldest pending changes), :reclaim_waiting (writers
+  # and lockers name what holds the slot rotation waits on), :over_bound, or
+  # :unknown for a warning added since this binding was built. Each list is
+  # empty for the kinds that don't carry it.
+  RingWarning = Data.define(:kind, :tables, :writers, :lockers)
 
   # A JOIN definition's hidden tables, as Trellis.status reports them: the
   # estimated size of each (hidden_tables, HiddenTables: P, M, J and T, or R, M
@@ -520,12 +546,16 @@ module Trellis
   #   read its tables; [] when there is none. Each holds back the targets of
   #   the tables it holds changes to, and with them the convergence the audit
   #   waits on.
+  # - ring: the RingStatus read when the job is polled, whatever the outcome;
+  #   nil when the ring can't be read.
   SelfCheckReport = Data.define(:target, :outcome, :status, :divergences, :rows_compared,
-                                :truncated, :checked_through, :held_keys, :drain_failures) do
+                                :truncated, :checked_through, :held_keys, :drain_failures,
+                                :ring) do
     def self.from_native(hash)
       held_keys = hash[:held_keys]
       new(**hash, divergences: hash.fetch(:divergences).map { |d| Divergence.new(**d) },
                   held_keys: held_keys && HeldKeys.from_native(held_keys),
+                  ring: hash[:ring] && RingStatus.from_native(hash[:ring]),
                   drain_failures: hash.fetch(:drain_failures).map { |f| DrainFailure.from_native(f) })
     end
   end

@@ -663,6 +663,55 @@ async fn a_truncate_voids_stale_rows_but_not_post_truncate_writes_or_recomputes(
     );
 }
 
+/// A source row whose key spells the truncate marker's ring key, written
+/// after the truncate: the fold keeps the truncate's record apart from the
+/// row's, so the row's change survives and the truncate keeps its own `lsn`.
+#[tokio::test]
+async fn a_row_keyed_as_the_truncate_marker_folds_apart_from_the_truncate() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect_raw(db.dsn()).await;
+    for (op, lsn, image, src_changed) in [
+        ("insert", 10, Some(r#"{"v":"gone"}"#), true),
+        ("truncate", 20, None, true),
+        ("insert", 30, Some(r#"{"v":"back"}"#), true),
+    ] {
+        insert_row(
+            &client,
+            "seg_0",
+            &RawRow {
+                key: TRUNCATE_SENTINEL_KEY,
+                op,
+                lsn: Some(lsn),
+                old_image: None,
+                new_image: image,
+                origin_lsn: image.map(|_| lsn),
+                src_changed,
+                hop_gen: 0,
+            },
+        )
+        .await;
+    }
+
+    let seg_seq = pipeline::seal(&mut client).await;
+    let txn = client.transaction().await.expect("begin fold txn");
+    let folded = fold::fold(&txn, seg_seq, BucketFilter::all())
+        .await
+        .expect("fold");
+
+    assert_eq!(folded.len(), 2, "{folded:?}");
+    let truncate = folded.iter().find(|f| f.is_truncate).expect("truncate");
+    assert_eq!(truncate.key, TRUNCATE_SENTINEL_KEY);
+    assert_eq!(truncate.lsn, Some(PgLsn::from(20)));
+    assert_eq!(truncate.row_count, 1);
+    assert_eq!(truncate.new_image, None);
+    let row = folded.iter().find(|f| !f.is_truncate).expect("row");
+    assert_eq!(row.key, TRUNCATE_SENTINEL_KEY);
+    assert_eq!(row.new_image, Some(r#"{"v": "back"}"#.to_string()));
+    assert_eq!(row.lsn, Some(PgLsn::from(30)));
+    assert_eq!(row.row_count, 1, "the pre-truncate insert is voided");
+}
+
 /// The fold's tie-break: an insert and a truncate staged by hand at one
 /// `lsn` are only distinguishable by `change_id` (the ring's append order).
 /// A pre-truncate insert (lower `change_id`) must be voided; a post-truncate

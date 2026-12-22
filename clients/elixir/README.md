@@ -65,13 +65,17 @@ Connect directly or through a session-mode pooler, never a transaction-mode one 
   value (`{:transform_defined, target_table}`, `:paused`,
   `{:resumed, addresses}`, ...). `define/2` is an `apply/2` that refuses
   anything but a `TRANSFORM`.
-- `status/2`, `definitions/1`: the catalog reads. `status/2` returns a
+- `status/2`, `ring_status/1`, `definitions/1`: the catalog reads. `status/2` returns a
   `Trellis.Status` (with nested `Trellis.DrainFailure`,
   `Trellis.SourceIndexGap`, `Trellis.ExtremeIndexGap`,
   `Trellis.CorrectingNode`, `Trellis.VersionHandover`,
   `Trellis.BelowCatalogFloor`, `Trellis.RefusedStep`, `Trellis.JoinStatus`
   and the like) whose fields are named and defined in the
-  [status reference](../../docs/status-reference.md).
+  [status reference](../../docs/status-reference.md). Its `ring` is the staging
+  ring (`Trellis.RingStatus`, with a `Trellis.RingWarning`), also on a
+  `self_check` report; `ring_status/1` reads the same without a transform
+  ([status reference: `ring`](../../docs/status-reference.md#ring)). The
+  ring's age is `oldest_undrained_age_ms`, in whole milliseconds.
 - `quarantined/1`, `quarantine_status/2`, `sample_quarantined/3`,
   `poisoned_since/2`: the quarantine reads. Resuming is a statement.
   `release_key/4` releases one key a transform holds, once its cause is
@@ -152,6 +156,9 @@ Connect directly or through a session-mode pooler, never a transaction-mode one 
 the owner version may be silent before a standing-by process of another
 version claims the instance
 ([sizing it](../../docs/embedding.md#configuration-from-the-environment)).
+It takes `:ring_warn_bytes` too (default `1_073_741_824`): the ring size past
+which `status/2` and `ring_status/1` warn, `0` for none; report-only
+([status reference: `ring`](../../docs/status-reference.md#ring)).
 
 `connect/1`'s defaults (`staging: false, drain_threads: 0`) run nothing in
 the background. For each instance (catalog schema), some connection in the

@@ -260,6 +260,10 @@ fn slot_applied(table: &str, rot_xid: &str, xip_arm: bool) -> String {
     )
 }
 
+/// The planner setting every statement that reads check (b) runs under, for
+/// its transaction only: the slot's `row_txid` index serves both arms.
+pub(crate) const ROWS_APPLIED_PLAN_SETTINGS: &str = "set local enable_seqscan = off";
+
 /// Whether ring slot row `r` (`ring_slots`) is retirable now: `retiring`,
 /// with `rot_xid` set, and both checks hold. Needs `pfx` in scope. For a
 /// reader that asks what retire would do without the lock
@@ -397,6 +401,10 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
         }
         return Err(err.into());
     }
+    // A ring slot has no statistics, so (b)'s `exists` arms plan a
+    // sequential scan, which would read a large slot whole under the lock
+    // that keeps the drain off it.
+    txn.batch_execute(ROWS_APPLIED_PLAN_SETTINGS).await?;
 
     #[allow(unused_mut)]
     let mut b = rows_applied_in_sql("r.slot", table, "r.rot_xid", true);
@@ -411,19 +419,7 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
             b = rows_applied_in_sql("r.slot", table, "r.rot_xid", false);
         }
     }
-    let freed = txn
-        .execute(
-            &format!(
-                "with pfx as materialized ({prefix}) \
-                 update ring_slots r set state = 'free', rot_xid = null, rotated_at = null, \
-                     retired_rot_xid = r.rot_xid \
-                 where r.slot = $1 and r.state = 'retiring' \
-                   and r.rot_xid = $2::text::xid8 and {b}",
-                prefix = super::page::pending_prefix_sql(),
-            ),
-            &[&slot, &rot_xid],
-        )
-        .await?;
+    let freed = txn.execute(&free_sql(&b), &[&slot, &rot_xid]).await?;
     if freed == 0 {
         // Not yet applied, or retired since the candidate scan. Dropping
         // `txn` rolls back: no truncate.
@@ -434,6 +430,44 @@ async fn retire_one(client: &mut Client, slot: i16, rot_xid: &str) -> Result<boo
     super::ring_index::indexes_after_truncate(&*txn, slot).await?;
     txn.commit().await?;
     Ok(true)
+}
+
+/// [`retire_one`]'s statement under its lock: frees slot `$1` if it is
+/// still `retiring` with `rot_xid` `$2` (text) and `applied`, its check (b).
+fn free_sql(applied: &str) -> String {
+    format!(
+        "with pfx as materialized ({prefix}) \
+         update ring_slots r set state = 'free', rot_xid = null, rotated_at = null, \
+             retired_rot_xid = r.rot_xid \
+         where r.slot = $1 and r.state = 'retiring' \
+           and r.rot_xid = $2::text::xid8 and {applied}",
+        prefix = super::page::pending_prefix_sql(),
+    )
+}
+
+/// The plan [`retire_one`]'s statement for ring slot `slot` gets now, under
+/// its pin, as `EXPLAIN (COSTS OFF)` text.
+#[cfg(test)]
+pub(crate) async fn free_plan(client: &mut Client, slot: i16) -> String {
+    let table = ring_table_name(slot).expect("a ring slot");
+    let txn = crate::fence::begin(client).await.expect("begin");
+    txn.batch_execute(ROWS_APPLIED_PLAN_SETTINGS)
+        .await
+        .expect("pin");
+    let applied = rows_applied_in_sql("r.slot", table, "r.rot_xid", true);
+    let plan = txn
+        .query(
+            &format!("explain (costs off) {}", free_sql(&applied)),
+            &[&slot, &"5"],
+        )
+        .await
+        .expect("explain retire's statement")
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    txn.rollback().await.expect("rollback");
+    plan
 }
 
 /// The writers in progress that hold a lock on sequence `relation`

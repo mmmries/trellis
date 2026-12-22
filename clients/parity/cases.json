@@ -25,7 +25,8 @@
       "maintenance_refusals": {"list_of": {"record": "RefusedStep"}},
       "join": {"nullable": {"record": "JoinStatus"}},
       "floor": "string",
-      "filter": {"nullable": "string"}
+      "filter": {"nullable": "string"},
+      "ring": {"nullable": {"record": "RingStatus"}}
     },
     "JoinStatus": {
       "hidden_tables": {"list_of": {"record": "HiddenTable"}},
@@ -180,7 +181,8 @@
       "truncated": "boolean",
       "checked_through": "string",
       "held_keys": {"nullable": {"record": "HeldKeys"}},
-      "drain_failures": {"list_of": {"record": "DrainFailure"}}
+      "drain_failures": {"list_of": {"record": "DrainFailure"}},
+      "ring": {"nullable": {"record": "RingStatus"}}
     },
     "Divergence": {
       "kind": {"word_in": "divergence_kind"},
@@ -190,6 +192,18 @@
       "recomputed": {"nullable": "string"},
       "table": {"nullable": "string"},
       "detail": {"nullable": "string"}
+    },
+    "RingStatus": {
+      "bytes": "integer",
+      "oldest_undrained_age_ms": {"nullable": "integer"},
+      "warn_bytes": "integer",
+      "warning": {"nullable": {"record": "RingWarning"}}
+    },
+    "RingWarning": {
+      "kind": {"word_in": "ring_warning_kind"},
+      "tables": {"list_of": "string"},
+      "writers": {"list_of": "string"},
+      "lockers": {"list_of": "string"}
     },
     "Config": {
       "schema": "string",
@@ -214,8 +228,9 @@
 
     {"about": "A connect option the host itself refuses, before the engine sees it.", "op": "connect", "opts": {"url": {"$dsn": {}}, "drain_threads": -1}, "expect": {"error": "validation"}},
 
-    {"about": "Phase one: a handle that runs nothing in the background, so nothing below changes under it.", "op": "connect", "opts": {"url": {"$dsn": {}}, "claim_grace_period_ms": 90000}, "expect": null},
+    {"about": "Phase one: a handle that runs nothing in the background, so nothing below changes under it.", "op": "connect", "opts": {"url": {"$dsn": {}}, "claim_grace_period_ms": 90000, "ring_warn_bytes": 123456789}, "expect": null},
     {"op": "migrate", "expect": null},
+    {"about": "The ring with nothing staged: its size, the bound connect set, no oldest change and no warning (the size is below the bound).", "op": "ring_status", "expect": {"record": "RingStatus", "fields": {"warn_bytes": {"eq": 123456789}, "oldest_undrained_age_ms": null, "warning": null}}},
     {"op": "config", "expect": {"record": "Config", "fields": {"schema": {"eq": "trellis"}, "target_schema": {"eq": "public"}, "claim_grace_period_ms": {"eq": 90000}}}},
 
     {"about": "Every list read on an empty catalog is an empty list, not nil or an error.", "op": "definitions", "expect": {"list": []}},
@@ -543,97 +558,97 @@
     {
       "about": "A failing backfill, which a live run can't produce cheaply: the retry time is rehydrated from epoch microseconds exactly.",
       "type": "Status",
-      "native": {"status": {"$word": "waiting_to_backfill"}, "backfill_failure": {"source_table": "public.orders", "attempts": 3, "last_error": "canceling statement due to statement timeout", "next_attempt_at_micros": 1727222400123456}, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "waiting_to_backfill"}, "backfill_failure": {"source_table": "public.orders", "attempts": 3, "last_error": "canceling statement due to statement timeout", "next_attempt_at_micros": 1727222400123456}, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "waiting_to_backfill"}, "backfill_failure": {"record": "BackfillFailure", "fields": {"source_table": {"eq": "public.orders"}, "attempts": {"eq": 3}, "next_attempt_at": {"time_micros": 1727222400123456}}}, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null}}
     },
     {
       "about": "A capture lock wait, a capture failure and held keys, which need a held lock, a broken source table or a refused write, so a live run can't produce them all cheaply: their times are rehydrated from epoch microseconds exactly.",
       "type": "Status",
-      "native": {"status": {"$word": "catching_up"}, "backfill_failure": null, "capture_wait": {"table": "public.orders", "operation": "widen", "lock_mode": "ShareRowExclusiveLock", "waiting_since_micros": 1727222400123456, "observed_at_micros": 1727222400123457, "blockers": ["pid 42 (client backend) holds RowExclusiveLock"]}, "capture_failure": {"kind": {"$word": "capture"}, "source_table": "public.lines", "columns": ["qty"], "error": "capture of public.lines needs column \"qty\", which the table doesn't have", "detected_at_micros": 1727222400123458}, "held_keys": {"count": 2, "oldest_poisoned_at_micros": 1727222400123459}, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "catching_up"}, "backfill_failure": null, "capture_wait": {"table": "public.orders", "operation": "widen", "lock_mode": "ShareRowExclusiveLock", "waiting_since_micros": 1727222400123456, "observed_at_micros": 1727222400123457, "blockers": ["pid 42 (client backend) holds RowExclusiveLock"]}, "capture_failure": {"kind": {"$word": "capture"}, "source_table": "public.lines", "columns": ["qty"], "error": "capture of public.lines needs column \"qty\", which the table doesn't have", "detected_at_micros": 1727222400123458}, "held_keys": {"count": 2, "oldest_poisoned_at_micros": 1727222400123459}, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "catching_up"}, "backfill_failure": null, "capture_wait": {"record": "CaptureWait", "fields": {"table": {"eq": "public.orders"}, "operation": {"eq": "widen"}, "waiting_since": {"time_micros": 1727222400123456}, "observed_at": {"time_micros": 1727222400123457}, "blockers": {"list": [{"eq": "pid 42 (client backend) holds RowExclusiveLock"}]}}}, "capture_failure": {"record": "CaptureFailure", "fields": {"kind": {"word": "capture"}, "source_table": {"eq": "public.lines"}, "columns": {"list": [{"eq": "qty"}]}, "detected_at": {"time_micros": 1727222400123458}}}, "held_keys": {"record": "HeldKeys", "fields": {"count": {"eq": 2}, "oldest_poisoned_at": {"time_micros": 1727222400123459}}}, "drain_failure": null}}
     },
     {
       "about": "A drain failure, which needs a page the drain keeps failing on with nothing charged or paused, so a live run can't produce it cheaply: its tables and SQLSTATE cross as they are, and its times are rehydrated from epoch microseconds exactly.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": {"seg_seq": 17, "tables": ["public.lines", "public.orders"], "error": "permission denied for function audit_hook", "sqlstate": "42501", "since_micros": 1727222400123456, "last_seen_micros": 1727222400123457, "attempts": 5}, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": {"seg_seq": 17, "tables": ["public.lines", "public.orders"], "error": "permission denied for function audit_hook", "sqlstate": "42501", "since_micros": 1727222400123456, "last_seen_micros": 1727222400123457, "attempts": 5}, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": {"record": "DrainFailure", "fields": {"seg_seq": {"eq": 17}, "tables": {"list": [{"eq": "public.lines"}, {"eq": "public.orders"}]}, "error": {"eq": "permission denied for function audit_hook"}, "sqlstate": {"eq": "42501"}, "since": {"time_micros": 1727222400123456}, "last_seen": {"time_micros": 1727222400123457}, "attempts": {"eq": 5}}}}}
     },
     {
       "about": "Nodes of a partitioned source under correction (ADR-0017), which need a partition operation and a correction stopped mid-way, so a live run can't produce them cheaply: each crosses with its queue time rehydrated from epoch microseconds exactly, a count not yet taken is null, and the list keeps its order.",
       "type": "Status",
-      "native": {"status": {"$word": "backfilling"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [{"node": "public.items_p1", "since_micros": 1727222400123456, "keys_remaining": 5}, {"node": "public.items_p2", "since_micros": 1727222400123457, "keys_remaining": null}], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "backfilling"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [{"node": "public.items_p1", "since_micros": 1727222400123456, "keys_remaining": 5}, {"node": "public.items_p2", "since_micros": 1727222400123457, "keys_remaining": null}], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "backfilling"}, "correcting": {"list": [{"record": "CorrectingNode", "fields": {"node": {"eq": "public.items_p1"}, "since": {"time_micros": 1727222400123456}, "keys_remaining": {"eq": 5}}}, {"record": "CorrectingNode", "fields": {"node": {"eq": "public.items_p2"}, "since": {"time_micros": 1727222400123457}, "keys_remaining": null}}]}}}
     },
     {
       "about": "A self-check reports every open drain failure, oldest first and whatever its outcome; one that didn't come from Postgres has no SQLSTATE.",
       "type": "SelfCheckReport",
-      "native": {"target": "parity_prices", "outcome": {"$word": "converged"}, "status": null, "divergences": [], "rows_compared": 2, "truncated": false, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": [{"seg_seq": 3, "tables": ["public.orders"], "error": "permission denied for column note", "sqlstate": "42501", "since_micros": 1727222400123456, "last_seen_micros": 1727222400123458, "attempts": 4}, {"seg_seq": 9, "tables": ["public.lines"], "error": "records fail only together", "sqlstate": null, "since_micros": 1727222400123457, "last_seen_micros": 1727222400123459, "attempts": 1}]},
+      "native": {"target": "parity_prices", "outcome": {"$word": "converged"}, "status": null, "divergences": [], "rows_compared": 2, "truncated": false, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": [{"seg_seq": 3, "tables": ["public.orders"], "error": "permission denied for column note", "sqlstate": "42501", "since_micros": 1727222400123456, "last_seen_micros": 1727222400123458, "attempts": 4}, {"seg_seq": 9, "tables": ["public.lines"], "error": "records fail only together", "sqlstate": null, "since_micros": 1727222400123457, "last_seen_micros": 1727222400123459, "attempts": 1}], "ring": null},
       "expect": {"record": "SelfCheckReport", "fields": {"outcome": {"word": "converged"}, "held_keys": null, "drain_failures": {"list": [{"record": "DrainFailure", "fields": {"seg_seq": {"eq": 3}, "sqlstate": {"eq": "42501"}, "since": {"time_micros": 1727222400123456}, "last_seen": {"time_micros": 1727222400123458}, "attempts": {"eq": 4}}}, {"record": "DrainFailure", "fields": {"seg_seq": {"eq": 9}, "tables": {"list": [{"eq": "public.lines"}]}, "error": {"eq": "records fail only together"}, "sqlstate": null, "since": {"time_micros": 1727222400123457}, "last_seen": {"time_micros": 1727222400123459}}}]}}}
     },
     {
       "about": "A definition that isn't live isn't compared: the outcome is not_live and the report names its status.",
       "type": "SelfCheckReport",
-      "native": {"target": "parity_prices", "outcome": {"$word": "not_live"}, "status": {"$word": "backfilling"}, "divergences": [], "rows_compared": 0, "truncated": false, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": []},
+      "native": {"target": "parity_prices", "outcome": {"$word": "not_live"}, "status": {"$word": "backfilling"}, "divergences": [], "rows_compared": 0, "truncated": false, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": [], "ring": null},
       "expect": {"record": "SelfCheckReport", "fields": {"outcome": {"word": "not_live"}, "status": {"word": "backfilling"}, "rows_compared": {"eq": 0}, "divergences": {"list": []}}}
     },
     {
       "about": "A source index gap in a status: the entry crosses with its columns, its role, whether it opted out, and its create index statement.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [{"table": "public.orders", "columns": ["customer_id", "region"], "role": {"$word": "join_from"}, "opted_out": true, "fix": "create index on \"public\".\"orders\" (\"customer_id\", \"region\")"}], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [{"table": "public.orders", "columns": ["customer_id", "region"], "role": {"$word": "join_from"}, "opted_out": true, "fix": "create index on \"public\".\"orders\" (\"customer_id\", \"region\")"}], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"source_index_gaps": {"list": [{"record": "SourceIndexGap", "fields": {"table": {"eq": "public.orders"}, "columns": {"list": [{"eq": "customer_id"}, {"eq": "region"}]}, "role": {"word": "join_from"}, "opted_out": {"eq": true}, "fix": {"eq": "create index on \"public\".\"orders\" (\"customer_id\", \"region\")"}}}]}}}
     },
     {
       "about": "Two source index gaps on the same table and columns cross as two entries, in order, told apart only by their roles (a self-join's two sides each report their own gap). The grammar refuses a self-join, so this is a decode-only fixture.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [{"table": "public.orders", "columns": ["id"], "role": {"$word": "join_from"}, "opted_out": false, "fix": "create index on \"public\".\"orders\" (\"id\")"}, {"table": "public.orders", "columns": ["id"], "role": {"$word": "join_joined"}, "opted_out": false, "fix": "create index on \"public\".\"orders\" (\"id\")"}], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [{"table": "public.orders", "columns": ["id"], "role": {"$word": "join_from"}, "opted_out": false, "fix": "create index on \"public\".\"orders\" (\"id\")"}, {"table": "public.orders", "columns": ["id"], "role": {"$word": "join_joined"}, "opted_out": false, "fix": "create index on \"public\".\"orders\" (\"id\")"}], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"source_index_gaps": {"list": [{"record": "SourceIndexGap", "fields": {"table": {"eq": "public.orders"}, "columns": {"list": [{"eq": "id"}]}, "role": {"word": "join_from"}, "opted_out": {"eq": false}, "fix": {"eq": "create index on \"public\".\"orders\" (\"id\")"}}}, {"record": "SourceIndexGap", "fields": {"table": {"eq": "public.orders"}, "columns": {"list": [{"eq": "id"}]}, "role": {"word": "join_joined"}, "opted_out": {"eq": false}, "fix": {"eq": "create index on \"public\".\"orders\" (\"id\")"}}}]}}}
     },
     {
       "about": "A reader of a paused upstream column in a status: it reports catching_up and names the column, target then column.",
       "type": "Status",
-      "native": {"status": {"$word": "catching_up"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": ["t.total", "u.qty"], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "catching_up"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": ["t.total", "u.qty"], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "catching_up"}, "paused_upstream_columns": {"list": [{"eq": "t.total"}, {"eq": "u.qty"}]}}}
     },
     {
       "about": "A build waiting on a fence in a status: the fence's transaction id crosses as an integer, past 32 bits, and the floor as the release it names.",
       "type": "Status",
-      "native": {"status": {"$word": "backfilling"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": 4294967301, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.3.1", "filter": null},
+      "native": {"status": {"$word": "backfilling"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": 4294967301, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.3.1", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "backfilling"}, "build_wait_xid": {"eq": 4294967301}, "version_handover": null, "floor": {"eq": "0.3.1"}}}
     },
     {
       "about": "A version handover in a status, which needs another version to own the instance: this version, the owner, the rollback flag, the owner's processes by worker id with their version (nil for a release before 0.2.0) and the self-claim time cross as they are",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": {"this_version": "0.2.0", "owner": "0.1.0", "by_rollback": true, "processes": [{"worker_id": "trellis-host-17-ab12", "version": "0.1.0"}, {"worker_id": "trellis-host-18-cd34", "version": null}], "claims_at_micros": 1727222400000007}, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": {"this_version": "0.2.0", "owner": "0.1.0", "by_rollback": true, "processes": [{"worker_id": "trellis-host-17-ab12", "version": "0.1.0"}, {"worker_id": "trellis-host-18-cd34", "version": null}], "claims_at_micros": 1727222400000007}, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"build_wait_xid": null, "version_handover": {"record": "VersionHandover", "fields": {"this_version": {"eq": "0.2.0"}, "processes": {"list": [{"record": "OtherProcess", "fields": {"worker_id": {"eq": "trellis-host-17-ab12"}, "version": {"eq": "0.1.0"}}}, {"record": "OtherProcess", "fields": {"worker_id": {"eq": "trellis-host-18-cd34"}, "version": null}}]}, "owner": {"eq": "0.1.0"}, "by_rollback": {"eq": true}, "claims_at": {"time_micros": 1727222400000007}}}}}
     },
     {
       "about": "A catalog floor in a status: the floor and this binary's version cross as strings, checked exactly here since a live run's version is the build's own.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": {"floor": "0.3.0", "this_version": "0.2.0"}, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": {"floor": "0.3.0", "this_version": "0.2.0"}, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"version_handover": null, "below_catalog_floor": {"record": "BelowCatalogFloor", "fields": {"floor": {"eq": "0.3.0"}, "this_version": {"eq": "0.2.0"}}}}}
     },
     {
       "about": "A maintenance step refused to the staging worker's role in a status, which needs a role missing a privilege: the step, the role, the table, the missing privileges and Postgres's message cross as they are, and an unread role and table as nil.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [{"step": "retire_drained_segments", "role": "worker", "object": "seg_0", "missing": ["TRUNCATE"], "error": "permission denied for table seg_0"}, {"step": "reconcile_source_tables", "role": null, "object": null, "missing": [], "error": "must be owner of table orders"}], "join": null, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [{"step": "retire_drained_segments", "role": "worker", "object": "seg_0", "missing": ["TRUNCATE"], "error": "permission denied for table seg_0"}, {"step": "reconcile_source_tables", "role": null, "object": null, "missing": [], "error": "must be owner of table orders"}], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"maintenance_refusals": {"list": [{"record": "RefusedStep", "fields": {"step": {"eq": "retire_drained_segments"}, "role": {"eq": "worker"}, "object": {"eq": "seg_0"}, "missing": {"list": [{"eq": "TRUNCATE"}]}, "error": {"eq": "permission denied for table seg_0"}}}, {"record": "RefusedStep", "fields": {"step": {"eq": "reconcile_source_tables"}, "role": null, "object": null, "missing": {"list": []}, "error": {"eq": "must be owner of table orders"}}}]}}}
     },
     {
       "about": "A JOIN's status with a fan-out warning, which needs a 1-1 JOIN with a group of rows past the 250,000-row threshold, so a live run can't produce it cheaply (the live steps check the rest as the binding encodes it): two hidden tables, a partials warning, a fan-out warning and a side step on one leaf cross with every sibling number distinct and past 32 bits, so a host that swaps or narrows a field fails.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": {"hidden_tables": [{"table": "P", "name": "join_7_p", "estimated_rows": 5000000011, "bytes": 9000000017}, {"table": "M", "name": "join_7_m", "estimated_rows": 21, "bytes": 8192}], "partials_warning": {"partials_rows": 6000000013, "fact_rows": 7000000019}, "fan_out_warnings": [{"position": 1, "key": "42,eu", "rows": 3000000023, "threshold": 250000}, {"position": 3, "key": "7", "rows": 300001, "threshold": 250000}], "building": {"step": {"$word": "side"}, "side": {"$word": "joined"}, "part": {"$word": "leaf"}, "leaf": "public.items_p2", "remaining": null, "position": null}}, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": {"hidden_tables": [{"table": "P", "name": "join_7_p", "estimated_rows": 5000000011, "bytes": 9000000017}, {"table": "M", "name": "join_7_m", "estimated_rows": 21, "bytes": 8192}], "partials_warning": {"partials_rows": 6000000013, "fact_rows": 7000000019}, "fan_out_warnings": [{"position": 1, "key": "42,eu", "rows": 3000000023, "threshold": 250000}, {"position": 3, "key": "7", "rows": 300001, "threshold": 250000}], "building": {"step": {"$word": "side"}, "side": {"$word": "joined"}, "part": {"$word": "leaf"}, "leaf": "public.items_p2", "remaining": null, "position": null}}, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "live"}, "join": {"record": "JoinStatus", "fields": {"hidden_tables": {"list": [{"record": "HiddenTable", "fields": {"table": {"eq": "P"}, "name": {"eq": "join_7_p"}, "estimated_rows": {"eq": 5000000011}, "bytes": {"eq": 9000000017}}}, {"record": "HiddenTable", "fields": {"table": {"eq": "M"}, "name": {"eq": "join_7_m"}, "estimated_rows": {"eq": 21}, "bytes": {"eq": 8192}}}]}, "partials_warning": {"record": "PartialsWarning", "fields": {"partials_rows": {"eq": 6000000013}, "fact_rows": {"eq": 7000000019}}}, "fan_out_warnings": {"list": [{"record": "FanOutWarning", "fields": {"position": {"eq": 1}, "key": {"eq": "42,eu"}, "rows": {"eq": 3000000023}, "threshold": {"eq": 250000}}}, {"record": "FanOutWarning", "fields": {"position": {"eq": 3}, "key": {"eq": "7"}, "rows": {"eq": 300001}, "threshold": {"eq": 250000}}}]}, "building": {"record": "JoinBuildStep", "fields": {"step": {"word": "side"}, "side": {"word": "joined"}, "part": {"word": "leaf"}, "leaf": {"eq": "public.items_p2"}, "remaining": null, "position": null}}}}}}
     },
     {
       "about": "A 1-1 JOIN's chunk step in a status, which needs a build stopped between its plan and its chunks, so a live run can't produce it reliably: the chunks still to run cross as an integer past 32 bits, the side, part and leaf are null, and a JOIN with no tables or warnings crosses an empty list and two nulls.",
       "type": "Status",
-      "native": {"status": {"$word": "backfilling"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": {"hidden_tables": [], "partials_warning": null, "fan_out_warnings": [], "building": {"step": {"$word": "chunks"}, "side": null, "part": null, "leaf": null, "remaining": 4294967301, "position": null}}, "floor": "0.2.0", "filter": null},
+      "native": {"status": {"$word": "backfilling"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": {"hidden_tables": [], "partials_warning": null, "fan_out_warnings": [], "building": {"step": {"$word": "chunks"}, "side": null, "part": null, "leaf": null, "remaining": 4294967301, "position": null}}, "floor": "0.2.0", "filter": null, "ring": null},
       "expect": {"record": "Status", "fields": {"status": {"word": "backfilling"}, "join": {"record": "JoinStatus", "fields": {"hidden_tables": {"list": []}, "partials_warning": null, "fan_out_warnings": {"list": []}, "building": {"record": "JoinBuildStep", "fields": {"step": {"word": "chunks"}, "side": null, "part": null, "leaf": null, "remaining": {"eq": 4294967301}, "position": null}}}}}}
     },
     {
       "about": "A job that stopped before the end of the target's keys says so: the outcome is not_caught_up, the report is truncated, and the position it stopped at is a token.",
       "type": "SelfCheckReport",
-      "native": {"target": "parity_prices", "outcome": {"$word": "not_caught_up"}, "status": null, "divergences": [], "rows_compared": 10000, "truncated": true, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": []},
+      "native": {"target": "parity_prices", "outcome": {"$word": "not_caught_up"}, "status": null, "divergences": [], "rows_compared": 10000, "truncated": true, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": [], "ring": null},
       "expect": {"record": "SelfCheckReport", "fields": {"outcome": {"word": "not_caught_up"}, "rows_compared": {"eq": 10000}, "truncated": {"eq": true}}}
     },
     {
@@ -647,6 +662,36 @@
       "type": "DefinitionSummary",
       "native": {"target_table": "public.t", "status": {"$word": "paused"}, "created_at_micros": 1727222400123456, "backfill_failure": null, "halt": {"kind": {"$word": "halt"}, "source_table": "public.s", "columns": [], "error": "the drain halted: source table 'public.s' has no primary key; fix the cause, then resume the definition to rebuild it, or drop the definition", "detected_at_micros": 1727222400123459}},
       "expect": {"record": "DefinitionSummary", "fields": {"status": {"word": "paused"}, "backfill_failure": null, "halt": {"record": "CaptureFailure", "fields": {"kind": {"word": "halt"}, "source_table": {"eq": "public.s"}, "columns": {"list": []}, "detected_at": {"time_micros": 1727222400123459}}}}}
+    },
+    {
+      "about": "A ring that is behind in a status, which needs a drain that has stopped for more than 5 minutes, so a live run can't produce it cheaply: the oldest change's age crosses as whole milliseconds past 32 bits, and the warning as its word with the tables it names.",
+      "type": "Status",
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 3221225472, "oldest_undrained_age_ms": 5400000000, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "drain_behind"}, "tables": ["public.orders", "public.lines"], "writers": [], "lockers": []}}},
+      "expect": {"record": "Status", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 3221225472}, "oldest_undrained_age_ms": {"eq": 5400000000}, "warn_bytes": {"eq": 1073741824}, "warning": {"record": "RingWarning", "fields": {"kind": {"word": "drain_behind"}, "tables": {"list": [{"eq": "public.orders"}, {"eq": "public.lines"}]}, "writers": {"list": []}, "lockers": {"list": []}}}}}}}
+    },
+    {
+      "about": "A ring whose rotation waits on a slot, which needs a ring writer held open: the warning names the writers and the other lockers, as lists, and carries no tables.",
+      "type": "Status",
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 8192, "oldest_undrained_age_ms": null, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "reclaim_waiting"}, "tables": [], "writers": ["pid 7, xid8 12, 6 min: select 1"], "lockers": ["pid 9 holds AccessShareLock"]}}},
+      "expect": {"record": "Status", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 8192}, "oldest_undrained_age_ms": null, "warn_bytes": {"eq": 1073741824}, "warning": {"record": "RingWarning", "fields": {"kind": {"word": "reclaim_waiting"}, "tables": {"list": []}, "writers": {"list": [{"eq": "pid 7, xid8 12, 6 min: select 1"}]}, "lockers": {"list": [{"eq": "pid 9 holds AccessShareLock"}]}}}}}}}
+    },
+    {
+      "about": "A ring over its bound with a young oldest change, in a self-check report: the warning is its word alone, with every list empty.",
+      "type": "SelfCheckReport",
+      "native": {"target": "parity_prices", "outcome": {"$word": "converged"}, "status": null, "divergences": [], "rows_compared": 2, "truncated": false, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": [], "ring": {"bytes": 2147483648, "oldest_undrained_age_ms": 2000, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "over_bound"}, "tables": [], "writers": [], "lockers": []}}},
+      "expect": {"record": "SelfCheckReport", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 2147483648}, "oldest_undrained_age_ms": {"eq": 2000}, "warn_bytes": {"eq": 1073741824}, "warning": {"record": "RingWarning", "fields": {"kind": {"word": "over_bound"}, "tables": {"list": []}, "writers": {"list": []}, "lockers": {"list": []}}}}}}}
+    },
+    {
+      "about": "A status whose ring couldn't be read carries nil for it.",
+      "type": "Status",
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": null},
+      "expect": {"record": "Status", "fields": {"ring": null}}
+    },
+    {
+      "about": "A ring with nothing waiting and no size bound (zero checks none): no age and no warning.",
+      "type": "Status",
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 8192, "oldest_undrained_age_ms": null, "warn_bytes": 0, "warning": null}},
+      "expect": {"record": "Status", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 8192}, "oldest_undrained_age_ms": null, "warn_bytes": {"eq": 0}, "warning": null}}}}
     },
     {
       "about": "An outcome newer than the binding is still a success, with no detail.",

@@ -75,11 +75,12 @@ use trellis_embed::{
     PlainDefinitionSummary, PlainDivergence, PlainDrainFailure, PlainError, PlainExtremeIndexGap,
     PlainFanOutWarning, PlainHeldKeys, PlainHiddenTable, PlainJoinBuildStep, PlainJoinStatus,
     PlainOtherProcess, PlainPartialsWarning, PlainPoisonEntry, PlainQuarantineEntry,
-    PlainRefusedStep, PlainSamplePage, PlainSelfCheckJob, PlainSelfCheckReport,
-    PlainSourceIndexGap, PlainVersionHandover, SELF_CHECK_MODES, SELF_CHECK_OUTCOMES,
-    SELF_CHECK_STATES, capture_failure_kind_names, decode_cursor, decode_watermark,
-    encode_watermark, index_role_names, quarantine_state_names, require_transform_statement,
-    self_check_mode, system_time_from_epoch_micros, transform_status_names,
+    PlainRefusedStep, PlainRingStatus, PlainRingWarning, PlainSamplePage, PlainSelfCheckJob,
+    PlainSelfCheckReport, PlainSourceIndexGap, PlainVersionHandover, RING_WARNING_KINDS,
+    SELF_CHECK_MODES, SELF_CHECK_OUTCOMES, SELF_CHECK_STATES, capture_failure_kind_names,
+    decode_cursor, decode_watermark, encode_watermark, index_role_names, quarantine_state_names,
+    require_transform_statement, self_check_mode, system_time_from_epoch_micros,
+    transform_status_names,
 };
 
 /// An error as it crosses: `{code, error_id, message}`, `error_id` `nil` for
@@ -112,6 +113,7 @@ struct ConnectOptions {
     max_call_pool_size: usize,
     call_pool_wait_timeout_ms: u64,
     claim_grace_period_ms: u64,
+    ring_warn_bytes: u64,
 }
 
 /// One connected Trellis instance, owned by the BEAM as a resource.
@@ -246,6 +248,51 @@ struct StatusTerm {
     join: Option<JoinStatusTerm>,
     floor: String,
     filter: Option<String>,
+    ring: Option<RingStatusTerm>,
+}
+
+/// The staging ring, as `status/2` and `ring_status/1` report it.
+#[derive(NifMap)]
+struct RingStatusTerm {
+    bytes: u64,
+    oldest_undrained_age_ms: Option<u64>,
+    warn_bytes: u64,
+    warning: Option<RingWarningTerm>,
+}
+
+/// A ring warning. `kind` is one of [`RING_WARNING_KINDS`]; each list is
+/// empty for the kinds that don't carry it.
+#[derive(NifMap)]
+struct RingWarningTerm {
+    kind: Atom,
+    tables: Vec<String>,
+    writers: Vec<String>,
+    lockers: Vec<String>,
+}
+
+impl RingStatusTerm {
+    fn new(env: Env, ring: PlainRingStatus) -> NifReply<Self> {
+        Ok(RingStatusTerm {
+            bytes: ring.bytes,
+            oldest_undrained_age_ms: ring.oldest_undrained_age_ms,
+            warn_bytes: ring.warn_bytes,
+            warning: ring
+                .warning
+                .map(|warning| RingWarningTerm::new(env, warning))
+                .transpose()?,
+        })
+    }
+}
+
+impl RingWarningTerm {
+    fn new(env: Env, warning: PlainRingWarning) -> NifReply<Self> {
+        Ok(RingWarningTerm {
+            kind: word_atom(env, warning.kind)?,
+            tables: warning.tables,
+            writers: warning.writers,
+            lockers: warning.lockers,
+        })
+    }
 }
 
 /// A `JOIN` transform's hidden tables, warnings and build step, as `status/2`
@@ -652,6 +699,7 @@ fn atom_words() -> impl Iterator<Item = &'static str> {
         .chain(JOIN_BUILD_STEPS)
         .chain(JOIN_SIDES)
         .chain(JOIN_SIDE_PARTS)
+        .chain(RING_WARNING_KINDS)
 }
 
 /// A registered definition, as `definitions/1` lists it.
@@ -756,6 +804,7 @@ struct SelfCheckReportTerm {
     divergences: Vec<DivergenceTerm>,
     held_keys: Option<HeldKeysTerm>,
     drain_failures: Vec<DrainFailureTerm>,
+    ring: Option<RingStatusTerm>,
 }
 
 /// One divergence. `kind` is one of [`DIVERGENCE_KINDS`]; see
@@ -794,6 +843,10 @@ impl SelfCheckReportTerm {
                 .into_iter()
                 .map(DrainFailureTerm::from)
                 .collect(),
+            ring: report
+                .ring
+                .map(|ring| RingStatusTerm::new(env, ring))
+                .transpose()?,
         })
     }
 }
@@ -871,6 +924,7 @@ fn connect(options: ConnectOptions) -> NifReply<ResourceArc<Handle>> {
                 options.call_pool_wait_timeout_ms,
             ),
             claim_grace_period: std::time::Duration::from_millis(options.claim_grace_period_ms),
+            ring_warn_bytes: options.ring_warn_bytes,
             ..Default::default()
         },
     )
@@ -1364,9 +1418,21 @@ fn status<'a>(
                     .transpose()?,
                 floor: status.floor,
                 filter: status.filter,
+                ring: status
+                    .ring
+                    .map(|ring| RingStatusTerm::new(env, ring))
+                    .transpose()?,
             }))
         },
     )
+}
+
+/// The staging ring, as `status/2`'s `ring` reads it, without a definition.
+#[rustler::nif]
+fn ring_status<'a>(env: Env<'a>, handle: ResourceArc<Handle>) -> NifReply<Term<'a>> {
+    handle.submit(env, BlockingTrellis::start_ring_status, |env, ring| {
+        RingStatusTerm::new(env, PlainRingStatus::from(&ring))
+    })
 }
 
 /// Stops the instance's background work and joins its runtime thread.
@@ -1458,6 +1524,12 @@ fn join_build_steps(env: Env) -> NifReply<Vec<Atom>> {
 #[rustler::nif(schedule = "DirtyIo")]
 fn join_sides(env: Env) -> NifReply<Vec<Atom>> {
     word_atoms(env, JOIN_SIDES.to_vec())
+}
+
+/// Every kind atom a ring warning can carry.
+#[rustler::nif(schedule = "DirtyIo")]
+fn ring_warning_kinds(env: Env) -> NifReply<Vec<Atom>> {
+    word_atoms(env, RING_WARNING_KINDS.to_vec())
 }
 
 /// Every part atom a `JOIN` build's side step can carry.

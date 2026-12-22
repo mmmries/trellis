@@ -45,8 +45,6 @@ self-check` runs it from the CLI.
 | [A partitioned source renamed or re-parented and back within one pass](#a-partitioned-source-renamed-or-re-parented-and-back-within-one-pass) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
 | [A short-lived leaf beside a `DEFAULT` partition](#a-short-lived-leaf-beside-a-default-partition) | `self_check` | documented |
 | [A leaf detached and attached again around a `pg_upgrade`](#a-leaf-detached-and-attached-again-around-a-pg_upgrade) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
-| **Key values Trellis reserves** | | |
-| [A source key equal to the truncate marker](#a-source-key-equal-to-the-truncate-marker) | `self_check` | [#2383](https://github.com/salesforce-misc/trellis/issues/2383) |
 | **Changes made outside Trellis to what it owns** | | |
 | [Rows written into a target, a hidden table or Trellis's schema](#rows-written-into-a-target-a-hidden-table-or-trelliss-schema) | `self_check`, except Trellis's schema | [#1209](https://github.com/salesforce-misc/trellis/issues/1209) |
 | [Part of the database restored from another point in time](#part-of-the-database-restored-from-another-point-in-time) | `self_check` | [#1209](https://github.com/salesforce-misc/trellis/issues/1209) |
@@ -56,6 +54,7 @@ self-check` runs it from the CLI.
 | [A Trellis process behind a transaction-mode pooler](#a-trellis-process-behind-a-transaction-mode-pooler) | nothing | configuration |
 | **Upgrades** | | |
 | [An old release's build chunk after the claim](#an-old-releases-build-chunk-after-the-claim) | `self_check` | closed from 0.4.0 on |
+| [A source key equal to the truncate marker across the 0.5.0 upgrade](#a-source-key-equal-to-the-truncate-marker-across-the-050-upgrade) | `self_check` | closed from 0.5.0 on |
 
 ## Preconditions
 
@@ -88,8 +87,6 @@ while every rule holds.
   `DEFAULT` partition and removing it, and between partition maintenance and
   a `pg_upgrade`
   ([below](#a-merge-that-moves-a-row-to-another-partition)).
-* **Give no source row the key Trellis reserves for a `TRUNCATE`**
-  ([below](#a-source-key-equal-to-the-truncate-marker)).
 * **Repair after DDL that rewrites a read column's values** in one of the
   shapes [listed below](#a-columns-values-rewritten-in-place-by-alter-column-type).
 * **Let another column take a read column's name only while the
@@ -492,30 +489,6 @@ attaching a partition.
 
 **Ends with:** [#1652](https://github.com/salesforce-misc/trellis/issues/1652).
 
-## Key values Trellis reserves
-
-<a id="truncate-marker-key"></a>
-
-### A source key equal to the truncate marker
-
-**When:** a source row's key text equals the ring key of Trellis's truncate
-marker, the byte `U+001F` followed by `trellis-truncate-sentinel`: a
-single-column key with that value, or a composite key whose first column is
-the empty string and whose remaining columns spell
-`trellis-truncate-sentinel`. The table is truncated, and that row is written
-later in the same batch.
-
-**What goes wrong:** the drain folds the row's change and the truncate into
-one record, read as a truncate at the row's position. The row's change is
-dropped, and every target of the table also loses each change from the
-truncate up to and including the row's statement.
-
-**Detected by:** `self_check`.
-
-**Repair:** `request_backfill` the table.
-
-**Ends with:** [#2383](https://github.com/salesforce-misc/trellis/issues/2383).
-
 ## Changes made outside Trellis to what it owns
 
 <a id="owned-tables-written"></a>
@@ -687,6 +660,28 @@ takeover counts a claim as live for 20 seconds after its last refresh.
 
 **Ends with:** closed for every upgrade from 0.4.0 or later: the owner fence
 makes a trailing write commit before the claim or roll back.
+
+<a id="truncate-marker-key-across-upgrade"></a>
+
+### A source key equal to the truncate marker across the 0.5.0 upgrade
+
+**When:** a source row's key text equals the ring key of Trellis's truncate
+marker, the byte `U+001F` followed by `trellis-truncate-sentinel` (or a
+composite key whose first column is empty and whose rest spells
+`trellis-truncate-sentinel`). The instance moves between 0.5.0 and an
+earlier release while a batch holding that row drains in pages.
+
+**What goes wrong:** 0.5.0 pages that row by its key's route; earlier
+releases page it first, with the truncates. The release that takes over
+reads the other's page cursor wrong. Upgrading, it applies the row's change
+a second time: an aggregate counts it twice, and a 1-1 target ignores the
+repeat. Rolling back, it skips the change in every target.
+
+**Detected by:** `self_check`.
+
+**Repair:** `request_backfill` the table.
+
+**Ends with:** closed for every move between 0.5.0 and later releases.
 
 ## Repairing a gap
 

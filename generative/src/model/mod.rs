@@ -577,6 +577,15 @@ pub enum RingStall {
     /// (`trellis::dev::interleave::hold_next_page`), holding its claim, so
     /// later batches drain past it.
     HeldPage,
+    /// A transaction that holds an xid and writes no captured table (#2426
+    /// rule 4), open while the stall forces rotations, so it spans many of
+    /// them. It holds into the burst's quiesce, and then, still open, the
+    /// ring must retire a slot rotated after it took its xid: retire waits
+    /// for the slot's writers, never for every older transaction.
+    UnrelatedXid,
+    /// [`RingStall::UnrelatedXid`] ended by `PREPARE TRANSACTION`: the
+    /// prepared transaction holds the xid with no session.
+    UnrelatedPrepared,
 }
 
 impl RingStall {
@@ -584,7 +593,15 @@ impl RingStall {
         RingStall::ShareLockRing,
         RingStall::LongSnapshot,
         RingStall::HeldPage,
+        RingStall::UnrelatedXid,
+        RingStall::UnrelatedPrepared,
     ];
+
+    /// Whether the stall holds into its burst's settled state and checks the
+    /// ring there, after every other stall of the burst ended.
+    pub fn holds_until_settled(self) -> bool {
+        matches!(self, RingStall::UnrelatedXid | RingStall::UnrelatedPrepared)
+    }
 
     /// The stall's name in a coverage report.
     pub fn name(self) -> &'static str {
@@ -592,6 +609,8 @@ impl RingStall {
             RingStall::ShareLockRing => "share_lock_ring",
             RingStall::LongSnapshot => "long_snapshot",
             RingStall::HeldPage => "held_page",
+            RingStall::UnrelatedXid => "unrelated_xid",
+            RingStall::UnrelatedPrepared => "unrelated_prepared",
         }
     }
 }
@@ -1184,6 +1203,11 @@ pub struct TxnWrap {
     /// prepares: a writer in flight across seals, the `ring_stall` shape's
     /// held writer (#2200). Zero in every other shape.
     pub linger: std::time::Duration,
+    /// Whether it takes its xid first, on no captured table, then waits
+    /// [`TxnWrap::think`] before its ops: a captured writer older than the
+    /// rotations it then writes across, which reads its slot late (#2426
+    /// rule 4). False in every shape but `ring_stall`.
+    pub early_xid: bool,
     /// Whether it runs once and rolls back before the run that commits.
     pub rehearse: bool,
     pub savepoint: Option<SavepointWrap>,

@@ -180,9 +180,12 @@ const BUILD_CHUNK_LOCK_TIMEOUTS_METRIC: &str = "trellis_build_chunk_lock_timeout
 
 /// Rotations deferred because the next ring slot was not yet retired,
 /// after the retirement the rotation answers that with
-/// (`staging::rotate_if_due`). The name predates the fence-only seal and is
-/// kept: dashboards and alerts read it.
-const ROTATION_DEFERRED_METRIC: &str = "trellis_seal_refused_total";
+/// (`staging::rotate_if_due`).
+const ROTATION_DEFERRED_METRIC: &str = "trellis_rotation_deferred_total";
+
+/// Deprecated alias of [`ROTATION_DEFERRED_METRIC`], incremented with it so
+/// dashboards and alerts keep working. Removed in 1.0.
+const SEAL_REFUSED_METRIC: &str = "trellis_seal_refused_total";
 
 /// Held keys the staging worker released on its own, and the retries
 /// that came out of quarantine (applied cleanly, so the key left it).
@@ -358,6 +361,7 @@ pub fn increment_capture_auto_rebuilds(source_table: &str, cause: CaptureRebuild
 pub fn increment_rotation_deferred() {
     ensure_installed();
     metrics::counter!(ROTATION_DEFERRED_METRIC, INSTANCE_LABEL => instance()).increment(1);
+    metrics::counter!(SEAL_REFUSED_METRIC, INSTANCE_LABEL => instance()).increment(1);
 }
 
 /// Counts held keys the automatic retry tried: released, or held again by
@@ -471,6 +475,11 @@ fn describe_metrics() {
     metrics::describe_counter!(
         ROTATION_DEFERRED_METRIC,
         "Count of ring rotations deferred because the next staging ring slot was not yet retired."
+    );
+    metrics::describe_counter!(
+        SEAL_REFUSED_METRIC,
+        "Deprecated: use trellis_rotation_deferred_total, which counts the same events. \
+         Removed in 1.0."
     );
     metrics::describe_counter!(
         HELD_KEY_RETRIES_METRIC,
@@ -1535,6 +1544,21 @@ mod tests {
         });
     }
 
+    /// The deprecated `trellis_seal_refused_total` moves with its successor.
+    #[test]
+    fn deprecated_seal_refused_counts_with_rotation_deferred() {
+        local(None, |render| {
+            instance_log::run_scoped(&name("rot/trellis"), || {
+                increment_rotation_deferred();
+                increment_rotation_deferred();
+            });
+            let rendered = render();
+            let value = |metric| sample(&rendered, metric, &["instance=\"rot/trellis\""]);
+            assert_eq!(value(ROTATION_DEFERRED_METRIC), Some(2.0), "{rendered}");
+            assert_eq!(value(SEAL_REFUSED_METRIC), Some(2.0), "{rendered}");
+        });
+    }
+
     /// Every series carries the label, including one recorded
     /// outside any instance.
     #[test]
@@ -1564,6 +1588,7 @@ mod tests {
                 BUILD_CHUNK_LOCK_TIMEOUTS_METRIC,
                 COLUMN_PAUSE_LOCK_TIMEOUTS_METRIC,
                 ROTATION_DEFERRED_METRIC,
+                SEAL_REFUSED_METRIC,
                 CAPTURE_AUTO_REBUILDS_METRIC,
                 HELD_KEY_RETRIES_METRIC,
                 HELD_KEY_RETRIES_SUCCEEDED_METRIC,

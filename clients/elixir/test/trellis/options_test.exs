@@ -45,6 +45,13 @@ defmodule Trellis.OptionsTest do
 
       assert message =~ ":claim_grace_period_ms"
     end
+
+    for bad <- [-1, 1.5, "1GB"] do
+      assert {:error, %Error{code: :validation, message: message}} =
+               Trellis.connect(url: @url, ring_warn_bytes: bad)
+
+      assert message =~ ":ring_warn_bytes"
+    end
   end
 
   test "an invalid schema name is the engine's validation error" do

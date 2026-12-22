@@ -87,6 +87,7 @@ fn held_plan(target: &str, commit: bool) -> ConcurrentPlan {
         commit_stall: None,
         txns: vec![TxnWrap {
             linger: std::time::Duration::ZERO,
+            early_xid: false,
             ops: vec![1, 2],
             isolation: Isolation::RepeatableRead,
             read_first: true,
