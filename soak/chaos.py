@@ -1089,16 +1089,20 @@ def holdup(h, n):
         "create constraint trigger soak_holdup after insert or update on public.region_totals "
         "deferrable initially deferred for each row execute function public.soak_holdup_check()"
     )
-    h.psql(
-        f"insert into accounts(id, region, name, balance) values ({a}, 1, 'holdup a', 0), ({b}, 51, 'holdup b', 0)",
-        user=APP,
-    )
-    h.event(f"holdup on accounts {a} and {b} for {n}s")
-    h.sleep(secs(n))
-    h.psql(
-        "drop trigger soak_holdup on public.acct_view; drop trigger soak_holdup on public.region_totals; "
-        "drop function public.soak_holdup_check()"
-    )
+    try:
+        h.psql(
+            f"insert into accounts(id, region, name, balance) values ({a}, 1, 'holdup a', 0), ({b}, 51, 'holdup b', 0)",
+            user=APP,
+        )
+        h.event(f"holdup on accounts {a} and {b} for {n}s")
+        h.sleep(secs(n))
+    finally:
+        h.psql(
+            "drop trigger soak_holdup on public.acct_view; drop trigger soak_holdup on public.region_totals; "
+            "drop function public.soak_holdup_check()"
+        )
+        # Region 51 left in region_totals would make a later holdup's first key fail alone.
+        h.psql(f"delete from accounts where id in ({a}, {b})", user=APP)
     h.event("holdup fixed")
 
 

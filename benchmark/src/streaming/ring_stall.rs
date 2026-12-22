@@ -10,9 +10,14 @@
 //! A sampler records, every 500 ms: backlog (committed source rows minus rows
 //! applied at the terminal), ring bytes, and the engine's
 //! `trellis_ring_oldest_undrained_age_seconds` and
-//! `trellis_ring_reclaim_age_seconds` gauges. The result line reports catch-up
-//! (release until every issued row is applied), the peak backlog and gauges
-//! during the stall, and a trace.
+//! `trellis_ring_reclaim_age_seconds` gauges. The result line reports
+//! `backlog_recovered_secs` (release until the backlog first falls to its
+//! pre-stall peak), `release_to_converged_secs` (release until every issued
+//! row is applied, so never less than `post`, the load that runs on after
+//! release), the peak backlog and gauges during the stall, and a trace.
+//!
+//! The engine sets the undrained-age gauge in the pass that has just sealed,
+//! so it reads near 0 whenever the drain keeps up within a pass.
 //!
 //! What a held slot stops: `docs/staging-and-claiming/06-cleanup-and-reclaim.md#retiring-a-batch`.
 
@@ -200,6 +205,16 @@ pub async fn run(cfg: RingStall, tuning: &EngineTuning) -> String {
             .filter(|s| s.t >= stall_at + 5.0 && s.t <= release)
     };
     let peak = |f: fn(&Sample) -> f64| during().map(f).fold(0.0, f64::max);
+    let steady_backlog = samples
+        .iter()
+        .filter(|s| s.t >= 5.0 && s.t < stall_at)
+        .map(|s| s.backlog)
+        .max()
+        .unwrap_or(0);
+    let recovered = samples
+        .iter()
+        .find(|s| s.t >= release && s.backlog <= steady_backlog)
+        .map_or("null".to_string(), |s| format!("{:.1}", s.t - release));
     let trace: Vec<String> = samples
         .iter()
         .step_by(20)
@@ -214,7 +229,8 @@ pub async fn run(cfg: RingStall, tuning: &EngineTuning) -> String {
         "{{\"scenario\": \"ring-stall\", \"long_tx\": {}, \"rate\": {}, \"rows_per_commit\": {}, \
          \"connections\": {}, \"pre_secs\": {}, \"stall_secs\": {}, \"post_secs\": {}, \
          \"rows_issued\": {}, \"achieved_rows_per_sec\": {:.0}, \"stall_at_secs\": {:.1}, \
-         \"release_at_secs\": {:.1}, \"catch_up_secs\": {:.1}, \"converged\": {}, \
+         \"release_at_secs\": {:.1}, \"backlog_recovered_secs\": {}, \
+         \"release_to_converged_secs\": {:.1}, \"converged\": {}, \
          \"stall_peak_backlog_rows\": {:.0}, \"stall_peak_undrained_age_secs\": {:.1}, \
          \"stall_peak_reclaim_age_secs\": {:.1}, \"peak_ring_mb\": {}, \"oracle_ok\": {}, \
          \"terminal_rows\": {}, \"source_rows\": {}, \
@@ -230,6 +246,7 @@ pub async fn run(cfg: RingStall, tuning: &EngineTuning) -> String {
         load.achieved_rows_per_sec(),
         stall_at,
         release,
+        recovered,
         converged_at - release,
         converged,
         peak(|s| s.backlog as f64),
