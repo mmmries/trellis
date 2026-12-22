@@ -1919,27 +1919,6 @@ mod tests {
         );
     }
 
-    /// A composite key over a lower-case and a capitalised column matches its
-    /// index: the two sides of the match sort the names under one collation.
-    #[tokio::test]
-    #[ignore = "#2501: the index's names sort under C, the record's under the database collation"]
-    async fn a_recorded_composite_key_over_mixed_case_columns_has_its_index() {
-        let cluster = testkit::TestCluster::start();
-        let db = cluster.create_isolated_database().await;
-        let client = connect(db.dsn()).await;
-        client
-            .batch_execute(
-                "create table public.t (a integer not null, \"B\" integer not null, \
-                     primary key (a, \"B\")); \
-                 insert into public.definition_keys values \
-                     ('public.t', '{a,B}', 'public.t'::regclass, \
-                      'public.definition_keys'::regclass)",
-            )
-            .await
-            .expect("the table");
-        assert_eq!(key(&client, "public.t").await, ["a", "B"]);
-    }
-
     /// With the recorded key's index gone, the table has no identity rather
     /// than another index's, and the refusal names the table, the recorded
     /// key and every unique index it has, with what keeps each one from

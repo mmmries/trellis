@@ -716,8 +716,8 @@ fn write_operand(e: &Expr, wrap: bool, style: TextStyle, out: &mut String) {
 }
 
 /// A column name as a user writes it: bare when Postgres would read it back
-/// unchanged (lower case, digits, `_`), double-quoted, with `"` doubled,
-/// otherwise.
+/// unchanged (lower case, digits, `_`, not a reserved word), double-quoted,
+/// with `"` doubled, otherwise.
 pub fn column_spelling(name: &str) -> String {
     let bare = name
         .chars()
@@ -725,7 +725,8 @@ pub fn column_spelling(name: &str) -> String {
         .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && name
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !registry::is_reserved_word(name);
     if bare {
         name.to_string()
     } else {
@@ -2132,6 +2133,23 @@ pub mod strategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is bare only where Postgres reads it back unchanged.
+    #[test]
+    fn column_spelling_quotes_what_postgres_would_fold_or_refuse() {
+        for (name, spelled) in [
+            ("c0", "c0"),
+            ("_x9", "_x9"),
+            ("C2", "\"C2\""),
+            ("9a", "\"9a\""),
+            ("W\"a", "\"W\"\"a\""),
+            ("é", "\"é\""),
+            ("select", "\"select\""),
+            ("", "\"\""),
+        ] {
+            assert_eq!(column_spelling(name), spelled, "{name}");
+        }
+    }
 
     /// Every typed-literal keyword has samples, and each passes the
     /// engine's own canonical-form check: a new allowlist row cannot be

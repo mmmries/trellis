@@ -244,13 +244,13 @@ written by hand, each with a test that fails when it falls behind:
 A `Profile` sets the literal magnitude and nesting depth. The conformance
 properties draw boundary literals (`NaN`, `±Infinity`, range edges, numbers
 wider than any type, and text and `jsonb` literals holding `'` and a backslash)
-to depth 3. The conformance table has columns that need quoting (`"Qta"`,
-`"W""a"`), and the end-to-end schemas spell each `text` and `boolean` column
-`C<n>`, so every renderer and statement owes a name its exact spelling. The
-end-to-end tiers draw small literals to
-depth 2 and divide only by `NULLIF(divisor, 0)`, so a drawn expression never
-raises for a row. Erroring rows are drawn on purpose instead, by the held-key
-tier (§10, "The oracle and erroring rows").
+to depth 3. The end-to-end tiers draw small literals to depth 2 and divide
+only by `NULLIF(divisor, 0)`, so a drawn expression never raises for a row.
+Erroring rows are drawn on purpose instead, by the held-key tier (§10, "The
+oracle and erroring rows").
+
+Both draw column names that need quoting: the conformance table's `"Qta"` and
+`"W""a"`, and each end-to-end `text` and `boolean` column, spelled `C<n>`.
 
 #### Expression conformance
 
