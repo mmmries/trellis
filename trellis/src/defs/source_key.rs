@@ -90,12 +90,12 @@ pub(crate) async fn backing(
                        and i.indisunique and i.indisvalid and i.indisready and i.indislive \
                        and i.indimmediate and i.indpred is null and i.indexprs is null \
                        and i.indnkeyatts = pg_catalog.cardinality($2::text[]) \
-                       and (select pg_catalog.array_agg(a.attname::text order by a.attname::text) \
+                       and (select pg_catalog.array_agg(a.attname::text order by a.attname::text collate \"C\") \
                             from pg_catalog.unnest(i.indkey::int2[]) with ordinality k(attnum, ord) \
                             join pg_catalog.pg_attribute a \
                               on a.attrelid = i.indrelid and a.attnum = k.attnum \
                             where k.ord <= i.indnkeyatts) \
-                           = (select pg_catalog.array_agg(c order by c) \
+                           = (select pg_catalog.array_agg(c order by c collate \"C\") \
                               from pg_catalog.unnest($2::text[]) c) \
                        and (i.indnullsnotdistinct or not exists ( \
                               select 1 \
@@ -120,9 +120,9 @@ pub(crate) async fn backing(
                         coalesce((select a.attname::text = any(k.encoded_columns) \
                                   from definition_keys k \
                                   where k.table_name = $3 and {tied} \
-                                    and (select pg_catalog.array_agg(c order by c) \
+                                    and (select pg_catalog.array_agg(c order by c collate \"C\") \
                                          from pg_catalog.unnest(k.key_columns) c) \
-                                        = (select pg_catalog.array_agg(c order by c) \
+                                        = (select pg_catalog.array_agg(c order by c collate \"C\") \
                                            from pg_catalog.unnest($2::text[]) c)), \
                                  b.indnullsnotdistinct), \
                         (select pg_catalog.format('%I.%I', n.nspname, co.collname) \
