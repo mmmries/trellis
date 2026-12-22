@@ -216,11 +216,20 @@ fn last_statement(rows: &[RegistryRow], token: &str, held: HeldScope) -> String 
         .filter(|r| newest.is_none_or(|n| r.seg_seq > n.seg_seq))
         .filter_map(|r| r.tag)
         .collect();
+    // The rows `S_N` doesn't show are one `union all` arm per test
+    // ([`FenceXids::unseen_arms`]), not an `or` in one `where`: each test
+    // alone is a plain index scan the `exists` can stop on at the first gating
+    // row, where an `or` plans a `BitmapOr` that collects every unseen row
+    // first. Duplicates across arms don't matter under `exists`.
     let tail = per_ring_table(" union all ", |slot, table| match newest {
-        Some(n) if !whole.contains(&slot) => format!(
-            "select origin_lsn from {table} where {}",
-            super::seal::unseen_by_fence_sql(n.fence.as_deref().expect("fenced"))
-        ),
+        Some(n) if !whole.contains(&slot) => {
+            super::seal::FenceXids::of(n.fence.as_deref().expect("fenced"))
+                .unseen_arms("row_txid")
+                .iter()
+                .map(|pred| format!("select origin_lsn from {table} where {pred}"))
+                .collect::<Vec<_>>()
+                .join(" union all ")
+        }
         _ => format!("select origin_lsn from {table}"),
     });
     let held_by = match held {
@@ -375,6 +384,29 @@ pub async fn has_pending(client: &impl GenericClient) -> Result<bool, StagingErr
     );
     let row = client.query_one(&sql, &[]).await?;
     Ok(row.get(0))
+}
+
+/// The plan [`converged_through`]'s last statement gets for `token`, as
+/// `EXPLAIN (COSTS OFF)` text, planned as the check plans it (`enable_seqscan`
+/// off).
+#[cfg(any(test, feature = "internals"))]
+pub async fn last_statement_plan(
+    client: &impl GenericClient,
+    token: PgLsn,
+) -> Result<String, StagingError> {
+    let plan = read_plan(client, &token_literal(token), HeldScope::All, None).await?;
+    let rows = run_statement(
+        client,
+        None,
+        &format!("explain (costs off) {}", plan.last),
+        true,
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.get(0))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// "How much is pending?" — observability only. **Never poll this**: it
