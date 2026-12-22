@@ -1404,6 +1404,61 @@ async fn a_group_by_key_narrowing_rewrite_is_reread() {
     );
 }
 
+/// A `JOIN`'s `GROUP BY` key outgrown from `integer` to `numeric(16,2)`
+/// (#2494), on either side of the join: the reader pauses, and after its
+/// `RESUME` a group row keeps the key text `3` beside a fresh `GROUP BY`'s
+/// `3.00`, an equal value (ADR-0020), so the oracle finds it exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_group_key_outgrown_to_numeric_resumes_exact_by_value() {
+    use generative::generate::join::{
+        JoinDefSpec, JoinField, JoinGroups, JoinKey, JoinOpDraw, JoinOpKind, KeyShape,
+        build_join_program,
+    };
+    let insert = |joined: bool, group: u8, value: i8| JoinOpDraw {
+        joined,
+        kind: JoinOpKind::Insert,
+        pick: 0,
+        key: 2,
+        t: 1,
+        group: Some(group),
+        value: Some(value),
+        columns: 0,
+    };
+    for (groups, table, column) in [
+        (JoinGroups::From, "ja", "ga"),
+        (JoinGroups::Both, "jb", "gb"),
+    ] {
+        let program = build_join_program(
+            &[JoinDefSpec {
+                left: false,
+                key: JoinKey::Single,
+                groups,
+                fields: vec![JoinField::AvgX, JoinField::SumY],
+            }],
+            KeyShape::Spread,
+            &[
+                insert(true, 3, -4),
+                insert(false, 3, 40),
+                insert(false, 1, 7),
+                insert(true, 0, 5),
+            ],
+            &[],
+        );
+        let event = SourceDdlEvent {
+            op: 2,
+            table: table.to_string(),
+            action: retype(column, NUMERIC_16_2, false, RetypeShape::Outgrow),
+            window: 1,
+            pass_inside: true,
+        };
+        let verdicts = run_one(&program, event).await;
+        assert!(
+            verdicts.iter().all(is_resumed),
+            "{table}.{column}: {verdicts:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // Columns renamed, dropped and added (#2184 slice 4), on
 // `one_to_one_and_aggregate_program`: the 1-1 reads `c1` and `c2` in
