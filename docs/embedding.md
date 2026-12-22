@@ -412,9 +412,9 @@ and `trellis self-check` take `--ring-warn-bytes <bytes>`; Ruby's
 `Trellis.connect` and Elixir's `Trellis.connect` take `ring_warn_bytes:` and
 `:ring_warn_bytes`.
 
-A schema name that is empty, holds a NUL byte or is over 63 bytes is a
-configuration error at startup, as is a target schema name that holds a `.`;
-neither is ignored. An empty connection string, passed or in `TRELLIS_DATABASE_URL`, fails
+A schema name that is empty, holds a NUL byte or a `.`, or is over 63 bytes
+is a configuration error at startup, not ignored; an instance schema's `.` is
+[T0260](errors.md#t0260-dottedinstanceschema). An empty connection string, passed or in `TRELLIS_DATABASE_URL`, fails
 at startup naming the variables it looked for.
 
 ## TLS to Postgres
