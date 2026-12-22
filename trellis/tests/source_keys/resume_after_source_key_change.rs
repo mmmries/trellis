@@ -877,3 +877,41 @@ async fn a_one_to_one_resume_refuses_a_target_keyed_by_an_index_not_a_constraint
     );
     drop((db, raw, trellis));
 }
+
+/// The same refusal for a 1-1 `JOIN` target (`revalidate_join`).
+#[tokio::test]
+async fn a_one_to_one_join_resume_refuses_a_target_keyed_by_an_index_not_a_constraint() {
+    let cluster = TestCluster::start();
+    let (db, mut raw, trellis) = setup(
+        &cluster,
+        &format!("{SOURCE}; create table public.n (pid int primary key, label text)"),
+        &[
+            "TRANSFORM c_named FROM public.c LEFT JOIN public.n ON c.pid = n.pid \
+           SELECT c.amount AS amount, n.label AS label",
+        ],
+    )
+    .await;
+    raw.batch_execute(
+        "create unique index c_named_id on public.c_named (id); \
+         alter table public.c_named drop constraint c_named_pkey",
+    )
+    .await
+    .unwrap();
+    raw.batch_execute(RECREATED).await.unwrap();
+    capture_pass(&mut raw, &db.pool).await;
+    assert_eq!(
+        status(&trellis, "c_named").await.status,
+        TransformStatus::Paused
+    );
+    let err = trellis
+        .apply("RESUME TRANSFORM c_named")
+        .await
+        .expect_err("the target is keyed by id, its source by (pid, id)")
+        .to_string();
+    assert!(err.contains("T0132"), "{err}");
+    assert_eq!(
+        status(&trellis, "c_named").await.status,
+        TransformStatus::Paused
+    );
+    drop((db, raw, trellis));
+}
