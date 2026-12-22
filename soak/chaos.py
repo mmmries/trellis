@@ -816,34 +816,40 @@ def check_recovery_gates(m):
         if i > 0 and j + 1 < len(segs):
             before, after = segs[i - 1], segs[j + 1]
             what = f"{segs[i]['profile']} (segments {segs[i]['segment']}-{segs[j]['segment']})"
-            rss0, rss1 = before.get("rss_mb_end"), after.get("rss_mb_end")
-            if (
-                rss0 is not None
-                and rss1 is not None
-                and rss1 > rss0 * GATE_RECOVERY_RSS_RATIO + GATE_RECOVERY_RSS_SLACK_MB
+            for key, label, bad in (
+                ("rss_mb_end", "RSS", lambda b0, a0: a0 > b0 * GATE_RECOVERY_RSS_RATIO + GATE_RECOVERY_RSS_SLACK_MB),
+                ("trellis_conns_end", "Trellis connections", lambda b0, a0: a0 > b0 + GATE_RECOVERY_CONNS_SLACK),
+                (
+                    "ring_rows_end",
+                    "ring rows",
+                    lambda b0, a0: a0 > b0 * GATE_RECOVERY_RING_RATIO + GATE_RECOVERY_RING_SLACK,
+                ),
             ):
-                out.append(f"RSS after {what} is {rss1:.0f} MB, not back near {rss0:.0f} MB before it")
-            c0, c1 = before.get("trellis_conns_end"), after.get("trellis_conns_end")
-            if c0 is not None and c1 is not None and c1 > c0 + GATE_RECOVERY_CONNS_SLACK:
-                out.append(f"Trellis connections after {what} are {c1:.0f}, not back near {c0:.0f} before it")
-            r0, r1 = before.get("ring_rows_end"), after.get("ring_rows_end")
-            if r0 is not None and r1 is not None and r1 > r0 * GATE_RECOVERY_RING_RATIO + GATE_RECOVERY_RING_SLACK:
-                out.append(f"ring rows after {what} are {r1:.0f}, not back near {r0:.0f} before it")
+                v0, v1 = before.get(key), after.get(key)
+                if v0 is None or v1 is None:  # a gate with no sample to judge fails, not passes
+                    gone = f"segment {before['segment']}" if v0 is None else f"segment {after['segment']}"
+                    out.append(f"{label} around {what}: no sample at the end of {gone}")
+                elif bad(v0, v1):
+                    out.append(f"{label} after {what} is {v1:.0f}, not back near {v0:.0f} before it")
         i = j + 1
     for k, seg in enumerate(segs):
         if seg["profile"] != "idle" or seg["secs"] < GATE_FRESH_IDLE_SECS or seg["steps"]:
             continue
         n = seg["segment"]
-        if seg.get("gauges_missing"):
+        if not seg.get("gauge_samples"):
+            out.append(f"metrics stale in the idle (segment {n}): no sample with a worker up to judge")
+        elif seg.get("gauges_missing"):
             out.append(
                 f"metrics stale in the idle (segment {n}): ring or definition gauges missing from"
                 f" {seg['gauges_missing']} of {seg['gauge_samples']} samples"
             )
         nxt = segs[k + 1] if k + 1 < len(segs) else None
-        c0 = seg.get("changes_applied_end")
-        c1 = nxt.get("changes_applied_end") if nxt else None
-        if nxt and nxt.get("ok") and c0 is not None and c1 is not None and c1 <= c0:
-            out.append(f"changes_applied did not advance after the idle (segment {n}) once writes resumed")
+        if nxt and nxt["profile"] != "idle" and nxt.get("ok"):  # writes resumed: the counter must move
+            c0, c1 = seg.get("changes_applied_end"), nxt.get("changes_applied_end")
+            if c0 is None or c1 is None:
+                out.append(f"changes_applied missing around the idle (segment {n}): no sample to judge")
+            elif c1 <= c0:
+                out.append(f"changes_applied did not advance after the idle (segment {n}) once writes resumed")
     return out
 
 
@@ -947,6 +953,7 @@ IDLE_DDL = {
     "drop-column": "alter table orders drop column if exists soak_note",
     "vacuum-full": "vacuum full orders",
 }
+IDLE_DDL_MAX_SECS = 600
 NEW_TARGET = "soak_new"
 NEW_DEF = f"TRANSFORM {NEW_TARGET} FROM accounts SELECT name AS uname"
 
@@ -975,7 +982,13 @@ def source_ddl(h, name):
     """Run a routine DDL on the source (see IDLE_DDL); every definition must stay live."""
     if name not in IDLE_DDL:
         raise UsageError(f"source-ddl: {name!r} isn't one of {', '.join(IDLE_DDL)}")
-    h.psql(IDLE_DDL[name], user=APP)
+    # Bounded: a vacuum full of a large orders table rewrites it under an exclusive lock.
+    cmd = ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", APP, "-d", DB]
+    cmd += ["-c", f"set statement_timeout = '{IDLE_DDL_MAX_SECS}s'", "-c", IDLE_DDL[name]]
+    try:
+        h.sh(cmd, capture_output=True, timeout=IDLE_DDL_MAX_SECS + 60)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"source DDL {name} failed: {(exc.stderr or exc.stdout or '').strip()[:300]}") from None
     h.event(f"source DDL {name}: {IDLE_DDL[name]}")
     wait_states_live(h, f"source DDL {name}")
 
@@ -1447,8 +1460,6 @@ SCENARIOS = {
         {"schedule": "idle:600,trickle:600,steady:900,spike:60:x10,steady:840,trickle:600", "tps": 100},
         [],
     ),
-    # The baselines for #2189's thresholds: a clean 2 h idle, the silence after a 100x spike,
-    # a trickle, then an idle hour with a worker restart and a Postgres restart in it.
     # #2261: the sawtooth, the operator actions at an idle point, and the gates after them.
     # Thresholds of the recovery gates are provisional until the user signs off the baseline.
     "sawtooth": (
@@ -1473,6 +1484,8 @@ SCENARIOS = {
         {"schedule": "steady:300,idle:3900,steady:300", "tps": 100, "threads": 16, "recovery_gates": True},
         [],
     ),
+    # The baselines for #2189's thresholds: a clean 2 h idle, the silence after a 100x spike,
+    # a trickle, then an idle hour with a worker restart and a Postgres restart in it.
     "idle-baseline": (
         {
             "schedule": "steady:1200,idle:7200,spike:60:x100,idle:1800,trickle:3600,idle:3600,steady:600",

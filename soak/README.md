@@ -79,7 +79,9 @@ until the baseline is signed off:
 - in an idle of an hour or more with no injected step, the ring and definition gauges are still
   exported, and `changes_applied` advances once writes resume.
 
-Steps at an idle point: `source-ddl:NAME` (a routine DDL on `orders`), `define-new` (a new 1-1
+A missing sample fails its gate; it never passes it. `chaos.py actions` lists the scenarios.
+
+Steps at an idle point: `source-ddl:NAME` (a routine DDL on `orders`, capped at 10 min), `define-new` (a new 1-1
 transform, checked against its source), `pause-resume:SECS[:TARGET]`. Each waits for every
 definition to be `live` again.
 

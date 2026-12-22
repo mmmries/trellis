@@ -473,10 +473,24 @@ class RecoveryGates(unittest.TestCase):
         m = {"segments": [self.seg(1, "spike", rss_mb_end=9999), self.seg(2, "idle", rss_mb_end=1)]}
         self.assertEqual(chaos.check_recovery_gates(m), [])
 
-    def test_missing_values_are_not_judged(self):
+    def test_missing_values_fail(self):
         m = self.run_of()
         del m["segments"][2]["rss_mb_end"]
-        self.assertEqual(chaos.check_recovery_gates(m), [])
+        (msg,) = chaos.check_recovery_gates(m)
+        self.assertIn("RSS around spike", msg)
+        self.assertIn("segment 3", msg)
+        m = self.run_of()
+        m["segments"][0]["ring_rows_end"] = None
+        (msg,) = chaos.check_recovery_gates(m)
+        self.assertIn("segment 1", msg)
+
+    def test_no_gauge_samples_or_missing_counters_fail(self):
+        (msg,) = chaos.check_recovery_gates(self.fresh(gauge_samples=0))
+        self.assertIn("no sample", msg)
+        m = self.fresh()
+        del m["segments"][2]["changes_applied_end"]
+        (msg,) = chaos.check_recovery_gates(m)
+        self.assertIn("changes_applied missing", msg)
 
     def fresh(self, **over):
         idle = self.seg(2, "idle", secs=3900, changes_applied_end=100, gauges_missing=0, gauge_samples=700)
@@ -528,6 +542,14 @@ class IdleActions(unittest.TestCase):
         chaos.parse_step("pause-resume:120:big_accts")
         with self.assertRaises(chaos.UsageError):
             chaos.parse_step("source-ddl")
+
+    def test_ddl_is_bounded_and_failure_surfaces(self):
+        h = mock.Mock()
+        h.sh.side_effect = chaos.subprocess.CalledProcessError(1, "psql", stderr="permission denied")
+        with self.assertRaisesRegex(RuntimeError, "permission denied"):
+            chaos.source_ddl(h, "vacuum-full")
+        self.assertEqual(h.sh.call_args.kwargs["timeout"], chaos.IDLE_DDL_MAX_SECS + 60)
+        self.assertIn(f"{chaos.IDLE_DDL_MAX_SECS}s", h.sh.call_args.args[0][-3])
 
     def test_unknown_ddl(self):
         with self.assertRaisesRegex(chaos.UsageError, "isn't one of"):
