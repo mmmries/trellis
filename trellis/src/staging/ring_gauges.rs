@@ -66,6 +66,39 @@ pub(crate) struct RingReading {
     pub(crate) ring: RingGauges,
 }
 
+/// The CTE `oldest_undrained_age_sql` reads the newest fence's `xmax` from.
+pub(super) const NEWEST_FENCE_CTE: &str = "newest as materialized ( \
+         select pg_snapshot_xmax(fence_snapshot) as x from segments \
+         where fence_snapshot is not null order by seg_seq desc limit 1)";
+
+/// A scalar subquery: the age in seconds of the oldest undrained batch, from
+/// the segment registry (null when nothing waits). Needs [`NEWEST_FENCE_CTE`]
+/// in scope. The one definition of the age, shared by the gauge and `status`.
+pub(super) fn oldest_undrained_age_sql() -> String {
+    // Batch `s` (`P + 1`) is the active one: whether a seal is due, by the
+    // idle rule's tagged arm and its range arm (a committed row past the
+    // newest fence's `xmax`; the in-progress arm is skipped, its rows the
+    // next seal takes anyway).
+    let tagged = per_ring_table(" or ", |slot, table| {
+        format!("(s.ring_slot = {slot} and exists (select 1 from {table}))")
+    });
+    // `max` rather than `exists`: a max reads the `row_txid` index's end
+    // whatever the slot's statistics, where `exists` over a slot that was
+    // never analyzed expects an early match and scans it whole.
+    let unfenced = per_ring_table(" or ", |_, table| {
+        format!(
+            "coalesce((select max(row_txid) from {table}) \
+                      >= coalesce((select x from newest), '0'::xid8), false)"
+        )
+    });
+    format!(
+        "(select extract(epoch from now() - coalesce(s.sealed_at, \
+                    case when ({tagged}) or {unfenced} then s.created_at end))::float8 \
+         from segments s \
+         where s.state <> 'drained' order by s.seg_seq limit 1)"
+    )
+}
+
 /// The statement for a read that samples at most `sample_pages` pages of
 /// each slot. One row per slot and source table in the slot's sample, or one
 /// with a null `src_table` for a slot with no row in it.
@@ -91,35 +124,14 @@ fn sql(sample_pages: u32) -> String {
             shown = shown_by_prefix_sql(slot, "t"),
         )
     });
-    // Batch `s` (`P + 1`) is the active one: whether a seal is due, by the
-    // idle rule's tagged arm and its range arm (a committed row past the
-    // newest fence's `xmax`; the gauge skips the in-progress arm, whose rows
-    // the next seal takes anyway).
-    let tagged = per_ring_table(" or ", |slot, table| {
-        format!("(s.ring_slot = {slot} and exists (select 1 from {table}))")
-    });
-    // `max` rather than `exists`: a max reads the `row_txid` index's end
-    // whatever the slot's statistics, where `exists` over a slot that was
-    // never analyzed expects an early match and scans it whole.
-    let unfenced = per_ring_table(" or ", |_, table| {
-        format!(
-            "coalesce((select max(row_txid) from {table}) \
-                      >= coalesce((select x from newest), '0'::xid8), false)"
-        )
-    });
-    let active_holds_rows = format!("({tagged}) or {unfenced}");
     let prefix = pending_prefix_sql();
+    let (newest, age) = (NEWEST_FENCE_CTE, oldest_undrained_age_sql());
     format!(
         "with pfx as materialized ({prefix}), \
-              newest as materialized ( \
-                  select pg_snapshot_xmax(fence_snapshot) as x from segments \
-                  where fence_snapshot is not null order by seg_seq desc limit 1) \
+              {newest} \
          select r.*, \
                 c.states, c.counts, \
-                (select extract(epoch from now() - coalesce(s.sealed_at, \
-                            case when {active_holds_rows} then s.created_at end))::float8 \
-                 from segments s \
-                 where s.state <> 'drained' order by s.seg_seq limit 1) as age, \
+                {age} as age, \
                 (select extract(epoch from now() - min(k.rotated_at))::float8 \
                  from ring_slots k where k.state = 'retiring') as reclaim_age \
          from ({slots}) r \
