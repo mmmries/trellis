@@ -291,14 +291,15 @@ create trigger zz_battery_claim after update on trellis.trellis_instance for eac
 EOF
 }
 # audit_after_claim <port> <db> [target]: "claimed drain chunk before across",
-# counting the old release's committed transactions: those after the claim
+# counting the old release's committed transactions (not its worker_registry
+# heartbeat, which a standby keeps writing, ADR-0023 rule 2): those after the claim
 # (drain and the rest; build chunks apart), those before it, and those on
 # [target] committed after the floor was raised and before the claim.
 audit_after_claim() {
   local cts='pg_xact_commit_timestamp((xid % 4294967296)::text::xid)'
   scalar "$1" "$2" "with c as (select min($cts) ts from audit.claim where version = '$cand_ver'),
       f as (select min($cts) ts from audit.w where tbl = 'trellis.catalog_floor' and usr <> 'trellis_old'),
-      o as (select *, $cts cts from audit.w where usr = 'trellis_old' and $cts is not null)
+      o as (select *, $cts cts from audit.w where usr = 'trellis_old' and tbl <> 'trellis.worker_registry' and $cts is not null)
     select (select ts is not null from c),
       count(distinct xid) filter (where cts > (select ts from c) and app is distinct from 'trellis build chunk'),
       count(distinct xid) filter (where cts > (select ts from c) and app = 'trellis build chunk'),
@@ -327,7 +328,7 @@ audit_record() {
   elif [ "$drain" -eq 0 ]; then
     record PASS mixed "$3: no $old_tag write committed after the claim ($before of its transactions before it)"
   else
-    record FAIL mixed "$3: $drain $old_tag transactions committed after the claim, on $(scalar "$1" "$2" "select string_agg(distinct tbl, ',') from audit.w where usr = 'trellis_old' and pg_xact_commit_timestamp((xid % 4294967296)::text::xid) > (select min(pg_xact_commit_timestamp((xid % 4294967296)::text::xid)) from audit.claim where version = '$cand_ver')")"
+    record FAIL mixed "$3: $drain $old_tag transactions committed after the claim, on $(scalar "$1" "$2" "select string_agg(distinct tbl, ',') from audit.w where usr = 'trellis_old' and tbl <> 'trellis.worker_registry' and pg_xact_commit_timestamp((xid % 4294967296)::text::xid) > (select min(pg_xact_commit_timestamp((xid % 4294967296)::text::xid)) from audit.claim where version = '$cand_ver')")"
   fi
   [ "${chunk:-0}" -eq 0 ] || record INFO mixed "$3: $chunk $old_tag build chunks committed after the claim (the documented transition gap; self_check detects it)"
 }
@@ -608,7 +609,9 @@ sorted_words() { local w; for w in "$@"; do echo "$w"; done | sort | tr '\n' ' '
 # `|`, the definition over the shapes tables. The step fails a candidate-only
 # manifest line no entry covers. A feature that needs a table the shapes
 # schema lacks (a new primary-key or partition-key type) adds one to
-# shapes_schema below.
+# shapes_schema below. An entry whose manifest lines the old release already
+# meets is left out for that old release (active_rollback_defs): it stays in
+# the list for an older starting point.
 rollback_new_defs=(
   "feature TypeRule(Comparison(EnumBesideStringLiteral));admit comparison(Equal, Other(Enum(\"enum:public.e\")), string literal) = Ok(())|tickets_open|TRANSFORM tickets_open FROM tickets SELECT state = 'open' AS is_open"
   "feature TypeRule(Comparison(EnumBesideStringLiteralOther));admit comparison(NotEqual, Other(Enum(\"enum:public.e\")), string literal) = Ok(());admit comparison(IsDistinctFrom, Other(Enum(\"enum:public.e\")), string literal) = Ok(());admit comparison(IsNotDistinctFrom, Other(Enum(\"enum:public.e\")), string literal) = Ok(())|tickets_not_closed|TRANSFORM tickets_not_closed FROM tickets SELECT state <> 'closed' AS open_ish, state IS DISTINCT FROM 'closed' AS d, state IS NOT DISTINCT FROM 'open' AS e"
@@ -619,6 +622,22 @@ rollback_new_defs=(
   "feature Layout(FloatIntervalSums);feature TypeRule(AggregateAdmission(SumAvgFloat));admit aggregate_admitted(SUM, Float(Float4) typmod -1) = Ok(());admit aggregate_admitted(SUM, Float(Float4) typmod 786438) = Ok(());admit aggregate_admitted(SUM, Float(Float8) typmod -1) = Ok(());admit aggregate_admitted(SUM, Float(Float8) typmod 786438) = Ok(());admit aggregate_admitted(AVG, Float(Float4) typmod -1) = Ok(());admit aggregate_admitted(AVG, Float(Float4) typmod 786438) = Ok(());admit aggregate_admitted(AVG, Float(Float8) typmod -1) = Ok(());admit aggregate_admitted(AVG, Float(Float8) typmod 786438) = Ok(())|f_tot|TRANSFORM f_tot FROM floats GROUP BY g SELECT g AS g, SUM(f4) AS s4, AVG(f4) AS a4, SUM(f8) AS s8, AVG(f8) AS a8"
   "feature TypeRule(Aggregate(AvgInterval));feature TypeRule(AggregateAdmission(SumAvgInterval));admit aggregate(AVG, Other(Interval)) = Some(Other(Interval));admit aggregate_admitted(SUM, Other(Interval) typmod -1) = Ok(());admit aggregate_admitted(SUM, Other(Interval) typmod 786438) = Ok(());admit aggregate_admitted(AVG, Other(Interval) typmod -1) = Ok(());admit aggregate_admitted(AVG, Other(Interval) typmod 786438) = Ok(())|i_tot|TRANSFORM i_tot FROM floats GROUP BY g SELECT g AS g, SUM(d) AS sd, AVG(d) AS ad"
 )
+# active_rollback_defs: the rollback_new_defs entries that use a feature after
+# the old release (some manifest line of the entry is after $old_rel), one per
+# line. Without the candidate's manifest it prints them all.
+active_rollback_defs() {
+  local e ids line
+  if [ ! -f "$cand_src/.github/feature-floors.txt" ]; then
+    printf '%s\n' "${rollback_new_defs[@]}"
+    return
+  fi
+  ids=$(manifest_ids "$cand_src/.github/feature-floors.txt" "$old_rel")
+  for e in ${rollback_new_defs[@]+"${rollback_new_defs[@]}"}; do
+    while IFS= read -r line; do
+      if grep -qxF -- "$line" <<<"$ids"; then printf '%s\n' "$e"; break; fi
+    done < <(echo "${e%%|*}" | tr ';' '\n')
+  done
+}
 # What a release before 0.2.0 says when a later release has migrated the
 # database. Its `migrate`, which its `run` and `apply` call first, refuses the
 # marker's instance_format_version (2 from the floor migration on, above the 1
@@ -1538,7 +1557,17 @@ mixed_paged() {
   WAIT=300 wait_all "$port" "$db" "$candidate_bin" live p_copy p_tot || true
   read -r claimed drain chunk before across <<<"$(audit_after_claim "$port" "$db" p_copy)"
   xids=$(scalar "$port" "$db" "select count(distinct xid) from audit.w where usr = 'trellis_old' and tbl = 'public.p_copy' and app is distinct from 'trellis build chunk'")
-  if [ "${across:-0}" -ge 1 ] && [ "$xids" -ge 3 ]; then
+  if [ "$(ver_cmp "$old_rel" 0.4.0)" -ge 0 ]; then
+    # A release with the claim (ADR-0023 rule 11 is for those before it) is
+    # fenced by the owner check, not told to yield: the migration that raises
+    # the floor waits for its in-flight transaction, so none commits between
+    # the floor and the claim, and the audit below is the check.
+    if [ "$xids" -ge 1 ]; then
+      record PASS mixed "paged: $old_tag's in-flight drain page ($xids transactions on p_copy) ended before the claim"
+    else
+      record FAIL mixed "paged: precondition: $old_tag wrote nothing on p_copy before the claim"
+    fi
+  elif [ "${across:-0}" -ge 1 ] && [ "$xids" -ge 3 ]; then
     record PASS mixed "paged: $old_tag paged the share ($xids transactions on p_copy), $across of them committed after the floor was raised and before the claim"
   else
     record FAIL mixed "paged: precondition: $old_tag's drain was not paged across the yield ($xids transactions on p_copy, $across between the floor and the claim)"
@@ -1639,7 +1668,7 @@ cand_define_all() {
   sql "$port" postgres -c "create database $db"
   sql "$port" "$db" <<<"$shapes_schema"
   seed_rows=$((seed_rows + 3180))
-  apply_new() { trellis "$port" "$db" "$candidate_bin" apply "$1" >>"$logs/apply-$db.log" 2>&1 || { record FAIL "$label" "the candidate refused: $1"; return 1; }; }
+  apply_new() { trellis "$port" "$db" "$candidate_bin" apply "$1" >>"$logs/apply-$db.log" 2>&1 </dev/null || { record FAIL "$label" "the candidate refused: $1"; return 1; }; }
   apply_new 'TRANSFORM orders_copy FROM orders SELECT amount AS amount, amount + 1 AS plus' || return 1
   apply_new 'TRANSFORM cust_totals FROM orders GROUP BY customer_id SELECT customer_id AS customer_id, COUNT(*) AS n, SUM(amount) AS total' || return 1
   apply_new 'TRANSFORM cust_join FROM orders JOIN customers ON orders.customer_id = customers.id GROUP BY customers.region SELECT customers.region AS region, COUNT(*) AS n, SUM(orders.amount) AS total' || return 1
@@ -1647,12 +1676,12 @@ cand_define_all() {
   apply_new 'TRANSFORM tenant_totals FROM events GROUP BY tenant SELECT tenant AS tenant, COUNT(*) AS n, SUM(v) AS s' || return 1
   apply_new 'TRANSFORM tenant_join FROM events JOIN customers ON events.tenant = customers.id GROUP BY events.tenant SELECT events.tenant AS tenant, COUNT(*) AS n' || return 1
   apply_new 'TRANSFORM orders_wide FROM orders SELECT amount AS amount, amount + 2 AS plus2, amount + 3 AS plus3' || return 1
-  for e in ${rollback_new_defs[@]+"${rollback_new_defs[@]}"}; do
+  while IFS= read -r e; do
     rest=${e#*|}; name=${rest%%|*}; text=${rest#*|}
     apply_new "$text" || return 1
     cand_only="$cand_only $name"
     cand_text[$name]=$text
-  done
+  done < <(active_rollback_defs)
   run_bg "cand-$db" "$port" "$db" "$candidate_bin"
   WAIT=240 wait_all "$port" "$db" "$candidate_bin" live orders_copy || { record FAIL "$label" "orders_copy did not go live under the candidate"; return 1; }
   apply_new 'TRANSFORM chain1 FROM orders_copy SELECT plus AS plus_again' || return 1
@@ -1669,7 +1698,7 @@ rollback_with_floors() {
   local db=rollback n e floor id out first missing covered stmt
   # Every manifest line after the old release is covered by a definition.
   if [ -f "$cand_src/.github/feature-floors.txt" ]; then
-    covered=$(for e in ${rollback_new_defs[@]+"${rollback_new_defs[@]}"}; do echo "${e%%|*}" | tr ';' '\n'; done)
+    covered=$(active_rollback_defs | while IFS= read -r e; do echo "${e%%|*}" | tr ';' '\n'; done)
     missing=$(manifest_ids "$cand_src/.github/feature-floors.txt" "$old_rel" | grep -vxF -f <(echo "${covered:-<none>}") || true)
     if [ -n "$missing" ]; then
       record FAIL downgrade "candidate-only features no rollback definition uses (add each to rollback_new_defs): $(echo "$missing" | head -5 | tr '\n' ';')"
