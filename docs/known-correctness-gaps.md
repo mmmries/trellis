@@ -54,6 +54,7 @@ self-check` runs it from the CLI.
 | [A Trellis process behind a transaction-mode pooler](#a-trellis-process-behind-a-transaction-mode-pooler) | nothing | configuration |
 | **Upgrades** | | |
 | [An old release's build chunk after the claim](#an-old-releases-build-chunk-after-the-claim) | `self_check` | closed from 0.4.0 on |
+| [A source key equal to the truncate marker across the 0.5.0 upgrade](#a-source-key-equal-to-the-truncate-marker-across-the-050-upgrade) | `self_check` | closed from 0.5.0 on |
 
 ## Preconditions
 
@@ -659,6 +660,28 @@ takeover counts a claim as live for 20 seconds after its last refresh.
 
 **Ends with:** closed for every upgrade from 0.4.0 or later: the owner fence
 makes a trailing write commit before the claim or roll back.
+
+<a id="truncate-marker-key-across-upgrade"></a>
+
+### A source key equal to the truncate marker across the 0.5.0 upgrade
+
+**When:** a source row's key text equals the ring key of Trellis's truncate
+marker, the byte `U+001F` followed by `trellis-truncate-sentinel` (or a
+composite key whose first column is empty and whose rest spells
+`trellis-truncate-sentinel`). The instance moves between 0.5.0 and an
+earlier release while a batch holding that row drains in pages.
+
+**What goes wrong:** 0.5.0 pages that row by its key's route; earlier
+releases page it first, with the truncates. The release that takes over
+reads the other's page cursor wrong. Upgrading, it applies the row's change
+a second time: an aggregate counts it twice, and a 1-1 target ignores the
+repeat. Rolling back, it skips the change in every target.
+
+**Detected by:** `self_check`.
+
+**Repair:** `request_backfill` the table.
+
+**Ends with:** closed for every move between 0.5.0 and later releases.
 
 ## Repairing a gap
 

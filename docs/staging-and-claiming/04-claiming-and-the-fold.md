@@ -306,7 +306,7 @@ leads with an integer and `key` breaks ties. Three properties follow:
   key, so the fold's whole-window rules (first old image, last new image, an
   image-less delete ending the key, born-and-died images) and quarantine's
   `(src_table, key, seg_seq)` parking hold per page.
-- **The truncate sentinel sorts first** (a `truncate` row's route is `-1`), so
+- **The truncate sentinel sorts first** (a `truncate` row pages at route `-1`), so
   the clear always lands on page 1, before any key of the segment applies. A
   truncate segment has one bucket, so one worker runs its pages in order.
 - **Cross-key order is arbitrary.**
