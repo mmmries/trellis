@@ -842,3 +842,38 @@ async fn a_one_to_one_join_resume_adds_a_new_key_column_of_its_from_side() {
     }
     assert_eq!(rows(&raw, actual).await, rows(&raw, oracle).await);
 }
+
+/// The resume's own `SourceKeyChanged` refusal: a 1-1 target whose key is a
+/// unique index of the user's, not a key constraint, with its source created
+/// again under a wider key. The recorded key still has an index, so no
+/// earlier check refuses, and no key constraint is over it to re-key in
+/// place, so the target stays keyed by `id` while its source is keyed by
+/// `(pid, id)`.
+#[tokio::test]
+async fn a_one_to_one_resume_refuses_a_target_keyed_by_an_index_not_a_constraint() {
+    let cluster = TestCluster::start();
+    let (db, mut raw, trellis) = setup(&cluster, SOURCE, &[COPY]).await;
+    raw.batch_execute(
+        "create unique index c_copy_id on public.c_copy (id); \
+         alter table public.c_copy drop constraint c_copy_pkey",
+    )
+    .await
+    .unwrap();
+    raw.batch_execute(RECREATED).await.unwrap();
+    capture_pass(&mut raw, &db.pool).await;
+    assert_eq!(
+        status(&trellis, "c_copy").await.status,
+        TransformStatus::Paused
+    );
+    let err = trellis
+        .apply("RESUME TRANSFORM c_copy")
+        .await
+        .expect_err("the target is keyed by id, its source by (pid, id)")
+        .to_string();
+    assert!(err.contains("T0132"), "{err}");
+    assert_eq!(
+        status(&trellis, "c_copy").await.status,
+        TransformStatus::Paused
+    );
+    drop((db, raw, trellis));
+}
