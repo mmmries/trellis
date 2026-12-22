@@ -143,7 +143,7 @@ async fn truncating_a_nonempty_table_classifies_as_succeeds_not_affects_no_rows(
                 table: table.name.clone(),
                 row: vec![
                     (table.pk_col.clone(), Some(pk.to_string())),
-                    ("c1".to_string(), Some("1".to_string())),
+                    (table.columns[1].name.clone(), Some("1".to_string())),
                 ],
                 expect: OpOutcome::Succeeds,
             })

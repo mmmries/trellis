@@ -366,7 +366,7 @@ async fn the_per_row_oracle_reads_a_filtered_one_to_one() {
     let raw = db.connect_raw().await;
     // 1 passes, 2 fails the WHERE (and would raise), 3 passes and raises.
     raw.batch_execute(&format!(
-        "insert into {} ({}, {a}, {b}) values (1, 10, 2), (2, 1, 0), (3, 10, 0)",
+        "insert into {} (\"{}\", \"{a}\", \"{b}\") values (1, 10, 2), (2, 1, 0), (3, 10, 0)",
         source.name, source.pk_col
     ))
     .await

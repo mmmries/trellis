@@ -1889,8 +1889,8 @@ mod tests {
                 bound: "for values in (1)".into(),
                 rows: vec![vec![
                     ("c0".into(), Some("1".into())),
-                    ("c1".into(), Some("1".into())),
-                    ("c6".into(), Some("1".into())),
+                    ("C1".into(), Some("1".into())),
+                    ("c6_".into(), Some("1".into())),
                 ]],
                 standalone: false,
             }
