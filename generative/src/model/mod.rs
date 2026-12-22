@@ -126,8 +126,19 @@ impl Table {
             value_type: PRIMARY_KEY_VALUE_TYPE,
         });
         for value_type in column_types {
+            let name = pool.next_column_name();
+            // A `text` or `boolean` column is spelled `C3`, not `c3`: a name
+            // that needs quoting everywhere it appears. The primary key, the
+            // numeric `c1`/`c2` and the grain keep lower case: a composite
+            // key over a mixed-case column is #2501's (the key match sorts
+            // names under the column collation).
+            let name = if matches!(value_type, ValueType::Text | ValueType::Boolean) {
+                name.replacen('c', "C", 1)
+            } else {
+                name
+            };
             columns.push(Column {
-                name: pool.next_column_name(),
+                name,
                 value_type: *value_type,
             });
         }
@@ -1409,7 +1420,7 @@ mod tests {
                 .iter()
                 .map(|c| c.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["c0", "c1", "c2"]
+            vec!["c0", "c1", "C2"]
         );
         assert_eq!(table.columns[1].value_type, ValueType::Numeric);
         assert_eq!(table.columns[2].value_type, ValueType::Text);

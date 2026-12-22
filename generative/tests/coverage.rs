@@ -2041,7 +2041,7 @@ fn a_held_prepared_transaction_is_drawn_in_a_pausing_burst() {
 #[test]
 fn every_wiring_shape_is_drawn_against_every_key_space() {
     // A wiring is drawn per table, not per op: a larger sample.
-    let coverage = concurrent_tier_coverage(4);
+    let coverage = concurrent_tier_coverage(6);
     let mut missing = Vec::new();
     for shape in generative::generate::wiring::SHAPES {
         for key_space in ["Aggregate", "OneToOne", "Join", "JoinOneToOne"] {

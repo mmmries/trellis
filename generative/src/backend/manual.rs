@@ -2380,7 +2380,7 @@ impl super::ConcurrentBackend for ManualBackend {
         }
         let operator = self.operator.as_ref().expect("connected just above");
         let address = |target: &str, column: &Option<String>| match column {
-            Some(column) => format!("{target}.{column}"),
+            Some(column) => format!("{target}.{}", sql::spell(column)),
             None => target.to_string(),
         };
         match action {
@@ -2403,8 +2403,9 @@ impl super::ConcurrentBackend for ManualBackend {
                     .await?;
                 operator
                     .apply(&format!(
-                        "ALTER TRANSFORM {} ALTER {field} AS {expr}",
-                        def.target
+                        "ALTER TRANSFORM {} ALTER {} AS {expr}",
+                        def.target,
+                        sql::spell(field)
                     ))
                     .await?;
             }
@@ -2422,9 +2423,13 @@ impl super::ConcurrentBackend for ManualBackend {
                     sql::render_expr(&field.expr)
                 };
                 let change = match edit {
-                    FieldEdit::Add { field, .. } => format!("ADD {} AS {field}", expr(field)),
-                    FieldEdit::Alter { field } => format!("ALTER {field} AS {}", expr(field)),
-                    FieldEdit::Drop { field } => format!("DROP {field}"),
+                    FieldEdit::Add { field, .. } => {
+                        format!("ADD {} AS {}", expr(field), sql::spell(field))
+                    }
+                    FieldEdit::Alter { field } => {
+                        format!("ALTER {} AS {}", sql::spell(field), expr(field))
+                    }
+                    FieldEdit::Drop { field } => format!("DROP {}", sql::spell(field)),
                 };
                 operator
                     .apply(&format!("ALTER TRANSFORM {} {change}", def.target))

@@ -328,6 +328,15 @@ fn hard_cases_agree_with_postgres() {
         "9223372036854775807 + 1.5",
         "99999999999999999999 + i2a",
         "f8a + 99999999999999999999",
+        // Names that need quoting, and a `'` or backslash inside a typed
+        // literal: each owes the engine's SQL an exact escape.
+        "\"Qta\" = \"Qtb\"",
+        "CHAR_LENGTH(\"Qta\") + \"W\"\"a\"",
+        "COALESCE(\"Qta\", 'it''s')",
+        "\"Qta\" = 'a\\b'",
+        "JSONB '\"it''s\"'",
+        "JSONB '[\"a''b\", \"c\\\\d\"]'",
+        "CAST('{\"k''\": \"''\"}' AS JSONB)",
     ];
     for text in admitted {
         match check_text(text, None) {
