@@ -76,7 +76,8 @@ the run (outcome `fail`) with a message naming the metric and segment:
 - first write after an idle at most 2.0x the steady p50, and it must reach its target;
 - idle WAL at most 6.5 MB/h once settled;
 - `backend_xmin` hold at most 2 s once settled, in every segment except one that starts a
-  `long-txn`, `pg-dump` or `held-page` step (those hold the horizon on purpose);
+  `long-txn`, `pg-dump`, `held-page`, `define` or `pause-resume` step (those hold the horizon on
+  purpose: an aggregate's or a `JOIN`'s build is one transaction);
 - no WARN or ERROR in an idle segment with no injected fault (neither is gated in a faulted idle).
 
 `--recovery-gates` (set by the `sawtooth`, `idle-actions` and `idle-fresh` scenarios; `daily` and
@@ -103,6 +104,7 @@ Operator actions (`chaos.py actions` has the usage). Each waits for every defini
   under load. `rename-region[:N]` renames regions, a joined row's fan-out.
 - `oracle[:MAX_SECS]`, at an idle point, waits for the drain and fan-out, then for 0 diffs;
   a diff left after `MAX_SECS` fails the run and writes sample rows to `oracle-<time>.txt`.
+  Outside an idle with 2 minutes left (an earlier step overran) it is skipped and logged.
   It runs as the cluster's superuser, so it doesn't count as Trellis's `backend_xmin` hold.
 
 Scenarios of #2530: `surface` runs each of these once in 35 minutes (a harness trial).
@@ -110,7 +112,7 @@ Scenarios of #2530: `surface` runs each of these once in 35 minutes (a harness t
 two 2 h blocks at 1000 writes/s, every fault class (each followed by `wait-caught-up`) spread
 through the run, and an `oracle` in an idle at least every 2.5 h. Both set `--keep-going` (a
 failed step is a failure, and the run goes on) and `--no-profile-gates` (the gates' breaches
-are logged, not failed: their idles follow faulted load, whose autovacuum alone breaches the
+are logged and listed in the outcome's note, not failed: their idles follow faulted load, whose autovacuum alone breaches the
 idle WAL gate).
 
 ## Outcome

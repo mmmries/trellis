@@ -1,7 +1,8 @@
 -- Two-way EXCEPT ALL of each target in defs.txt against its query (NULL-safe; a duplicate counts).
 -- One 'target|diff_rows' line each. Floats compare exactly: scores are quarters (schema.sql), so
 -- every sum is exact in any order and Postgres's float sum equals Trellis's exact sum rounded once.
--- acct_codes compares its bpchar by value, which ignores trailing blanks: a copy can lose them (#2531).
+-- TODO(#2531): acct_codes and acct_profile compare their bpchar by value, which ignores trailing
+-- blanks a copy can lose; compare format('%s', code) once #2531 is fixed.
 select 'acct_view' t, count(*) from ((select id, name uname, balance*2 dbl, region from accounts where active except all select id, uname, dbl, region from public.acct_view) union all (select id, uname, dbl, region from public.acct_view except all select id, name, balance*2, region from accounts where active)) x
 union all
 select 'region_totals', count(*) from ((select region, count(*) n, sum(balance) total, avg(balance) from accounts group by region except all select region,n,total,avg_bal from public.region_totals) union all (select region,n,total,avg_bal from public.region_totals except all select region, count(*), sum(balance), avg(balance) from accounts group by region)) x

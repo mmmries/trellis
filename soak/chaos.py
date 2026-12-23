@@ -82,6 +82,7 @@ class Harness:
         self.samples = []  # monitor rows as dicts, with "epoch"
         self.probes = []  # {"epoch", "segment", "tag", "latency", "error"}
         self.step_log = []  # (epoch, step text)
+        self.oracle_failed = False  # a mid-run `oracle` step found a diff
         self.dropped = set()  # defs.txt targets a `drop:` step dropped and no `define:` brought back
         self.new_bin = None  # what `handover:candidate` starts (run --new-bin)
         for d in (self.sock, self.pids, self.run_dir, os.path.join(root, "tmp")):
@@ -842,9 +843,10 @@ def metrics_lines(m):
 GATE_AFTER_IDLE_RATIO = 2.0  # first write after an idle, as a multiple of steady p50
 GATE_IDLE_WAL_MB_PER_HOUR = 6.5  # settled WAL rate of an idle segment
 GATE_XMIN_HOLD_SECS = 2.0  # settled backend_xmin hold of Trellis's sessions
-# Steps that hold the vacuum horizon back on purpose (a build's snapshot, after a define, a RESUME
-# or a takeover, is one); a segment with one is exempt from the hold gate.
-HOLDS_XMIN_STEPS = ("long-txn", "pg-dump", "held-page", "define", "pause-resume", "handover")
+# Steps that hold the vacuum horizon back on purpose; a segment with one is exempt from the hold
+# gate. A define or a RESUME starts a build, and an aggregate's or a JOIN's build is one
+# transaction (docs/staging-and-claiming/builds.md#an-aggregates-or-a-joins-build).
+HOLDS_XMIN_STEPS = ("long-txn", "pg-dump", "held-page", "define", "pause-resume")
 
 
 def check_gates(m, after_idle_floor_s=0.0):
@@ -1194,6 +1196,7 @@ def drop(h, targets):
     """PAUSE and DROP each TARGET in order; a source table left with no reader must lose its capture triggers."""
     defs = def_by_target()
     before = set().union(*(def_reads(defs[t]) for t in expected_targets(h)))
+    had = {table: capture_triggers(h, table) for table in sorted(before - set(defs))}
     for t in targets.split(","):
         apply_statement(h, f"PAUSE TRANSFORM {t}")  # a live definition can't be dropped
         apply_statement(h, f"DROP TRANSFORM {t}")
@@ -1204,6 +1207,9 @@ def drop(h, targets):
     orphaned = sorted(before - after - set(defs))  # targets are read through their change feed
     deadline = time.time() + CAPTURE_GONE_SECS
     for table in orphaned:
+        if not had.get(table):
+            h.fail(f"{table} had no capture triggers before dropping {targets}: the check would pass vacuously")
+            continue
         while (n := capture_triggers(h, table)) and time.time() < deadline:
             h.sleep(2)
         if n:
@@ -1226,14 +1232,34 @@ def rename_region(h, count="1"):
     h.event(f"renamed {count} regions")
 
 
+ORACLE_MIN_IDLE_SECS = 120
+
+
+def idle_secs_left(h):
+    """Seconds left in the idle load segment running now, or None outside one."""
+    now = time.time()
+    at = h.segment_at(now)
+    if at is None or at[1] != "idle":
+        return None
+    start, segments = h.timeline
+    return start + sum(secs for _, secs, _ in segments[: at[0] + 1]) - now
+
+
 @action("oracle:[MAX_SECS=900]", name="oracle")
 def oracle_step(h, max_secs="900"):
     """At a quiet point: wait for a drained ring and fan-out, then for 0 oracle diffs; one left after MAX_SECS fails.
 
-    Checks defs.txt's targets less those a `drop:` removed."""
-    t0, budget = time.time(), secs(max_secs)
+    Checks defs.txt's targets less those a `drop:` removed. Outside an idle segment, or with
+    under ORACLE_MIN_IDLE_SECS of it left (an earlier step overran), it is skipped and logged:
+    under load the targets lag by design."""
+    left = idle_secs_left(h)
+    if left is None or left < ORACLE_MIN_IDLE_SECS:
+        h.event(f"mid-run oracle SKIPPED: not in an idle with {ORACLE_MIN_IDLE_SECS}s left ({left})")
+        return
+    t0, budget = time.time(), min(secs(max_secs), left - 5)
     undrained = wait_drained(h, budget)
     if undrained:
+        h.oracle_failed = True
         h.fail(f"mid-run oracle: {undrained}")
         return
     diffs, last = None, time.time()
@@ -1243,7 +1269,7 @@ def oracle_step(h, max_secs="900"):
         if diffs is not None and not any(diffs.values()):
             h.event(f"mid-run oracle 0 diffs after {time.time() - t0:.0f}s ({len(diffs)} targets)")
             return
-        if time.time() - t0 > max(budget, 60):
+        if time.time() - t0 > budget:
             break
         if time.time() - last >= 60:
             h.event(f"mid-run oracle still differs after {time.time() - t0:.0f}s: {diffs}")
@@ -1254,7 +1280,8 @@ def oracle_step(h, max_secs="900"):
         for t, n in (diffs or {}).items():
             if n:
                 f.write(f"-- {t}: {n} rows\n{oracle_sample(h, t, user=ADMIN)}\n")
-    h.fail(f"mid-run oracle differs after {max_secs}s: {diffs}; sample rows in {os.path.basename(path)}")
+    h.oracle_failed = True
+    h.fail(f"mid-run oracle differs after {budget:.0f}s: {diffs}; sample rows in {os.path.basename(path)}")
 
 
 @action("add-worker")
@@ -1604,10 +1631,14 @@ def handover(h, new_bin, max_secs="300"):
         # The same version claims nothing (it owns the instance already), so there is no takeover
         # to see: it must outlive the old workers, and a wait-caught-up after it shows it drains.
         h.sleep(10)
-        if h.workers[name]["proc"].poll() is None and h.metrics(name):
-            h.event(f"{name} runs alone on the same version")
-            return
-        h.fail(f"{name} (same version) isn't running 10s after the old workers were killed")
+        for _ in range(10):
+            if h.workers[name]["proc"].poll() is not None:
+                break
+            if h.metrics(name):
+                h.event(f"{name} runs alone on the same version")
+                return
+            h.sleep(2)
+        h.fail(f"{name} (same version) isn't running and serving metrics 30s after the old workers were killed")
         return
     while time.time() - t0 < secs(max_secs):
         if took_over(h, log, new_version, old_version):
@@ -2227,19 +2258,21 @@ def cmd_run(args):
         short, breaches = record_metrics(
             h, start_at, segments, totals.get("segments", []), recovery_gates=bool(args.recovery_gates)
         )
+        unapplied = []
         if args.profile_gates is False:
             for b in breaches:
                 h.event(f"gate not applied (--no-profile-gates): {b}")
-            breaches = []
+            unapplied, breaches = breaches, []
         for b in breaches:
             h.fail(f"gate: {b}")
-        oracle_failed = not converged
+        oracle_failed = not converged or h.oracle_failed
         outcome = "ok" if not h.failures else ("fail" if oracle_failed or breaches else "miss")
         verdict = "oracle 0 diffs" if converged else ("NOT CONVERGED" if undrained else "ORACLE DIFF")
         note = (
             f"{label}: {verdict} after {time.time() - t0:.0f}s; "
             f"peak RSS {h.peak_rss_kb / 1024:.0f} MB, peak age {h.peak_age:.0f}s; load err {totals['err']}"
             + (f"; failures: {'; '.join(h.failures)}" if h.failures else "")
+            + (f"; gates logged, not applied: {'; '.join(unapplied)}" if unapplied else "")
             + f"; {short}"
         )
     except BaseException as exc:

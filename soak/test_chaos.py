@@ -852,9 +852,10 @@ class Surface(unittest.TestCase):
         for step in ("oracle", "oracle:300", "maintenance", "rename-region:2", "add-worker", "handover:same"):
             chaos.parse_step(step)
 
-    def drop_harness(self, triggers):
+    def drop_harness(self, triggers, before=5):
+        """`before` capture triggers on each source until the drops, `triggers` after."""
         h = mock.Mock(dropped=set())
-        h.psql.side_effect = lambda sql, **kw: str(triggers) if "pg_trigger" in sql else ""
+        h.psql.side_effect = lambda sql, **kw: str(triggers if h.dropped else before) if "pg_trigger" in sql else ""
         return h
 
     def test_drop_checks_capture_of_a_table_left_without_reader(self):
@@ -870,9 +871,20 @@ class Surface(unittest.TestCase):
         )
         self.assertEqual(h.dropped, {"region_scores", "acct_profile"})
         checked = [c.args[0] for c in h.psql.call_args_list if "pg_trigger" in c.args[0]]
-        self.assertEqual(len(checked), 1)  # regions only: accounts has readers, acct_order_totals is a target
-        self.assertIn("public.regions", checked[0])
+        # Every source before the drops; after, regions only: accounts has readers, acct_order_totals is a target.
+        self.assertEqual(len(checked), 4)
+        self.assertNotIn("acct_order_totals", " ".join(checked))
+        self.assertIn("public.regions", checked[-1])
         h.fail.assert_not_called()
+
+    def test_drop_fails_when_capture_was_never_seen(self):
+        h = self.drop_harness(0, before=0)  # e.g. a trigger-name pattern that matches nothing
+        with (
+            mock.patch.object(chaos, "apply_statement"),
+            mock.patch.object(chaos, "definition_states", return_value={}),
+        ):
+            chaos.drop(h, "region_scores,acct_profile")
+        self.assertIn("regions had no capture triggers before", h.fail.call_args.args[0])
 
     def test_drop_fails_when_capture_stays(self):
         h = self.drop_harness(2)
@@ -891,8 +903,15 @@ class Surface(unittest.TestCase):
         self.assertTrue(apply.call_args.args[1].startswith("TRANSFORM acct_profile FROM accounts"))
         self.assertEqual(h.dropped, {"region_scores"})
 
+    real_idle_secs_left = staticmethod(chaos.idle_secs_left)
+
+    def setUp(self):  # the oracle step's tests run inside an idle
+        patcher = mock.patch.object(chaos, "idle_secs_left", return_value=600.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_mid_run_oracle(self):
-        h = mock.Mock(run_dir=tempfile.mkdtemp(), dropped=set())
+        h = mock.Mock(run_dir=tempfile.mkdtemp(), dropped=set(), oracle_failed=False)
         with (
             mock.patch.object(chaos, "wait_drained", return_value=None),
             mock.patch.object(chaos, "oracle", return_value={"acct_view": 0}),
@@ -908,6 +927,7 @@ class Surface(unittest.TestCase):
         ):
             chaos.oracle_step(h, "120")
         self.assertIn("mid-run oracle differs", h.fail.call_args.args[0])
+        self.assertTrue(h.oracle_failed)  # the run's outcome is `fail`, not `miss`
         sample = [f for f in os.listdir(h.run_dir) if f.startswith("oracle-")]
         with open(os.path.join(h.run_dir, sample[0])) as f:
             self.assertIn("-- paid_view: 3 rows", f.read())
@@ -918,6 +938,28 @@ class Surface(unittest.TestCase):
             chaos.oracle_step(h, "60")
         self.assertIn("not converged", h.fail.call_args.args[0])
 
+    def test_mid_run_oracle_skips_outside_an_idle(self):
+        for left in (None, 60.0):  # under load, or an idle an earlier step overran
+            h = mock.Mock(dropped=set(), oracle_failed=False)
+            with (
+                mock.patch.object(chaos, "idle_secs_left", return_value=left),
+                mock.patch.object(chaos, "wait_drained") as drained,
+            ):
+                chaos.oracle_step(h, "60")
+            drained.assert_not_called()
+            h.fail.assert_not_called()
+            self.assertIn("SKIPPED", h.event.call_args.args[0])
+
+    def test_idle_secs_left(self):
+        h = mock.Mock(timeline=(1000.0, [("steady", 100, 10), ("idle", 300, 0), ("steady", 100, 10)]))
+        with mock.patch.object(chaos.time, "time", return_value=1150.0):
+            h.segment_at.return_value = (1, "idle")
+            self.assertEqual(self.real_idle_secs_left(h), 250.0)
+            h.segment_at.return_value = (0, "steady")
+            self.assertIsNone(self.real_idle_secs_left(h))
+            h.segment_at.return_value = None
+            self.assertIsNone(self.real_idle_secs_left(h))
+
     def test_handover_candidate_needs_new_bin(self):
         with self.assertRaisesRegex(chaos.UsageError, "--new-bin"):
             chaos.handover(mock.Mock(new_bin=None), "candidate")
@@ -926,8 +968,9 @@ class Surface(unittest.TestCase):
         self.assertTrue("oracle:900".startswith(chaos.QUIET_STEPS))
         self.assertTrue("wait-caught-up:900".startswith(chaos.QUIET_STEPS))
         self.assertFalse("maintenance".startswith(chaos.QUIET_STEPS))
-        for step in ("define:acct_profile", "define-new", "pause-resume:60", "handover:same"):
+        for step in ("define:acct_profile", "define-new", "pause-resume:60"):
             self.assertTrue(step.startswith(chaos.HOLDS_XMIN_STEPS), step)
+        self.assertFalse("handover:same".startswith(chaos.HOLDS_XMIN_STEPS))
 
     def test_new_ops(self):
         p = loadgen.params(100, 1000)
