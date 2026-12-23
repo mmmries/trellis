@@ -555,8 +555,9 @@ impl JoinShape {
     /// What `M` entry `alias` at `position` holds of its `b` row, as text:
     /// the record of its key and every column a field or the `WHERE` reads,
     /// `NULL` for a tombstone. Compared as a record's text, as a target row
-    /// is ([`super::one_to_one_render::by_text`]): two values the type's `=`
-    /// calls equal can still render differently.
+    /// is (ADR-0020): two values the type's `=` calls equal can still render
+    /// differently. The cast is not [`super::one_to_one_render::by_text`]:
+    /// its plant drops the cast, and the page reads this as text.
     fn m_content_sql(&self, position: Position, alias: &str) -> String {
         let columns: Vec<String> = self
             .joined(position)
@@ -565,10 +566,9 @@ impl JoinShape {
             .map(|c| format!("{alias}.{}", quote_ident(&c.name)))
             .collect();
         format!(
-            "case when {alias}.{tomb} then null else row({columns}){cast} end",
+            "case when {alias}.{tomb} then null else row({columns})::text end",
             tomb = quote_ident(schema::TOMBSTONE_COLUMN),
             columns = columns.join(", "),
-            cast = super::one_to_one_render::by_text(),
         )
     }
 
