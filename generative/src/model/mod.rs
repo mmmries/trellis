@@ -119,24 +119,14 @@ impl Table {
     /// constant.
     pub fn new(pool: &mut NamePool, column_types: &[ValueType]) -> Table {
         let name = pool.next_table_name();
-        let pk_col = pool.next_column_name();
+        let pk_col = pool.next_styled_column_name();
         let mut columns = Vec::with_capacity(column_types.len() + 1);
         columns.push(Column {
             name: pk_col.clone(),
             value_type: PRIMARY_KEY_VALUE_TYPE,
         });
         for value_type in column_types {
-            let name = pool.next_column_name();
-            // A `text` or `boolean` column is spelled `C3`, not `c3`: a name
-            // that needs quoting everywhere it appears. The primary key, the
-            // numeric `c1`/`c2` and the grain keep lower case: a composite
-            // key over a mixed-case column is #2501's (the key match sorts
-            // names under the column collation).
-            let name = if matches!(value_type, ValueType::Text | ValueType::Boolean) {
-                name.replacen('c', "C", 1)
-            } else {
-                name
-            };
+            let name = pool.next_styled_column_name();
             columns.push(Column {
                 name,
                 value_type: *value_type,
@@ -1159,6 +1149,26 @@ impl NamePool {
         self.columns += 1;
         format!("c{n}")
     }
+
+    /// The next column name, spelled one of four ways by its index (the
+    /// index keeps names unique and the draw deterministic): `c3`, `C3`,
+    /// `c_3` and `c3_`. Every kind of column takes every spelling, so keys,
+    /// grains and numeric columns exercise names that need quoting.
+    ///
+    /// `C3` sorts differently under `C` and an ICU collation (case), and
+    /// `c_3` / `c3_` sort differently against their plain neighbours (`_`
+    /// versus digits): the pairs a collation-sensitive key match gets wrong
+    /// (#2501).
+    pub fn next_styled_column_name(&mut self) -> String {
+        let n = self.columns;
+        let plain = self.next_column_name();
+        match (n + n / 4) % 4 {
+            0 => plain,
+            1 => format!("C{n}"),
+            2 => format!("c_{n}"),
+            _ => format!("c{n}_"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1420,7 +1430,7 @@ mod tests {
                 .iter()
                 .map(|c| c.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["c0", "c1", "C2"]
+            vec!["c0", "C1", "c_2"]
         );
         assert_eq!(table.columns[1].value_type, ValueType::Numeric);
         assert_eq!(table.columns[2].value_type, ValueType::Text);

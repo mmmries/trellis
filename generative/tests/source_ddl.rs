@@ -948,8 +948,8 @@ async fn a_key_column_rewrite_beside_a_default_leaves_the_old_keys_unless_attrib
 
     let program = one_to_one_and_aggregate_program();
     let table = format!("public.{}", program.tables[0].name);
-    let pk = program.tables[0].pk_col.clone();
-    let c1 = c1(&program);
+    let pk = format!("\"{}\"", program.tables[0].pk_col);
+    let c1 = format!("\"{}\"", c1(&program));
     let cluster = TestCluster::start();
     let versioned = server_versions_attributes(&cluster).await;
     let db = CaseDatabase::provision(&cluster).await;

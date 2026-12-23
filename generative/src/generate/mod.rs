@@ -5313,8 +5313,8 @@ mod tests {
         let Op::Insert { row, .. } = &program.ops[0] else {
             panic!("expected an insert");
         };
-        let c1 = row.iter().find(|(name, _)| name == "c1").unwrap();
-        assert_eq!(c1.1, None);
+        let (_, value) = &row[1];
+        assert_eq!(*value, None);
     }
 
     /// [`Mutate::DuplicateInsert`] renders to a second `Op::Insert` at a

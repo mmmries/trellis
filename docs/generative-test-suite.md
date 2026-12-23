@@ -250,7 +250,7 @@ Erroring rows are drawn on purpose instead, by the held-key tier (§10, "The
 oracle and erroring rows").
 
 Both draw column names that need quoting: the conformance table's `"Qta"` and
-`"W""a"`, and each end-to-end `text` and `boolean` column, spelled `C<n>`.
+`"W""a"`, and every end-to-end column, spelled `c<n>`, `C<n>`, `c_<n>` or `c<n>_` by its index (the spellings sort differently under `C` and ICU collations).
 
 #### Expression conformance
 
@@ -661,7 +661,7 @@ beside them run on every `cargo test`.
   updates and deletes on both tables. `jb`'s `ON` columns hold a unique key,
   and each definition joins on one of seven `ON` shapes: `a` on its primary key
   or on a plain column, `b` on its primary key or a unique column, a second
-  plain column beside the key, a composite unique key `(c1, c2)`, and a text
+  plain column beside the key, a composite unique key `(line1, line_id)`, and a text
   key. A key is `NULL` now and then, or only the second column of the pair, and
   a `jb` row never shares its key with another live `jb` row. All of a burst's
   `jb` ops are issued from one lane (two lanes could race two rows for a key
