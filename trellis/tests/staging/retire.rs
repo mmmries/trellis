@@ -303,15 +303,18 @@ async fn a_late_writers_row_holds_the_slot_until_its_batch_drains() {
 }
 
 /// A stuck batch holds every slot whose rows may be in it or after it,
-/// whatever drained later.
+/// whatever drained later. (An empty slot holds no row, so it retires.)
 #[tokio::test]
 async fn a_stuck_older_batch_holds_the_slots_after_it() {
     let cluster = TestCluster::start();
     let db = cluster.create_isolated_database().await;
     let mut sealer = connect_raw(db.dsn()).await;
 
+    stage_row(&sealer, 0).await;
     seal_and_fence(&mut sealer).await; // segment 1, slot 0: left sealed
+    stage_row(&sealer, 1).await;
     seal_and_fence(&mut sealer).await; // segment 2, slot 1
+    stage_row(&sealer, 2).await;
     seal_and_fence(&mut sealer).await; // segment 3, slot 2
     mark_drained(&sealer, 2).await;
     mark_drained(&sealer, 3).await;

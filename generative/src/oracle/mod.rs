@@ -854,44 +854,52 @@ async fn sql_oracle_exact(
             Ok((rows, exact))
         }
         KeySpace::Aggregate { group_by } => {
-            let mut rows: Rows = BTreeMap::new();
-            for db_row in db_rows {
-                let values: Vec<Option<String>> = (0..def.fields.len())
-                    .map(|i| db_row.get::<_, Option<String>>(i))
-                    .collect();
-                let group_values: Vec<Option<String>> = group_by
-                    .iter()
-                    .map(|key| {
-                        let column = key.as_str();
-                        let index = def
-                            .fields
-                            .iter()
-                            .position(|f| f.name == column)
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "oracle: GROUP BY column {column:?} has no matching \
-                                     passthrough field on {:?} — a generator bug, or a \
-                                     definition that should have failed validation",
-                                    def.target
-                                )
-                            });
-                        values[index].clone()
-                    })
-                    .collect();
-                let key = group_key(&group_values);
-                let mut by_column = BTreeMap::new();
-                for (field, value) in def.fields.iter().zip(values) {
-                    if group_by.iter().any(|k| k.as_str() == field.name) {
-                        continue;
-                    }
-                    by_column.insert(field.name.clone(), value);
-                }
-                rows.insert(key, by_column);
-            }
+            let mut rows = group_rows(def, group_by, &db_rows);
             evaluate_exact(&client, &mut rows, &exact).await?;
             Ok((rows, exact))
         }
     }
+}
+
+/// An aggregate's `GROUP BY` result rows ([`render_select`]'s) keyed by
+/// their group key, the grouping columns' passthrough fields left out of
+/// each row (see [`sql_oracle`]).
+fn group_rows(def: &TransformDef, group_by: &[String], db_rows: &[tokio_postgres::Row]) -> Rows {
+    let mut rows: Rows = BTreeMap::new();
+    for db_row in db_rows {
+        let values: Vec<Option<String>> = (0..def.fields.len())
+            .map(|i| db_row.get::<_, Option<String>>(i))
+            .collect();
+        let group_values: Vec<Option<String>> = group_by
+            .iter()
+            .map(|key| {
+                let column = key.as_str();
+                let index = def
+                    .fields
+                    .iter()
+                    .position(|f| f.name == column)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "oracle: GROUP BY column {column:?} has no matching \
+                             passthrough field on {:?} — a generator bug, or a \
+                             definition that should have failed validation",
+                            def.target
+                        )
+                    });
+                values[index].clone()
+            })
+            .collect();
+        let key = group_key(&group_values);
+        let mut by_column = BTreeMap::new();
+        for (field, value) in def.fields.iter().zip(values) {
+            if group_by.iter().any(|k| k.as_str() == field.name) {
+                continue;
+            }
+            by_column.insert(field.name.clone(), value);
+        }
+        rows.insert(key, by_column);
+    }
+    rows
 }
 
 /// A plain 1-1 `def`'s rows computed one source row at a time, as the engine
@@ -1021,6 +1029,327 @@ pub async fn join_one_to_one_sql_oracle_per_row(
         }
     }
     Ok((rows, raised))
+}
+
+/// Every row of a plain aggregate `def`'s source as `row_to_json` text,
+/// keyed by its primary key: the images [`group_sql_oracle_over`] groups.
+pub async fn source_row_images(
+    pool: &Pool,
+    def: &TransformDef,
+    pk_column: &str,
+) -> Result<BTreeMap<String, String>, OracleError> {
+    let client = pool.get().await?;
+    let def = &as_persisted(&client, def).await?;
+    let source = table_sql(&def.source, def.explicit_source_schema.as_deref());
+    row_images(&client, &source, pk_column).await
+}
+
+/// Every row of `relation` as `row_to_json` text, keyed by `pk_column`.
+/// The alias is no column name a program draws (`ja` has a column `t`).
+async fn row_images(
+    client: &tokio_postgres::Client,
+    relation: &str,
+    pk_column: &str,
+) -> Result<BTreeMap<String, String>, OracleError> {
+    let rows = client
+        .query(
+            format!(
+                "select image__.{}::text, row_to_json(image__)::text from {relation} image__",
+                quote_ident(pk_column)
+            )
+            .as_str(),
+            &[],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect())
+}
+
+/// A plain aggregate `def`'s rows ([`sql_oracle`]'s) computed over `images`
+/// (rows of its source as [`source_row_images`] reads them) instead of the
+/// source's live rows: the held-key run's group-basis oracle, whose model
+/// says which image each key contributes.
+pub async fn group_sql_oracle_over(
+    pool: &Pool,
+    def: &TransformDef,
+    images: &[&str],
+) -> Result<Rows, OracleError> {
+    let KeySpace::Aggregate { group_by } = &def.key_space else {
+        panic!("the group-basis oracle models a plain aggregate");
+    };
+    let client = pool.get().await?;
+    let def = &as_persisted(&client, def).await?;
+    let source = table_sql(&def.source, def.explicit_source_schema.as_deref());
+    let exact = exact_fields(&client, def, &render_expr, &source).await?;
+    // The images stand in for the source under its own name, so the
+    // definition's text reads them unchanged.
+    let mut over = def.clone();
+    over.explicit_source_schema = None;
+    let images_json = format!("[{}]", images.join(","));
+    let sql = format!(
+        "with {} as (select * from json_populate_recordset(null::{source}, $1::text::json)) {}",
+        quote_ident(&def.source),
+        render_select(&over, "", &exact)
+    );
+    let db_rows = client.query(sql.as_str(), &[&images_json]).await?;
+    let mut rows = group_rows(def, group_by, &db_rows);
+    evaluate_exact(&client, &mut rows, &exact).await?;
+    Ok(rows)
+}
+
+/// The keys of `images` whose row alone makes a plain aggregate `def`'s
+/// query raise a data exception (SQLSTATE class `22`), as the engine
+/// computes a row's contribution on its own: one `SELECT` over every image
+/// first, then one per image only when that raises.
+pub async fn group_raised_keys(
+    pool: &Pool,
+    def: &TransformDef,
+    images: &BTreeMap<String, String>,
+) -> Result<std::collections::BTreeSet<String>, OracleError> {
+    let mut raised = std::collections::BTreeSet::new();
+    let all: Vec<&str> = images.values().map(String::as_str).collect();
+    match group_sql_oracle_over(pool, def, &all).await {
+        Ok(_) => return Ok(raised),
+        Err(err) if !is_data_exception(&err) => return Err(err),
+        Err(_) => {}
+    }
+    for (key, image) in images {
+        match group_sql_oracle_over(pool, def, &[image.as_str()]).await {
+            Ok(_) => {}
+            Err(err) if is_data_exception(&err) => {
+                raised.insert(key.clone());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(raised)
+}
+
+/// Every row of each side of a `JOIN` aggregate `def` as `row_to_json`
+/// text, keyed by the side's table and then by its primary key, each side's
+/// key column named by `pk_column(table)`: the images
+/// [`join_sql_oracle_over`] joins.
+pub async fn join_side_images(
+    pool: &Pool,
+    def: &TransformDef,
+    pk_column: &dyn Fn(&str) -> String,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, OracleError> {
+    let client = pool.get().await?;
+    let def = &as_persisted(&client, def).await?;
+    let mut sides = BTreeMap::new();
+    for (table, schema) in join_sides(def) {
+        let relation = table_sql(&table, schema.as_deref());
+        let images = row_images(&client, &relation, &pk_column(&table)).await?;
+        sides.insert(table, images);
+    }
+    Ok(sides)
+}
+
+/// A `JOIN` aggregate's two tables, `FROM` first, each with the schema the
+/// definition names it in.
+fn join_sides(def: &TransformDef) -> Vec<(String, Option<String>)> {
+    let KeySpace::Join(join) = &def.key_space else {
+        panic!("{:?} is not a JOIN aggregate", def.target);
+    };
+    vec![
+        (def.source.clone(), def.explicit_source_schema.clone()),
+        (
+            join.joins[0].right.clone(),
+            join.joins[0].explicit_right_schema.clone(),
+        ),
+    ]
+}
+
+/// A `JOIN` relation that reads `images` (rows of `table` as
+/// [`join_side_images`] reads them) in place of the table, under its name.
+fn images_relation(table: &str, schema: Option<&str>, images: &[String]) -> String {
+    let json = format!("[{}]", images.join(",")).replace('\'', "''");
+    format!(
+        "(select * from json_populate_recordset(null::{}, '{json}'::json)) as {}",
+        table_sql(table, schema),
+        quote_ident(table)
+    )
+}
+
+/// A `JOIN` aggregate's expected target: its rows, and how each cell and
+/// group key compares ([`compare_join`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JoinExpected {
+    rows: Rows,
+    exact: ExactFields,
+    key_is_numeric: Vec<bool>,
+}
+
+/// A `JOIN` aggregate `def`'s rows ([`check_over`]'s `JOIN` oracle) computed
+/// over `images` (rows of each side as [`join_side_images`] reads them,
+/// keyed by table) instead of the tables' live rows: the held-key run's
+/// oracle, whose model says which image each side's key contributes.
+pub async fn join_sql_oracle_over(
+    pool: &Pool,
+    def: &TransformDef,
+    images: &BTreeMap<String, Vec<String>>,
+) -> Result<JoinExpected, OracleError> {
+    let relation = |table: &str, schema: Option<&str>| {
+        let side = images
+            .get(table)
+            .unwrap_or_else(|| panic!("no images of {table:?}"));
+        images_relation(table, schema, side)
+    };
+    let (rows, exact, key_is_numeric) = join_sql_oracle(pool, def, &relation).await?;
+    Ok(JoinExpected {
+        rows,
+        exact,
+        key_is_numeric,
+    })
+}
+
+/// The keys of `images` (rows of `table`, one side of a `JOIN` aggregate
+/// `def`) whose row alone raises a data exception (SQLSTATE class `22`) in
+/// one of the side's aggregate arguments. Each side is aggregated before
+/// the join (ADR-0019, "Each side is aggregated before the join"), so a row
+/// raises whether or not anything on the other side matches it. One
+/// `SELECT` over every image first, then one per image only when that
+/// raises.
+///
+/// # Panics
+///
+/// If `def` has a `WHERE`: a side's conjuncts decide which rows reach its
+/// partials, which this doesn't model.
+pub async fn join_side_raised_keys(
+    pool: &Pool,
+    def: &TransformDef,
+    table: &str,
+    images: &BTreeMap<String, String>,
+) -> Result<std::collections::BTreeSet<String>, OracleError> {
+    assert!(
+        def.predicate == Predicate::True,
+        "{:?}: the held-key JOIN oracle doesn't model a WHERE",
+        def.target
+    );
+    let mut raised = std::collections::BTreeSet::new();
+    let mut arguments = Vec::new();
+    for field in &def.fields {
+        side_arguments(&field.expr, table, &mut arguments);
+    }
+    if arguments.is_empty() || images.is_empty() {
+        return Ok(raised);
+    }
+    let client = pool.get().await?;
+    let def = &as_persisted(&client, def).await?;
+    let schema = join_sides(def)
+        .into_iter()
+        .find(|(side, _)| side == table)
+        .unwrap_or_else(|| panic!("{table:?} is no side of {:?}", def.target))
+        .1;
+    let select = |images: Vec<String>| {
+        format!(
+            "select {} from {}",
+            arguments
+                .iter()
+                .map(|argument| format!("({})::text", render_join_expr(argument)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            images_relation(table, schema.as_deref(), &images)
+        )
+    };
+    match client
+        .query(select(images.values().cloned().collect()).as_str(), &[])
+        .await
+    {
+        Ok(_) => return Ok(raised),
+        Err(err) if !is_pg_data_exception(&err) => return Err(err.into()),
+        Err(_) => {}
+    }
+    for (key, image) in images {
+        match client
+            .query(select(vec![image.clone()]).as_str(), &[])
+            .await
+        {
+            Ok(_) => {}
+            Err(err) if is_pg_data_exception(&err) => {
+                raised.insert(key.clone());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(raised)
+}
+
+/// The arguments of the aggregate calls in `expr` that read `table`'s
+/// columns, the partials that side keeps.
+fn side_arguments<'a>(expr: &'a Expr, table: &str, out: &mut Vec<&'a Expr>) {
+    fn reads(expr: &Expr, table: &str) -> bool {
+        matches!(expr, Expr::SourceColumn { table: t, .. } if t == table)
+            || expr.children().into_iter().any(|child| reads(child, table))
+    }
+    match expr {
+        Expr::FunctionCall { name, args }
+            if matches!(name.as_str(), "SUM" | "AVG" | "COUNT") && !args.is_empty() =>
+        {
+            out.extend(args.iter().filter(|arg| reads(arg, table)));
+        }
+        _ => {
+            for child in expr.children() {
+                side_arguments(child, table, out);
+            }
+        }
+    }
+}
+
+/// Diffs a `JOIN` aggregate's `target` against `expected`
+/// ([`join_sql_oracle_over`]), as [`check_over`] does its live oracle.
+pub fn compare_join(
+    program: &Program,
+    def: &TransformDef,
+    target: &Rows,
+    expected: &JoinExpected,
+) -> OracleReport {
+    join_report(
+        program,
+        def,
+        target,
+        &expected.rows,
+        &expected.exact,
+        &expected.key_is_numeric,
+    )
+}
+
+/// The `JOIN` comparison [`check_over`] and [`compare_join`] share: a cell
+/// compares exactly (an exact sum by its kind), and a `numeric` group key
+/// by value.
+fn join_report(
+    program: &Program,
+    def: &TransformDef,
+    target: &Rows,
+    sql: &Rows,
+    exact: &ExactFields,
+    key_is_numeric: &[bool],
+) -> OracleReport {
+    let comparison_for = |column: &str| {
+        exact
+            .get(column)
+            .map(|(kind, func)| exact_comparison(*kind, *func))
+            .unwrap_or(Comparison::Exact)
+    };
+    // ADR-0020: a `JOIN` group holds an equal value, so a `numeric` key
+    // whose text a re-type re-rendered (`3` and `3.00`) is one group.
+    let (target, sql) = match key_is_numeric.contains(&true) {
+        true => (
+            std::borrow::Cow::Owned(rekey_group_keys(target, key_is_numeric)),
+            std::borrow::Cow::Owned(rekey_group_keys(sql, key_is_numeric)),
+        ),
+        false => (
+            std::borrow::Cow::Borrowed(target),
+            std::borrow::Cow::Borrowed(sql),
+        ),
+    };
+    OracleReport {
+        target_vs_sql: diff(&def.target, &sql, &target, &comparison_for),
+        definition_states: Vec::new(),
+        program: format!("{program:#?}"),
+    }
 }
 
 /// Diffs a 1-1 `JOIN`'s `target` (its fields, keyed by the `FROM` table's
@@ -1943,29 +2272,14 @@ pub async fn check_over(
     // two tables; a cell compares exactly and a `numeric` group key by value.
     if matches!(def.key_space, KeySpace::Join(_)) {
         let (sql, exact, key_is_numeric) = join_sql_oracle(pool, def, &relation).await?;
-        let comparison_for = |column: &str| {
-            exact
-                .get(column)
-                .map(|(kind, func)| exact_comparison(*kind, *func))
-                .unwrap_or(Comparison::Exact)
-        };
-        // ADR-0020: a `JOIN` group holds an equal value, so a `numeric` key
-        // whose text a re-type re-rendered (`3` and `3.00`) is one group.
-        let (target, sql) = match key_is_numeric.contains(&true) {
-            true => (
-                std::borrow::Cow::Owned(rekey_group_keys(target, &key_is_numeric)),
-                std::borrow::Cow::Owned(rekey_group_keys(&sql, &key_is_numeric)),
-            ),
-            false => (
-                std::borrow::Cow::Borrowed(target),
-                std::borrow::Cow::Owned(sql),
-            ),
-        };
-        return Ok(OracleReport {
-            target_vs_sql: diff(&def.target, &sql, &target, &comparison_for),
-            definition_states: Vec::new(),
-            program: format!("{program:#?}"),
-        });
+        return Ok(join_report(
+            program,
+            def,
+            target,
+            &sql,
+            &exact,
+            &key_is_numeric,
+        ));
     }
     // A 1-1 `JOIN`'s is its own query without `GROUP BY`, compared byte for
     // byte: its fields are Postgres's own expressions over both tables.

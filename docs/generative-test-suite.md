@@ -243,10 +243,14 @@ written by hand, each with a test that fails when it falls behind:
 
 A `Profile` sets the literal magnitude and nesting depth. The conformance
 properties draw boundary literals (`NaN`, `±Infinity`, range edges, numbers
-wider than any type) to depth 3. The end-to-end tiers draw small literals to
-depth 2 and divide only by `NULLIF(divisor, 0)`, so a drawn expression never
-raises for a row. Erroring rows are drawn on purpose instead, by the held-key
-tier (§10, "The oracle and erroring rows").
+wider than any type, and text and `jsonb` literals holding `'` and a backslash)
+to depth 3. The end-to-end tiers draw small literals to depth 2 and divide
+only by `NULLIF(divisor, 0)`, so a drawn expression never raises for a row.
+Erroring rows are drawn on purpose instead, by the held-key tier (§10, "The
+oracle and erroring rows").
+
+Both draw column names that need quoting: the conformance table's `"Qta"` and
+`"W""a"`, and every end-to-end column, spelled `c<n>`, `C<n>`, `c_<n>` or `c<n>_` by its index (the spellings sort differently under `C` and ICU collations).
 
 #### Expression conformance
 
@@ -470,8 +474,9 @@ beside them run on every `cargo test`.
   tables Trellis doesn't track, and `CHECKPOINT`s, interleaved with the program
   never change the converged state.
 - **Held keys** (`tests/held_keys.rs`). Programs whose rows make a plain 1-1
-  field or a 1-1 `JOIN` or star field raise, and the fuse that quarantines a
-  definition (§10, "The oracle and erroring rows").
+  field, a 1-1 `JOIN` or star field, or a plain or `JOIN` aggregate's field
+  raise, and the fuse that quarantines a definition (§10, "The oracle and
+  erroring rows").
 - **Isolation** (`tests/held_keys.rs`,
   `property_a_definition_failing_in_combination_stalls_no_other`). A
   held-key program plus a table `iso` read by `iso_d` and a sibling `iso_s`
@@ -656,7 +661,7 @@ beside them run on every `cargo test`.
   updates and deletes on both tables. `jb`'s `ON` columns hold a unique key,
   and each definition joins on one of seven `ON` shapes: `a` on its primary key
   or on a plain column, `b` on its primary key or a unique column, a second
-  plain column beside the key, a composite unique key `(c1, c2)`, and a text
+  plain column beside the key, a composite unique key `(line1, line_id)`, and a text
   key. A key is `NULL` now and then, or only the second column of the pair, and
   a `jb` row never shares its key with another live `jb` row. All of a burst's
   `jb` ops are issued from one lane (two lanes could race two rows for a key
@@ -1250,7 +1255,9 @@ The actions, cheapest-first (every one below is built):
    the upstream excuses its readers, whose repair backfills the head of the
    chain. A reader that reports `catching_up` because its upstream is paused
    isn't silently wrong: it is judged once the upstream's `RESUME` has run,
-   and stays excused only while that `RESUME` refuses.
+   and stays excused only while that `RESUME` refuses. A reader its
+   upstream's rebuild pauses (a column it joins on changed type) is judged
+   as any paused definition.
    An `ALTER COLUMN TYPE` changes the model's column type with it, which the
    oracle reads; a key column's value-changing rewrite, a column renamed
    away, dropped or made generated, and the table renamed away for good, are
@@ -1267,18 +1274,20 @@ The actions, cheapest-first (every one below is built):
    rewrite when an attach follows, and a partitioned table's window ends
    before its partition maintenance. Some have a definition
    comparing the `text` column (`with_text_comparison`) and an aggregate
-   grouped by it. A virtual generated column renamed onto a read column
+   grouped by it. A plain program's 1-1 definitions also pass their
+   `numeric` columns through (`with_numeric_passthrough`), and a plan draws
+   a scale narrowing of one on purpose: it re-renders a 1-1 cell without
+   changing its value. A virtual generated column renamed onto a read column
    (PostgreSQL 18) is drawn with a window of updates that leave it alone;
    other servers add a plain column. A key's index dropped settles the
    changes before it, drains its window while it is gone, and ends the
-   window before a write the index would refuse. A column narrowed to
-   `integer` is drawn only where every plain definition over the table
-   reads it (#2313).
+   window before a write the index would refuse.
    `tests/coverage.rs` counts the verdicts per action and floors `listed_gap`,
    `resumed_exact` and `resume_refused`, for the `JOIN` key spaces per
-   space. The `capture_skip_trigger_state` plant (the capture
-   audit not reading a trigger's state) needs a disabled trigger, so no
-   planted-bug sweep tier runs it; the `capture_disabled_*` pins catch it.
+   space. The `capture_skip_trigger_state` plant (the capture audit not
+   reading a trigger's state) needs a disabled trigger, and
+   `one_to_one_by_value` (a 1-1 write compared by value) a re-rendered cell,
+   so no planted-bug sweep tier runs them; the pins each names catch them.
 
 8. **Privilege and ownership changes** (bucket 3) — `REVOKE`/`GRANT` of
    Trellis's `SELECT` or its schema's `USAGE`, the owner role revoked from
@@ -1438,6 +1447,25 @@ needs no restart. Linux only (the preload is `LD_PRELOAD`); on macOS set
   whole-transform fuse trip together at the fifth held row. Each op writes
   one table, so the row a hold freezes doesn't depend on paging. A held key
   of a joined table needs a failure outside class 22, which no tier draws.
+  Its group-basis family (`property_held_keys_of_a_group_target_follow_the_model`)
+  wraps the quotient in a plain aggregate's `SUM`, `AVG` or `COUNT` and adds
+  group moves. Its model tracks the source row each key contributes: a
+  held key keeps the row the last check read for it (none if it had
+  none) through later changes, moves, deletes and revivals, until a
+  `TRUNCATE` clears every group. The oracle groups those rows. The
+  programs reach no whole-group rewrite, which would count a held key's
+  live row ([held keys](transforms.md#held-keys)): no release, backfill,
+  partition or `MIN`/`MAX`. The table's first seed never raises, since the
+  build runs beside the first op. Its fuse family trips the
+  whole-transform fuse, the only one an aggregate has.
+  Its `JOIN` aggregate family
+  (`property_held_keys_of_a_join_aggregate_follow_the_model`) gives a
+  `JOIN … GROUP BY` the same quotient over `ja.x`, `jb.y` or both. The
+  model holds each side's keys apart, as the side's cells do, and joins
+  the rows each side contributes. A row raises whether or not it matches,
+  since each side is aggregated before the join. A `TRUNCATE` clears only
+  its side's held rows, and keys of both sides count toward the fuse. No
+  join key is `NULL`, and no definition has a `WHERE`.
   Only these key spaces are modelled for a row that fails alone; every
   other tier keeps its draws raise-free. Rows that fail only in combination
   are the isolation family's, which needs no model of them: the definition

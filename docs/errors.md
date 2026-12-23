@@ -1483,6 +1483,16 @@ restores the queue `rollback` leaves. Nothing changed. Name the release you
 are rolling back to, or leave `--to` out
 ([below the catalog floor](upgrading.md#below-the-catalog-floor)).
 
+### T0260 DottedInstanceSchema
+
+The instance schema name (`TRELLIS_SCHEMA`) holds a `.`, which Trellis
+refuses at startup, before it connects: it addresses a table as
+`<schema>.<table>`. Releases up to 0.4.0 accepted such a name. To leave an
+instance under one, stop every Trellis process and run `uninstall` with the
+release that owns it ([uninstalling](operations.md#uninstalling)), which drops
+its targets; then migrate under a name without a `.` and define the transforms
+again.
+
 ### T0255 CaptureRefreshRefused
 
 A source's capture functions are out of date (an older release created them;

@@ -1,6 +1,7 @@
 //! The held-key tier (`docs/generative-test-suite.md` §10, "The oracle and
 //! erroring rows"): programs that draw erroring rows on purpose
-//! ([`held_key_program`], [`held_key_fuse_program`]), driven one op at a time through
+//! ([`held_key_program`], [`held_key_fuse_program`], the `JOIN` and
+//! group-basis families), driven one op at a time through
 //! [`run_convergence_with_held_keys`], whose oracle models what the engine
 //! does with a held key and checks what `status()` and `sample_quarantined`
 //! report. Shares one cluster per test thread, like `convergence.rs`.
@@ -12,15 +13,24 @@
 //! T0247, every other one keeps converging, and the ring retires.
 
 use generative::backend::{CaseDatabase, ManualBackend};
-use generative::generate::held_keys::{DivisorSlot, raising_join_definition, raising_shape};
+use generative::generate::held_keys::{
+    DivisorSlot, RaisingAggregate, RaisingSide, raising_join_aggregate_definition,
+    raising_join_definition, raising_shape, with_raising_aggregate,
+};
 use generative::generate::isolation::{
     FailKind, IsoWrite, IsolationCase, IsolationParams, isolation_program, with_isolation,
+};
+use generative::generate::join::{
+    JoinDefSpec, JoinField, JoinGroups, JoinKey, held_key_join_aggregate_fuse_program,
+    held_key_join_aggregate_program, join_tables,
 };
 use generative::generate::join_one_to_one::{
     OnShape, OneToOneField, OneToOneSpec, StarPosition, held_key_join_program, star_tables,
 };
 use generative::generate::{
-    Mutate, TableSpec, build_program_multi_with_derived, held_key_fuse_program, held_key_program,
+    AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_derived,
+    build_program_multi_with_shapes_and_derived, held_key_fuse_program,
+    held_key_group_fuse_program, held_key_group_program, held_key_program,
 };
 use generative::model::{Op, OpOutcome, Program};
 use generative::plant_sweep::{self, SweepTier};
@@ -187,6 +197,49 @@ proptest! {
         run_one(&program)?;
     }
 
+    /// The group-basis key space: a held key's last applied contribution
+    /// stays in its group through later changes, moves, deletes and
+    /// revivals, and a truncate clears it.
+    #[test]
+    #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
+    fn property_held_keys_of_a_group_target_follow_the_model(
+        program in held_key_group_program()
+    ) {
+        run_one(&program)?;
+    }
+
+    /// The `JOIN` aggregate key space: a held key of either side keeps its
+    /// last applied contribution in its side's cell, and the other side
+    /// keeps applying against it; a truncate of a side clears that side's.
+    #[test]
+    #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
+    fn property_held_keys_of_a_join_aggregate_follow_the_model(
+        program in held_key_join_aggregate_program()
+    ) {
+        run_one(&program)?;
+    }
+
+    /// Every case trips a `JOIN` aggregate's whole-transform fuse, on keys
+    /// of one side or both.
+    #[test]
+    #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
+    fn property_the_fuse_quarantines_a_join_aggregate_as_modelled(
+        program in held_key_join_aggregate_fuse_program()
+    ) {
+        let summary = run_one(&program)?;
+        prop_assert!(summary.quarantined >= 1, "the fuse never tripped");
+    }
+
+    /// Every case trips a group-basis definition's whole-transform fuse.
+    #[test]
+    #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
+    fn property_the_fuse_quarantines_a_group_target_as_modelled(
+        program in held_key_group_fuse_program()
+    ) {
+        let summary = run_one(&program)?;
+        prop_assert_eq!(summary.quarantined, 1, "the fuse never tripped");
+    }
+
     /// Every case trips the whole-transform fuse: the generator draws
     /// [`TRANSFORM_FUSE`] raising seeds or more.
     #[test]
@@ -214,8 +267,10 @@ proptest! {
 /// ([`generative::plant_sweep::PlantPath::Isolation`]), and leaves out every
 /// other plant, which the tiers whose programs take its path gate. Its
 /// cases are [`held_key_program`]'s and [`held_key_fuse_program`]'s,
-/// alternately, then half as many [`held_key_join_program`] cases and as
-/// many [`isolation_program`] cases.
+/// alternately, then half as many each of [`held_key_join_program`]'s and
+/// [`held_key_group_program`]'s, a quarter as many of
+/// [`held_key_group_fuse_program`]'s, and half as many [`isolation_program`]
+/// cases.
 fn held_key_sweep_tier() -> SweepTier {
     use trellis::dev::plant::Plant;
     SweepTier {
@@ -266,6 +321,8 @@ fn held_key_planted_bugs_are_caught() {
     let fuse = held_key_fuse_program().boxed();
     let isolation = isolation_program().boxed();
     let join = held_key_join_program().boxed();
+    let group = held_key_group_program().boxed();
+    let group_fuse = held_key_group_fuse_program().boxed();
     plant_sweep::sweep(
         "held_key_planted_bugs_are_caught",
         &held_key_sweep_tier(),
@@ -274,11 +331,15 @@ fn held_key_planted_bugs_are_caught() {
             let fuse = plant_sweep::seeded_cases(&fuse, seed, cases / 2);
             let isolation = plant_sweep::seeded_cases(&isolation, seed, cases.div_ceil(2));
             let join = plant_sweep::seeded_cases(&join, seed, cases.div_ceil(2));
+            let group = plant_sweep::seeded_cases(&group, seed, cases.div_ceil(2));
+            let group_fuse = plant_sweep::seeded_cases(&group_fuse, seed, cases / 4);
             let mut fuse = fuse.into_iter();
             plain
                 .into_iter()
                 .flat_map(|case| std::iter::once(case).chain(fuse.next()))
                 .chain(join)
+                .chain(group)
+                .chain(group_fuse)
                 .map(HeldCase::Program)
                 .chain(isolation.into_iter().map(HeldCase::Isolation))
                 .collect()
@@ -430,6 +491,293 @@ async fn five_held_keys_quarantine_the_definition() {
             &columns[3],
         ),
     });
+    let summary = run(&cluster, &program)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(summary.held, TRANSFORM_FUSE);
+    assert_eq!(summary.quarantined, 1);
+}
+
+/// One table `t0` with `seeds` (`c1`, `c2`, grain) and `mutates`, read by
+/// one plain aggregate grouped by the grain, `COUNT(*)` and `SUM(c1)` with
+/// a raising `SUM(c1 / (c2 - 7))`.
+fn one_raising_aggregate(seeds: &[(i64, i64, i64)], mutates: Vec<Mutate>) -> Program {
+    let count = seeds.len();
+    let mut program = build_program_multi_with_shapes_and_derived(
+        &[TableSpec {
+            seed_values: seeds.iter().map(|(a, b, _)| (Some(*a), Some(*b))).collect(),
+            text_values: vec![Some("x".to_string()); count],
+            bool_values: vec![Some("true".to_string()); count],
+            uuid_values: vec![Some("123e4567-e89b-42d3-a456-426614174000".to_string()); count],
+            grain_values: seeds.iter().map(|(_, _, g)| Some(g.to_string())).collect(),
+            mutates,
+        }],
+        &[(
+            0,
+            DefShape::Aggregate {
+                functions: vec![AggregateFn::Count, AggregateFn::Sum(AggregateColumn::C1)],
+            },
+        )],
+        &[None],
+    );
+    with_raising_aggregate(
+        &mut program,
+        0,
+        RaisingAggregate::Sum,
+        Expr::Column("$c1".to_string()),
+        7,
+    );
+    program
+}
+
+/// A group-basis key held on insert contributes nothing; one held on update
+/// keeps its old contribution in its group through a fix at the source, a
+/// delete, a revival and a move to another group, while the other keys of
+/// both groups keep applying. A truncate clears every group, and the keys
+/// stay held: a held key inserted again stays out, another applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_keys_of_a_group_target_keep_their_last_applied_contribution() {
+    let cluster = TestCluster::start();
+    // Key 1 is a non-raising first seed (the build reads it), key 2 is held
+    // on insert, key 3 on its update.
+    let program = one_raising_aggregate(
+        &[(4, 5, 0), (1, 7, 0), (2, 3, 0), (3, 4, 1)],
+        vec![
+            Mutate::Update {
+                pk: 3,
+                c1: Some(5),
+                c2: Some(7),
+            },
+            Mutate::Update {
+                pk: 3,
+                c1: Some(1),
+                c2: Some(1),
+            },
+            Mutate::Update {
+                pk: 1,
+                c1: Some(6),
+                c2: Some(6),
+            },
+            Mutate::Delete { pk: 3 },
+            Mutate::DuplicateInsert {
+                pk: 3,
+                c1: Some(2),
+                c2: Some(2),
+            },
+            Mutate::MoveGroup {
+                pk: 3,
+                grain: Some(1),
+            },
+            Mutate::Delete { pk: 4 },
+            Mutate::Truncate,
+            Mutate::DuplicateInsert {
+                pk: 3,
+                c1: Some(3),
+                c2: Some(3),
+            },
+            Mutate::DuplicateInsert {
+                pk: 4,
+                c1: Some(3),
+                c2: Some(3),
+            },
+        ],
+    );
+    let summary = run(&cluster, &program)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(summary.held, 2);
+    assert_eq!(summary.quarantined, 0);
+}
+
+/// Five raising rows trip a group-basis definition's whole-transform fuse
+/// (it has no column fuse): it goes `quarantined` with five held keys, and
+/// its target holds what it had through a later update and a truncate.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_held_keys_quarantine_a_group_target() {
+    let cluster = TestCluster::start();
+    let program = one_raising_aggregate(
+        &[
+            (3, 3, 0),
+            (1, 7, 0),
+            (2, 7, 1),
+            (4, 7, 0),
+            (5, 7, 1),
+            (6, 7, 2),
+            (7, 4, 2),
+        ],
+        vec![
+            Mutate::Update {
+                pk: 1,
+                c1: Some(9),
+                c2: Some(9),
+            },
+            Mutate::Truncate,
+        ],
+    );
+    let summary = run(&cluster, &program)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(summary.held, TRANSFORM_FUSE);
+    assert_eq!(summary.quarantined, 1);
+}
+
+/// One write of a `JOIN` aggregate pin, on `ja (id, t, k, ga, x)` or
+/// `jb (id, t, k, gb, y)`.
+enum JoinWrite {
+    /// `(table, id, k, group, value)`, `t` 0.
+    Insert(&'static str, i64, i64, i64, i64),
+    /// `(table, id, column, value)`.
+    Update(&'static str, i64, &'static str, i64),
+    Delete(&'static str, i64),
+    Truncate(&'static str),
+}
+
+/// A program over [`join_tables`] holding `def`, installed up front, and
+/// `writes`, one op each.
+fn join_aggregate_program(def: TransformDef, writes: &[JoinWrite]) -> Program {
+    let ops = writes
+        .iter()
+        .map(|write| match *write {
+            JoinWrite::Insert(table, id, k, group, value) => {
+                let (group_col, value_col) = if table == "ja" {
+                    ("ga", "x")
+                } else {
+                    ("gb", "y")
+                };
+                Op::Insert {
+                    table: table.to_string(),
+                    row: vec![
+                        ("id".to_string(), Some(id.to_string())),
+                        ("t".to_string(), Some("0".to_string())),
+                        ("k".to_string(), Some(k.to_string())),
+                        (group_col.to_string(), Some(group.to_string())),
+                        (value_col.to_string(), Some(value.to_string())),
+                    ],
+                    expect: OpOutcome::Succeeds,
+                }
+            }
+            JoinWrite::Update(table, id, column, value) => Op::Update {
+                table: table.to_string(),
+                pk: id.to_string(),
+                changes: vec![(column.to_string(), Some(value.to_string()))],
+                expect: OpOutcome::Succeeds,
+            },
+            JoinWrite::Delete(table, id) => Op::Delete {
+                table: table.to_string(),
+                pk: id.to_string(),
+                expect: OpOutcome::Succeeds,
+            },
+            JoinWrite::Truncate(table) => Op::Truncate {
+                table: table.to_string(),
+                expect: OpOutcome::Succeeds,
+            },
+        })
+        .collect();
+    Program {
+        tables: join_tables(),
+        def_install_after_op: vec![0],
+        defs: vec![def],
+        ops,
+        restart_after_ops: Vec::new(),
+        scale_out_after_ops: Vec::new(),
+    }
+}
+
+/// `ja JOIN jb ON k`, grouped by `ja.ga, jb.gb`, with `COUNT(*)`,
+/// `SUM(ja.x)`, `SUM(jb.y)` and a raising `SUM(12.5 / (x - 7))` on each side.
+fn raising_join_aggregate(left: bool) -> TransformDef {
+    let spec = JoinDefSpec {
+        left,
+        key: JoinKey::Single,
+        groups: JoinGroups::Both,
+        fields: vec![JoinField::SumX, JoinField::SumY],
+    };
+    raising_join_aggregate_definition(
+        "j0",
+        &spec,
+        &[
+            (RaisingSide::From, RaisingAggregate::Sum, 7),
+            (RaisingSide::Joined, RaisingAggregate::Sum, 7),
+        ],
+    )
+}
+
+/// A `JOIN` aggregate's held keys, on either side, keep their last applied
+/// contribution in their side's cell (`P` for `ja`, `M` for `jb`) through a
+/// later move, delete and revival, while the other side keeps applying
+/// against it. A `FROM` row held on insert contributes nothing, matched or
+/// not. A truncate of `jb` clears its cells, its held key's with them, and
+/// leaves `ja`'s held cells; the `jb` key stays held, so its revival stays
+/// out.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_keys_of_a_join_aggregate_stay_in_their_sides_cells() {
+    use JoinWrite::*;
+    let cluster = TestCluster::start();
+    let program = join_aggregate_program(
+        raising_join_aggregate(false),
+        &[
+            // The build reads the first write: it doesn't raise.
+            Insert("ja", 1, 1, 0, 1),
+            Insert("jb", 1, 1, 0, 2),
+            Insert("ja", 2, 1, 0, 3),
+            // `ja` 2 is held with its `x = 3` in cell (ga 0, k 1); its move
+            // to another key and group is parked.
+            Update("ja", 2, "x", 7),
+            Update("ja", 2, "k", 2),
+            Update("ja", 2, "ga", 1),
+            // A new `jb` row on key 1 joins `ja` 2's held cell.
+            Insert("jb", 2, 1, 1, 5),
+            // `ja` 3 is held on insert, with no match yet; the `jb` row that
+            // would match it joins nothing.
+            Insert("ja", 3, 3, 0, 7),
+            Insert("jb", 3, 3, 0, 1),
+            // `jb` 1 is held with its `y = 2` in cell (k 1, gb 0); its move
+            // is parked, and a new `ja` row on key 1 joins its held cell.
+            Update("jb", 1, "y", 7),
+            Update("jb", 1, "k", 2),
+            Insert("ja", 4, 1, 1, 2),
+            // Deletes of held keys are parked.
+            Delete("ja", 2),
+            Delete("jb", 1),
+            // The truncate clears `jb`'s cells, `jb` 1's held one too, and
+            // leaves `ja` 2's.
+            Truncate("jb"),
+            Insert("jb", 4, 1, 0, 3),
+            // `jb` 1 is still held: its revival stays out.
+            Insert("jb", 1, 1, 0, 1),
+        ],
+    );
+    let summary = run(&cluster, &program)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(summary.held, 3);
+    assert_eq!(summary.quarantined, 0);
+}
+
+/// Five held keys over both sides of a `JOIN` aggregate trip its
+/// whole-transform fuse (it has no column fuse): it goes `quarantined` with
+/// all five, and its target holds what it had through later writes of both
+/// sides and a truncate.
+#[tokio::test(flavor = "multi_thread")]
+async fn five_held_keys_over_both_sides_quarantine_a_join_aggregate() {
+    use JoinWrite::*;
+    let cluster = TestCluster::start();
+    let program = join_aggregate_program(
+        raising_join_aggregate(true),
+        &[
+            Insert("ja", 1, 1, 0, 1),
+            Insert("jb", 1, 1, 0, 2),
+            Insert("ja", 2, 1, 0, 7),
+            Insert("jb", 2, 1, 1, 7),
+            Insert("ja", 3, 2, 1, 7),
+            Update("jb", 1, "y", 7),
+            Insert("ja", 4, 1, 1, 3),
+            Insert("ja", 5, 3, 0, 7),
+            Insert("ja", 6, 1, 0, 4),
+            Update("jb", 1, "gb", 3),
+            Truncate("ja"),
+        ],
+    );
     let summary = run(&cluster, &program)
         .await
         .unwrap_or_else(|e| panic!("{e}"));

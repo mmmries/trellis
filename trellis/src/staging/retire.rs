@@ -200,7 +200,9 @@ pub(crate) fn writers_finished_sql(rot_xid: &str) -> String {
 /// slot is below `rot_xid`, so only the in-progress ids below it are
 /// probed. The exception is the slot batch `P + 1` owns by its tag, whose
 /// rows `S_P` can show and `P + 1` still has to apply (rule 16). With no
-/// `S_P` (genesis, a restore) nothing is proved.
+/// `S_P` (genesis, a restore) it is the empty snapshot, which shows no row:
+/// the slot is applied only when it is empty, so a restore's emptied slots
+/// retire on a quiet ring, where no batch seals to give them an `S_P`.
 ///
 /// **Its snapshot comes after (a) and (c).** The statement sees only rows
 /// committed before it starts. A writer that commits between an earlier
@@ -232,19 +234,19 @@ fn rows_applied_in_sql(slot: &str, table: &str, rot_xid: &str, xip_arm: bool) ->
     applied_given_prefix(slot, &slot_applied(table, rot_xid, xip_arm))
 }
 
-/// Check (b)'s condition on `pfx`: an `S_P` exists, batch `P + 1` doesn't
-/// own `slot` by its tag, and `applied` holds.
+/// Check (b)'s condition on `pfx`: batch `P + 1` doesn't own `slot` by its
+/// tag, and `applied` holds.
 fn applied_given_prefix(slot: &str, applied: &str) -> String {
     format!(
-        "exists (select 1 from pfx where pfx.sp is not null \
-                   and pfx.p1_slot is distinct from {slot} \
+        "exists (select 1 from pfx where pfx.p1_slot is distinct from {slot} \
                    and {applied})"
     )
 }
 
 /// Whether ring slot table `table` holds no row `S_P` doesn't show: none at
 /// or past `xmax(S_P)`, and, with `xip_arm`, none in `xip(S_P)` below
-/// `rot_xid`.
+/// `rot_xid`. A null `S_P` is the empty snapshot, whose `xmax` every row is
+/// at or past: the `coalesce` keeps a null comparison from passing a row.
 fn slot_applied(table: &str, rot_xid: &str, xip_arm: bool) -> String {
     let xip = if xip_arm {
         format!(
@@ -256,7 +258,8 @@ fn slot_applied(table: &str, rot_xid: &str, xip_arm: bool) -> String {
     };
     format!(
         "not (exists (select 1 from {table} w \
-                      where w.row_txid >= pg_snapshot_xmax(pfx.sp)){xip})"
+                      where w.row_txid >= coalesce(pg_snapshot_xmax(pfx.sp), \
+                                                   '0'::xid8)){xip})"
     )
 }
 

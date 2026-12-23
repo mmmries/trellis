@@ -148,7 +148,7 @@ async fn a_prepared_transaction_survives_an_engine_restart() {
         tokio::spawn(connection);
         let t = &program.tables[0];
         app.batch_execute(&format!(
-            "begin; insert into {n} values (2, 2.00); update {n} set {c} = 8.00 where {k} = 1; \
+            "begin; insert into {n} values (2, 2.00); update {n} set \"{c}\" = 8.00 where \"{k}\" = 1; \
              prepare transaction '{PREPARED_GID_PREFIX}restart'",
             n = t.name,
             c = t.columns[1].name,

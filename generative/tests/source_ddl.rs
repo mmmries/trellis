@@ -11,7 +11,8 @@
 use generative::backend::{CaseDatabase, ManualBackend};
 use generative::gaps::Gap;
 use generative::generate::source_ddl::{
-    calls_collation_refusing_function, source_ddl_plan_for, with_text_comparison,
+    calls_collation_refusing_function, source_ddl_plan_for, with_numeric_passthrough,
+    with_text_comparison,
 };
 use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
@@ -947,8 +948,8 @@ async fn a_key_column_rewrite_beside_a_default_leaves_the_old_keys_unless_attrib
 
     let program = one_to_one_and_aggregate_program();
     let table = format!("public.{}", program.tables[0].name);
-    let pk = program.tables[0].pk_col.clone();
-    let c1 = c1(&program);
+    let pk = format!("\"{}\"", program.tables[0].pk_col);
+    let c1 = format!("\"{}\"", c1(&program));
     let cluster = TestCluster::start();
     let versioned = server_versions_attributes(&cluster).await;
     let db = CaseDatabase::provision(&cluster).await;
@@ -1226,6 +1227,33 @@ async fn a_narrower_scale_that_only_re_renders_rewrites_the_one_to_one_text() {
         lead: 0,
         race_pass: false,
         events: vec![narrow(1, c1(&program)), narrow(3, c2(&program))],
+    };
+    for verdicts in run_plan(&program, plan).await {
+        assert_eq!(verdicts, [Verdict::Exact, Verdict::Exact]);
+    }
+}
+
+/// A 1-1 that passes `c1` through ([`with_numeric_passthrough`]) re-renders
+/// when `c1` alone narrows: `total = c1 + c2` keeps `c2`'s scale, so only the
+/// passthrough shows the new text (#2376).
+#[tokio::test(flavor = "multi_thread")]
+async fn narrowing_one_column_re_renders_its_one_to_one_passthrough() {
+    let program = with_numeric_passthrough(one_to_one_and_aggregate_program());
+    let narrower = SqlType::Numeric {
+        precision: 14,
+        scale: 1,
+    };
+    let plan = SourceDdlPlan {
+        lanes: 1,
+        lead: 0,
+        race_pass: false,
+        events: vec![event(
+            &program,
+            1,
+            retype(&c1(&program), narrower, false, RetypeShape::Narrow),
+            1,
+            false,
+        )],
     };
     for verdicts in run_plan(&program, plan).await {
         assert_eq!(verdicts, [Verdict::Exact, Verdict::Exact]);
@@ -3551,6 +3579,98 @@ async fn a_chained_readers_upstream_paused_leaves_it_catching_up_until_the_upstr
         }
     }
     assert!(followed, "no reader followed its upstream's RESUME");
+}
+
+/// A chained 1-1 `JOIN` on `ja.k = ub.id AND ja.t = ub.t1`, where `ub`
+/// computes `t1 = jb.t + 0`, with `jb.t` outgrown to `numeric` (#2518): `ub`
+/// pauses and its reader reports `catching_up`. `ub`'s `RESUME` re-types
+/// `ub.t1` to `numeric`, a join key define refuses, so the engine pauses
+/// the reader (T0062) rather than join on it, and the reader's own `RESUME`
+/// refuses with that code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chained_readers_join_key_outgrown_by_its_upstreams_resume_pauses_it() {
+    use generative::generate::join::{JoinBuildDraws, JoinOpKind, KeyShape};
+    use generative::generate::join_chained::{ChainSpec, Computed, Form, one_to_one_chained_case};
+    use generative::generate::join_one_to_one::{
+        OnShape, OneToOneField, OneToOneOpDraw, OneToOneSpec,
+    };
+    let specs = [OneToOneSpec {
+        left: false,
+        on: OnShape::PkPlusT,
+        fields: vec![OneToOneField::BW, OneToOneField::AS, OneToOneField::SumXy],
+        more: Vec::new(),
+    }];
+    let chain = ChainSpec {
+        joined: true,
+        computed: Computed {
+            key: true,
+            form: Form::Plus(0),
+        },
+        actions: Vec::new(),
+    };
+    let draws: Vec<OneToOneOpDraw> = (0..8u8)
+        .map(|i| OneToOneOpDraw {
+            position: i % 2,
+            kind: if i < 4 {
+                JoinOpKind::Insert
+            } else {
+                JoinOpKind::Update
+            },
+            pick: usize::from(i),
+            key: i / 2,
+            id: i / 2,
+            t: 0,
+            half_null: false,
+            value: Some(i as i8),
+            columns: 8,
+            own_keys: [0; 3],
+            on_key: false,
+            key_scope: None,
+        })
+        .collect();
+    let builds = JoinBuildDraws {
+        installs: vec![0],
+        actions: Vec::new(),
+        settle_after_install: false,
+    };
+    let program = for_source_ddl(
+        one_to_one_chained_case(
+            &specs,
+            &chain,
+            KeyShape::Spread,
+            &draws,
+            &builds,
+            8,
+            1,
+            1,
+            50,
+        )
+        .program,
+    );
+    let verdicts = run_join_event(
+        &TestCluster::start(),
+        &program,
+        "jb",
+        retype("t", NUMERIC_16_2, true, RetypeShape::Outgrow),
+        1,
+        2,
+        false,
+    )
+    .await;
+    let mut readers = 0;
+    for (target, verdict) in &verdicts {
+        if target == "ub" {
+            assert!(is_resumed(verdict), "{target}: {verdict:?}");
+        } else {
+            readers += 1;
+            assert!(
+                matches!(verdict, Verdict::ResumeRefused { code, reason }
+                    if code == "T0062" && reason.contains("upstream")),
+                "{target}: {verdict:?}"
+            );
+        }
+    }
+    assert_eq!(readers, 1, "{verdicts:?}");
 }
 
 /// A collation change on a plain table, fired right after a leaf of

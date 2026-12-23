@@ -72,17 +72,18 @@ Pages keep applying, against the new bases once it commits.
 
 A plain aggregate's fresh build or resume writes each group once
 ([ADR-0002](../decisions/0002-async-data-flow.md#an-aggregates-build-is-one-absolute-write-per-structure)):
-its first statement takes the snapshot, reads the source's `GROUP BY` and the
-enumeration below, and in key order inserts each group with no hidden row with
-its final values and locks each that has one. Those groups, which a page made
-or applied to since the build started, are then rewritten by the replace above
-from a new snapshot, reading the source by an index probe per group when they
-are few and the source has an index on the group columns, else by one
-`GROUP BY`.
+its first statement takes the snapshot and copies the source's `GROUP BY` into
+a temporary table, locking nothing. The ring statement follows. Then one
+statement, in key order, covers the read's groups and the enumeration below:
+it inserts each group with no hidden row with its values from the read, the
+read's snapshot as its basis, and locks each that has one. The locked groups
+are then rewritten by the replace above from a new snapshot, reading the
+source by an index probe per group when they are few and the source has an
+index on the group columns, else by one `GROUP BY`.
 
 Over a partitioned source, each leaf of a tree as recorded is written this
-way: the `GROUP BY` reads the leaf and the enumeration is routed to it. That
-statement routes and reads under one set of settings, the pinned ones with the
+way: the `GROUP BY` reads the leaf and the enumeration is routed to it. Those
+two statements route and read under one set of settings, the pinned ones with the
 session's path after them (`pg_catalog, pg_temp, "<schema>"`), which resolves
 each name of the routing as the pinned settings do and each name of the read
 as the session's do. The argument, and the conditions it checks before each
@@ -97,11 +98,10 @@ What each covers (R8):
   groups, the source's, and those undrained ring changes' images name, old and
   new (a same-type rewrite fires no trigger, so a row can leave the group its
   insert's new image names with no change naming it again); over a partitioned
-  source, one transaction per leaf and one for the rest. A rebuild in place
-  and a `JOIN` step read the ring's images, with every hidden row that has no
-  basis, in a statement after the one that reads the source, inside a
-  savepoint they roll back so no slot stays locked
-  (`group_basis::read_ring_groups`).
+  source, one transaction per leaf and one for the rest. Every build reads
+  the ring's images, with every hidden row that has no basis, in a statement
+  after the one that reads the source, inside a savepoint it rolls back so
+  no slot stays locked (`group_basis::read_ring_groups`).
 - **Release** of a held key, in its own transaction: the groups
   `poison_held.agg_groups` names (all its parked images') and its current row's.
 - **A page's `Recompute`**: step 5's groups, under the page's locks.

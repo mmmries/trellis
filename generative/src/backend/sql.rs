@@ -45,6 +45,12 @@ pub(super) fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// A column name as definition text spells it: quoted when it is not a bare
+/// lower-case word, so a mixed-case name reaches the parser as written.
+pub(super) fn spell(name: &str) -> String {
+    crate::expr_gen::column_spelling(name)
+}
+
 /// The Postgres type name a [`ValueType`] casts to.
 ///
 /// Returns [`std::borrow::Cow`] rather than a bare `&'static str`,
@@ -99,12 +105,12 @@ pub(super) fn render_definition(def: &TransformDef) -> String {
     let fields: Vec<String> = def
         .fields
         .iter()
-        .map(|field| format!("{} AS {}", render_expr(&field.expr), field.name))
+        .map(|field| format!("{} AS {}", render_expr(&field.expr), spell(&field.name)))
         .collect();
     let key_space_clause = match &def.key_space {
         // The JOIN tier: `FROM a [LEFT|INNER] JOIN b ON … GROUP BY …`.
         KeySpace::Join(join) => {
-            let qualified = |c: &QualifiedColumn| format!("{}.{}", c.table, c.column);
+            let qualified = |c: &QualifiedColumn| format!("{}.{}", c.table, spell(&c.column));
             format!(
                 " {} {}{} ON {} GROUP BY {}",
                 match join.joins[0].kind {
@@ -132,7 +138,7 @@ pub(super) fn render_definition(def: &TransformDef) -> String {
         // The 1-1 JOIN tier: the same clause without `GROUP BY`, once per
         // position of a star, in the definition's order.
         KeySpace::JoinOneToOne(join) => {
-            let qualified = |c: &QualifiedColumn| format!("{}.{}", c.table, c.column);
+            let qualified = |c: &QualifiedColumn| format!("{}.{}", c.table, spell(&c.column));
             join.joins
                 .iter()
                 .map(|joined| {
@@ -159,7 +165,7 @@ pub(super) fn render_definition(def: &TransformDef) -> String {
             " GROUP BY {}",
             group_by
                 .iter()
-                .map(|k| k.as_str())
+                .map(|k| spell(k))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -218,7 +224,14 @@ pub(super) fn with_source_schema(
 /// or nothing.
 fn render_key(columns: Option<&[String]>) -> String {
     columns.map_or_else(String::new, |columns| {
-        format!(" KEY ({})", columns.join(", "))
+        format!(
+            " KEY ({})",
+            columns
+                .iter()
+                .map(|c| spell(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     })
 }
 
@@ -315,14 +328,14 @@ pub(super) async fn create_source_indexes_where(
 /// `tests::render_expr_parenthesizes_nested_binary_ops_so_they_round_trip` below.
 pub(super) fn render_expr(expr: &Expr) -> String {
     match expr {
-        Expr::Column(name) => name.clone(),
+        Expr::Column(name) => spell(name),
         Expr::SourceColumn {
             schema,
             table,
             column,
         } => match schema {
-            Some(schema) => format!("{schema}.{table}.{column}"),
-            None => format!("{table}.{column}"),
+            Some(schema) => format!("{schema}.{table}.{}", spell(column)),
+            None => format!("{table}.{}", spell(column)),
         },
         Expr::NumberLiteral(text) => text.clone(),
         Expr::StringLiteral(text) => format!("'{}'", text.replace('\'', "''")),

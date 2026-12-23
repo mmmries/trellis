@@ -124,43 +124,50 @@ pub enum Plant {
     /// `a_zero_group_made_inside_the_first_statement_needs_the_gc_skip` and
     /// `the_zero_group_gc_skips_a_definition_under_a_fresh_build`.
     ///
-    /// No generative tier reaches it: it needs the GC to run inside the
-    /// first statement.
+    /// No generative tier reaches it: it needs the GC to run between the
+    /// build's read and its insert-or-lock statement.
     GbGcIgnoresBuild,
-    /// ADR-0028 W1: a write-once build's first statement
-    /// (`staging::group_basis`'s `write_once_sql`) enumerates no hidden row,
-    /// so a group only the hidden table names keeps its stale partials.
+    /// ADR-0028 W1: a write-once build enumerates no hidden row, neither in
+    /// its insert-or-lock statement (`staging::group_basis`'s
+    /// `write_once_sql`) nor in its ring statement (`ring_groups_select`), so
+    /// a group only the hidden table names keeps its stale partials. Dropping
+    /// only the insert-or-lock's read changes no result: the ring statement
+    /// names every
+    /// hidden row with no basis, and a row with one (a page's `Recompute`,
+    /// a release) was written absolutely from a snapshot of its own (R1).
     ///
     /// Pinned by `group_basis_build`'s
-    /// `a_group_only_the_hidden_table_names_goes_to_zero`.
+    /// `a_group_only_the_hidden_table_names_goes_to_zero` and `staging`'s
+    /// `build_ring_read::a_change_applied_and_retired_between_a_fresh_aggregates_statements_is_enumerated`.
     ///
     /// No generative tier reaches it: it needs the group's last change
     /// drained and its segment retired before the snapshot.
     GbBuildNoHiddenBranch,
-    /// ADR-0028 W1: a write-once build's first statement enumerates no
-    /// visible target row, so a resume leaves a target row whose group no
+    /// ADR-0028 W1: a write-once build's insert-or-lock statement
+    /// enumerates no visible target row, so a resume leaves a target row whose group no
     /// source row, hidden row or undrained change names.
     ///
     /// Pinned by `group_basis_resume`'s
     /// `target_rows_of_groups_the_source_lost_are_removed` and
     /// `hand_edited_partials_and_target_rows_are_repaired`.
     GbBuildNoTargetBranch,
-    /// ADR-0028 W1: a write-once build's first statement enumerates no old
+    /// ADR-0028 W1: a write-once build's ring statement
+    /// (`staging::group_basis`'s `ring_groups_select`) enumerates no old
     /// image of an undrained change, so a group only such an image names is
     /// not written, and its delete's page later drives it below zero.
     ///
     /// Pinned by `group_basis_build`'s `a_group_only_an_old_image_names`.
     GbBuildNoRingBranch,
-    /// ADR-0028 W1: a write-once build's first statement matches the
-    /// source's groups to the enumeration by `=`, so the `NULL` group both
+    /// ADR-0028 W1: a write-once build's insert-or-lock statement matches
+    /// the source's groups to the enumeration by `=`, so the `NULL` group both
     /// name is two candidate rows.
     ///
     /// Pinned by `group_basis_resume`'s
     /// `the_null_group_of_the_target_and_the_source_is_one_group`.
     GbBuildNullKeyByEquality,
-    /// ADR-0028 W1: a write-once build's first statement skips the groups
-    /// that have a hidden row (`on conflict do nothing`) instead of locking
-    /// them, so a page can apply to such a straggler while the second
+    /// ADR-0028 W1: a write-once build's insert-or-lock statement skips the
+    /// groups that have a hidden row (`on conflict do nothing`) instead of
+    /// locking them, so a page can apply to such a straggler while the second
     /// statement rewrites it.
     ///
     /// Pinned by `group_basis_build`'s
@@ -170,7 +177,8 @@ pub enum Plant {
     /// second statement's snapshot and its update.
     GbBuildStragglerUnlocked,
     /// ADR-0002, "An aggregate's build is one absolute write per structure":
-    /// a leaf's write-once first statement enumerates every group, not only
+    /// a leaf's write-once insert-or-lock statement enumerates every group,
+    /// not only
     /// those the leaf's scope routes to it, so it rewrites another leaf's
     /// group from rows that hold none of it.
     ///
@@ -180,6 +188,28 @@ pub enum Plant {
     /// No generative sweep tier reaches it: none builds over a partitioned
     /// source.
     GbBuildLeafUnrouted,
+    /// ADR-0002, "An aggregate's build is one absolute write per structure":
+    /// a write-once build's insert-or-lock statement (`staging::group_basis`'s
+    /// `write_once_sql`) takes its own snapshot as the inserted groups'
+    /// basis, not its read's, so a change committed between the two is
+    /// refused by its page and missing from the values.
+    ///
+    /// Pinned by `staging`'s
+    /// `build_ring_read::a_delete_committed_between_a_fresh_aggregates_statements_is_counted`.
+    GbBuildBasisFromLockStatement,
+    /// ADR-0002, "An aggregate's build is one absolute write per structure":
+    /// a write-once build reads the ring (`staging::group_basis`'s
+    /// `write_once_ring_read`) before its read of the source, so a delete
+    /// committed between the two empties its group in the read and is
+    /// missing from the ring read: the group is not written, and the
+    /// delete's page drives it below zero.
+    ///
+    /// Pinned by `staging`'s
+    /// `build_ring_read::a_delete_committed_between_a_fresh_aggregates_statements_is_counted`.
+    ///
+    /// No sweep tier catches it: none stalls a build between its ring read
+    /// and its read's snapshot.
+    GbBuildRingBeforeRead,
     /// ADR-0019 JR1: a `JOIN` page takes no `J` lock on its keys
     /// (`staging::join`'s `write_locked` inserts only the missing `J` rows),
     /// so two pages changing one key from opposite sides lose the cross term
@@ -910,6 +940,20 @@ pub enum Plant {
     /// No sweep tier gates it: only the source-DDL property draws a disabled
     /// trigger (`generative::plant_sweep`'s `PlantPath::SourceDdl`).
     CaptureSkipTriggerState,
+    /// A 1-1 write compares the target row with the new one by value, not by
+    /// text (`staging::one_to_one_render`'s `by_text`): `row(...) is distinct
+    /// from row(...)` without the `::text`, in the upsert's `on conflict` and
+    /// the build's merge. A cell whose text changes while its value doesn't
+    /// (`10.00` to `10.0` under a scale narrowing) keeps the old text,
+    /// against ADR-0020. Fires on every rendered comparison.
+    ///
+    /// Pinned by `generative`'s `source_ddl` tests
+    /// `a_narrower_scale_that_only_re_renders_rewrites_the_one_to_one_text`
+    /// and `narrowing_one_column_re_renders_its_one_to_one_passthrough`.
+    /// No sweep tier gates it: only the source-DDL property changes a cell's
+    /// text without its value (`generative::plant_sweep`'s
+    /// `PlantPath::SourceDdl`).
+    OneToOneByValue,
     /// The drain hands out every undrained fenced segment: no truncate
     /// barrier (R9), so a batch drains before an earlier truncate of its own
     /// table, or a truncate before an earlier batch of its table.
@@ -1168,6 +1212,8 @@ impl Plant {
         Plant::GbBuildNullKeyByEquality,
         Plant::GbBuildStragglerUnlocked,
         Plant::GbBuildLeafUnrouted,
+        Plant::GbBuildBasisFromLockStatement,
+        Plant::GbBuildRingBeforeRead,
         Plant::JoinNoJLock,
         Plant::JoinOtherSideBeforeJ,
         Plant::JoinDropFlip,
@@ -1253,6 +1299,7 @@ impl Plant {
         Plant::NullKeyAsEmpty,
         Plant::HeartbeatOnEngineClock,
         Plant::CaptureSkipTriggerState,
+        Plant::OneToOneByValue,
         Plant::DrainBarrierOff,
         Plant::Join1TruncateKeepsLaterJoined,
         Plant::JoinTruncateRaisesFromFloor,
@@ -1299,6 +1346,8 @@ impl Plant {
             Plant::GbBuildNullKeyByEquality => "gb_build_null_key_by_equality",
             Plant::GbBuildStragglerUnlocked => "gb_build_straggler_unlocked",
             Plant::GbBuildLeafUnrouted => "gb_build_leaf_unrouted",
+            Plant::GbBuildBasisFromLockStatement => "gb_build_basis_from_lock_statement",
+            Plant::GbBuildRingBeforeRead => "gb_build_ring_before_read",
             Plant::JoinNoJLock => "join_no_j_lock",
             Plant::JoinOtherSideBeforeJ => "join_other_side_before_j",
             Plant::JoinDropFlip => "join_drop_flip",
@@ -1385,6 +1434,7 @@ impl Plant {
             Plant::NullKeyAsEmpty => "null_key_as_empty",
             Plant::HeartbeatOnEngineClock => "heartbeat_on_engine_clock",
             Plant::CaptureSkipTriggerState => "capture_skip_trigger_state",
+            Plant::OneToOneByValue => "one_to_one_by_value",
             Plant::DrainBarrierOff => "drain_barrier_off",
             Plant::Join1TruncateKeepsLaterJoined => "join1_truncate_keeps_later_joined",
             Plant::JoinTruncateRaisesFromFloor => "join_truncate_raises_from_floor",

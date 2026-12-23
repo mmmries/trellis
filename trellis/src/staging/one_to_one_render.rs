@@ -297,11 +297,23 @@ pub(crate) fn on_conflict_by_text(
     let excluded: Vec<String> = field_cols.iter().map(|f| format!("excluded.{f}")).collect();
     format!(
         "on conflict ({pk_cols}) do update set {} \
-         where row({})::text is distinct from row({})::text",
+         where row({}){cast} is distinct from row({}){cast}",
         set_list.join(", "),
         target_cols.join(", "),
-        excluded.join(", ")
+        excluded.join(", "),
+        cast = by_text(),
     )
+}
+
+/// The cast that makes a 1-1 row comparison one of text ([`on_conflict_by_text`],
+/// the build's merge).
+pub(crate) fn by_text() -> &'static str {
+    // Planted bug: compare by value (ADR-0020). See `crate::plant`.
+    #[cfg(any(test, feature = "test-util"))]
+    if crate::plant::fires(crate::plant::Plant::OneToOneByValue, true) {
+        return "";
+    }
+    "::text"
 }
 
 /// The start of the data exception a page's statement raises for an image

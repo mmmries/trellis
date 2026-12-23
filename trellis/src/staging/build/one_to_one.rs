@@ -1075,7 +1075,7 @@ fn field_statement(
              update {target} t set {sets} \
              from src r \
              where {join} and {target_where} \
-               and row({old})::text is distinct from row({new})::text \
+               and row({old}){cast} is distinct from row({new}){cast} \
              returning {k_tgt} as __k \
          ) \
          select 0::bigint, (select count(*) from upd), 0::bigint{seam}",
@@ -1086,6 +1086,7 @@ fn field_statement(
         join = join.join(" and "),
         old = old.join(", "),
         new = new.join(", "),
+        cast = super::super::one_to_one_render::by_text(),
     ))
 }
 

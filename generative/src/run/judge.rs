@@ -197,35 +197,55 @@ pub fn after_resume(
     }
 }
 
+/// What the look after an upstream's `RESUME` makes of a
+/// [`FirstLook::CatchUp`] definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatchUp {
+    Done(Verdict),
+    /// The upstream's rebuild paused it with `reason` (a column it reads
+    /// changed type under it): `RESUME` it like any paused definition.
+    Resume {
+        reason: String,
+    },
+}
+
 /// The look after the upstream a [`FirstLook::CatchUp`] definition reads
 /// was resumed (`refused`: the code of an upstream's `RESUME` that
 /// refused, if one did) and everything settled: still `catching_up` is
 /// honest only while a refused `RESUME` leaves the upstream paused;
+/// paused with a reason is honest and decided by its own `RESUME`;
 /// otherwise it must be exact.
 pub fn after_catch_up(
     refused: Option<&str>,
     state: &DefinitionState,
     diverged: Option<bool>,
-) -> Result<Verdict, String> {
+) -> Result<CatchUp, String> {
     const REASON: &str = "reads an upstream that wasn't live";
+    if state.is_paused()
+        && let Some(reason) = &state.reason
+    {
+        return Ok(CatchUp::Resume {
+            reason: format!("{REASON}, then paused ({reason})"),
+        });
+    }
     if state.status != "live" {
         return Err(format!("{REASON}; afterwards it is {state}"));
     }
     if state.reported == "catching_up" {
         return match refused {
-            Some(code) => Ok(Verdict::ResumeRefused {
+            Some(code) => Ok(CatchUp::Done(Verdict::ResumeRefused {
                 reason: REASON.to_string(),
                 code: code.to_string(),
-            }),
+            })),
             None => Err(format!(
                 "{REASON}, and every upstream was resumed, but it still reports catching_up"
             )),
         };
     }
     match diverged {
-        Some(false) => Ok(Verdict::ResumedExact {
+        Some(false) => Ok(CatchUp::Done(Verdict::ResumedExact {
             reason: REASON.to_string(),
-        }),
+        })),
         _ => Err(format!(
             "{REASON}; once the upstream was live it still differs from the recompute"
         )),
@@ -644,19 +664,7 @@ pub async fn judge(
     }
     let mut resumed: Vec<(usize, String, Result<(), String>)> = Vec::new();
     for (i, reason) in to_resume {
-        let result = backend
-            .act(
-                program,
-                &BurstAction::Resume {
-                    target: defs[i].target.clone(),
-                    column: None,
-                },
-            )
-            .await
-            .map_err(|e| match &e {
-                crate::backend::ManualBackendError::Facade(inner) => format!("{inner}"),
-                other => format!("{other:?}"),
-            });
+        let result = resume(backend, program, &defs[i].target).await;
         resumed.push((i, reason, result));
     }
     let mut backfilled: Vec<String> = Vec::new();
@@ -730,11 +738,31 @@ pub async fn judge(
                 .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?;
             judged[i] = Some(verdict);
         }
+        // Readers an upstream's rebuild paused, decided by their own
+        // `RESUME` and one more look.
+        let mut paused_after: Vec<(usize, String, Result<(), String>)> = Vec::new();
         for (i, refused) in to_follow.into_iter().zip(refused) {
             let (state, diverged, report) = &again[i];
-            let verdict = after_catch_up(refused.as_deref(), state, *diverged)
-                .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?;
-            judged[i] = Some(verdict);
+            match after_catch_up(refused.as_deref(), state, *diverged)
+                .map_err(|problem| fail(&defs[i].target, problem, format!("{state}\n{report}")))?
+            {
+                CatchUp::Done(verdict) => judged[i] = Some(verdict),
+                CatchUp::Resume { reason } => {
+                    let result = resume(backend, program, &defs[i].target).await;
+                    paused_after.push((i, reason, result));
+                }
+            }
+        }
+        if !paused_after.is_empty() {
+            let last = look(backend, passes, pool, program, defs).await?;
+            for (i, reason, result) in paused_after {
+                let (state, diverged, report) = &last[i];
+                let verdict =
+                    after_resume(&reason, result, state, *diverged, None).map_err(|problem| {
+                        fail(&defs[i].target, problem, format!("{state}\n{report}"))
+                    })?;
+                judged[i] = Some(verdict);
+            }
         }
         for (i, gap, reported) in repaired {
             let (state, diverged, report) = &again[i];
@@ -751,6 +779,27 @@ pub async fn judge(
             verdict: verdict.expect("every definition is judged"),
         })
         .collect())
+}
+
+/// `RESUME`s `target`; `Err` carries the refusal's text.
+async fn resume(
+    backend: &mut ManualBackend,
+    program: &Program,
+    target: &str,
+) -> Result<(), String> {
+    backend
+        .act(
+            program,
+            &BurstAction::Resume {
+                target: target.to_string(),
+                column: None,
+            },
+        )
+        .await
+        .map_err(|e| match &e {
+            crate::backend::ManualBackendError::Facade(inner) => format!("{inner}"),
+            other => format!("{other:?}"),
+        })
 }
 
 fn quote_ident(name: &str) -> String {
@@ -926,15 +975,27 @@ mod tests {
         let live = state("live", None);
         assert!(matches!(
             after_catch_up(None, &live, Some(false)),
-            Ok(Verdict::ResumedExact { .. })
+            Ok(CatchUp::Done(Verdict::ResumedExact { .. }))
         ));
         assert!(after_catch_up(None, &live, Some(true)).is_err());
         assert!(after_catch_up(None, &catching, Some(true)).is_err());
         assert!(matches!(
             after_catch_up(Some("T0054"), &catching, Some(true)),
-            Ok(Verdict::ResumeRefused { code, .. }) if code == "T0054"
+            Ok(CatchUp::Done(Verdict::ResumeRefused { code, .. })) if code == "T0054"
         ));
-        assert!(after_catch_up(None, &state("paused", Some("x")), Some(false)).is_err());
+        assert!(after_catch_up(None, &state("paused", None), Some(false)).is_err());
+    }
+
+    /// An upstream's rebuild that re-types a column a reader joins on
+    /// pauses the reader with a reason (T0062): honest, and decided by the
+    /// reader's own `RESUME`, not a failure.
+    #[test]
+    fn a_reader_its_upstreams_rebuild_paused_is_resumed() {
+        let paused = state("paused", Some("T0062: ON joins on ub.t1 (numeric)"));
+        assert!(matches!(
+            after_catch_up(None, &paused, None),
+            Ok(CatchUp::Resume { reason }) if reason.contains("T0062")
+        ));
     }
 
     /// A reader's `catching_up` is excused only by a refused `RESUME` of

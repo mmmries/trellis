@@ -229,10 +229,9 @@ fn a_claim_stranded_by_a_server_stop_is_freed_inside_the_quiesce_budget() {
             .await
             .expect("connect manual backend");
         backend.set_reclaim_ttl(SERVER_STOP_RECLAIM_TTL);
-        backend
-            .install(&one_to_one_and_aggregate_program())
-            .await
-            .expect("install");
+        let program = one_to_one_and_aggregate_program();
+        let numeric = program.tables[0].columns[1].name.clone();
+        backend.install(&program).await.expect("install");
         backend
             .quiesce()
             .await
@@ -248,7 +247,7 @@ fn a_claim_stranded_by_a_server_stop_is_freed_inside_the_quiesce_budget() {
         .await
         .expect("connect the operator");
         operator
-            .apply("ALTER TRANSFORM t1 ADD c1 AS c1_again")
+            .apply(&format!("ALTER TRANSFORM t1 ADD \"{numeric}\" AS c1_again"))
             .await
             .expect("add a field");
         operator.shutdown().await.expect("shut the operator down");

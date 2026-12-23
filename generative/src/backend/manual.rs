@@ -493,10 +493,9 @@ pub struct HeldKeyReport {
     pub status: String,
     /// `held_keys.count`, 0 when `held_keys` is unset.
     pub count: u64,
-    /// Every key `sample_quarantined` lists, as the text it reports.
-    pub keys: std::collections::BTreeSet<String>,
-    /// The source table of every key it lists, as it names them.
-    pub tables: std::collections::BTreeSet<String>,
+    /// Every key `sample_quarantined` lists, with its source table, both
+    /// as it reports them.
+    pub held: std::collections::BTreeSet<(String, String)>,
 }
 
 /// The manual backend. Owns a raw connection (DDL, DML, watermark reads,
@@ -900,23 +899,18 @@ impl ManualBackend {
             ),
             None => ("<missing>".to_string(), 0),
         };
-        let mut keys = std::collections::BTreeSet::new();
-        let mut tables = std::collections::BTreeSet::new();
+        let mut held = std::collections::BTreeSet::new();
         let mut after = None;
         loop {
             let page = operator.sample_quarantined(target, after, 100).await?;
             let Some(last) = page.last() else { break };
             after = Some((last.src_table.clone(), last.key.clone()));
-            for row in page {
-                tables.insert(row.src_table);
-                keys.insert(row.key);
-            }
+            held.extend(page.into_iter().map(|row| (row.src_table, row.key)));
         }
         Ok(HeldKeyReport {
             status,
             count,
-            keys,
-            tables,
+            held,
         })
     }
 
@@ -2380,7 +2374,7 @@ impl super::ConcurrentBackend for ManualBackend {
         }
         let operator = self.operator.as_ref().expect("connected just above");
         let address = |target: &str, column: &Option<String>| match column {
-            Some(column) => format!("{target}.{column}"),
+            Some(column) => format!("{target}.{}", sql::spell(column)),
             None => target.to_string(),
         };
         match action {
@@ -2403,8 +2397,9 @@ impl super::ConcurrentBackend for ManualBackend {
                     .await?;
                 operator
                     .apply(&format!(
-                        "ALTER TRANSFORM {} ALTER {field} AS {expr}",
-                        def.target
+                        "ALTER TRANSFORM {} ALTER {} AS {expr}",
+                        def.target,
+                        sql::spell(field)
                     ))
                     .await?;
             }
@@ -2422,9 +2417,13 @@ impl super::ConcurrentBackend for ManualBackend {
                     sql::render_expr(&field.expr)
                 };
                 let change = match edit {
-                    FieldEdit::Add { field, .. } => format!("ADD {} AS {field}", expr(field)),
-                    FieldEdit::Alter { field } => format!("ALTER {field} AS {}", expr(field)),
-                    FieldEdit::Drop { field } => format!("DROP {field}"),
+                    FieldEdit::Add { field, .. } => {
+                        format!("ADD {} AS {}", expr(field), sql::spell(field))
+                    }
+                    FieldEdit::Alter { field } => {
+                        format!("ALTER {} AS {}", sql::spell(field), expr(field))
+                    }
+                    FieldEdit::Drop { field } => format!("DROP {}", sql::spell(field)),
                 };
                 operator
                     .apply(&format!("ALTER TRANSFORM {} {change}", def.target))

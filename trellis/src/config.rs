@@ -154,7 +154,7 @@ impl Config {
     /// unvalidated schema name.
     pub fn with_schema(dsn: impl Into<String>, schema: impl Into<String>) -> Result<Self, Error> {
         let schema = schema.into();
-        validate_schema_name(&schema)?;
+        validate_schema_name(&schema, SchemaRole::Instance)?;
         Ok(Self {
             dsn: dsn.into(),
             schema,
@@ -166,19 +166,13 @@ impl Config {
     }
 
     /// Returns `self` with its target schema overridden to `target_schema`,
-    /// validated like the instance schema. A name that holds a `.` is
-    /// refused too: a target's identity is the unquoted `schema.table`
-    /// string, split on its first `.`, and every define into such a schema
-    /// fails (`IntakeError::DottedIdentifierComponent`).
+    /// validated like the instance schema (a `.` is refused: a target's
+    /// identity is the unquoted `schema.table` string, split on its first
+    /// `.`, and every define into such a schema fails with
+    /// `IntakeError::DottedIdentifierComponent`).
     pub fn with_target_schema(mut self, target_schema: impl Into<String>) -> Result<Self, Error> {
         let target_schema = target_schema.into();
-        validate_schema_name(&target_schema)?;
-        if target_schema.contains('.') {
-            return Err(Error::Config(format!(
-                "target schema name {target_schema:?} holds a '.', which is not supported, \
-                 since Trellis addresses a table as '<schema>.<table>'"
-            )));
-        }
+        validate_schema_name(&target_schema, SchemaRole::Target)?;
         self.target_schema = target_schema;
         Ok(self)
     }
@@ -533,10 +527,15 @@ impl fmt::Display for Config {
 ///   configured names could collide under truncation without anyone
 ///   noticing, which is exactly the failure mode instance identity exists to
 ///   prevent.
+/// - **A `.`.** Trellis builds unquoted `<schema>.<table>` strings and
+///   splits them on the first `.`, so a dotted schema would address the
+///   wrong table. An instance schema's refusal is its own error,
+///   [`Error::DottedInstanceSchema`], because an existing instance under
+///   such a name has a way out to name.
 /// - **An embedded NUL byte.** Postgres (via libpq) treats a C string's NUL
 ///   as its terminator, so a name containing one would be interpreted as
 ///   something shorter and different than what was configured.
-fn validate_schema_name(name: &str) -> Result<(), Error> {
+fn validate_schema_name(name: &str, role: SchemaRole) -> Result<(), Error> {
     if name.trim().is_empty() {
         return Err(Error::Config(
             "schema name must not be empty or all-whitespace".to_string(),
@@ -547,6 +546,15 @@ fn validate_schema_name(name: &str) -> Result<(), Error> {
             "schema name must not contain a NUL byte".to_string(),
         ));
     }
+    if name.contains('.') {
+        return Err(match role {
+            SchemaRole::Instance => Error::DottedInstanceSchema(name.to_string()),
+            SchemaRole::Target => Error::Config(format!(
+                "target schema name {name:?} holds a '.', which is not supported, \
+                 since Trellis addresses a table as '<schema>.<table>'"
+            )),
+        });
+    }
     if name.len() > 63 {
         return Err(Error::Config(format!(
             "schema name {name:?} is {} bytes long, exceeding Postgres's 63-byte \
@@ -556,6 +564,13 @@ fn validate_schema_name(name: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+/// Which schema [`validate_schema_name`] checks, for the refusal it reports.
+#[derive(Clone, Copy)]
+enum SchemaRole {
+    Instance,
+    Target,
 }
 
 /// Resolves the target schema from `TRELLIS_TARGET_SCHEMA`, defaulting to
@@ -854,19 +869,22 @@ mod tests {
 
     #[test]
     fn valid_schema_name_passes() {
-        assert!(validate_schema_name("trellis").is_ok());
-        assert!(validate_schema_name(DEFAULT_SCHEMA).is_ok());
+        assert!(validate_schema_name("trellis", SchemaRole::Instance).is_ok());
+        assert!(validate_schema_name(DEFAULT_SCHEMA, SchemaRole::Instance).is_ok());
     }
 
     #[test]
     fn empty_schema_name_is_rejected() {
-        assert!(matches!(validate_schema_name(""), Err(Error::Config(_))));
+        assert!(matches!(
+            validate_schema_name("", SchemaRole::Instance),
+            Err(Error::Config(_))
+        ));
     }
 
     #[test]
     fn whitespace_only_schema_name_is_rejected() {
         assert!(matches!(
-            validate_schema_name("   \t  "),
+            validate_schema_name("   \t  ", SchemaRole::Instance),
             Err(Error::Config(_))
         ));
     }
@@ -875,18 +893,18 @@ mod tests {
     fn schema_name_over_namedatalen_is_rejected() {
         let too_long = "a".repeat(64);
         assert!(matches!(
-            validate_schema_name(&too_long),
+            validate_schema_name(&too_long, SchemaRole::Instance),
             Err(Error::Config(_))
         ));
         // Exactly at the limit is fine.
         let at_limit = "a".repeat(63);
-        assert!(validate_schema_name(&at_limit).is_ok());
+        assert!(validate_schema_name(&at_limit, SchemaRole::Instance).is_ok());
     }
 
     #[test]
     fn schema_name_with_embedded_nul_is_rejected() {
         assert!(matches!(
-            validate_schema_name("trel\0lis"),
+            validate_schema_name("trel\0lis", SchemaRole::Instance),
             Err(Error::Config(_))
         ));
     }
@@ -895,10 +913,33 @@ mod tests {
     fn target_schema_name_with_a_dot_is_rejected() {
         let config = Config::with_schema("host=localhost dbname=app", "trellis")
             .expect("a plain instance schema");
-        assert!(matches!(
-            config.with_target_schema("tgt.s"),
-            Err(Error::Config(_))
-        ));
+        let err = config
+            .with_target_schema("tgt.s")
+            .expect_err("a dotted target schema is refused");
+        assert!(matches!(err, Error::Config(_)), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("\"tgt.s\" holds a '.'"), "{message}");
+        assert!(!message.contains("uninstall"), "{message}");
+    }
+
+    /// Refused from `Config` alone, so before any connection, and the
+    /// message names the way out for an instance that already exists.
+    #[test]
+    fn instance_schema_name_with_a_dot_is_rejected() {
+        let err = Config::with_schema("host=localhost dbname=app", "a.b")
+            .expect_err("a dotted instance schema is refused");
+        assert!(matches!(err, Error::DottedInstanceSchema(_)), "{err}");
+        assert_eq!(err.error_id().to_string(), "T0260");
+        let message = err.to_string();
+        assert!(message.contains("\"a.b\" holds a '.'"), "{message}");
+        assert!(
+            message.contains("uninstall it with the release that owns it"),
+            "{message}"
+        );
+        assert!(
+            message.contains("migrate under a name without a '.' and define the transforms again"),
+            "{message}"
+        );
     }
 
     /// Neither `{:?}` nor `{}` on a [`Config`] may print the

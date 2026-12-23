@@ -253,14 +253,15 @@ async fn changes_before_during_and_after_a_build() {
     assert_oracle(&mut d).await;
 }
 
-/// The window before the build's first statement, which enumerates and
-/// locks: nothing is locked, so pages apply, and each change must count
-/// once. Frozen there:
+/// The window before the build's first statement, its read of the source:
+/// nothing is locked, so pages apply, and each change must count once.
+/// Frozen there:
 ///
 /// - changes whose pages drain, to a group of the source, to the `NULL`
 ///   group and to a group they create (each creates the group's hidden row,
-///   on a `NULL` basis): the first statement finds the rows, locks them,
-///   and the second overwrites them from a snapshot that saw the changes;
+///   on a `NULL` basis): the insert-or-lock statement finds the rows, locks
+///   them, and the straggler rewrite overwrites them from a snapshot that
+///   saw the changes;
 /// - a change whose page waits until after the build (refused: its basis is
 ///   the build's snapshot).
 ///
@@ -317,9 +318,9 @@ async fn pages_between_the_enumeration_and_the_lock() {
 }
 
 /// A group a page made after the build's start (a straggler) is locked by
-/// the build's first statement, not written: a page of it drained before the
-/// second statement waits for the build's commit, then applies only the
-/// change the second statement's snapshot missed. A first statement that
+/// the build's insert-or-lock statement, not written: a page of it drained
+/// before the straggler rewrite waits for the build's commit, then applies
+/// only the change the rewrite's snapshot missed. An insert-or-lock that
 /// left the row unlocked would let the page apply between the two.
 #[tokio::test]
 async fn a_page_waits_on_a_straggler_the_first_statement_locked() {
@@ -349,11 +350,11 @@ async fn a_page_waits_on_a_straggler_the_first_statement_locked() {
     assert_oracle(&mut d).await;
 }
 
-/// The groups the build's first statement inserted, the `NULL` one
-/// included, are written once: none goes on to the second statement, which
+/// The groups the build's insert-or-lock statement inserted, the `NULL` one
+/// included, are written once: none goes on to the straggler rewrite, which
 /// would rewrite it from a later snapshot. Here no group is a straggler,
-/// so every group keeps the first statement's basis though a transaction
-/// commits between the two.
+/// so every group keeps the read's basis though a transaction commits
+/// between the two.
 #[tokio::test]
 async fn an_inserted_group_is_not_rewritten_by_the_second_statement() {
     let mut d = seeded("(1, 1, 10), (2, null, 5)").await;
@@ -371,7 +372,7 @@ async fn an_inserted_group_is_not_rewritten_by_the_second_statement() {
         ))
         .await,
         ["(1,2)"],
-        "one basis, the first statement's"
+        "one basis, the read's"
     );
     assert_oracle(&mut d).await;
 }
@@ -535,6 +536,33 @@ async fn a_truncate_before_the_build_drains_after_it() {
     assert_eq!(d.rows(ACTUAL).await, ["(1,2,1)", "(3,8,1)"]);
 }
 
+/// [`a_truncate_before_the_build_drains_after_it`] with the truncate's page
+/// applied between the build's ring statement and its insert-or-lock
+/// statement, where the build holds no lock on the hidden table: the page
+/// empties it, the insert after the truncate applies on empty groups, and
+/// the insert-or-lock then locks those and inserts the rest from the read,
+/// which saw both.
+#[tokio::test]
+async fn a_truncate_before_the_build_drains_before_its_insert_or_lock() {
+    let mut d = seeded("(1, 1, 10), (2, 2, 5)").await;
+    d.write("truncate public.src; insert into public.src values (3, 1, 2), (4, 3, 8)")
+        .await;
+    let page = d.seal().await;
+    define(&d).await;
+    let mut building = build_frozen(&d, &[PausePoint::AfterBuildRingRead]).await;
+    building.reached(PausePoint::AfterBuildRingRead).await;
+    tokio::time::timeout(Duration::from_secs(60), d.drain(page, "truncate"))
+        .await
+        .expect("the truncate's page waits on no lock of the frozen build");
+    d.release(&mut building, PausePoint::AfterBuildRingRead)
+        .await;
+    building.finish().await;
+    assert_finished(&d).await;
+    assert_eq!(d.rows(ACTUAL).await, ["(1,2,1)", "(3,8,1)"]);
+    assert_oracle(&mut d).await;
+    assert_eq!(d.deadlocks_logged(), Vec::<String>::new());
+}
+
 /// A `TRUNCATE` after the build is the ordinary truncate of a live definition.
 #[tokio::test]
 async fn a_truncate_after_the_build() {
@@ -668,8 +696,8 @@ async fn null_partials(d: &Driver) -> Vec<String> {
     .await
 }
 
-/// Freezes the build inside its first statement, once its snapshot is
-/// taken and before its insert has reached any group.
+/// Freezes the build inside its first statement, its read of the source,
+/// once its snapshot is taken: no group is locked.
 async fn build_inside_its_write(d: &Driver) -> Running<()> {
     let mut building = build_frozen(d, &[PausePoint::InsideBuildWrite]).await;
     building.reached(PausePoint::InsideBuildWrite).await;
@@ -678,9 +706,9 @@ async fn build_inside_its_write(d: &Driver) -> Running<()> {
 }
 
 /// A page creates a group's hidden row after the first statement's
-/// snapshot and before its insert reaches the group, applying a change the
+/// snapshot and before the insert-or-lock statement, applying a change the
 /// snapshot didn't see. The insert finds the row and only locks it, and the
-/// second statement rewrites the group from a snapshot that sees the
+/// straggler rewrite rewrites the group from a snapshot that sees the
 /// change. Writing the group from the first snapshot would lose it. Over
 /// 300 other groups, so the one straggler is read by an index probe when
 /// the source has an index on `g` (`indexed`), and by one `GROUP BY`
@@ -733,7 +761,8 @@ async fn a_page_creates_the_null_group_inside_the_first_statement() {
     a_page_creates_a_group_inside_the_first_statement(None, true).await;
 }
 
-/// A page blocked on a row the first statement inserted (uncommitted):
+/// A page blocked on a row the insert-or-lock statement inserted
+/// (uncommitted):
 /// after the build's commit it reads the build's basis, applies the change
 /// committed after the build's snapshot once, and a change the snapshot saw,
 /// drained after the build, is refused.
@@ -1069,7 +1098,8 @@ async fn a_build_updates_the_hidden_rows_in_their_stored_order() {
 
 /// The statements that read the whole source by one `GROUP BY` (a `JOIN`
 /// side's node-form recompute, a plain aggregate's rebuild and its fresh
-/// build's first statement) match its groups to others by a hash or merge
+/// build's insert-or-lock statement over the read) match its groups to
+/// others by a hash or merge
 /// join, never by a nested loop
 /// that rescans the `GROUP BY`'s result once per group: on a two-column
 /// group with hundreds of thousands of cells that loop is quadratic.
@@ -1221,7 +1251,8 @@ async fn a_qualified_source_and_target_are_read_and_written_not_a_same_named_dec
 
 /// A source group column of another collation than the hidden table's
 /// (`POSIX`, bytewise, against the database's ICU default): the build's
-/// first statement still inserts the groups in the hidden index's order,
+/// insert-or-lock statement still inserts the groups in the hidden index's
+/// order,
 /// the order pages lock them in (R7).
 #[tokio::test]
 async fn a_build_over_a_re_collated_group_column_inserts_in_the_index_order() {

@@ -1165,10 +1165,15 @@ async fn an_aggregate_group_emptied_by_deletes_converges_and_the_row_disappears(
         "group \"1\" (pk 3, untouched) must still have its target row: {target:?}"
     );
     let g1 = &target[&surviving_group];
-    assert_eq!(g1["sum_c1"], Some("99.00".to_string()), "group 1's sum");
+    let sum_c1 = format!("sum_{}", program.tables[0].columns[1].name);
+    assert_eq!(
+        g1[sum_c1.as_str()],
+        Some("99.00".to_string()),
+        "group 1's sum"
+    );
     assert_eq!(g1["cnt"], Some("1".to_string()), "group 1's count");
     assert_eq!(
-        g1["count_c1"],
+        g1[format!("count_{}", program.tables[0].columns[1].name).as_str()],
         Some("1".to_string()),
         "group 1's column count"
     );
@@ -1229,11 +1234,12 @@ async fn avg_and_sum_over_the_same_column_share_a_partial_and_stay_correct_throu
     let target = &snapshot[&program.defs[0].target];
     let group = group_key(&[Some("0.00".to_string())]);
     let row = &target[&group];
-    assert_eq!(row["sum_c1"], Some("50.00".to_string()), "final sum");
+    let sum_c1 = format!("sum_{}", program.tables[0].columns[1].name);
+    assert_eq!(row[sum_c1.as_str()], Some("50.00".to_string()), "final sum");
     // Postgres's numeric division picks its own display scale (e.g.
     // `50.0000000000000000`), which this grammar's `AVG` inherits rather
     // than reformats — compare by parsed value, not exact text.
-    let avg: f64 = row["avg_c1"]
+    let avg: f64 = row[format!("avg_{}", program.tables[0].columns[1].name).as_str()]
         .as_deref()
         .expect("avg_c1 must not be NULL")
         .parse()

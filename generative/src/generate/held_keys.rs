@@ -12,7 +12,11 @@
 //!
 //! The 1-1 `JOIN` and star programs do the same with one more field
 //! ([`raising_join_definition`]) and aim the writes of the column it divides
-//! by ([`aim_ops`]).
+//! by ([`aim_ops`]). A plain aggregate's raising field wraps the quotient in
+//! `SUM`, `AVG` or `COUNT` ([`with_raising_aggregate`]), and its programs
+//! move held keys between groups ([`hold_then_move`]). A `JOIN` aggregate's
+//! raising fields do the same over one side's column each
+//! ([`raising_join_aggregate_definition`]).
 
 use trellis::dev::defs::ast::{Expr, Operator};
 
@@ -107,6 +111,28 @@ pub fn aim_rows(spec: &mut TableSpec, divisor: DivisorSlot, trigger: i64, hits: 
 /// (clamped to the end). Its delete is parked like every change to a held
 /// key, so the target row stays. Does nothing when every seed hits.
 pub fn hold_then_delete(spec: &mut TableSpec, trigger: i64, seed: usize, at: usize) {
+    hold_then(spec, trigger, seed, at, |pk| Mutate::Delete { pk });
+}
+
+/// [`hold_then_delete`] with a move to group `grain` in place of the
+/// delete: the move is parked too, so the held key's contribution stays in
+/// its old group and the new group lacks it.
+pub fn hold_then_move(spec: &mut TableSpec, trigger: i64, seed: usize, at: usize, grain: i64) {
+    hold_then(spec, trigger, seed, at, |pk| Mutate::MoveGroup {
+        pk,
+        grain: Some(grain),
+    });
+}
+
+/// Updates the `seed`th seed whose `c2` misses `trigger` onto it as the
+/// first mutate, and inserts `then(pk)` at mutate `at` (clamped).
+fn hold_then(
+    spec: &mut TableSpec,
+    trigger: i64,
+    seed: usize,
+    at: usize,
+    then: impl FnOnce(i64) -> Mutate,
+) {
     let misses: Vec<usize> = (0..spec.seed_values.len())
         .filter(|&i| spec.seed_values[i].1 != Some(trigger))
         .collect();
@@ -124,10 +150,64 @@ pub fn hold_then_delete(spec: &mut TableSpec, trigger: i64, seed: usize, at: usi
         },
     );
     let at = at.clamp(1, spec.mutates.len());
-    spec.mutates.insert(at, Mutate::Delete { pk });
+    spec.mutates.insert(at, then(pk));
 }
 
-/// The name of a 1-1 `JOIN` definition's raising field ([`with_raising_field`]).
+/// The aggregate a group-basis definition's raising field wraps
+/// ([`with_raising_aggregate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaisingAggregate {
+    Sum,
+    Avg,
+    Count,
+}
+
+impl RaisingAggregate {
+    pub fn name(self) -> &'static str {
+        match self {
+            RaisingAggregate::Sum => "SUM",
+            RaisingAggregate::Avg => "AVG",
+            RaisingAggregate::Count => "COUNT",
+        }
+    }
+}
+
+/// Gives `program`'s definition `def`, a plain aggregate, one more field,
+/// [`RAISED_FIELD`]: `func(dividend / (c2 - trigger))` over its source's
+/// columns, so a row whose `c2` is `trigger` makes the group's aggregate
+/// raise `division by zero`, and the engine holds its key.
+pub fn with_raising_aggregate(
+    program: &mut crate::model::Program,
+    def: usize,
+    func: RaisingAggregate,
+    dividend: Expr,
+    trigger: i64,
+) {
+    let source = &program.defs[def].source;
+    let table = program
+        .tables
+        .iter()
+        .find(|table| &table.name == source)
+        .unwrap_or_else(|| panic!("{source:?} is no table of the program"));
+    let columns: Vec<&str> = table.columns[1..=4]
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    let argument = raising_shape(dividend, DivisorSlot::C2, trigger)
+        .build_expr(columns[0], columns[1], columns[2], columns[3]);
+    program.defs[def]
+        .fields
+        .push(trellis::dev::defs::ast::FieldDef {
+            name: RAISED_FIELD.to_string(),
+            expr: Expr::FunctionCall {
+                name: func.name().to_string(),
+                args: vec![argument],
+            },
+        });
+}
+
+/// The name of a 1-1 `JOIN` or aggregate definition's raising field
+/// ([`raising_join_definition`], [`with_raising_aggregate`]).
 pub const RAISED_FIELD: &str = "raised";
 
 /// The column a 1-1 `JOIN` or star's raising field divides by at `position`:
@@ -155,6 +235,55 @@ pub fn raising_join_definition(
         "{}, {dividend} / ({table}.{column} - {trigger}) AS {RAISED_FIELD}",
         super::join_one_to_one::one_to_one_definition_text(name, spec)
     );
+    trellis::dev::defs::parse(&text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
+}
+
+/// The name of a `JOIN` aggregate's raising field over its joined table
+/// ([`raising_join_aggregate_definition`]); the `FROM` table's is
+/// [`RAISED_FIELD`].
+pub const RAISED_JOINED_FIELD: &str = "raised_b";
+
+/// Which side of a `JOIN` aggregate a raising field reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaisingSide {
+    /// `ja.x`, as [`RAISED_FIELD`].
+    From,
+    /// `jb.y`, as [`RAISED_JOINED_FIELD`].
+    Joined,
+}
+
+impl RaisingSide {
+    /// The table and column its field divides by.
+    pub fn divisor(self) -> (&'static str, &'static str) {
+        match self {
+            RaisingSide::From => (super::join::FROM_TABLE, "x"),
+            RaisingSide::Joined => (super::join::JOINED_TABLE, "y"),
+        }
+    }
+}
+
+/// `spec`'s `JOIN` aggregate text targeting `name`, with one more field per
+/// entry of `raising`: `func(12.5 / (<table>.<column> - trigger))` over the
+/// side's column ([`RaisingSide::divisor`]), so a row of that side whose
+/// column is `trigger` makes the side's partial raise `division by zero`,
+/// and the engine holds that side's key.
+pub fn raising_join_aggregate_definition(
+    name: &str,
+    spec: &super::join::JoinDefSpec,
+    raising: &[(RaisingSide, RaisingAggregate, i64)],
+) -> trellis::dev::defs::ast::TransformDef {
+    let mut text = super::join::join_definition_text(name, spec);
+    for (side, func, trigger) in raising {
+        let (table, column) = side.divisor();
+        let field = match side {
+            RaisingSide::From => RAISED_FIELD,
+            RaisingSide::Joined => RAISED_JOINED_FIELD,
+        };
+        text.push_str(&format!(
+            ", {}(12.5 / ({table}.{column} - {trigger})) AS {field}",
+            func.name()
+        ));
+    }
     trellis::dev::defs::parse(&text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
 }
 
@@ -275,6 +404,81 @@ mod tests {
         let before = all_hit.mutates.clone();
         hold_then_delete(&mut all_hit, 5, 0, 1);
         assert_eq!(all_hit.mutates, before);
+    }
+
+    #[test]
+    fn hold_then_move_parks_a_move_of_the_held_key() {
+        let mut held = spec();
+        hold_then_move(&mut held, 5, 0, 2, 1);
+        assert!(matches!(
+            held.mutates[0],
+            Mutate::Update {
+                pk: 2,
+                c2: Some(5),
+                ..
+            }
+        ));
+        assert_eq!(
+            held.mutates[2],
+            Mutate::MoveGroup {
+                pk: 2,
+                grain: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn a_raising_aggregate_wraps_the_quotient_over_its_sources_columns() {
+        let mut spec = spec();
+        spec.mutates.clear();
+        let mut program = super::super::build_program_multi_with_shapes_and_derived(
+            &[spec],
+            &[(
+                0,
+                super::super::DefShape::Aggregate {
+                    functions: vec![super::super::AggregateFn::Count],
+                },
+            )],
+            &[None],
+        );
+        with_raising_aggregate(
+            &mut program,
+            0,
+            RaisingAggregate::Avg,
+            Expr::NumberLiteral("1".to_string()),
+            7,
+        );
+        let raised = program.defs[0].fields.last().expect("the raising field");
+        assert_eq!(raised.name, RAISED_FIELD);
+        let c2 = &program.tables[0].columns[2].name;
+        assert_eq!(
+            crate::expr_gen::render_text(&raised.expr, Default::default()),
+            format!("AVG(1 / ({c2} - 7))")
+        );
+    }
+
+    #[test]
+    fn a_raising_join_aggregate_divides_by_each_sides_column() {
+        let spec = super::super::join::JoinDefSpec {
+            left: true,
+            key: super::super::join::JoinKey::Single,
+            groups: super::super::join::JoinGroups::Joined,
+            fields: vec![super::super::join::JoinField::SumX],
+        };
+        let def = raising_join_aggregate_definition(
+            "j0",
+            &spec,
+            &[
+                (RaisingSide::From, RaisingAggregate::Avg, 3),
+                (RaisingSide::Joined, RaisingAggregate::Count, -2),
+            ],
+        );
+        let field = |name: &str| {
+            let field = def.fields.iter().find(|f| f.name == name).expect(name);
+            crate::expr_gen::render_text(&field.expr, Default::default())
+        };
+        assert_eq!(field(RAISED_FIELD), "AVG(12.5 / (ja.x - 3))");
+        assert_eq!(field(RAISED_JOINED_FIELD), "COUNT(12.5 / (jb.y - -2))");
     }
 
     #[test]
