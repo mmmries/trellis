@@ -82,6 +82,8 @@ class Harness:
         self.samples = []  # monitor rows as dicts, with "epoch"
         self.probes = []  # {"epoch", "segment", "tag", "latency", "error"}
         self.step_log = []  # (epoch, step text)
+        self.dropped = set()  # defs.txt targets a `drop:` step dropped and no `define:` brought back
+        self.new_bin = None  # what `handover:candidate` starts (run --new-bin)
         for d in (self.sock, self.pids, self.run_dir, os.path.join(root, "tmp")):
             os.makedirs(d, exist_ok=True)
 
@@ -456,9 +458,10 @@ def monitor(h, out_path, stop, interval=5.0):
         "on n.oid = c.relnamespace where n.nspname = 'trellis' and c.relkind = 'r'), "
         # Targets by name, skipping any not defined (the canary's set differs, and churns).
         "(select round(sum(pg_total_relation_size(c.oid))/1048576.0) from pg_class c where c.oid = any(array["
-        "to_regclass('public.acct_view'),to_regclass('public.region_totals'),to_regclass('public.acct_order_totals'),"
-        "to_regclass('public.region_order_totals'),to_regclass('public.order_view'),to_regclass('public.big_accts'),"
-        "to_regclass('public.acct_names')])), "
+        + ",".join(
+            f"to_regclass('public.{t}')" for t in [*(def_target(d) for d in read_defs()), "acct_names", NEW_TARGET]
+        )
+        + "])), "
         f"(select count(*) from pg_stat_activity where usename = '{ROLE}'), "
         "pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::bigint, "
         # How far Trellis's sessions hold back the vacuum horizon, in xids and in seconds.
@@ -556,15 +559,36 @@ def oracle_parts():
     return {p.split("'")[1]: p for p in parts}
 
 
-def oracle(h, parts=None):
-    """{target: differing rows} for every target in oracle.sql, or for the queries in `parts`."""
+def expected_targets(h):
+    """defs.txt's targets less those the run dropped: what the oracle checks."""
+    return [def_target(d) for d in read_defs() if def_target(d) not in h.dropped]
+
+
+def oracle(h, parts=None, user=ROLE):
+    """{target: differing rows} for every expected target (oracle.sql less what the run dropped),
+    or for the queries in `parts`."""
+    if parts is None:
+        every = oracle_parts()
+        parts = [every[t] for t in expected_targets(h)]
     try:
-        if parts is None:
-            return parse_oracle(h.psql(file=os.path.join(HERE, "oracle.sql"), user=ROLE))
-        return parse_oracle(h.psql("\nunion all\n".join(parts), user=ROLE))
+        return parse_oracle(h.psql("\nunion all\n".join(parts), user=user))
     except subprocess.CalledProcessError as exc:
         h.event(f"oracle query failed: {(exc.stderr or '').strip()[:200]}")
         return None
+
+
+def oracle_sample(h, target, limit=50, user=ROLE):
+    """Up to `limit` of the rows `target`'s oracle query counts, as psql prints them."""
+    part = re.sub(r"^select '[^']+'(?: t)?, count\(\*\) from ", "select * from ", oracle_parts()[target])
+    try:
+        return h.psql(f"{part} limit {limit}", user=user)
+    except subprocess.CalledProcessError as exc:
+        return f"query failed: {(exc.stderr or '').strip()[:200]}"
+
+
+def bare(target):
+    """'public.acct_view' -> 'acct_view': the catalog qualifies the names defs.txt and oracle.sql leave bare."""
+    return target.rpartition(".")[2]
 
 
 def definition_states(h):
@@ -818,8 +842,9 @@ def metrics_lines(m):
 GATE_AFTER_IDLE_RATIO = 2.0  # first write after an idle, as a multiple of steady p50
 GATE_IDLE_WAL_MB_PER_HOUR = 6.5  # settled WAL rate of an idle segment
 GATE_XMIN_HOLD_SECS = 2.0  # settled backend_xmin hold of Trellis's sessions
-# Steps that hold the vacuum horizon back on purpose; a segment with one is exempt from the hold gate.
-HOLDS_XMIN_STEPS = ("long-txn", "pg-dump", "held-page")
+# Steps that hold the vacuum horizon back on purpose (a build's snapshot, after a define, a RESUME
+# or a takeover, is one); a segment with one is exempt from the hold gate.
+HOLDS_XMIN_STEPS = ("long-txn", "pg-dump", "held-page", "define", "pause-resume", "handover")
 
 
 def check_gates(m, after_idle_floor_s=0.0):
@@ -932,6 +957,10 @@ def check_recovery_gates(m):
     return out
 
 
+# Steps that inject nothing: an idle segment holding only these is still a quiet idle.
+QUIET_STEPS = ("until", "sleep", "oracle", "wait-caught-up")
+
+
 def record_metrics(
     h, start, segments, loadgen_segments, out_dir=None, log_offsets=None, after_idle_floor_s=0.0, recovery_gates=False
 ):
@@ -947,7 +976,7 @@ def record_metrics(
             with open(path, errors="replace") as f:
                 f.seek((log_offsets or {}).get(name, 0))
                 log_lines += parse_log_levels(f)
-        steps = [(at, t) for at, t in h.step_log if not t.startswith(("until:", "sleep:"))]
+        steps = [(at, t) for at, t in h.step_log if not t.startswith(QUIET_STEPS)]
         m = summarize(start, segments, loadgen_segments, h.samples, h.probes, log_lines, steps)
         with open(os.path.join(out_dir or h.run_dir, "metrics.json"), "w") as f:
             json.dump(m, f, indent=1)
@@ -970,9 +999,9 @@ def record_metrics(
 ACTIONS = {}
 
 
-def action(usage):
+def action(usage, name=None):
     def deco(fn):
-        ACTIONS[fn.__name__.replace("_", "-")] = (fn, usage, (fn.__doc__ or "").strip())
+        ACTIONS[name or fn.__name__.replace("_", "-")] = (fn, usage, (fn.__doc__ or "").strip())
         return fn
 
     return deco
@@ -1031,7 +1060,27 @@ IDLE_DDL = {
     "drop-index": "drop index if exists soak_orders_status",
     "drop-column": "alter table orders drop column if exists soak_note",
     "vacuum-full": "vacuum full orders",
+    # Routine maintenance under load (`maintenance` runs them in this order); none may pause a
+    # definition (docs/transforms.md#key, docs/operations.md).
+    "create-index-concurrently": "create index concurrently if not exists soak_orders_amount on orders (amount)",
+    "reindex-concurrently": "reindex table concurrently accounts",
+    "vacuum-analyze": "vacuum (analyze) accounts",
+    "vacuum": "vacuum orders",
+    "analyze": "analyze",
+    "add-account-column": "alter table accounts add column if not exists soak_note text",
+    "drop-account-column": "alter table accounts drop column if exists soak_note",
+    "drop-index-concurrently": "drop index concurrently if exists soak_orders_amount",
 }
+MAINTENANCE = [
+    "create-index-concurrently",
+    "reindex-concurrently",
+    "vacuum-analyze",
+    "vacuum",
+    "analyze",
+    "add-account-column",
+    "drop-account-column",
+    "drop-index-concurrently",
+]
 IDLE_DDL_MAX_SECS = 600
 NEW_TARGET = "soak_new"
 NEW_DEF = f"TRANSFORM {NEW_TARGET} FROM accounts SELECT name AS uname"
@@ -1089,13 +1138,129 @@ def define_new(h):
     h.event(f"{NEW_TARGET} is live and matches")
 
 
-@action("pause-resume:SECS:[TARGET=region_totals]")
-def pause_resume(h, n, target="region_totals"):
-    """PAUSE TRANSFORM TARGET, wait SECS, RESUME it and wait for it to be live."""
+@action("pause-resume:SECS:[TARGET=region_totals]:[MAX_SECS=900]")
+def pause_resume(h, n, target="region_totals", max_secs="900"):
+    """PAUSE TRANSFORM TARGET, wait SECS, RESUME it and wait up to MAX_SECS for its rebuild to go live."""
     apply_statement(h, f"PAUSE TRANSFORM {target}")
     h.sleep(secs(n))
     apply_statement(h, f"RESUME TRANSFORM {target}")
-    wait_states_live(h, f"resuming {target}")
+    wait_states_live(h, f"resuming {target}", secs(max_secs))
+
+
+@action("maintenance")
+def maintenance(h):
+    """Run the routine DDL in MAINTENANCE (concurrent index builds, VACUUM, ANALYZE, an unread column).
+
+    Every definition must stay live."""
+    for name in MAINTENANCE:
+        source_ddl(h, name)
+
+
+def def_by_target():
+    return {def_target(d): d for d in read_defs()}
+
+
+def check_targets(targets, *_):
+    unknown = [t for t in targets.split(",") if t not in def_by_target()]
+    if unknown:
+        raise UsageError(f"{', '.join(unknown)} isn't a defs.txt target")
+
+
+@action("define:TARGET[,TARGET...][:MAX_SECS=900]")
+def define(h, targets, max_secs="900"):
+    """Define defs.txt's TARGETs in order (after a `drop:`), each live within MAX_SECS: a build under load."""
+    defs = def_by_target()
+    for t in targets.split(","):
+        apply_statement(h, defs[t])
+        h.dropped.discard(t)
+        wait_states_live(h, f"defining {t}", secs(max_secs))
+
+
+define.check = check_targets
+CAPTURE_GONE_SECS = 120  # a pass runs every 5 s; the last reader's drop uninstalls capture at the next
+
+
+def capture_triggers(h, table):
+    return int(
+        h.psql(
+            f"select count(*) from pg_trigger where tgrelid = to_regclass('public.{table}') "
+            "and tgname like 'trellis\\_capture\\_%'"
+        )
+    )
+
+
+@action("drop:TARGET[,TARGET...]")
+def drop(h, targets):
+    """PAUSE and DROP each TARGET in order; a source table left with no reader must lose its capture triggers."""
+    defs = def_by_target()
+    before = set().union(*(def_reads(defs[t]) for t in expected_targets(h)))
+    for t in targets.split(","):
+        apply_statement(h, f"PAUSE TRANSFORM {t}")  # a live definition can't be dropped
+        apply_statement(h, f"DROP TRANSFORM {t}")
+        h.dropped.add(t)
+    after = set().union(*(def_reads(defs[t]) for t in expected_targets(h)))
+    if NEW_TARGET in {bare(k) for k in definition_states(h)}:
+        after |= def_reads(NEW_DEF)
+    orphaned = sorted(before - after - set(defs))  # targets are read through their change feed
+    deadline = time.time() + CAPTURE_GONE_SECS
+    for table in orphaned:
+        while (n := capture_triggers(h, table)) and time.time() < deadline:
+            h.sleep(2)
+        if n:
+            h.fail(f"{table} has no reader after dropping {targets}, but kept {n} capture triggers")
+        else:
+            h.event(f"{table} has no reader: its capture triggers are gone")
+
+
+drop.check = check_targets
+
+
+@action("rename-region:[COUNT=1]")
+def rename_region(h, count="1"):
+    """Rename COUNT regions acct_profile reads: a change of a joined row fans out over its accounts."""
+    h.psql(
+        "update regions set name = 'region ' || id || ' r' || floor(extract(epoch from clock_timestamp()))"
+        f" where id in (select id from regions where id <= 45 order by random() limit {int(count)})",
+        user=APP,
+    )
+    h.event(f"renamed {count} regions")
+
+
+@action("oracle:[MAX_SECS=900]", name="oracle")
+def oracle_step(h, max_secs="900"):
+    """At a quiet point: wait for a drained ring and fan-out, then for 0 oracle diffs; one left after MAX_SECS fails.
+
+    Checks defs.txt's targets less those a `drop:` removed."""
+    t0, budget = time.time(), secs(max_secs)
+    undrained = wait_drained(h, budget)
+    if undrained:
+        h.fail(f"mid-run oracle: {undrained}")
+        return
+    diffs, last = None, time.time()
+    while True:
+        # As the superuser: a Trellis-role session would count as Trellis's backend_xmin hold.
+        diffs = oracle(h, user=ADMIN)
+        if diffs is not None and not any(diffs.values()):
+            h.event(f"mid-run oracle 0 diffs after {time.time() - t0:.0f}s ({len(diffs)} targets)")
+            return
+        if time.time() - t0 > max(budget, 60):
+            break
+        if time.time() - last >= 60:
+            h.event(f"mid-run oracle still differs after {time.time() - t0:.0f}s: {diffs}")
+            last = time.time()
+        h.sleep(10)
+    path = os.path.join(h.run_dir, f"oracle-{time.strftime('%H%M%S')}.txt")
+    with open(path, "w") as f:
+        for t, n in (diffs or {}).items():
+            if n:
+                f.write(f"-- {t}: {n} rows\n{oracle_sample(h, t, user=ADMIN)}\n")
+    h.fail(f"mid-run oracle differs after {max_secs}s: {diffs}; sample rows in {os.path.basename(path)}")
+
+
+@action("add-worker")
+def add_worker(h):
+    """Start one more worker from the current binary (after a handover leaves one)."""
+    h.start_worker(f"w{max(int(w[1:]) for w in h.workers) + 1}")
 
 
 @action("kill9:[WORKER|any][:RESTART_AFTER_SECS=2]")
@@ -1418,9 +1583,14 @@ def took_over(h, log, new_version, old_version=None):
     return any(p in text for p in TAKEOVER_LOG_PHRASES)
 
 
-@action("handover:NEW_BIN[:MAX_SECS=300]")
+@action("handover:NEW_BIN|same|candidate[:MAX_SECS=300]")
 def handover(h, new_bin, max_secs="300"):
-    """Start a worker from NEW_BIN beside the running ones, kill -9 them, wait for it to take over."""
+    """Start a worker from NEW_BIN beside the running ones, kill -9 them, wait for it to take over.
+
+    NEW_BIN `same` is the running binary, `candidate` the run's --new-bin."""
+    if new_bin == "candidate" and not h.new_bin:
+        raise UsageError("handover:candidate needs run --new-bin")
+    new_bin = {"same": h.bin, "candidate": h.new_bin}.get(new_bin, new_bin)
     old = [w for w in h.worker_names() if h.workers[w]["proc"].poll() is None]
     name = f"w{max(int(w[1:]) for w in h.workers) + 1}"
     new_bin = os.path.abspath(new_bin)
@@ -1430,9 +1600,19 @@ def handover(h, new_bin, max_secs="300"):
     for w in old:
         h.stop_worker(w, signal.SIGKILL)
     t0, log = time.time(), os.path.join(h.run_dir, f"{name}.log")
+    if new_version == old_version:
+        # The same version claims nothing (it owns the instance already), so there is no takeover
+        # to see: it must outlive the old workers, and a wait-caught-up after it shows it drains.
+        h.sleep(10)
+        if h.workers[name]["proc"].poll() is None and h.metrics(name):
+            h.event(f"{name} runs alone on the same version")
+            return
+        h.fail(f"{name} (same version) isn't running 10s after the old workers were killed")
+        return
     while time.time() - t0 < secs(max_secs):
         if took_over(h, log, new_version, old_version):
             h.event(f"{name} took over after {time.time() - t0:.1f}s")
+            h.bin = new_bin  # later workers, statements and the final status run the new release
             return
         h.sleep(0.5)
     h.fail(f"{name} did not take over within {max_secs}s")
@@ -1450,6 +1630,8 @@ def parse_step(text):
         nrequired = nparams - len(fn.__defaults__ or ())
         if not nrequired <= len(args) <= nparams:
             raise UsageError(f"step {piece!r}: usage {ACTIONS[name][1]}")
+        if hasattr(fn, "check"):
+            fn.check(*args)
         parts.append((fn, args))
     return parts
 
@@ -1573,7 +1755,110 @@ SCENARIOS = {
         },
         ["until:6:1200", "worker-outage:5", "until:6:2400", "pg-restart:fast"],
     ),
+    # #2530: every newer action once, short (a trial of the harness, not a soak).
+    "surface": (
+        {
+            "schedule": "steady:600:200,idle:600,steady:300:200,idle:600",
+            "tps": 200,
+            "threads": 16,
+            "keep_going": True,
+            "profile_gates": False,
+        },
+        [
+            "until:1:30",
+            "maintenance",
+            "drop:region_scores,acct_profile",
+            "rename-region:2",
+            "define:acct_profile,region_scores",
+            "rename-region",
+            "pause-resume:30:paid_view",
+            "handover:same",
+            "add-worker",
+            "wait-caught-up:300",
+            "until:2:10",
+            "oracle:560",
+            "until:3:30",
+            "kill9",
+            "wait-caught-up:240",
+            "until:4:10",
+            "oracle:560",
+        ],
+    ),
 }
+
+# #2530: the release-gate marathon, 12 h. Cycles of idle, trickle, steady and spike with two 2 h
+# blocks at 1000 tps; faults spread through the run, each followed by wait-caught-up, and an
+# oracle in every idle after the first block. Each step is placed by `until:`, so one that runs
+# long delays only the next.
+MARATHON_SCHEDULE = ",".join(
+    [
+        "steady:1800:200",  # 1
+        "idle:900",  # 2
+        "trickle:900",  # 3
+        "steady:7200:1000",  # 4
+        "idle:1200",  # 5
+        "spike:600:3000",  # 6
+        "steady:3600:300",  # 7
+        "idle:1200",  # 8
+        "trickle:600",  # 9
+        "saw:600:2000",  # 10
+        "saw:600:2000",  # 11
+        "saw:600:2000",  # 12
+        "idle:1200",  # 13
+        "steady:7200:1000",  # 14
+        "idle:1200",  # 15
+        "spike:600:3000",  # 16
+        "steady:5400:500",  # 17
+        "idle:1200",  # 18
+        "trickle:1200",  # 19
+        "steady:4800:1000",  # 20
+        "idle:600",  # 21
+    ]
+)
+CAUGHT = "wait-caught-up:900"
+MARATHON_STEPS = [
+    *("until:1:300", "kill9", CAUGHT, "until:1:900", "terminate-backends:3:10", CAUGHT),
+    *("until:2:30", "oracle:840", "until:3:30", "source-ddl:vacuum-full"),
+    *("until:4:600", "pg-restart:fast", CAUGHT, "until:4:1500", "long-txn:300", CAUGHT),
+    *("until:4:2700", "maintenance", CAUGHT, "until:4:3600", "drop:region_scores,acct_profile"),
+    *("until:4:3720", "rename-region:3", "until:4:3900", "define:acct_profile,region_scores", CAUGHT),
+    *("until:4:4800", "ring-share-lock:300", CAUGHT, "until:4:5700", "worker-outage:120", CAUGHT),
+    *("until:4:6300", "pause-resume:120:paid_view", CAUGHT),
+    *("until:5:30", "oracle:1100"),
+    *("until:6:120", "kill9", CAUGHT),
+    *("until:7:600", "pg-restart:immediate", CAUGHT, "until:7:1500", "long-snapshot:300", CAUGHT),
+    *("until:7:2400", "rename-region:2", "held-page:120", CAUGHT),
+    *("until:8:30", "oracle:1100"),
+    *("until:9:60", "define-new", "pause-resume:300:region_paid"),
+    *("until:13:30", "oracle:1100"),
+    *("until:14:300", "kill9-storm:300", CAUGHT, "until:14:1500", "handover:same", "add-worker", CAUGHT),
+    *("until:14:2700", "terminate-backends:5:10", CAUGHT, "until:14:3600", "held-page:120", CAUGHT),
+    *("until:14:4500", "maintenance", CAUGHT, "until:14:5400", "pause-resume:300:acct_profile", CAUGHT),
+    *("until:14:6300", "long-txn:300", CAUGHT),
+    *("until:15:30", "oracle:1100"),
+    *("until:16:60", "terminate-backends:3:10", CAUGHT),
+    *("until:17:300", "worker-outage:300", CAUGHT, "until:17:1500", "drop:region_scores,acct_profile"),
+    *("until:17:1800", "rename-region:2", "until:17:2100", "define:acct_profile,region_scores", CAUGHT),
+    *("until:17:3000", "pg-restart:fast", CAUGHT, "until:17:3900", "ring-share-lock:120", CAUGHT),
+    *("until:17:4500", "long-snapshot:120", CAUGHT),
+    *("until:18:30", "oracle:1100"),
+    *("until:19:60", "pause-resume:120:region_totals"),
+    *("until:20:300", "kill9", CAUGHT, "until:20:1200", "maintenance", CAUGHT),
+    *("until:20:2100", "pg-restart:immediate", CAUGHT, "until:20:3000", "kill9-storm:300", CAUGHT),
+    *("until:20:3900", "held-page:120", CAUGHT),
+]
+SCENARIOS["marathon"] = (
+    # The profile gates are calibrated on long, clean idles (idle-baseline); here each idle follows
+    # an hour or two of faulted load, whose autovacuum alone breaches the idle WAL gate. They're recorded.
+    {"schedule": MARATHON_SCHEDULE, "tps": 1000, "threads": 48, "keep_going": True, "profile_gates": False},
+    MARATHON_STEPS,
+)
+# An upgrade under load: run with --bin OLD on a cluster set up with the old release, and
+# --new-bin CANDIDATE (README, "Upgrades").
+SCENARIOS["upgrade-under-load"] = (
+    {"schedule": "steady:600,steady:900", "tps": 1000, "threads": 24},
+    ["until:1:300", "handover:candidate", CAUGHT, "add-worker", "sleep:120", "kill9", CAUGHT],
+)
 
 
 def logbook_path():
@@ -1674,7 +1959,10 @@ def cmd_setup(args):
     outcome, note = "aborted", "setup: harness error"
     try:
         setup_cluster(h, args)
-        outcome, note = "ok", f"setup: {args.accounts} accounts, {args.orders} orders, 6 transforms live, oracle 0"
+        outcome, note = (
+            "ok",
+            f"setup: {args.accounts} accounts, {args.orders} orders, {len(read_defs())} transforms live, oracle 0",
+        )
     except BaseException as exc:
         note = f"setup: aborted: {type(exc).__name__}: {exc}"
         raise
@@ -1684,6 +1972,33 @@ def cmd_setup(args):
             h.stop_all()
         finally:
             logbook_finish(h, entry, args.accounts + args.orders + 50, outcome, note)
+
+
+def read_defs():
+    return [d for d in open(os.path.join(HERE, "defs.txt")).read().splitlines() if d.strip()]
+
+
+def def_target(statement):
+    return statement.split()[1]
+
+
+def def_reads(statement):
+    """The tables a TRANSFORM statement reads: its FROM and JOIN tables."""
+    return set(re.findall(r"\b(?:FROM|JOIN)\s+([\w.]+)", statement))
+
+
+def def_batches(defs):
+    """`defs` in batches, each definition after every batch holding a target it reads."""
+    targets = {def_target(d) for d in defs}
+    done, batches, left = set(), [], list(defs)
+    while left:
+        batch = [d for d in left if (def_reads(d) & targets) <= done]
+        if not batch:
+            raise UsageError(f"definitions read each other in a cycle: {[def_target(d) for d in left]}")
+        batches.append(batch)
+        done |= {def_target(d) for d in batch}
+        left = [d for d in left if d not in batch]
+    return batches
 
 
 def setup_cluster(h, args, snapshot=True, defs=None, parts=None):
@@ -1749,15 +2064,19 @@ log_lock_waits = on
     print(f"seeded {args.accounts} accounts and {args.orders} orders", flush=True)
     h.memory_max, h.drain_threads = args.memory_max, 4
     h.start_worker("w1")
-    defs = defs or [d for d in open(os.path.join(HERE, "defs.txt")).read().splitlines() if d.strip()]
-    # The last definition reads acct_order_totals' target, so it waits for the rest to go live.
-    for batch in (defs[:-1], defs[-1:]):
+    defs = defs or read_defs()
+    # A definition that reads another's target waits for that target to go live.
+    for batch in def_batches(defs):
         for d in batch:
-            h.sh([h.bin, "apply", "-d", h.dsn(), d], capture_output=True)
+            r = h.sh([h.bin, "apply", "-d", h.dsn(), d], check=False, capture_output=True)
+            if r.returncode:
+                raise RuntimeError(f"`{d[:80]}` refused ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
         deadline = time.time() + args.build_secs
         while True:
             states = definition_states(h)
-            if len(states) >= len(batch) and all(s == "live" for s in states.values()):
+            if {def_target(d) for d in batch} <= {bare(k) for k in states} and all(
+                s == "live" for s in states.values()
+            ):
                 break
             if time.time() > deadline:
                 raise RuntimeError(f"definitions not live after {args.build_secs}s: {states}")
@@ -1769,7 +2088,7 @@ log_lock_waits = on
         time.sleep(2)
     else:
         raise RuntimeError(f"oracle differs right after setup: {bad}")
-    targets = [d.split()[1] for d in defs]
+    targets = [def_target(d) for d in defs]
     counts = h.psql(" union all ".join(f"select '{t}' || '|' || count(*) from public.{t}" for t in targets))
     empty = [t for t, n in parse_oracle(counts).items() if n == 0]
     if empty:  # an empty target makes its oracle line pass vacuously
@@ -1819,6 +2138,8 @@ def cmd_run(args):
     args.load_secs = int(sum(secs for _, secs, _ in segments))
     for s in steps:
         parse_step(s)  # usage errors before anything starts
+    if any("handover:candidate" in s for s in steps) and not args.new_bin:
+        raise UsageError("a handover:candidate step needs --new-bin")
     if not os.path.exists(os.path.join(args.dir, "setup.json")):
         raise UsageError(f"{args.dir} isn't set up; run `chaos.py setup` first")
     if not args.bin:
@@ -1828,6 +2149,7 @@ def cmd_run(args):
     run_dir = os.path.join(args.dir, "logs", time.strftime("%Y%m%dT%H%M%S") + "-" + label)
     h = Harness(args.dir, args.port, args.bin, run_dir)
     h.memory_max, h.drain_threads = args.memory_max, args.drain_threads
+    h.new_bin = args.new_bin and os.path.abspath(args.new_bin)
     cmdline = "soak/chaos.py run " + (
         f"--scenario {label}" if args.scenario else " ".join(f"--step {s}" for s in steps)
     )
@@ -1854,7 +2176,12 @@ def cmd_run(args):
             probes = threading.Thread(target=prober, args=(h, args.probe_secs), daemon=True)
             probes.start()
         for s in steps:
-            run_step(h, s)
+            try:
+                run_step(h, s)
+            except RuntimeError as exc:
+                if not args.keep_going or h.aborting.is_set():
+                    raise
+                h.fail(str(exc))  # a long run keeps its evidence: the failure is recorded, the run goes on
         lg.wait()
         if probes is not None:
             probes.join()
@@ -1888,6 +2215,9 @@ def cmd_run(args):
         not_live = {k: v for k, v in states.items() if v != "live"}
         if not_live:
             h.fail(f"definitions not live at the end: {not_live}")
+        missing = set(expected_targets(h)) - {bare(k) for k in states}
+        if missing:
+            h.fail(f"definitions missing at the end: {sorted(missing)}")
         if args.max_rss_mb and h.peak_rss_kb / 1024 > args.max_rss_mb:
             h.fail(f"peak worker RSS {h.peak_rss_kb / 1024:.0f} MB > {args.max_rss_mb} MB")
         if args.max_age_secs and h.peak_age > args.max_age_secs:
@@ -1897,6 +2227,10 @@ def cmd_run(args):
         short, breaches = record_metrics(
             h, start_at, segments, totals.get("segments", []), recovery_gates=bool(args.recovery_gates)
         )
+        if args.profile_gates is False:
+            for b in breaches:
+                h.event(f"gate not applied (--no-profile-gates): {b}")
+            breaches = []
         for b in breaches:
             h.fail(f"gate: {b}")
         oracle_failed = not converged
@@ -1966,6 +2300,7 @@ def main(argv=None):
     r.add_argument("--drain-threads", type=int, default=4)
     r.add_argument("--memory-max", default="6G", help="systemd-run MemoryMax per worker")
     r.add_argument("--bin", help="trellis binary for the workers (default: build target/release/trellis)")
+    r.add_argument("--new-bin", help="the binary a handover:candidate step starts (an upgrade's release candidate)")
     r.add_argument("--converge-secs", type=int, default=900, help="how long the oracle may take to reach 0 diffs")
     r.add_argument("--max-rss-mb", type=float, help="fail if the workers' summed RSS ever exceeds this")
     r.add_argument(
@@ -1974,6 +2309,20 @@ def main(argv=None):
         const=True,
         help="also gate recovery after a spike or sawtooth (RSS, connections, ring rows) and metrics freshness"
         " after an idle of an hour or more (#2261)",
+    )
+    r.add_argument(
+        "--no-profile-gates",
+        dest="profile_gates",
+        action="store_const",
+        const=False,
+        help="record the profile and recovery gates' breaches without failing on them (#2530: a fault-heavy run"
+        " whose short idles follow heavy load)",
+    )
+    r.add_argument(
+        "--keep-going",
+        action="store_const",
+        const=True,
+        help="record a failed step as a failure and run the rest, instead of aborting the run",
     )
     r.add_argument("--max-age-secs", type=float, help="fail if the oldest undrained change ever gets this old")
 

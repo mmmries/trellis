@@ -42,6 +42,9 @@ OPS = {
         " on conflict (id) do update set name = excluded.name || 'x'",
     ),
     "delete_account": (3, "delete from accounts where id = %(aid)s"),
+    # Quarters, so float sums stay exact in any order (schema.sql).
+    "update_score": (6, "update accounts set score = %(amt)s / 4.0 where id = %(aid)s"),
+    "update_code": (2, "update accounts set code = 'c' || (%(amt)s %% 20) where id = %(aid)s"),
 }
 
 
