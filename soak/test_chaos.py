@@ -574,6 +574,38 @@ class Handover(unittest.TestCase):
             self.assertIn("w2 took over", h.event.call_args.args[0])
 
 
+class WaitDrained(unittest.TestCase):
+    def harness(self, fan, ring):
+        h = mock.Mock()
+        h.worker_names.return_value = ["w1"]
+        h.metrics.return_value = (
+            f'trellis_ring_undrained_bytes{{table="public.a"}} {ring}\n' if ring is not None else ""
+        )
+        h.psql.side_effect = lambda sql, **_: (
+            "f" if fan is None and "to_regclass" in sql else "t" if "to_regclass" in sql else str(fan)
+        )
+        return h
+
+    def test_drained(self):
+        self.assertIsNone(chaos.wait_drained(self.harness(0, 0), 0))
+
+    def test_old_schema_without_the_table_counts_as_none_pending(self):
+        self.assertIsNone(chaos.wait_drained(self.harness(None, 0), 0))
+
+    def test_pending_markers_time_out_as_their_own_failure(self):
+        msg = chaos.wait_drained(self.harness(3, 0), 0)
+        self.assertEqual(msg, "not converged after 0s: 3 fan-out markers pending, 0 undrained ring bytes")
+
+    def test_undrained_ring_times_out(self):
+        self.assertIn("0 fan-out markers pending, 512 undrained", chaos.wait_drained(self.harness(0, 512), 0))
+
+    def test_no_gauge_is_not_drained(self):
+        self.assertIn("unknown undrained", chaos.wait_drained(self.harness(0, None), 0))
+
+    def test_monitor_column_is_last(self):
+        self.assertEqual(chaos.MON_COLUMNS[-1], "fan_out_pending")
+
+
 class RunUsage(unittest.TestCase):
     def test_schedule_errors_are_usage_errors(self):
         with tempfile.TemporaryDirectory() as tmp:

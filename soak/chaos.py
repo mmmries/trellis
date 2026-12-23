@@ -354,6 +354,7 @@ MON_COLUMNS = [
     "xmin_hold_s",
     "idle_in_txn",
     "profile",
+    "fan_out_pending",
 ]
 
 
@@ -371,6 +372,58 @@ def metric_max(text, name, label=""):
             continue
         best = v if best is None else max(best, v)
     return best
+
+
+def metric_sum(text, name):
+    """The sum of every sample of `name`, or None when there is none."""
+    vals = []
+    for line in text.splitlines():
+        if line.startswith("#") or not (line.startswith(name + "{") or line.startswith(name + " ")):
+            continue
+        try:
+            vals.append(float(line.rsplit(None, 1)[1]))
+        except (IndexError, ValueError):
+            continue
+    return sum(vals) if vals else None
+
+
+def fan_out_pending(h):
+    """Pending 1-1 JOIN fan-out markers, or None when the table doesn't exist (an older schema)."""
+    if h.psql("select to_regclass('trellis.join1_fan_out') is not null", user=ROLE) != "t":
+        return None
+    return int(h.psql("select count(*) from trellis.join1_fan_out", user=ROLE))
+
+
+def undrained_ring_bytes(h):
+    """Undrained ring bytes summed over the workers, or None when no worker reports the gauge."""
+    vals = [metric_sum(h.metrics(n), "trellis_ring_undrained_bytes") for n in h.worker_names()]
+    vals = [v for v in vals if v is not None]
+    return int(sum(vals)) if vals else None
+
+
+def wait_drained(h, max_secs, poll=5.0):
+    """Wait until no ring rows are undrained and no fan-out markers are pending.
+
+    The oracle compares targets, and a fan-out marker's work isn't in the ring, so a quiet ring
+    alone doesn't mean the targets are final. Returns None once drained, else the failure text.
+    """
+    t0 = time.time()
+    while True:
+        h.check_workers()
+        try:
+            fan = fan_out_pending(h)
+        except (subprocess.CalledProcessError, ValueError):
+            fan = -1
+        ring = undrained_ring_bytes(h)
+        if fan in (None, 0) and ring == 0:
+            return None
+        if time.time() - t0 >= max_secs:
+            shown = "unknown" if fan == -1 else (fan or 0)
+            return (
+                f"not converged after {max_secs}s: {shown} fan-out markers pending, "
+                f"{'unknown' if ring is None else ring} undrained ring bytes"
+            )
+        time.sleep(poll)
 
 
 def monitor(h, out_path, stop, interval=5.0):
@@ -427,6 +480,10 @@ def monitor(h, out_path, stop, interval=5.0):
             except Exception:
                 schema_mb = target_mb = conns = wal = xmin_age = xmin_hold = idle_txn = "NA"
             seg = h.segment_at(now)
+            try:
+                fan_out = fan_out_pending(h)
+            except (subprocess.CalledProcessError, ValueError):
+                fan_out = None
             row = [
                 time.strftime("%T"),
                 str(len(alive)),
@@ -449,6 +506,7 @@ def monitor(h, out_path, stop, interval=5.0):
                 xmin_hold,
                 idle_txn,
                 seg[1] if seg else "-",
+                "NA" if fan_out is None else str(fan_out),
             ]
             f.write("\t".join(row) + "\n")
             f.flush()
@@ -1605,8 +1663,11 @@ def cmd_run(args):
         rows = totals["rows"]
         h.event(f"load done: {totals['ok']} statements, {totals['err']} errors, {rows} rows")
 
+        undrained = wait_drained(h, args.converge_secs)
+        if undrained:
+            h.event(undrained)
         t0, diffs = time.time(), None
-        while True:
+        while undrained is None:
             h.check_workers()
             diffs = oracle(h)
             if diffs is not None and not any(diffs.values()):
@@ -1614,12 +1675,15 @@ def cmd_run(args):
             if time.time() - t0 > args.converge_secs:
                 break
             time.sleep(10)
-        converged = diffs is not None and not any(diffs.values())
-        h.event(f"oracle {'converged' if converged else 'did NOT converge'} after {time.time() - t0:.0f}s: {diffs}")
+        converged = undrained is None and diffs is not None and not any(diffs.values())
+        if undrained is None:
+            h.event(f"oracle {'converged' if converged else 'did NOT converge'} after {time.time() - t0:.0f}s: {diffs}")
         stop_mon.set()
         mon.join()
         h.check_workers()  # the monitor's last look may predate a crash
-        if not converged:
+        if undrained:
+            h.fail(undrained)
+        elif not converged:
             h.fail(f"oracle differs after {args.converge_secs}s: {diffs}")
         states = definition_states(h)
         not_live = {k: v for k, v in states.items() if v != "live"}
@@ -1636,8 +1700,9 @@ def cmd_run(args):
             h.fail(f"gate: {b}")
         oracle_failed = not converged
         outcome = "ok" if not h.failures else ("fail" if oracle_failed or breaches else "miss")
+        verdict = "oracle 0 diffs" if converged else ("NOT CONVERGED" if undrained else "ORACLE DIFF")
         note = (
-            f"{label}: {'oracle 0 diffs' if converged else 'ORACLE DIFF'} after {time.time() - t0:.0f}s; "
+            f"{label}: {verdict} after {time.time() - t0:.0f}s; "
             f"peak RSS {h.peak_rss_kb / 1024:.0f} MB, peak age {h.peak_age:.0f}s; load err {totals['err']}"
             + (f"; failures: {'; '.join(h.failures)}" if h.failures else "")
             + f"; {short}"
