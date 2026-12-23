@@ -1921,10 +1921,12 @@ const STEADY_LOAD_MISSES: &[&str] = &[
     WRITE_ONCE_UNREACHED[2],
 ];
 
-/// The plants of a fresh build's write-once form (#1938): its first
-/// statement's enumeration, `NULL` match and lock, and the zero-group GC's
-/// skip under it. Only a build or resume that runs among writes can be
-/// caught on them.
+/// The plants of a fresh build's write-once form (#1938, #2441): its
+/// enumeration, `NULL` match, lock, basis and statement order, and the
+/// zero-group GC's skip under it. Only a build or resume that runs among
+/// writes can be caught on them. The steady-load and mid-burst tiers gate
+/// `gb_build_basis_from_lock_statement` (37 and 43 of 48; logbook
+/// `20261222T160046-g-sweep`).
 const WRITE_ONCE_BUILD: &[&str] = &[
     "gb_gc_ignores_build",
     "gb_build_no_hidden_branch",
@@ -1932,6 +1934,8 @@ const WRITE_ONCE_BUILD: &[&str] = &[
     "gb_build_no_ring_branch",
     "gb_build_null_key_by_equality",
     "gb_build_straggler_unlocked",
+    "gb_build_basis_from_lock_statement",
+    "gb_build_ring_before_read",
 ];
 
 /// `listed`, and every [`WRITE_ONCE_BUILD`] plant with `why`.
@@ -2001,6 +2005,18 @@ const NO_ONE_TO_ONE_JOIN: &str = "it breaks the 1-1 JOIN path, which only the 1-
 /// readers: their programs chain no definition off another's target.
 const NO_CHAIN: &str = "it breaks a target's feed to a definition reading it, which only \
      the chained-reader tier (join_chained_convergence.rs) draws";
+
+/// The plant of a fresh build's write-once form that reads the ring before
+/// the source (#2441), which no tier catches: it fired in 48 of 48 cases of
+/// the steady-load and mid-burst tiers and was caught in none (logbook
+/// `20261222T160046-g-sweep`). Its deterministic pin gates it.
+const RING_BEFORE_READ_UNCAUGHT: (&str, &str) = (
+    "gb_build_ring_before_read",
+    "it fired in 48 of 48 steady-load and mid-burst cases and was caught in none: a delete \
+     has to commit between the build's ring read and its read's snapshot and empty its \
+     group, and no tier stalls a build there; build_ring_read's \
+     a_delete_committed_between_a_fresh_aggregates_statements_is_counted gates it",
+);
 
 /// The plant of a fresh build's write-once form over a partitioned
 /// source's leaf (#1939), which no concurrent tier reaches: their tables are
@@ -2117,6 +2133,7 @@ fn not_gated(listed: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'st
             FIELD_WIDEN_UNREACHED,
         ])
         .chain(UNIMAGED_COLUMN_UNREACHED)
+        .chain([RING_BEFORE_READ_UNCAUGHT])
     {
         if !out.iter().any(|(listed, _)| *listed == plant) {
             out.push((plant, why));

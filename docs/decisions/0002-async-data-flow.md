@@ -806,13 +806,18 @@ with pages applying from the build's first moment
 ([builds](../staging-and-claiming/builds.md#an-aggregates-or-a-joins-build)).
 
 - **Must:** a fresh build's or a resume's first statement takes the
-  snapshot, enumerates the groups (R8), and in key order inserts each group
-  that has no hidden row from that read and locks each group that has one.
-  That pass is the write's lock statement (R6, R7), and the insert from its
-  own read is [ADR-0028](0028-locking-and-writing.md)'s exception to I1. The
-  groups that had a row are rewritten by a later statement from a new
-  snapshot (R1, R5), never the first: a page can have applied to such a group
-  after it.
+  snapshot and reads the source's groups, locking none. A later statement
+  names the groups the ring's undrained images name, and every hidden row
+  with no basis, holding no lock on a ring slot past it. Then one statement
+  covers the groups of the read, of the ring statement, and of the hidden
+  table and the target (R8). In key order, it inserts each group that has
+  no hidden row, with its values from the read and the read's snapshot as
+  its basis, and locks each group that has one. That statement is the
+  write's lock statement (R6, R7), and the insert from an earlier
+  statement's read is [ADR-0028](0028-locking-and-writing.md)'s exception
+  to I1. The groups that had a row are rewritten by a later statement from
+  a new snapshot (R1, R5), never the read's: a page can have applied to
+  such a group after it.
 - **Must:** the zero-group GC collects nothing of a definition under a build,
   from before the write's first snapshot to its commit. The insert relies on
   "no row" meaning "no page has applied to the group".
@@ -835,8 +840,8 @@ with pages applying from the build's first moment
   would make pages write to both states; both are rejected.
 - **Should:** the build's `xmin` hold is its transaction: the whole source
   when unpartitioned, one leaf at a time when partitioned.
-- **Accepted cost.** On an unpartitioned source the build's lock window,
-  `xmin` hold and ring-retirement stall grow with the source, and the
+- **Accepted cost.** On an unpartitioned source the build's lock window
+  and `xmin` hold grow with the source, and the
   source's drain waits on the groups the build holds. On a `JOIN` over an
   unpartitioned 100M-row fact table, the engine's fresh build held `xmin` for
   23.0 s grouped by a dimension attribute, and for 932 s with 15.9 GB of WAL

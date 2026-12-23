@@ -165,7 +165,7 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
     golden.add("own_groups_sql", &plan.own_groups_sql(None));
     golden.add(
         "ring_groups_select",
-        &plan.ring_groups_select(None, &plan.test_image_columns()),
+        &plan.ring_groups_select(None, true, &plan.test_image_columns()),
     );
     for read_node in [false, true] {
         let scope = RebuildScope {
@@ -181,7 +181,7 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
         );
         golden.add(
             &format!("ring_groups_select scope read_node={read_node}"),
-            &plan.ring_groups_select(Some(&scope), &plan.test_image_columns()),
+            &plan.ring_groups_select(Some(&scope), true, &plan.test_image_columns()),
         );
     }
     golden.add(
@@ -200,12 +200,16 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
         &plan.rebuild_sql(None, &RebuildRead::Probe),
     );
     golden.add(
+        "write_once_read_sql",
+        &plan.write_once_read_sql(WRITE_ONCE_READ, &plan.source_row, None),
+    );
+    golden.add(
         "write_once_sql",
-        &plan.write_once_sql(None, None, None, &plan.test_image_columns()),
+        &plan.write_once_sql(None, None, WRITE_ONCE_READ, WRITE_ONCE_RING),
     );
     golden.add(
         "write_once_sql images",
-        &plan.write_once_sql(Some(&images), None, None, &plan.test_image_columns()),
+        &plan.write_once_sql(Some(&images), None, WRITE_ONCE_READ, WRITE_ONCE_RING),
     );
 }
 

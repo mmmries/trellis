@@ -1,11 +1,11 @@
 //! A fresh build of a group-basis aggregate over a partitioned source
 //! (ADR-0002, "An aggregate's build is one absolute write per structure"):
 //! one transaction per leaf of the recorded tree, each writing the leaf's
-//! groups once. Its first statement runs the leaf's `GROUP BY` and the
-//! enumeration routed to the leaf under one set of settings (the pinned
-//! settings with the session's path after them), inserts each group with no
-//! hidden row and locks the rest, which a later statement rewrites from a
-//! new snapshot.
+//! groups once. Its read of the leaf's `GROUP BY` and its insert-or-lock
+//! statement, over the enumeration routed to the leaf, run under one set of
+//! settings (the pinned settings with the session's path after them). The
+//! insert-or-lock inserts each group with no hidden row and locks the rest,
+//! which a later statement rewrites from a new snapshot.
 //!
 //! The source is `public.items (id, g, v)`, `RANGE` on `g` in four leaves
 //! (`items_p0` holds groups 0-3, and so on), captured under `agg` and seeded
@@ -123,7 +123,7 @@ async fn build_frozen(d: &Driver, points: &[PausePoint]) -> Running<()> {
 }
 
 /// Freezes the build inside the first leaf's first statement, once its
-/// snapshot is taken and before its insert has reached any group. Only a
+/// snapshot is taken, before any group is locked. Only a
 /// leaf's write-once form reaches this point.
 async fn build_inside_the_first_leafs_write(d: &Driver) -> Running<()> {
     let mut building = build_frozen(d, &[PausePoint::InsideBuildWrite]).await;
@@ -189,11 +189,12 @@ const ROWS: &str = "(1, 0, 1), (2, 1, 2), (3, 2, 3), (4, 5, 4), (5, 6, 5), (6, 9
 
 /// A page creates group 2's `agg2` row (a group of the first leaf its
 /// first statement's snapshot sees) after that snapshot and before the
-/// insert reaches it, applying a change the snapshot didn't see. The insert
-/// finds the row and only locks it, and the second statement rewrites the
+/// insert-or-lock statement, applying a change the snapshot didn't see. The
+/// insert finds the row and only locks it, and the straggler rewrite rewrites the
 /// group from a later snapshot; writing it from the first would lose the
-/// change. Group 3, new after the snapshot, is no group of the build's: its
-/// page's row stands.
+/// change. Group 3, new after the snapshot, has no basis when the ring
+/// statement runs, so the build locks and rewrites it too, to the same
+/// values.
 #[tokio::test]
 async fn a_page_creates_a_group_in_the_leaf_inside_its_first_statement() {
     let mut d = seeded(ROWS).await;
@@ -212,7 +213,11 @@ async fn a_page_creates_a_group_in_the_leaf_inside_its_first_statement() {
         ["(3,3,1033,t)"],
         "locked, and rewritten from the second snapshot"
     );
-    assert_eq!(partials(&d, 3).await, ["(1,1,1000,f)"], "the page's own");
+    assert_eq!(
+        partials(&d, 3).await,
+        ["(1,1,1000,t)"],
+        "named by the ring statement, rewritten"
+    );
     assert_eq!(partials(&d, 0).await, ["(2,2,11,t)"]);
     assert_oracle(&mut d).await;
     assert_eq!(d.deadlocks_logged(), Vec::<String>::new());
@@ -291,7 +296,7 @@ async fn a_group_vacated_in_the_leaf_by_an_undrained_change_is_zeroed() {
     assert_oracle(&mut d).await;
 }
 
-/// The settings a leaf's first statement routes and reads under: a database
+/// The settings a leaf's read and insert-or-lock route and read under: a database
 /// whose defaults are another `DateStyle`, `TimeZone` and `search_path`
 /// (every Trellis session sets its own over them), a `date`-ranged source
 /// whose bounds are date literals, and an operator in `public` that would
@@ -450,6 +455,85 @@ async fn a_change_applied_and_retired_between_a_leafs_statements_is_enumerated()
     // Sealed before the build: the successor's seal ends the delete's
     // segment's second phase, which retire waits on transactions older than.
     d.write("update public.items set v = v where id = 1").await;
+    let successor = d.seal().await;
+    let mut building = build_frozen(&d, &[PausePoint::BeforeBuildRingRead]).await;
+    building.reached(PausePoint::BeforeBuildRingRead).await;
+    d.drain(deleted, "delete").await;
+    d.drain(successor, "successor").await;
+    let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
+        .await
+        .expect("retire");
+    assert!(
+        retired.contains(&deleted_slot),
+        "the delete's slot is retired under the build: {retired:?}"
+    );
+    d.release(&mut building, PausePoint::BeforeBuildRingRead)
+        .await;
+    building.finish().await;
+    assert_finished(&d).await;
+    assert_eq!(partials(&d, 3).await, ["(0,0,0,t)"], "locked and zeroed");
+    assert_oracle(&mut d).await;
+}
+
+/// A leaf's transaction of a fresh build over the tree as recorded (the
+/// write-once form) holds no ring slot at any of its pause points before
+/// the seam flush: its ring statement runs in a savepoint it rolls back.
+#[tokio::test]
+async fn a_leafs_write_once_holds_no_slot() {
+    let d = seeded(ROWS).await;
+    d.write("update public.items set v = v + 1 where id = 1")
+        .await;
+    define(&d, columns()).await;
+    let points = [
+        PausePoint::AfterRebuildEnumerate,
+        PausePoint::BeforeBuildRingRead,
+        PausePoint::AfterRebuildLock,
+        PausePoint::BetweenRebuildStructures,
+    ];
+    let mut building = build_frozen(&d, &points).await;
+    let mut blocked = Vec::new();
+    for point in points {
+        building.reached(point).await;
+        blocked.push((point, blocked_slots(&d).await));
+        d.release(&mut building, point).await;
+    }
+    building.finish().await;
+    assert!(blocked.iter().all(|(_, b)| b.is_empty()), "{blocked:?}");
+    assert_finished(&d).await;
+}
+
+/// [`a_change_applied_and_retired_between_a_leafs_statements_is_enumerated`]
+/// over the tree as recorded, so the leaf takes the write-once form: its
+/// first statement neither inserts nor locks group 3, and its ring
+/// statement finds the hidden row the delete's page left with no basis.
+#[tokio::test]
+async fn a_change_applied_and_retired_between_a_leafs_write_once_statements_is_enumerated() {
+    let mut d = seeded(&format!("{ROWS}, (31, 3, 100)")).await;
+    // Retire the seed's slot, so no insert image names group 3.
+    d.step("update public.items set v = v where id = 1").await;
+    let retired = trellis::staging::retire_drained_segments(&mut d.ctl)
+        .await
+        .expect("retire the seed");
+    assert!(!retired.is_empty(), "the seed's slot is retired");
+    define(&d, columns()).await;
+    d.write("delete from public.items where id = 31").await;
+    let deleted_slot: i16 = d
+        .ctl
+        .query_one(
+            &format!("select ring_slot from {}.segment_pointer", DEFAULT_SCHEMA),
+            &[],
+        )
+        .await
+        .expect("the delete's slot")
+        .get(0);
+    let deleted = d.seal().await;
+    // The successor's group (15, the last leaf) has no row, so no leaf's
+    // first statement locks it and its page doesn't wait.
+    d.write(
+        "insert into public.items values (41, 15, 1); \
+         delete from public.items where id = 41",
+    )
+    .await;
     let successor = d.seal().await;
     let mut building = build_frozen(&d, &[PausePoint::BeforeBuildRingRead]).await;
     building.reached(PausePoint::BeforeBuildRingRead).await;
