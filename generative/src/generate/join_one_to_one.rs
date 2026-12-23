@@ -84,7 +84,6 @@ pub const JOINED_TABLE: &str = super::join::JOINED_TABLE;
 /// The joined tables of a star, by position: `JOINED_TABLES[p - 1]` is at
 /// position `p`.
 pub const JOINED_TABLES: [&str; 4] = [JOINED_TABLE, "jc", "jd", "je"];
-/// The most tables a star joins, the root included (#1459's cap).
 /// The two columns of the composite key on every joined table. They sort
 /// one way under `C` and the other under an ICU collation (`_` before digits
 /// there, after them in `C`), which a key match that sorts names under the
@@ -92,6 +91,7 @@ pub const JOINED_TABLES: [&str; 4] = [JOINED_TABLE, "jc", "jd", "je"];
 pub const COMPOSITE_A: &str = "line1";
 pub const COMPOSITE_B: &str = "line_id";
 
+/// The most tables a star joins, the root included (#1459's cap).
 pub const MAX_TABLES: usize = 1 + JOINED_TABLES.len();
 /// How many ids `ja` draws its rows' primary keys from. A row id comes back
 /// after a delete, so a key's `ja` rows are rewritten, deleted and
