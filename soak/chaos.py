@@ -395,19 +395,32 @@ def fan_out_pending(h):
 
 
 def undrained_ring_bytes(h):
-    """Undrained ring bytes summed over the workers, or None when no worker reports the gauge."""
-    vals = [metric_sum(h.metrics(n), "trellis_ring_undrained_bytes") for n in h.worker_names()]
-    vals = [v for v in vals if v is not None]
-    return int(sum(vals)) if vals else None
+    """Undrained ring bytes summed over the workers, or None when no worker reports the ring gauges.
+
+    A table's undrained-bytes series is zeroed once when it drains, then expires, so a staging
+    leader with no series of it has nothing undrained. The leader's `trellis_ring_bytes` series
+    says the ring gauges are being published at all.
+    """
+    total, seen = 0.0, False
+    for n in h.worker_names():
+        text = h.metrics(n)
+        if metric_max(text, "trellis_ring_bytes") is None:
+            continue
+        seen = True
+        total += metric_sum(text, "trellis_ring_undrained_bytes") or 0
+    return int(total) if seen else None
 
 
-def wait_drained(h, max_secs, poll=5.0):
+def wait_drained(h, max_secs, poll=5.0, report_every=60.0):
     """Wait until no ring rows are undrained and no fan-out markers are pending.
 
     The oracle compares targets, and a fan-out marker's work isn't in the ring, so a quiet ring
-    alone doesn't mean the targets are final. Returns None once drained, else the failure text.
+    alone doesn't mean the targets are final. The undrained bytes are sampled from large slots,
+    so the exact oldest-undrained age must read 0 too. Returns None once drained, else the
+    failure text; a wait longer than a poll logs what is pending every `report_every` s.
     """
     t0 = time.time()
+    last = t0 - report_every
     while True:
         h.check_workers()
         try:
@@ -415,14 +428,22 @@ def wait_drained(h, max_secs, poll=5.0):
         except (subprocess.CalledProcessError, ValueError):
             fan = -1
         ring = undrained_ring_bytes(h)
-        if fan in (None, 0) and ring == 0:
+        ages = [metric_max(h.metrics(n), "trellis_ring_oldest_undrained_age_seconds") for n in h.worker_names()]
+        age = max((a for a in ages if a is not None), default=None)
+        if fan in (None, 0) and ring == 0 and age == 0:
+            if max_secs and time.time() - t0 >= poll:
+                h.event(f"drained after {time.time() - t0:.0f}s")
             return None
+        pending = (
+            f"{'unknown' if fan == -1 else (fan or 0)} fan-out markers pending, "
+            f"{'unknown' if ring is None else ring} undrained ring bytes, "
+            f"oldest undrained age {'unknown' if age is None else f'{age:.0f}s'}"
+        )
         if time.time() - t0 >= max_secs:
-            shown = "unknown" if fan == -1 else (fan or 0)
-            return (
-                f"not converged after {max_secs}s: {shown} fan-out markers pending, "
-                f"{'unknown' if ring is None else ring} undrained ring bytes"
-            )
+            return f"not converged after {max_secs}s: {pending}"
+        if time.time() - last >= report_every:
+            h.event(f"draining after {time.time() - t0:.0f}s: {pending}")
+            last = time.time()
         time.sleep(poll)
 
 

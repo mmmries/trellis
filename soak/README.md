@@ -45,12 +45,13 @@ soak/chaos.py stop                                     # after an interrupted ru
   the harness writes one row and times how long it takes to reach its target.
 - **Monitor.** It writes `monitor.tsv` every 5 s: worker RSS, ring rows, bytes and age,
   definitions by status, drain failures, held keys, Trellis connections, schema and target
-  sizes, the WAL position, the `backend_xmin` hold of Trellis's sessions, and pending 1-1 JOIN fan-out markers
-  (`fan_out_pending`, last column; `NA` on schemas without the table).
-- **Oracle.** After the load ends, the harness first waits (up to `--converge-secs`) for no undrained
-  ring bytes and no pending fan-out markers; a timeout fails as "not converged", not as an oracle
-  diff. Then `oracle.sql` (a two-way `EXCEPT` per target) runs every
-  10 s until it reports no differences or `--converge-secs` passes.
+  sizes, the WAL position, the `backend_xmin` hold of Trellis's sessions, and pending 1-1 JOIN
+  fan-out markers (`fan_out_pending`, last column; `NA` on schemas without the table).
+- **Oracle.** After the load ends, the harness first waits (up to `--converge-secs`, logging
+  what is pending each minute) for an oldest undrained age of 0, no undrained ring bytes and no
+  pending fan-out markers; a timeout fails as "not converged", not as an oracle diff. Then
+  `oracle.sql` (a two-way `EXCEPT` per target) runs every 10 s until it reports no differences
+  or `--converge-secs` passes.
 
 Each run's events, worker logs, load log, monitor series, `metrics.json` and final
 `trellis status` are under `target/soak/logs/<time>-<scenario>/`.
