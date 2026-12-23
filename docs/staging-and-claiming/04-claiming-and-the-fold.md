@@ -88,8 +88,10 @@ then its `seg_claims` rows.
 **Never claim an unfenced batch.** A seal completes an older release's unfenced
 `sealed` batch only while it is still `sealed`, so a committed `sealed → draining`
 flip on it would leave it unfenced, and undrainable, for good. The drain therefore
-checks the fence first and stops before that batch without claiming it; a fence
-only ever goes from absent to present, so a batch fenced at the check stays fenced.
+checks the fence first, under the claim's row lock, and stops before that batch
+without claiming it; a fence only ever goes from absent to present, so a batch
+fenced at the check stays fenced. A batch with no row left was drained and pruned
+after the drain listed it, so the drain skips it.
 
 > **Postgres gotcha:** a data-modifying CTE that nothing references can be planned
 > away. The flip CTE must be referenced through a `count(*)` guard in the outer

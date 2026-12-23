@@ -4707,14 +4707,25 @@ async fn end_segment_step(
     // Lock the segment row before deleting any of its claims: the lock order
     // `claim::claim` documents. Deleting first, then waiting here on a claim
     // that holds the row, deadlocks with that claim's insert waiting on this
-    // delete.
-    let bucket_count: i16 = txn
-        .query_one(
+    // delete. No row: the segment drained and a prune removed it, so this
+    // page's claim ended with it (a retry of a page whose COMMIT landed, or a
+    // stale claimant a peer finished for).
+    let Some(row) = txn
+        .query_opt(
             "select bucket_count from segments where seg_seq = $1 for no key update",
             &[&seg_seq],
         )
         .await?
-        .get(0);
+    else {
+        crate::instance_log::info!(
+            seg_seq,
+            claimed_by = %claimed_by,
+            "segment was drained and pruned by completion time, so this page's claim \
+             is gone; nothing was applied twice and nothing is left to reclaim"
+        );
+        return Err(ApplyError::ClaimLost);
+    };
+    let bucket_count: i16 = row.get(0);
 
     let claimed_buckets: Vec<i16> = match &step.page {
         None => txn
@@ -4945,6 +4956,13 @@ pub struct DrainHooks {
     /// landed. The drain sees only the dropped connection, so it retries
     /// the committed page. Taken when it fires.
     pub lose_commit_reply_on_page: Option<usize>,
+    /// Once [`Self::lose_commit_reply_on_page`] fires, send on the first
+    /// channel and wait on the second before the drain retries the page: the
+    /// test changes what the retry finds (prunes the segment's row, say).
+    pub pause_after_lost_reply: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 /// Runs one full drain of `seg_seq`: see [`drain_many`], which this is the
@@ -5178,14 +5196,23 @@ async fn drain_segments(
             // here and a later call takes the segment once a seal fences it. A
             // fence only ever goes from absent to present, so a segment fenced
             // here stays fenced.
-            let fenced: bool = txn
-                .query_one(
-                    "select fence_snapshot is not null from segments where seg_seq = $1",
+            //
+            // The check takes the row lock `claim::claim` takes, so a retire
+            // pass's prune can't delete the row before the claim and
+            // `held_share` read it. No row: peers drained the segment and a
+            // prune removed it after the drain listed it, so there is nothing
+            // to claim.
+            let Some(fenced) = txn
+                .query_opt(
+                    "select fence_snapshot is not null from segments where seg_seq = $1 \
+                     for no key update",
                     &[&seg_seq],
                 )
                 .await?
-                .get(0);
-            if !fenced {
+            else {
+                continue;
+            };
+            if !fenced.get::<_, bool>(0) {
                 break;
             }
             claim::claim(&txn, seg_seq, claimed_by, live_workers).await?;
@@ -5374,13 +5401,24 @@ async fn drain_segments(
     Ok(Some(total))
 }
 
+/// A page whose COMMIT reply the drain loses: [`DrainHooks::lose_commit_reply_on_page`],
+/// with [`DrainHooks::pause_after_lost_reply`]'s channels if the test set them.
+struct LostReply {
+    pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+}
+
 /// Takes [`DrainHooks::lose_commit_reply_on_page`] when `page` is the one it
 /// names.
-fn lose_commit_reply(hooks: &mut DrainHooks, page: usize) -> bool {
+fn lose_commit_reply(hooks: &mut DrainHooks, page: usize) -> Option<LostReply> {
     hooks
         .lose_commit_reply_on_page
         .take_if(|n| *n == page)
-        .is_some()
+        .map(|_| LostReply {
+            pause: hooks.pause_after_lost_reply.take(),
+        })
 }
 
 /// Takes [`DrainHooks::pause_before_page`]'s channels when `page` is the one
@@ -5427,7 +5465,7 @@ async fn drain_batch(
     steps: &[SegmentStep],
     claimed_by: &str,
     wake_channel: &str,
-    mut lose_commit_reply: bool,
+    mut lose_commit_reply: Option<LostReply>,
 ) -> Result<ManyApplyOutcome, ApplyError> {
     // One representative `seg_seq` for the retry helpers' audit/probe
     // bookkeeping; correctness doesn't depend on which coalesced segment it
@@ -5529,8 +5567,12 @@ async fn drain_batch(
             // `PageAlreadyCommitted`, which ends the page as done: a
             // group-basis target would add the page's deltas again.
             Ok(outcome) => match txn.commit().await {
-                Ok(()) if std::mem::take(&mut lose_commit_reply) => {
-                    Err(end_session(&**client).await)
+                Ok(()) if lose_commit_reply.is_some() => {
+                    let lost = end_session(&**client).await;
+                    if let Some(channels) = lose_commit_reply.take().and_then(|lost| lost.pause) {
+                        pause(channels).await;
+                    }
+                    Err(lost)
                 }
                 Ok(()) => Ok(outcome),
                 Err(err) => Err(err.into()),
