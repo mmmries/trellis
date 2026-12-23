@@ -392,6 +392,38 @@ async fn a_delete_applied_between_the_ring_read_and_the_insert_or_lock_is_rewrit
     assert_aggregate_exact(&mut d).await;
 }
 
+/// A fresh build over a source with no group: group 70's only row is
+/// deleted before the build and drained after it. The read names no group,
+/// but its snapshot still reaches the insert-or-lock statement, which writes
+/// group 70 (named by the ring) at zero with that basis, so the delete's
+/// page skips it. With no basis the group would go unwritten and the page's
+/// `-1` would stand.
+#[tokio::test]
+async fn a_fresh_build_over_a_source_with_no_group_keeps_its_basis() {
+    let mut d = Driver::start_unbuilt(
+        &[],
+        "create table public.t (id integer primary key, g integer, v numeric); \
+         insert into public.t values (9000, 70, 7);",
+        &[
+            ("id", drain_driver::int4()),
+            ("g", ValueType::Numeric),
+            ("v", ValueType::Numeric),
+        ],
+        &[AGG_DEF],
+        &["public.t"],
+    )
+    .await;
+    d.write("delete from public.t where id = 9000").await;
+    d.run_frozen(&[], |pool| async move {
+        claim_and_run(pool, KIND_PLAN).await;
+        Ok(())
+    })
+    .await
+    .finish()
+    .await;
+    assert_aggregate_exact(&mut d).await;
+}
+
 const JOIN_DDL: &str = "create table public.a (id integer primary key, k integer, x integer); \
      create table public.b (id integer primary key, k integer, y integer); \
      create index on public.a (k); create index on public.b (k); \
