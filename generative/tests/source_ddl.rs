@@ -3581,6 +3581,98 @@ async fn a_chained_readers_upstream_paused_leaves_it_catching_up_until_the_upstr
     assert!(followed, "no reader followed its upstream's RESUME");
 }
 
+/// A chained 1-1 `JOIN` on `ja.k = ub.id AND ja.t = ub.t1`, where `ub`
+/// computes `t1 = jb.t + 0`, with `jb.t` outgrown to `numeric` (#2518): `ub`
+/// pauses and its reader reports `catching_up`. `ub`'s `RESUME` re-types
+/// `ub.t1` to `numeric`, a join key define refuses, so the engine pauses
+/// the reader (T0062) rather than join on it, and the reader's own `RESUME`
+/// refuses with that code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chained_readers_join_key_outgrown_by_its_upstreams_resume_pauses_it() {
+    use generative::generate::join::{JoinBuildDraws, JoinOpKind, KeyShape};
+    use generative::generate::join_chained::{ChainSpec, Computed, Form, one_to_one_chained_case};
+    use generative::generate::join_one_to_one::{
+        OnShape, OneToOneField, OneToOneOpDraw, OneToOneSpec,
+    };
+    let specs = [OneToOneSpec {
+        left: false,
+        on: OnShape::PkPlusT,
+        fields: vec![OneToOneField::BW, OneToOneField::AS, OneToOneField::SumXy],
+        more: Vec::new(),
+    }];
+    let chain = ChainSpec {
+        joined: true,
+        computed: Computed {
+            key: true,
+            form: Form::Plus(0),
+        },
+        actions: Vec::new(),
+    };
+    let draws: Vec<OneToOneOpDraw> = (0..8u8)
+        .map(|i| OneToOneOpDraw {
+            position: i % 2,
+            kind: if i < 4 {
+                JoinOpKind::Insert
+            } else {
+                JoinOpKind::Update
+            },
+            pick: usize::from(i),
+            key: i / 2,
+            id: i / 2,
+            t: 0,
+            half_null: false,
+            value: Some(i as i8),
+            columns: 8,
+            own_keys: [0; 3],
+            on_key: false,
+            key_scope: None,
+        })
+        .collect();
+    let builds = JoinBuildDraws {
+        installs: vec![0],
+        actions: Vec::new(),
+        settle_after_install: false,
+    };
+    let program = for_source_ddl(
+        one_to_one_chained_case(
+            &specs,
+            &chain,
+            KeyShape::Spread,
+            &draws,
+            &builds,
+            8,
+            1,
+            1,
+            50,
+        )
+        .program,
+    );
+    let verdicts = run_join_event(
+        &TestCluster::start(),
+        &program,
+        "jb",
+        retype("t", NUMERIC_16_2, true, RetypeShape::Outgrow),
+        1,
+        2,
+        false,
+    )
+    .await;
+    let mut readers = 0;
+    for (target, verdict) in &verdicts {
+        if target == "ub" {
+            assert!(is_resumed(verdict), "{target}: {verdict:?}");
+        } else {
+            readers += 1;
+            assert!(
+                matches!(verdict, Verdict::ResumeRefused { code, reason }
+                    if code == "T0062" && reason.contains("upstream")),
+                "{target}: {verdict:?}"
+            );
+        }
+    }
+    assert_eq!(readers, 1, "{verdicts:?}");
+}
+
 /// A collation change on a plain table, fired right after a leaf of
 /// another, partitioned source is dropped with no pass between (#2416):
 /// the drain before the close runs no pass, so it leaves the dropped leaf
