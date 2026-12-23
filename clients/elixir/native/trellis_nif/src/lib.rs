@@ -256,6 +256,8 @@ struct StatusTerm {
 struct RingStatusTerm {
     bytes: u64,
     oldest_undrained_age_ms: Option<u64>,
+    pending_fan_out: u64,
+    oldest_fan_out_age_ms: Option<u64>,
     warn_bytes: u64,
     warning: Option<RingWarningTerm>,
 }
@@ -275,6 +277,8 @@ impl RingStatusTerm {
         Ok(RingStatusTerm {
             bytes: ring.bytes,
             oldest_undrained_age_ms: ring.oldest_undrained_age_ms,
+            pending_fan_out: ring.pending_fan_out,
+            oldest_fan_out_age_ms: ring.oldest_fan_out_age_ms,
             warn_bytes: ring.warn_bytes,
             warning: ring
                 .warning

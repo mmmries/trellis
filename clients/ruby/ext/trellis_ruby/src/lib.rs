@@ -1088,6 +1088,11 @@ fn ring_status_hash(ruby: &Ruby, ring: PlainRingStatus) -> Result<RHash, Error> 
                 "oldest_undrained_age_ms",
                 ruby.into_value(ring.oldest_undrained_age_ms),
             ),
+            ("pending_fan_out", ruby.into_value(ring.pending_fan_out)),
+            (
+                "oldest_fan_out_age_ms",
+                ruby.into_value(ring.oldest_fan_out_age_ms),
+            ),
             ("warn_bytes", ruby.into_value(ring.warn_bytes)),
             ("warning", ruby.into_value(warning)),
         ],

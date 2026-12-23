@@ -133,7 +133,10 @@ fn sql(sample_pages: u32) -> String {
                 c.states, c.counts, \
                 {age} as age, \
                 (select extract(epoch from now() - min(k.rotated_at))::float8 \
-                 from ring_slots k where k.state = 'retiring') as reclaim_age \
+                 from ring_slots k where k.state = 'retiring') as reclaim_age, \
+                (select count(*) from join1_fan_out) as fan_out_pending, \
+                (select extract(epoch from now() - min(created_at))::float8 \
+                 from join1_fan_out) as fan_out_age \
          from ({slots}) r \
          cross join (select coalesce(array_agg(state), '{{}}') as states, \
                             coalesce(array_agg(n), '{{}}') as counts \
@@ -182,6 +185,7 @@ pub(crate) async fn read_sampling(
     let mut slots: BTreeMap<i32, Slot> = BTreeMap::new();
     let mut age: Option<f64> = None;
     let mut reclaim_age: Option<f64> = None;
+    let mut fan_out: (i64, Option<f64>) = (0, None);
     for row in &rows {
         let (states, counts): (Vec<String>, Vec<i64>) = (row.get(7), row.get(8));
         for (state, count) in states.iter().zip(counts) {
@@ -193,6 +197,7 @@ pub(crate) async fn read_sampling(
         }
         age = row.get(9);
         reclaim_age = row.get(10);
+        fan_out = (row.get(11), row.get(12));
         let slot = slots.entry(row.get(0)).or_default();
         slot.bytes = row.get(1);
         if let Some(table) = row.get::<_, Option<String>>(3) {
@@ -225,6 +230,8 @@ pub(crate) async fn read_sampling(
     }
     ring.oldest_undrained_age = Duration::from_secs_f64(age.unwrap_or(0.0).max(0.0));
     ring.reclaim_age = Duration::from_secs_f64(reclaim_age.unwrap_or(0.0).max(0.0));
+    ring.fan_out_pending = fan_out.0.max(0) as u64;
+    ring.fan_out_oldest_age = Duration::from_secs_f64(fan_out.1.unwrap_or(0.0).max(0.0));
     Ok(RingReading { segments, ring })
 }
 
@@ -290,6 +297,31 @@ mod tests {
             [1, 0, 0, 0],
             "the one active segment a migrated ring starts with"
         );
+    }
+
+    /// Pending fan-out markers read as a count and the oldest's age, which the
+    /// ring's own age doesn't show.
+    #[tokio::test]
+    async fn pending_fan_out_markers_read_with_the_oldest_age() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let conn = db.pool.get().await.expect("connection");
+        conn.batch_execute(
+            "insert into source_table_versions (source_table, version) values ('public.s', 1); \
+             insert into transform_definitions \
+             (target_table, source_table, source_version, definition_text, status) \
+             values ('public.t1', 'public.s', 1, 'TRANSFORM t1 FROM s SELECT a AS a', 'live'); \
+             insert into join1_fan_out (transform_id, join_key, seg_seq, created_at) \
+             select id, '{1}', 1, now() - interval '4 hours' from transform_definitions; \
+             insert into join1_fan_out (transform_id, join_key, seg_seq) \
+             select id, '{2}', 1 from transform_definitions",
+        )
+        .await
+        .expect("markers");
+        let ring = read(&conn).await.expect("read").ring;
+        assert_eq!(ring.fan_out_pending, 2);
+        assert!(ring.fan_out_oldest_age >= Duration::from_secs(4 * 3600));
+        assert_eq!(ring.oldest_undrained_age, Duration::ZERO);
     }
 
     /// While batch `P + 1` is the active one, untagged as a fence-only seal

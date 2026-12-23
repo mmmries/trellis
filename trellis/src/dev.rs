@@ -230,15 +230,16 @@ pub mod plant {
 /// this crate. A harness test builds one with [`fixture!`](crate::fixture):
 /// the sample, with the named fields overwritten.
 pub mod fixtures {
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use crate::{
         BackfillFailure, BelowCatalogFloor, CaptureFailure, CaptureFailureKind, CaptureWait,
         CorrectingNode, DefinitionStatus, DefinitionSummary, DrainFailure, ExtremeIndexGap,
         FanOutWarning, HeldKeys, HiddenTableSize, IndexRole, JoinStatus, NotOwner, OtherProcess,
-        PartialsWarning, PoisonEntry, PoisonSample, QuarantineEntry, QuarantineState,
-        QuarantineTarget, RefusedStep, RingStatus, SelfCheckJob, SelfCheckJobState, SelfCheckMode,
-        SelfCheckOutcome, SelfCheckReport, SourceIndexGap, TransformStatus,
+        PartialsWarning, PendingFanOut, PoisonEntry, PoisonSample, QuarantineEntry,
+        QuarantineState, QuarantineTarget, RefusedStep, RingStatus, SelfCheckJob,
+        SelfCheckJobState, SelfCheckMode, SelfCheckOutcome, SelfCheckReport, SourceIndexGap,
+        TransformStatus,
     };
 
     #[allow(non_snake_case)]
@@ -297,6 +298,7 @@ pub mod fixtures {
             source_index_gaps: Vec::new(),
             extreme_index_gaps: Vec::new(),
             join: None,
+            pending_fan_out: None,
             correcting: Vec::new(),
             paused_upstream_columns: Vec::new(),
             build_wait: None,
@@ -311,10 +313,19 @@ pub mod fixtures {
     }
 
     #[allow(non_snake_case)]
+    pub fn PendingFanOut() -> PendingFanOut {
+        PendingFanOut {
+            count: 0,
+            oldest_age: Duration::ZERO,
+        }
+    }
+
+    #[allow(non_snake_case)]
     pub fn RingStatus() -> RingStatus {
         RingStatus {
             bytes: 0,
             oldest_undrained_age: None,
+            pending_fan_out: None,
             warn_bytes: 0,
             warning: None,
         }

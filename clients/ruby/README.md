@@ -70,7 +70,8 @@ Nothing in the binding uses it.
   ring (`Trellis::RingStatus`, with a `Trellis::RingWarning`), also on a
   `self_check` report; `Trellis.ring_status` reads the same without a
   definition ([status reference: `ring`](../../docs/status-reference.md#ring)).
-  The ring's age is `oldest_undrained_age_ms`, in whole milliseconds.
+  The ring's age is `oldest_undrained_age_ms` and its pending JOIN fan-out's
+  is `oldest_fan_out_age_ms`, in whole milliseconds.
 - `Trellis.quarantined`, `Trellis.quarantine_status(target)`,
   `Trellis.sample_quarantined(target, limit:, after:)`,
   `Trellis.poisoned_since(time)`: the quarantine reads. Resuming is a

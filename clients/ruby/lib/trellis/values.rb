@@ -184,11 +184,15 @@ module Trellis
   # The staging ring, as Trellis.ring_status and a Status's ring report it:
   # its size in bytes (bytes), the age of its oldest undrained change in
   # milliseconds (oldest_undrained_age_ms, nil when none is waiting), the
+  # pending 1-1 JOIN fan-out markers across transforms (pending_fan_out) and
+  # the age of the oldest in milliseconds (oldest_fan_out_age_ms, nil when
+  # none is pending), the
   # bound bytes is checked against (warn_bytes, connect's ring_warn_bytes) and
   # a warning (warning, a RingWarning, nil when there is none). Report-only:
   # nothing is paused or slowed. docs/status-reference.md#ring owns the
   # meanings.
-  RingStatus = Data.define(:bytes, :oldest_undrained_age_ms, :warn_bytes, :warning) do
+  RingStatus = Data.define(:bytes, :oldest_undrained_age_ms, :pending_fan_out,
+                           :oldest_fan_out_age_ms, :warn_bytes, :warning) do
     def self.from_native(hash)
       warning = hash.fetch(:warning)
       new(**hash, warning: warning && RingWarning.new(**warning))

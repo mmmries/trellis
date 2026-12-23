@@ -33,8 +33,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use trellis::{
     CaptureFailure, CaptureFailureKind, Config, CorrectingNode, DefinitionSummary, DrainFailure,
     ExtremeIndexGap, IndexRole, JoinBuildStep, JoinSide, JoinSidePart, JoinStatus,
-    OneToOneBuildStep, QuarantineEntry, QuarantineState, QuarantineTarget, RingStatus, RingWarning,
-    SourceIndexGap, Trellis, TrellisError, TrellisOptions,
+    OneToOneBuildStep, PendingFanOut, QuarantineEntry, QuarantineState, QuarantineTarget,
+    RingStatus, RingWarning, SourceIndexGap, Trellis, TrellisError, TrellisOptions,
 };
 
 use super::release::shell_quote;
@@ -191,6 +191,7 @@ async fn report(trellis: &Trellis) -> Result<String, String> {
             source_index_gaps: status.source_index_gaps,
             extreme_index_gaps: status.extreme_index_gaps,
             join: status.join,
+            pending_fan_out: status.pending_fan_out,
             paused_upstream_columns: status.paused_upstream_columns,
             paused_columns: Vec::new(),
             floor: Some(status.floor),
@@ -261,6 +262,9 @@ fn format_ring(ring: &Result<RingStatus, String>) -> String {
         None => "nothing undrained".to_string(),
     };
     let mut out = format!("Ring: {}; {oldest}\n", format_bytes(ring.bytes));
+    if let Some(pending) = &ring.pending_fan_out {
+        out.push_str(&format!("JOIN {}\n", format_fan_out(pending)));
+    }
     if let Some(warning) = ring_warning(ring) {
         out.push_str(&format!("  warning: {warning}\n"));
     }
@@ -339,6 +343,17 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 /// An age in seconds under two minutes, minutes under two hours, else hours.
+/// `fan-out pending: 3 markers, oldest 4 min`: the work a 1-1 JOIN's joined
+/// table changes left, which the target rows reading them wait on.
+fn format_fan_out(pending: &PendingFanOut) -> String {
+    format!(
+        "fan-out pending: {} marker{}, oldest {}",
+        pending.count,
+        if pending.count == 1 { "" } else { "s" },
+        format_age(pending.oldest_age)
+    )
+}
+
 fn format_age(age: std::time::Duration) -> String {
     let secs = age.as_secs();
     if secs < 120 {
@@ -384,6 +399,7 @@ struct StatusWarnings {
     source_index_gaps: Vec<SourceIndexGap>,
     extreme_index_gaps: Vec<ExtremeIndexGap>,
     join: Option<JoinStatus>,
+    pending_fan_out: Option<PendingFanOut>,
     paused_upstream_columns: Vec<String>,
     /// The definition's own paused columns: its fuse tripped, or `PAUSE
     /// TRANSFORM t.col` froze it, or it reads one that is paused. The
@@ -547,6 +563,11 @@ fn format_definitions(definitions: &[(DefinitionSummary, StatusWarnings)]) -> St
             // alone would hide it.
             for column in &warnings.paused_columns {
                 line.push_str(&format_paused_column(column));
+            }
+            // Fan-out markers are work the drain owes the target, which the
+            // ring line doesn't count.
+            if let Some(pending) = &warnings.pending_fan_out {
+                line.push_str(&format!("    {}\n", format_fan_out(pending)));
             }
             // A JOIN's hidden tables and the size of its partials.
             if let Some(join) = &warnings.join {
@@ -816,6 +837,28 @@ mod tests {
         assert_eq!(
             format_ring(&Err("permission denied".to_string())),
             "Ring: unreadable: permission denied\n"
+        );
+    }
+
+    #[test]
+    fn pending_fan_out_shows_on_the_ring_line_and_the_definition() {
+        let pending = trellis::fixture!(PendingFanOut {
+            count: 18_156,
+            oldest_age: Duration::from_secs(4 * 3600),
+        });
+        let mut status = ring(65536, None, None);
+        status.pending_fan_out = Some(pending.clone());
+        assert_eq!(
+            format_ring(&Ok(status)),
+            "Ring: 64 kB; nothing undrained\nJOIN fan-out pending: 18156 markers, oldest 4 h\n"
+        );
+        let one = trellis::fixture!(PendingFanOut {
+            count: 1,
+            oldest_age: Duration::from_secs(5)
+        });
+        assert_eq!(
+            format_fan_out(&one),
+            "fan-out pending: 1 marker, oldest 5 s"
         );
     }
 

@@ -75,7 +75,8 @@ Connect directly or through a session-mode pooler, never a transaction-mode one 
   ring (`Trellis.RingStatus`, with a `Trellis.RingWarning`), also on a
   `self_check` report; `ring_status/1` reads the same without a transform
   ([status reference: `ring`](../../docs/status-reference.md#ring)). The
-  ring's age is `oldest_undrained_age_ms`, in whole milliseconds.
+  ring's age is `oldest_undrained_age_ms` and its pending JOIN fan-out's is
+  `oldest_fan_out_age_ms`, in whole milliseconds.
 - `quarantined/1`, `quarantine_status/2`, `sample_quarantined/3`,
   `poisoned_since/2`: the quarantine reads. Resuming is a statement.
   `release_key/4` releases one key a transform holds, once its cause is

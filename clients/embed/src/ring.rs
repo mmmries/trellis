@@ -19,6 +19,11 @@ pub struct PlainRingStatus {
     /// The age of the oldest change still to drain in whole milliseconds,
     /// saturating at `u64::MAX`; `None` when nothing is waiting.
     pub oldest_undrained_age_ms: Option<u64>,
+    /// Pending 1-1 JOIN fan-out markers, all transforms; `0` when none.
+    pub pending_fan_out: u64,
+    /// The age of the oldest of them in whole milliseconds, saturating at
+    /// `u64::MAX`; `None` when none is pending.
+    pub oldest_fan_out_age_ms: Option<u64>,
     /// The bound `bytes` is checked against; `0` checks none.
     pub warn_bytes: u64,
     /// Set when the ring is large or old; see [`RingStatus::warning`].
@@ -47,6 +52,11 @@ impl From<&RingStatus> for PlainRingStatus {
             oldest_undrained_age_ms: ring
                 .oldest_undrained_age
                 .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+            pending_fan_out: ring.pending_fan_out.as_ref().map_or(0, |p| p.count),
+            oldest_fan_out_age_ms: ring
+                .pending_fan_out
+                .as_ref()
+                .map(|p| u64::try_from(p.oldest_age.as_millis()).unwrap_or(u64::MAX)),
             warn_bytes: ring.warn_bytes,
             warning: ring.warning.as_ref().map(PlainRingWarning::from),
         }
@@ -108,6 +118,22 @@ mod tests {
         assert_eq!(idle.oldest_undrained_age_ms, None);
         let ancient = PlainRingStatus::from(&ring(Some(Duration::MAX), None));
         assert_eq!(ancient.oldest_undrained_age_ms, Some(u64::MAX));
+        assert_eq!(
+            (idle.pending_fan_out, idle.oldest_fan_out_age_ms),
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn pending_fan_out_crosses_as_a_count_and_whole_milliseconds() {
+        let mut status = ring(None, None);
+        status.pending_fan_out = Some(trellis::fixture!(PendingFanOut {
+            count: 18_156,
+            oldest_age: Duration::from_micros(2_500_999),
+        }));
+        let plain = PlainRingStatus::from(&status);
+        assert_eq!(plain.pending_fan_out, 18_156);
+        assert_eq!(plain.oldest_fan_out_age_ms, Some(2_500));
     }
 
     #[test]
