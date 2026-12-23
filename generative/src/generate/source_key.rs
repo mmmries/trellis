@@ -100,10 +100,17 @@ pub struct KeyDraw {
     pub moves: Vec<Option<Key>>,
 }
 
-/// The key columns' names: `k0`, `k1`, apart from every generated column's
-/// `c<n>`.
+/// The key columns' names: `k0`, `K1`, apart from every generated column's
+/// `c<n>`. A two-column key spells its second part in upper case so the pair
+/// sorts one way under `C` (`K1` first) and the other under an ICU collation
+/// (`k0` first), which a key match that sorts names under the column
+/// collation gets wrong (#2501).
 pub fn key_column(index: usize) -> String {
-    format!("k{index}")
+    if index == 0 {
+        "k0".to_string()
+    } else {
+        format!("K{index}")
+    }
 }
 
 /// `program` with the source of its first definition read through a

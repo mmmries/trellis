@@ -85,6 +85,13 @@ pub const JOINED_TABLE: &str = super::join::JOINED_TABLE;
 /// position `p`.
 pub const JOINED_TABLES: [&str; 4] = [JOINED_TABLE, "jc", "jd", "je"];
 /// The most tables a star joins, the root included (#1459's cap).
+/// The two columns of the composite key on every joined table. They sort
+/// one way under `C` and the other under an ICU collation (`_` before digits
+/// there, after them in `C`), which a key match that sorts names under the
+/// column collation gets wrong (#2501).
+pub const COMPOSITE_A: &str = "line1";
+pub const COMPOSITE_B: &str = "line_id";
+
 pub const MAX_TABLES: usize = 1 + JOINED_TABLES.len();
 /// How many ids `ja` draws its rows' primary keys from. A row id comes back
 /// after a delete, so a key's `ja` rows are rewritten, deleted and
@@ -172,8 +179,8 @@ pub fn star_tables(tables: usize) -> Vec<Table> {
     let mut root = named(&[("t", int4), ("k", int8)]);
     root.extend((2..tables as u8).map(|p| (own_key_column(p), int8)));
     root.extend(named(&[
-        ("c1", int4),
-        ("c2", int4),
+        (COMPOSITE_A, int4),
+        (COMPOSITE_B, int4),
         ("s", ValueType::Text),
         ("x", int4),
     ]));
@@ -184,15 +191,15 @@ pub fn star_tables(tables: usize) -> Vec<Table> {
             &named(&[
                 ("t", int4),
                 ("u", int8),
-                ("c1", int4),
-                ("c2", int4),
+                (COMPOSITE_A, int4),
+                (COMPOSITE_B, int4),
                 ("s", ValueType::Text),
                 ("y", int4),
                 ("w", ValueType::Text),
             ]),
         );
         jb.unique_cols = vec!["u".to_string(), "s".to_string()];
-        jb.unique_sets = vec![vec!["c1".to_string(), "c2".to_string()]];
+        jb.unique_sets = vec![vec![COMPOSITE_A.to_string(), COMPOSITE_B.to_string()]];
         out.push(jb);
     }
     out
@@ -213,7 +220,7 @@ pub enum OnShape {
     PkPlusT,
     /// `ja.t = jb.t AND ja.k = jb.u`: the same over a unique column.
     UniquePlusT,
-    /// `ja.c1 = jb.c1 AND ja.c2 = jb.c2`: a composite unique key, either
+    /// `ja.line1 = jb.line1 AND ja.line_id = jb.line_id`: a composite unique key, either
     /// column of which may be `NULL`.
     Composite,
     /// `ja.s = jb.s`: a text key.
@@ -241,7 +248,11 @@ impl OnShape {
             OnShape::KeyUnique => format!("ja.{key} = {b}.u"),
             OnShape::PkPlusT => format!("ja.{key} = {b}.id AND ja.t = {b}.t"),
             OnShape::UniquePlusT => format!("ja.t = {b}.t AND ja.{key} = {b}.u"),
-            OnShape::Composite => format!("ja.c1 = {b}.c1 AND ja.c2 = {b}.c2"),
+            OnShape::Composite => {
+                format!(
+                    "ja.{COMPOSITE_A} = {b}.{COMPOSITE_A} AND ja.{COMPOSITE_B} = {b}.{COMPOSITE_B}"
+                )
+            }
             OnShape::Text => format!("ja.s = {b}.s"),
         }
     }
@@ -540,8 +551,8 @@ fn key_columns(joined: bool, key: Option<u8>, half_null: bool) -> Vec<(String, O
     };
     vec![
         ((if joined { "u" } else { "k" }).to_string(), big),
-        ("c1".to_string(), c1),
-        ("c2".to_string(), c2),
+        (COMPOSITE_A.to_string(), c1),
+        (COMPOSITE_B.to_string(), c2),
         ("s".to_string(), s),
     ]
 }
@@ -717,7 +728,7 @@ pub fn build_star_program(
                     let c2 = current
                         .filter(|_| !draw.half_null)
                         .map(|key| (key % 4).to_string());
-                    changes.push(("c2".to_string(), c2));
+                    changes.push((COMPOSITE_B.to_string(), c2));
                 }
                 if draw.columns & 8 != 0 || changes.is_empty() {
                     changes.push((value_col.to_string(), value));
@@ -2163,7 +2174,9 @@ mod tests {
             OnShape::KeyUnique => r#""ja"."k" = "jb"."u""#,
             OnShape::PkPlusT => r#""ja"."k" = "jb"."id" and "ja"."t" = "jb"."t""#,
             OnShape::UniquePlusT => r#""ja"."t" = "jb"."t" and "ja"."k" = "jb"."u""#,
-            OnShape::Composite => r#""ja"."c1" = "jb"."c1" and "ja"."c2" = "jb"."c2""#,
+            OnShape::Composite => {
+                r#""ja"."line1" = "jb"."line1" and "ja"."line_id" = "jb"."line_id""#
+            }
             OnShape::Text => r#""ja"."s" = "jb"."s""#,
         };
         let fields = [
@@ -2535,7 +2548,8 @@ mod tests {
                     };
                     jb_writes += 1;
                     let row = &live[1][&id];
-                    half_null_writes += usize::from(row["c1"].is_some() && row["c2"].is_none());
+                    half_null_writes +=
+                        usize::from(row[COMPOSITE_A].is_some() && row[COMPOSITE_B].is_none());
                     if let Some(key) = &keyed {
                         let key_of = |row: &Row| -> Vec<Option<String>> {
                             key.columns.iter().map(|c| row[c].clone()).collect()
@@ -2548,7 +2562,7 @@ mod tests {
                         }
                         continue;
                     }
-                    for set in [&["u"][..], &["s"], &["c1", "c2"]] {
+                    for set in [&["u"][..], &["s"], &[COMPOSITE_A, COMPOSITE_B]] {
                         let key: Option<Vec<&String>> =
                             set.iter().map(|c| row[*c].as_ref()).collect();
                         let Some(key) = key else { continue };
@@ -2701,7 +2715,20 @@ mod tests {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(ja, ["id", "t", "k", "k2", "k3", "c1", "c2", "s", "x"]);
+        assert_eq!(
+            ja,
+            [
+                "id",
+                "t",
+                "k",
+                "k2",
+                "k3",
+                COMPOSITE_A,
+                COMPOSITE_B,
+                "s",
+                "x"
+            ]
+        );
         let Op::Insert { row, .. } = &program.ops[0] else {
             panic!("{:?}", program.ops[0])
         };

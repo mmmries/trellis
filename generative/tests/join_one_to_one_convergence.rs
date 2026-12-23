@@ -80,8 +80,9 @@ use generative::generate::join::{
     build_coverage,
 };
 use generative::generate::join_one_to_one::{
-    OnShape, OneToOneField, OneToOneOpDraw, OneToOneSpec, StarCase, joined_key_case_strategy,
-    one_to_one_case, one_to_one_case_strategy, star_case_strategy, star_tier_enabled,
+    COMPOSITE_A, COMPOSITE_B, OnShape, OneToOneField, OneToOneOpDraw, OneToOneSpec, StarCase,
+    joined_key_case_strategy, one_to_one_case, one_to_one_case_strategy, star_case_strategy,
+    star_tier_enabled,
 };
 use generative::invariant::{self, Clause, InRunInvariant};
 use generative::model::Op;
@@ -162,7 +163,7 @@ impl OneToOneCoverage {
             }
             if let Some(row) = row {
                 let null = |column: &str| row.iter().any(|(c, v)| c == column && v.is_none());
-                self.null_keys += usize::from(null("c1") || null("c2") || null("s"));
+                self.null_keys += usize::from(null(COMPOSITE_A) || null(COMPOSITE_B) || null("s"));
             }
         }
         let builds = build_coverage(&case.program, &case.plan);
