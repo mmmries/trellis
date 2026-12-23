@@ -113,6 +113,6 @@ module mainly writes. Hidden per-definition tables are in the
 | `staging::self_check`, `staging::self_check_job` | The audit and its background job. | `self_check_jobs` |
 | `staging::self_check_groups`, `staging::self_check_joins`, `staging::self_check_join_one_to_one` | The audit of each target shape. | |
 | `staging::self_check_keyset`, `staging::self_check_ring`, `staging::capture_audit` | Keyset paging, the unapplied ring rows, the capture audit. | |
-| `staging::status_gauges`, `staging::join_status`, `staging::join_one_to_one_status` | Status and liveness gauges. | |
+| `staging::status_gauges`, `staging::join_status`, `staging::join_one_to_one_status`, `staging::fan_out_status` | Status and liveness gauges; pending 1-1 `JOIN` fan-out. | |
 | `staging::error` | The module's error type. | |
 | `staging::golden_sql`, `staging::keyset_golden`, `staging::interleave` | Test support: golden SQL and pause points. | |
