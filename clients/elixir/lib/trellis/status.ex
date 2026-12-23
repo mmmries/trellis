@@ -766,10 +766,12 @@ defmodule Trellis.RingStatus do
   `ring` report it: its size in bytes (`bytes`), the age of its oldest
   undrained change in milliseconds (`oldest_undrained_age_ms`, `nil` when
   none is waiting), the pending 1-1 JOIN fan-out markers across transforms
-  (`pending_fan_out`) and the age of the oldest in milliseconds
-  (`oldest_fan_out_age_ms`, `nil` when none is pending), the bound `bytes` is checked against (`warn_bytes`, the
-  handle's `:ring_warn_bytes`) and a `warning` (a `Trellis.RingWarning`,
-  `nil` when there is none). Report-only: nothing is paused or slowed. The
+  (`pending_fan_out`) and the age of the earliest source change they hold
+  back in milliseconds (`oldest_fan_out_age_ms`, `nil` when none is pending
+  or none knows its time), the bound `bytes` is checked against
+  (`warn_bytes`, the handle's `:ring_warn_bytes`) and a `warning` (a
+  `Trellis.RingWarning`, `nil` when there is none). Report-only: nothing is
+  paused or slowed. The
   [status reference](docs/status-reference.md#ring) owns the meanings.
   """
 

@@ -126,6 +126,7 @@ fn sql(sample_pages: u32) -> String {
     });
     let prefix = pending_prefix_sql();
     let (newest, age) = (NEWEST_FENCE_CTE, oldest_undrained_age_sql());
+    let fan_out = super::fan_out_status::AGGREGATE_SQL;
     format!(
         "with pfx as materialized ({prefix}), \
               {newest} \
@@ -134,10 +135,9 @@ fn sql(sample_pages: u32) -> String {
                 {age} as age, \
                 (select extract(epoch from now() - min(k.rotated_at))::float8 \
                  from ring_slots k where k.state = 'retiring') as reclaim_age, \
-                (select count(*) from join1_fan_out) as fan_out_pending, \
-                (select extract(epoch from now() - min(created_at))::float8 \
-                 from join1_fan_out) as fan_out_age \
+                f.* \
          from ({slots}) r \
+         cross join (select {fan_out} from join1_fan_out) f \
          cross join (select coalesce(array_agg(state), '{{}}') as states, \
                             coalesce(array_agg(n), '{{}}') as counts \
                      from (select state, count(*) as n from segments group by state) q) c"
@@ -299,8 +299,9 @@ mod tests {
         );
     }
 
-    /// Pending fan-out markers read as a count and the oldest's age, which the
-    /// ring's own age doesn't show.
+    /// Pending fan-out markers read as a count and the age of their earliest
+    /// source change, which the ring's own age doesn't show; a marker without
+    /// a source-change time counts but doesn't age.
     #[tokio::test]
     async fn pending_fan_out_markers_read_with_the_oldest_age() {
         let cluster = testkit::TestCluster::start();
@@ -311,7 +312,7 @@ mod tests {
              insert into transform_definitions \
              (target_table, source_table, source_version, definition_text, status) \
              values ('public.t1', 'public.s', 1, 'TRANSFORM t1 FROM s SELECT a AS a', 'live'); \
-             insert into join1_fan_out (transform_id, join_key, seg_seq, created_at) \
+             insert into join1_fan_out (transform_id, join_key, seg_seq, src_changed) \
              select id, '{1}', 1, now() - interval '4 hours' from transform_definitions; \
              insert into join1_fan_out (transform_id, join_key, seg_seq) \
              select id, '{2}', 1 from transform_definitions",
@@ -322,6 +323,15 @@ mod tests {
         assert_eq!(ring.fan_out_pending, 2);
         assert!(ring.fan_out_oldest_age >= Duration::from_secs(4 * 3600));
         assert_eq!(ring.oldest_undrained_age, Duration::ZERO);
+
+        conn.batch_execute("update join1_fan_out set src_changed = null")
+            .await
+            .expect("unknown times");
+        let ring = read(&conn).await.expect("read").ring;
+        assert_eq!(
+            (ring.fan_out_pending, ring.fan_out_oldest_age),
+            (2, Duration::ZERO)
+        );
     }
 
     /// While batch `P + 1` is the active one, untagged as a fence-only seal

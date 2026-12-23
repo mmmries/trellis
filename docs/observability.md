@@ -155,11 +155,6 @@ below, and the histograms above, also carries the `trellis_instance` label
   state (ties to [the staging ring](staging-and-claiming/02-the-staging-ring.md)),
   chosen over a per-transform depth gauge for lower cost. The staging worker
   counts them every 5 s (`housekeeping_interval`).
-* `join1_fan_out_pending` and `join1_fan_out_oldest_age_seconds` — the
-  pending 1-1 `JOIN` fan-out markers and the age of the oldest, read by the
-  same statement. The ring gauges don't count them: a target can be stale
-  behind them while the ring is empty. The age is 0 while none is pending
-  ([`pending_fan_out`](status-reference.md#pending_fan_out)).
 * `ring_rows`, `ring_bytes`, `ring_oldest_undrained_age_seconds`,
   `ring_reclaim_age_seconds` and `ring_undrained_bytes{source_table}` — the
   staging ring's backlog, read by the
@@ -192,6 +187,13 @@ below, and the histograms above, also carries the `trellis_instance` label
     the batches below it have drained too, and the active batch always
     counts. A table whose rows have all drained reads 0 for one read, then
     its series expires. The split shows which tables hold the backlog.
+
+* `join_fan_out_pending` and `join_fan_out_oldest_age_seconds` — the pending
+  1-1 `JOIN` fan-out markers and the age of the earliest source change they
+  hold back, read by the same statement. The ring gauges don't count them: a
+  target can be stale behind them while the ring is empty. The age is 0 while
+  none is pending or none knows its source change's time
+  ([`pending_fan_out`](status-reference.md#pending_fan_out)).
 
 * `ring_slot_unindexed{slot}` — 1 for a ring slot without a valid
   [`row_txid` index](staging-and-claiming/02-the-staging-ring.md#the-objects),
@@ -257,7 +259,7 @@ the new leader's series side by side for up to 60 s.
 | A column's fuse tripped | `max by (trellis_instance) (trellis_quarantined_columns) > 0` |
 | A definition reads a paused column | `max by (trellis_instance) (trellis_definitions_reading_paused_columns) > 0` |
 | The pipeline is behind | `max by (trellis_instance) (trellis_ring_oldest_undrained_age_seconds) > 60` |
-| A JOIN fan-out is stuck | `max by (trellis_instance) (trellis_join1_fan_out_oldest_age_seconds) > 300` |
+| A JOIN fan-out is stuck | `max by (trellis_instance) (trellis_join_fan_out_oldest_age_seconds) > 300` |
 | The ring is large | `max by (trellis_instance) (trellis_ring_bytes) > 1073741824` |
 | Reclaim is waiting (a dump or an old transaction) | `max by (trellis_instance) (trellis_ring_reclaim_age_seconds) > 300` |
 | No staging worker | `sum by (trellis_instance) (trellis_staging_leader) < 1 or absent(trellis_staging_leader)` |

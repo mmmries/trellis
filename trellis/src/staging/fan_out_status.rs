@@ -1,7 +1,12 @@
 //! The pending 1-1 JOIN fan-out markers (`join1_fan_out`) `status` and the
-//! `trellis_join1_fan_out_*` gauges report: how many wait and how long the
-//! oldest has. A marker is work the drain has yet to do on a target, which
-//! the ring's own undrained age doesn't show.
+//! `trellis_join_fan_out_*` gauges report: how many wait, and the age of the
+//! oldest source change they hold back. A marker is work the drain has yet to
+//! do on a target, which the ring's own undrained age doesn't show.
+//!
+//! The age reads the markers' `src_changed`, the earliest source change each
+//! one's remaining rows don't reflect yet, which a marker written again keeps.
+//! A marker staged by a build or a re-derive has none and counts without
+//! aging.
 
 use std::time::Duration;
 
@@ -13,21 +18,23 @@ use tokio_postgres::GenericClient;
 pub struct PendingFanOut {
     /// How many markers are pending.
     pub count: u64,
-    /// How long the oldest has waited since it was first written.
-    pub oldest_age: Duration,
+    /// The age of the earliest source change they hold back: how long the
+    /// target rows behind them have been stale. `None` when no pending marker
+    /// knows its source change's time (one a build or a re-derive staged).
+    pub oldest_age: Option<Duration>,
 }
 
 /// The aggregate columns every read selects: the count and the oldest age in
-/// seconds (null when none).
+/// seconds (null when no marker has a source-change time).
 pub(crate) const AGGREGATE_SQL: &str =
-    "count(*), extract(epoch from now() - min(created_at))::float8";
+    "count(*), extract(epoch from now() - min(src_changed))::float8";
 
 /// A [`PendingFanOut`] from [`AGGREGATE_SQL`]'s columns; `None` when none
 /// are pending.
 pub(crate) fn from_aggregate(count: i64, age: Option<f64>) -> Option<PendingFanOut> {
     (count > 0).then(|| PendingFanOut {
         count: count as u64,
-        oldest_age: Duration::from_secs_f64(age.unwrap_or(0.0).max(0.0)),
+        oldest_age: age.map(|age| Duration::from_secs_f64(age.max(0.0))),
     })
 }
 
@@ -59,8 +66,9 @@ pub(crate) async fn for_transform(
 mod tests {
     use super::*;
 
-    /// Markers count per transform and overall, each aged from its first
-    /// write, and a marker written again keeps its first time.
+    /// Markers count per transform and overall, aged from the earliest source
+    /// change they hold back; one without a source-change time counts but
+    /// doesn't age.
     #[tokio::test]
     async fn markers_report_their_count_and_the_oldest_age() {
         let cluster = testkit::TestCluster::start();
@@ -85,10 +93,12 @@ mod tests {
             .map(|r| r.get(0))
             .collect();
         conn.batch_execute(&format!(
-            "insert into join1_fan_out (transform_id, join_key, seg_seq, created_at) values \
+            "insert into join1_fan_out (transform_id, join_key, seg_seq, src_changed) values \
                ({a}, '{{1}}', 1, now() - interval '10 minutes'), \
                ({a}, '{{2}}', 1, now() - interval '1 minute'), \
-               ({b}, '{{1}}', 1, now() - interval '2 minutes')",
+               ({a}, '{{3}}', 1, null), \
+               ({b}, '{{1}}', 1, now() - interval '2 minutes'), \
+               ({b}, '{{2}}', 1, null)",
             a = ids[0],
             b = ids[1],
         ))
@@ -96,17 +106,27 @@ mod tests {
         .expect("markers");
 
         let overall = all(&**conn).await.expect("read").expect("pending");
-        assert_eq!(overall.count, 3);
-        assert!(overall.oldest_age >= Duration::from_secs(600));
+        assert_eq!(overall.count, 5);
+        assert!(overall.oldest_age.expect("aged") >= Duration::from_secs(600));
         let second = for_transform(&**conn, ids[1])
             .await
             .expect("read")
             .expect("pending");
-        assert_eq!(second.count, 1);
-        assert!(
-            second.oldest_age >= Duration::from_secs(120)
-                && second.oldest_age < Duration::from_secs(600)
-        );
+        assert_eq!(second.count, 2);
+        let age = second.oldest_age.expect("aged");
+        assert!(age >= Duration::from_secs(120) && age < Duration::from_secs(600));
         assert_eq!(for_transform(&**conn, 0).await.expect("read"), None);
+
+        conn.batch_execute(&format!(
+            "update join1_fan_out set src_changed = null where transform_id = {}",
+            ids[1]
+        ))
+        .await
+        .expect("unknown times");
+        let unknown = for_transform(&**conn, ids[1])
+            .await
+            .expect("read")
+            .expect("pending");
+        assert_eq!((unknown.count, unknown.oldest_age), (2, None));
     }
 }

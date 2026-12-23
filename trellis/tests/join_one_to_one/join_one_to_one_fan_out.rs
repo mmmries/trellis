@@ -444,15 +444,19 @@ async fn a_changes_on_a_half_done_key_are_exact() {
 }
 
 /// A second `b` change on a key with a pending fan-out sets its cursor back
-/// to the key's start and keeps the earliest origin: the rows behind the
-/// cursor joined the first change, and every row must join the second.
+/// to the key's start and keeps the earliest origin and source-change time
+/// (the age `status` reports): the rows behind the cursor joined the first
+/// change, and every row must join the second.
 #[tokio::test]
 async fn a_second_b_change_on_a_pending_key_resets_its_cursor() {
     for kind in KINDS {
         let mut d = start(kind).await;
         step(&mut d, "update public.b set w = 900 where id = 1").await;
         let after_first = token(&d).await;
-        let origin = d.rows("select origin_lsn from join1_fan_out").await;
+        let origin = d
+            .rows("select origin_lsn, src_changed from join1_fan_out where src_changed is not null")
+            .await;
+        assert_eq!(origin.len(), 1, "{kind:?}: the marker knows its time");
         one_chunk(&d).await;
         one_chunk(&d).await;
         assert_eq!(markers(&d, kind).await, ["({10},1,4)"], "{kind:?}");
@@ -463,7 +467,8 @@ async fn a_second_b_change_on_a_pending_key_resets_its_cursor() {
             "{kind:?}: the second change reset the cursor"
         );
         assert_eq!(
-            d.rows("select origin_lsn from join1_fan_out").await,
+            d.rows("select origin_lsn, src_changed from join1_fan_out")
+                .await,
             origin,
             "{kind:?}: the marker keeps the first change's origin"
         );

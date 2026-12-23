@@ -342,18 +342,22 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// An age in seconds under two minutes, minutes under two hours, else hours.
 /// `fan-out pending: 3 markers, oldest 4 min`: the work a 1-1 JOIN's joined
-/// table changes left, which the target rows reading them wait on.
+/// table changes left, which the target rows reading them wait on. No age
+/// when none of the markers knows its source change's time.
 fn format_fan_out(pending: &PendingFanOut) -> String {
+    let oldest = pending
+        .oldest_age
+        .map(|age| format!(", oldest {}", format_age(age)))
+        .unwrap_or_default();
     format!(
-        "fan-out pending: {} marker{}, oldest {}",
+        "fan-out pending: {} marker{}{oldest}",
         pending.count,
         if pending.count == 1 { "" } else { "s" },
-        format_age(pending.oldest_age)
     )
 }
 
+/// An age in seconds under two minutes, minutes under two hours, else hours.
 fn format_age(age: std::time::Duration) -> String {
     let secs = age.as_secs();
     if secs < 120 {
@@ -844,7 +848,7 @@ mod tests {
     fn pending_fan_out_shows_on_the_ring_line_and_the_definition() {
         let pending = trellis::fixture!(PendingFanOut {
             count: 18_156,
-            oldest_age: Duration::from_secs(4 * 3600),
+            oldest_age: Some(Duration::from_secs(4 * 3600)),
         });
         let mut status = ring(65536, None, None);
         status.pending_fan_out = Some(pending.clone());
@@ -854,12 +858,17 @@ mod tests {
         );
         let one = trellis::fixture!(PendingFanOut {
             count: 1,
-            oldest_age: Duration::from_secs(5)
+            oldest_age: Some(Duration::from_secs(5))
         });
         assert_eq!(
             format_fan_out(&one),
             "fan-out pending: 1 marker, oldest 5 s"
         );
+        let unaged = trellis::fixture!(PendingFanOut {
+            count: 2,
+            oldest_age: None
+        });
+        assert_eq!(format_fan_out(&unaged), "fan-out pending: 2 markers");
     }
 
     #[test]

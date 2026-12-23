@@ -21,8 +21,9 @@ pub struct PlainRingStatus {
     pub oldest_undrained_age_ms: Option<u64>,
     /// Pending 1-1 JOIN fan-out markers, all transforms; `0` when none.
     pub pending_fan_out: u64,
-    /// The age of the oldest of them in whole milliseconds, saturating at
-    /// `u64::MAX`; `None` when none is pending.
+    /// The age of the earliest source change they hold back in whole
+    /// milliseconds, saturating at `u64::MAX`; `None` when none is pending
+    /// or none knows its source change's time.
     pub oldest_fan_out_age_ms: Option<u64>,
     /// The bound `bytes` is checked against; `0` checks none.
     pub warn_bytes: u64,
@@ -56,7 +57,8 @@ impl From<&RingStatus> for PlainRingStatus {
             oldest_fan_out_age_ms: ring
                 .pending_fan_out
                 .as_ref()
-                .map(|p| u64::try_from(p.oldest_age.as_millis()).unwrap_or(u64::MAX)),
+                .and_then(|p| p.oldest_age)
+                .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
             warn_bytes: ring.warn_bytes,
             warning: ring.warning.as_ref().map(PlainRingWarning::from),
         }
@@ -129,7 +131,7 @@ mod tests {
         let mut status = ring(None, None);
         status.pending_fan_out = Some(trellis::fixture!(PendingFanOut {
             count: 18_156,
-            oldest_age: Duration::from_micros(2_500_999),
+            oldest_age: Some(Duration::from_micros(2_500_999)),
         }));
         let plain = PlainRingStatus::from(&status);
         assert_eq!(plain.pending_fan_out, 18_156);

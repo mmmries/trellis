@@ -230,7 +230,7 @@ pub mod plant {
 /// this crate. A harness test builds one with [`fixture!`](crate::fixture):
 /// the sample, with the named fields overwritten.
 pub mod fixtures {
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     use crate::{
         BackfillFailure, BelowCatalogFloor, CaptureFailure, CaptureFailureKind, CaptureWait,
@@ -316,7 +316,7 @@ pub mod fixtures {
     pub fn PendingFanOut() -> PendingFanOut {
         PendingFanOut {
             count: 0,
-            oldest_age: Duration::ZERO,
+            oldest_age: None,
         }
     }
 
