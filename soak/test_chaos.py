@@ -940,7 +940,7 @@ class Surface(unittest.TestCase):
 
     def test_mid_run_oracle_skips_outside_an_idle(self):
         for left in (None, 60.0):  # under load, or an idle an earlier step overran
-            h = mock.Mock(dropped=set(), oracle_failed=False)
+            h = mock.Mock(dropped=set(), oracle_failed=False, oracles_skipped=0)
             with (
                 mock.patch.object(chaos, "idle_secs_left", return_value=left),
                 mock.patch.object(chaos, "wait_drained") as drained,
@@ -949,6 +949,7 @@ class Surface(unittest.TestCase):
             drained.assert_not_called()
             h.fail.assert_not_called()
             self.assertIn("SKIPPED", h.event.call_args.args[0])
+            self.assertEqual(h.oracles_skipped, 1)
 
     def test_idle_secs_left(self):
         h = mock.Mock(timeline=(1000.0, [("steady", 100, 10), ("idle", 300, 0), ("steady", 100, 10)]))

@@ -83,6 +83,7 @@ class Harness:
         self.probes = []  # {"epoch", "segment", "tag", "latency", "error"}
         self.step_log = []  # (epoch, step text)
         self.oracle_failed = False  # a mid-run `oracle` step found a diff
+        self.oracles_skipped = 0  # mid-run `oracle` steps that found no quiet point
         self.dropped = set()  # defs.txt targets a `drop:` step dropped and no `define:` brought back
         self.new_bin = None  # what `handover:candidate` starts (run --new-bin)
         for d in (self.sock, self.pids, self.run_dir, os.path.join(root, "tmp")):
@@ -1255,6 +1256,7 @@ def oracle_step(h, max_secs="900"):
     left = idle_secs_left(h)
     if left is None or left < ORACLE_MIN_IDLE_SECS:
         h.event(f"mid-run oracle SKIPPED: not in an idle with {ORACLE_MIN_IDLE_SECS}s left ({left})")
+        h.oracles_skipped += 1
         return
     t0, budget = time.time(), min(secs(max_secs), left - 5)
     undrained = wait_drained(h, budget)
@@ -2273,6 +2275,7 @@ def cmd_run(args):
             f"peak RSS {h.peak_rss_kb / 1024:.0f} MB, peak age {h.peak_age:.0f}s; load err {totals['err']}"
             + (f"; failures: {'; '.join(h.failures)}" if h.failures else "")
             + (f"; gates logged, not applied: {'; '.join(unapplied)}" if unapplied else "")
+            + (f"; {h.oracles_skipped} mid-run oracles SKIPPED (no quiet point)" if h.oracles_skipped else "")
             + f"; {short}"
         )
     except BaseException as exc:
