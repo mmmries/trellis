@@ -274,7 +274,9 @@ pub struct HeldShare {
 }
 
 /// Reads the buckets `claimed_by` holds on `seg_seq` from `seg_claims`,
-/// never recomputed, with the batch's own fixed `bucket_count`.
+/// never recomputed, with the batch's own fixed `bucket_count`. The caller
+/// holds the segment row's lock from [`claim`], so a prune can't have
+/// deleted the row.
 pub async fn held_share(
     client: &impl GenericClient,
     seg_seq: i64,

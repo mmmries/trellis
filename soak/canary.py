@@ -561,7 +561,8 @@ def converge(c, h, secs=None):
             states = {k.removeprefix("public."): v for k, v in chaos.definition_states(h).items()}
         except subprocess.CalledProcessError as exc:
             states = {"(catalog)": (exc.stderr or "").strip()[:200]}
-        diffs = chaos.oracle(h, oracle_parts(c.targets())) if all(s == "live" for s in states.values()) else None
+        undrained = chaos.wait_drained(h, 0) if all(s == "live" for s in states.values()) else "not live"
+        diffs = chaos.oracle(h, oracle_parts(c.targets())) if undrained is None else None
         if diffs is not None and not any(diffs.values()) and set(states) == set(c.targets()):
             return [], time.time() - t0
         if time.time() - t0 > secs:
@@ -569,6 +570,8 @@ def converge(c, h, secs=None):
             out = []
             if not_live or set(states) != set(c.targets()):
                 out.append(f"definitions not live after {secs}s: {not_live or states}")
+            if undrained and undrained != "not live":
+                out.append(undrained.replace("after 0s", f"after {secs}s"))
             if diffs is not None:
                 out.append(f"oracle differs after {secs}s: {diffs}")
             if not out:

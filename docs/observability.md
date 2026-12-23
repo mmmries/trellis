@@ -66,7 +66,8 @@ follow:
 The two histograms are:
 
 * `trellis_transform_latency_seconds{transform}` — per-transform latency, one
-  observation per folded change.
+  observation per folded change, and one per target row a 1-1 `JOIN`'s
+  deferred fan-out rewrites, from the oldest source change it carries.
 * `trellis_end_to_end_latency_seconds{transform}` — end-to-end latency, recorded
   only for a terminal transform (one whose target nothing else reads), summed
   across every source feeding it, and never for an intermediate hop.
@@ -175,7 +176,11 @@ below, and the histograms above, also carries the `trellis_instance` label
     fully drained has waited since its seal, as of the read. When that batch
     is the active one, it is the active batch's age once a committed row is
     in no fence (a seal is due), and 0 otherwise: an open transaction adds no
-    age. Between two reads the gauge holds its last value.
+    age. A pending 1-1 `JOIN` fan-out that has waited longer, from the oldest
+    source change it carries, sets it instead: its target rows are stale while
+    the ring may be empty
+    ([`pending_fan_out`](status-reference.md#pending_fan_out)). Between two
+    reads the gauge holds its last value.
   * `ring_reclaim_age_seconds` is how long the oldest `retiring` ring slot has
     waited to be truncated since its rotation, and 0 while none is. It grows
     while a ring writer still open from before the rotation, or a row not

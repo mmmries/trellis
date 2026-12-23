@@ -18,6 +18,7 @@ pub mod claim;
 pub mod converge;
 pub(crate) mod drift_memo;
 pub mod error;
+pub(crate) mod fan_out_status;
 pub mod fold;
 #[cfg(test)]
 pub(crate) mod golden_sql;
@@ -182,6 +183,7 @@ pub use seal::{Rotation, rotate_if_due, seal_if_due};
 // out: `lib.rs` reaches it by its qualified path, so a flat re-export would
 // be unused.
 pub use capture_audit::CaptureFault;
+pub use fan_out_status::PendingFanOut;
 pub use holdup::DrainFailure;
 pub use join_one_to_one_status::{FanOutWarning, OneToOneBuildStep};
 pub use join_status::{

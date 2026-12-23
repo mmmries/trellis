@@ -251,11 +251,13 @@ class ValuesTest < Minitest::Test
       correcting: [], paused_upstream_columns: [], build_wait_xid: nil,
       version_handover: nil, below_catalog_floor: nil, maintenance_refusals: [], join: nil,
       floor: "0.2.0", filter: nil,
-      ring: { bytes: 3_221_225_472, oldest_undrained_age_ms: 540_000, warn_bytes: 1_073_741_824,
+      ring: { bytes: 3_221_225_472, oldest_undrained_age_ms: 540_000, pending_fan_out: 3,
+              oldest_fan_out_age_ms: 7_000, warn_bytes: 1_073_741_824,
               warning: { kind: :drain_behind, tables: ["public.orders"], writers: [], lockers: [] } }
     )
     assert_equal Trellis::RingStatus.new(
-      bytes: 3_221_225_472, oldest_undrained_age_ms: 540_000, warn_bytes: 1_073_741_824,
+      bytes: 3_221_225_472, oldest_undrained_age_ms: 540_000, pending_fan_out: 3,
+      oldest_fan_out_age_ms: 7_000, warn_bytes: 1_073_741_824,
       warning: Trellis::RingWarning.new(kind: :drain_behind, tables: ["public.orders"],
                                         writers: [], lockers: [])
     ), status.ring
@@ -263,6 +265,7 @@ class ValuesTest < Minitest::Test
 
   def test_a_ring_with_no_warning_and_nothing_waiting_has_nil_for_both
     ring = Trellis::RingStatus.from_native(bytes: 8192, oldest_undrained_age_ms: nil,
+                                           pending_fan_out: 0, oldest_fan_out_age_ms: nil,
                                            warn_bytes: 0, warning: nil)
     assert_nil ring.oldest_undrained_age_ms
     assert_nil ring.warning
@@ -272,7 +275,8 @@ class ValuesTest < Minitest::Test
     report = Trellis::SelfCheckReport.from_native(
       target: "order_totals", outcome: :converged, status: nil, divergences: [], rows_compared: 1,
       truncated: false, checked_through: "0/1", held_keys: nil, drain_failures: [],
-      ring: { bytes: 8192, oldest_undrained_age_ms: nil, warn_bytes: 1,
+      ring: { bytes: 8192, oldest_undrained_age_ms: nil, pending_fan_out: 0,
+              oldest_fan_out_age_ms: nil, warn_bytes: 1,
               warning: { kind: :reclaim_waiting, tables: [], writers: ["pid 7"], lockers: ["pid 9"] } }
     )
     assert_equal %w[pid\ 7], report.ring.warning.writers

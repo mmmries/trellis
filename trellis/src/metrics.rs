@@ -526,7 +526,7 @@ fn describe_metrics() {
         metrics::Unit::Seconds,
         "How long the staging ring's oldest batch not fully drained has waited since its seal; \
          for the active batch, since it became active once it holds a row, and 0 while it \
-         holds none."
+         holds none. A pending 1-1 JOIN fan-out counts from its oldest source change."
     );
     metrics::describe_gauge!(
         RING_RECLAIM_AGE_METRIC,
@@ -656,8 +656,9 @@ pub(crate) struct RingGauges {
     pub(crate) rows: u64,
     /// Bytes on disk of all four slots, heap and index.
     pub(crate) bytes: u64,
-    /// How long the oldest batch that has not fully drained has waited, as
-    /// of the read (`staging::ring_gauges`). `ZERO` when none waits.
+    /// How long the oldest batch that has not fully drained, or the oldest
+    /// source change a pending 1-1 JOIN fan-out holds back, has waited, as of
+    /// the read (`staging::ring_gauges`). `ZERO` when none waits.
     pub(crate) oldest_undrained_age: Duration,
     /// How long the oldest `retiring` ring slot has waited since its
     /// rotation, as of the read. `ZERO` when no slot is retiring.

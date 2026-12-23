@@ -1255,7 +1255,9 @@ The actions, cheapest-first (every one below is built):
    the upstream excuses its readers, whose repair backfills the head of the
    chain. A reader that reports `catching_up` because its upstream is paused
    isn't silently wrong: it is judged once the upstream's `RESUME` has run,
-   and stays excused only while that `RESUME` refuses.
+   and stays excused only while that `RESUME` refuses. A reader its
+   upstream's rebuild pauses (a column it joins on changed type) is judged
+   as any paused definition.
    An `ALTER COLUMN TYPE` changes the model's column type with it, which the
    oracle reads; a key column's value-changing rewrite, a column renamed
    away, dropped or made generated, and the table renamed away for good, are

@@ -626,6 +626,8 @@ defmodule Trellis.StatusTest do
     ring = %{
       bytes: 3_221_225_472,
       oldest_undrained_age_ms: 5_400_000_000,
+      pending_fan_out: 3,
+      oldest_fan_out_age_ms: 7_000,
       warn_bytes: 1_073_741_824,
       warning: %{
         kind: :drain_behind,
@@ -638,6 +640,8 @@ defmodule Trellis.StatusTest do
     assert Trellis.RingStatus.from_native(ring) == %Trellis.RingStatus{
              bytes: 3_221_225_472,
              oldest_undrained_age_ms: 5_400_000_000,
+             pending_fan_out: 3,
+             oldest_fan_out_age_ms: 7_000,
              warn_bytes: 1_073_741_824,
              warning: %Trellis.RingWarning{
                kind: :drain_behind,
@@ -647,7 +651,14 @@ defmodule Trellis.StatusTest do
              }
            }
 
-    idle = %{bytes: 8192, oldest_undrained_age_ms: nil, warn_bytes: 0, warning: nil}
+    idle = %{
+      bytes: 8192,
+      oldest_undrained_age_ms: nil,
+      pending_fan_out: 0,
+      oldest_fan_out_age_ms: nil,
+      warn_bytes: 0,
+      warning: nil
+    }
 
     assert %Trellis.RingStatus{oldest_undrained_age_ms: nil, warning: nil} =
              Trellis.RingStatus.from_native(idle)

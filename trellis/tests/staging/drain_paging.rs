@@ -1854,3 +1854,139 @@ async fn a_final_page_retried_after_its_commit_landed_rolls_back_as_claim_lost()
     assert_eq!(read_totals(&client).await, oracle_totals(&client).await);
     assert_eq!(charges_and_holdups(&client).await, (0, 0));
 }
+
+/// A drain listed a segment that peers drained and a retire pass pruned
+/// before it claimed: no `segments` row is left, so there is nothing to claim.
+#[tokio::test]
+async fn a_drain_of_a_pruned_segment_claims_nothing() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect(db.dsn()).await;
+    setup_aggregate(&db, &client).await;
+
+    insert_items(&client, &(1..=20).collect::<Vec<_>>()).await;
+    let first = seal(&mut client).await;
+    drain_all(&db.pool, first, 1000).await;
+    insert_items(&client, &(21..=40).collect::<Vec<_>>()).await;
+    let second = seal(&mut client).await;
+    drain_all(&db.pool, second, 1000).await;
+    trellis::staging::retire::retire_drained_segments(&mut client)
+        .await
+        .expect("retire pass");
+    let rows: i64 = client
+        .query_one(
+            "select count(*) from segments where seg_seq = $1",
+            &[&first],
+        )
+        .await
+        .expect("count segment rows")
+        .get(0);
+    assert_eq!(rows, 0, "the retire pass pruned the first segment's row");
+
+    let result = drain(&db.pool, first, "late", 1000, &mut DrainHooks::default()).await;
+    assert!(
+        matches!(result, Ok(None)),
+        "a pruned segment has nothing to claim: {result:?}"
+    );
+    assert_eq!(read_totals(&client).await, oracle_totals(&client).await);
+}
+
+/// The prune commits while the drain waits on the segment row's lock: the
+/// drain finds the row gone once the lock frees, and claims nothing.
+#[tokio::test]
+async fn a_drain_waiting_on_a_prune_of_its_segment_claims_nothing() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect(db.dsn()).await;
+    setup_aggregate(&db, &client).await;
+
+    insert_items(&client, &(1..=20).collect::<Vec<_>>()).await;
+    let seg = seal(&mut client).await;
+    drain_all(&db.pool, seg, 1000).await;
+
+    let mut pruner = connect(db.dsn()).await;
+    let prune = pruner.transaction().await.expect("begin prune");
+    prune
+        .execute("delete from segments where seg_seq = $1", &[&seg])
+        .await
+        .expect("prune the segment row");
+
+    let pool = db.pool.clone();
+    let late =
+        tokio::spawn(
+            async move { drain(&pool, seg, "late", 1000, &mut DrainHooks::default()).await },
+        );
+    let pruner_pid: i32 = prune
+        .query_one("select pg_backend_pid()", &[])
+        .await
+        .expect("pruner pid")
+        .get(0);
+    loop {
+        let waiting: i64 = client
+            .query_one(
+                "select count(*) from pg_stat_activity \
+                 where datname = current_database() and wait_event_type = 'Lock' \
+                   and $1 = any(pg_blocking_pids(pid))",
+                &[&pruner_pid],
+            )
+            .await
+            .expect("lock waiters")
+            .get(0);
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            !late.is_finished(),
+            "the drain must wait on the prune's row lock"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    prune.commit().await.expect("commit prune");
+
+    let result = late.await.expect("the late drain's task");
+    assert!(
+        matches!(result, Ok(None)),
+        "the row the drain waited on is gone: nothing to claim: {result:?}"
+    );
+}
+
+/// A final page's COMMIT reply is lost, and the segment it drained is pruned
+/// before the retry: the retry's completion finds no row to lock and ends as
+/// `ClaimLost`, at once rather than after transient retries.
+#[tokio::test]
+async fn a_final_page_retried_after_its_segment_was_pruned_rolls_back_as_claim_lost() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect(db.dsn()).await;
+    setup_aggregate(&db, &client).await;
+
+    insert_items(&client, &(1..=300).collect::<Vec<_>>()).await;
+    let seg = seal(&mut client).await;
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let pool = db.pool.clone();
+    let worker = tokio::spawn(async move {
+        let mut hooks = DrainHooks {
+            lose_commit_reply_on_page: Some(1),
+            pause_after_lost_reply: Some((paused_tx, resume_rx)),
+            ..DrainHooks::default()
+        };
+        drain(&pool, seg, "worker", 1000, &mut hooks).await
+    });
+    paused_rx.await.expect("the page's reply is lost");
+    assert_eq!(segment_state(&client, seg).await.0, "drained");
+    client
+        .execute("delete from segments where seg_seq = $1", &[&seg])
+        .await
+        .expect("prune the segment row");
+    resume_tx.send(()).expect("resume the retry");
+
+    let result = worker.await.expect("the worker's task");
+    assert!(
+        matches!(result, Err(ApplyError::ClaimLost)),
+        "the retry finds the pruned segment's claim gone: {result:?}"
+    );
+    assert_eq!(read_totals(&client).await, oracle_totals(&client).await);
+    assert_eq!(charges_and_holdups(&client).await, (0, 0));
+}

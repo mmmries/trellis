@@ -68,6 +68,11 @@ pub struct RingStatus {
     /// `ring_oldest_undrained_age_seconds` gauge reads it from the segment
     /// registry. `None` when nothing is waiting.
     pub oldest_undrained_age: Option<Duration>,
+    /// The pending 1-1 JOIN fan-out markers of every transform
+    /// ([`DefinitionStatus::pending_fan_out`](crate::DefinitionStatus::pending_fan_out)
+    /// per transform), which the ring's age doesn't show. `None` when none
+    /// are pending.
+    pub pending_fan_out: Option<super::fan_out_status::PendingFanOut>,
     /// The bound [`Self::bytes`] is checked against
     /// ([`crate::TrellisOptions::ring_warn_bytes`]); `0` checks none.
     pub warn_bytes: u64,
@@ -227,9 +232,11 @@ pub(crate) async fn read(
     if let Some(RingWarning::ReclaimWaiting { writers, lockers }) = &mut warning {
         (*writers, *lockers) = holders(client, reading.next_slot).await?;
     }
+    let pending_fan_out = super::fan_out_status::all(&*client).await?;
     Ok(RingStatus {
         bytes: reading.bytes,
         oldest_undrained_age: reading.oldest.as_ref().map(|(age, _)| *age),
+        pending_fan_out,
         warn_bytes,
         warning,
     })

@@ -25,7 +25,9 @@
 //!   `P + 1`, the oldest batch not drained, read from the registry. While
 //!   `P + 1` is the active batch it is the active batch's age once a seal
 //!   is due (a committed row is in no fence), and 0 otherwise: an open
-//!   transaction's rows are not committed, so it adds no age.
+//!   transaction's rows are not committed, so it adds no age. A pending 1-1
+//!   JOIN fan-out marker older than that batch sets the age instead, from its
+//!   oldest source change ([`super::fan_out_status`]).
 //! - **The reclaim age** is `now() - rotated_at` of the oldest `retiring`
 //!   slot (`ring_slots`), 0 while none is.
 
@@ -126,6 +128,7 @@ fn sql(sample_pages: u32) -> String {
     });
     let prefix = pending_prefix_sql();
     let (newest, age) = (NEWEST_FENCE_CTE, oldest_undrained_age_sql());
+    let fan_out_age = super::fan_out_status::OLDEST_AGE_SQL;
     format!(
         "with pfx as materialized ({prefix}), \
               {newest} \
@@ -133,8 +136,10 @@ fn sql(sample_pages: u32) -> String {
                 c.states, c.counts, \
                 {age} as age, \
                 (select extract(epoch from now() - min(k.rotated_at))::float8 \
-                 from ring_slots k where k.state = 'retiring') as reclaim_age \
+                 from ring_slots k where k.state = 'retiring') as reclaim_age, \
+                f.fan_out_age \
          from ({slots}) r \
+         cross join (select {fan_out_age} as fan_out_age from join1_fan_out) f \
          cross join (select coalesce(array_agg(state), '{{}}') as states, \
                             coalesce(array_agg(n), '{{}}') as counts \
                      from (select state, count(*) as n from segments group by state) q) c"
@@ -182,6 +187,7 @@ pub(crate) async fn read_sampling(
     let mut slots: BTreeMap<i32, Slot> = BTreeMap::new();
     let mut age: Option<f64> = None;
     let mut reclaim_age: Option<f64> = None;
+    let mut fan_out_age: Option<f64> = None;
     for row in &rows {
         let (states, counts): (Vec<String>, Vec<i64>) = (row.get(7), row.get(8));
         for (state, count) in states.iter().zip(counts) {
@@ -193,6 +199,7 @@ pub(crate) async fn read_sampling(
         }
         age = row.get(9);
         reclaim_age = row.get(10);
+        fan_out_age = row.get(11);
         let slot = slots.entry(row.get(0)).or_default();
         slot.bytes = row.get(1);
         if let Some(table) = row.get::<_, Option<String>>(3) {
@@ -223,7 +230,10 @@ pub(crate) async fn read_sampling(
             }
         }
     }
-    ring.oldest_undrained_age = Duration::from_secs_f64(age.unwrap_or(0.0).max(0.0));
+    // A pending fan-out marker is undrained work too: the gauge alerts on
+    // whichever has waited longer.
+    let age = age.unwrap_or(0.0).max(fan_out_age.unwrap_or(0.0));
+    ring.oldest_undrained_age = Duration::from_secs_f64(age.max(0.0));
     ring.reclaim_age = Duration::from_secs_f64(reclaim_age.unwrap_or(0.0).max(0.0));
     Ok(RingReading { segments, ring })
 }
@@ -290,6 +300,38 @@ mod tests {
             [1, 0, 0, 0],
             "the one active segment a migrated ring starts with"
         );
+    }
+
+    /// The age is a pending fan-out marker's when it has waited longer than
+    /// the ring's oldest batch, which the ring's own rows don't show; a marker
+    /// without a source-change time adds no age.
+    #[tokio::test]
+    async fn the_age_covers_a_pending_fan_out_marker() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let conn = db.pool.get().await.expect("connection");
+        conn.batch_execute(
+            "insert into source_table_versions (source_table, version) values ('public.s', 1); \
+             insert into transform_definitions \
+             (target_table, source_table, source_version, definition_text, status) \
+             values ('public.t1', 'public.s', 1, 'TRANSFORM t1 FROM s SELECT a AS a', 'live'); \
+             insert into join1_fan_out (transform_id, join_key, seg_seq) \
+             select id, '{2}', 1 from transform_definitions",
+        )
+        .await
+        .expect("an unaged marker");
+        let ring = read(&conn).await.expect("read").ring;
+        assert_eq!(ring.oldest_undrained_age, Duration::ZERO);
+
+        conn.batch_execute(
+            "insert into join1_fan_out (transform_id, join_key, seg_seq, src_changed) \
+             select id, '{1}', 1, now() - interval '4 hours' from transform_definitions",
+        )
+        .await
+        .expect("an aged marker");
+        let ring = read(&conn).await.expect("read").ring;
+        assert!(ring.oldest_undrained_age >= Duration::from_secs(4 * 3600));
+        assert!(ring.oldest_undrained_age < Duration::from_secs(5 * 3600));
     }
 
     /// While batch `P + 1` is the active one, untagged as a fence-only seal

@@ -196,6 +196,8 @@
     "RingStatus": {
       "bytes": "integer",
       "oldest_undrained_age_ms": {"nullable": "integer"},
+      "pending_fan_out": "integer",
+      "oldest_fan_out_age_ms": {"nullable": "integer"},
       "warn_bytes": "integer",
       "warning": {"nullable": {"record": "RingWarning"}}
     },
@@ -230,7 +232,7 @@
 
     {"about": "Phase one: a handle that runs nothing in the background, so nothing below changes under it.", "op": "connect", "opts": {"url": {"$dsn": {}}, "claim_grace_period_ms": 90000, "ring_warn_bytes": 123456789}, "expect": null},
     {"op": "migrate", "expect": null},
-    {"about": "The ring with nothing staged: its size, the bound connect set, no oldest change and no warning (the size is below the bound).", "op": "ring_status", "expect": {"record": "RingStatus", "fields": {"warn_bytes": {"eq": 123456789}, "oldest_undrained_age_ms": null, "warning": null}}},
+    {"about": "The ring with nothing staged: its size, the bound connect set, no oldest change and no warning (the size is below the bound).", "op": "ring_status", "expect": {"record": "RingStatus", "fields": {"warn_bytes": {"eq": 123456789}, "oldest_undrained_age_ms": null, "pending_fan_out": {"eq": 0}, "oldest_fan_out_age_ms": null, "warning": null}}},
     {"op": "config", "expect": {"record": "Config", "fields": {"schema": {"eq": "trellis"}, "target_schema": {"eq": "public"}, "claim_grace_period_ms": {"eq": 90000}}}},
 
     {"about": "Every list read on an empty catalog is an empty list, not nil or an error.", "op": "definitions", "expect": {"list": []}},
@@ -666,19 +668,19 @@
     {
       "about": "A ring that is behind in a status, which needs a drain that has stopped for more than 5 minutes, so a live run can't produce it cheaply: the oldest change's age crosses as whole milliseconds past 32 bits, and the warning as its word with the tables it names.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 3221225472, "oldest_undrained_age_ms": 5400000000, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "drain_behind"}, "tables": ["public.orders", "public.lines"], "writers": [], "lockers": []}}},
-      "expect": {"record": "Status", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 3221225472}, "oldest_undrained_age_ms": {"eq": 5400000000}, "warn_bytes": {"eq": 1073741824}, "warning": {"record": "RingWarning", "fields": {"kind": {"word": "drain_behind"}, "tables": {"list": [{"eq": "public.orders"}, {"eq": "public.lines"}]}, "writers": {"list": []}, "lockers": {"list": []}}}}}}}
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 3221225472, "oldest_undrained_age_ms": 5400000000, "pending_fan_out": 3, "oldest_fan_out_age_ms": 7000, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "drain_behind"}, "tables": ["public.orders", "public.lines"], "writers": [], "lockers": []}}},
+      "expect": {"record": "Status", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 3221225472}, "oldest_undrained_age_ms": {"eq": 5400000000}, "pending_fan_out": {"eq": 3}, "oldest_fan_out_age_ms": {"eq": 7000}, "warn_bytes": {"eq": 1073741824}, "warning": {"record": "RingWarning", "fields": {"kind": {"word": "drain_behind"}, "tables": {"list": [{"eq": "public.orders"}, {"eq": "public.lines"}]}, "writers": {"list": []}, "lockers": {"list": []}}}}}}}
     },
     {
       "about": "A ring whose rotation waits on a slot, which needs a ring writer held open: the warning names the writers and the other lockers, as lists, and carries no tables.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 8192, "oldest_undrained_age_ms": null, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "reclaim_waiting"}, "tables": [], "writers": ["pid 7, xid8 12, 6 min: select 1"], "lockers": ["pid 9 holds AccessShareLock"]}}},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 8192, "oldest_undrained_age_ms": null, "pending_fan_out": 0, "oldest_fan_out_age_ms": null, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "reclaim_waiting"}, "tables": [], "writers": ["pid 7, xid8 12, 6 min: select 1"], "lockers": ["pid 9 holds AccessShareLock"]}}},
       "expect": {"record": "Status", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 8192}, "oldest_undrained_age_ms": null, "warn_bytes": {"eq": 1073741824}, "warning": {"record": "RingWarning", "fields": {"kind": {"word": "reclaim_waiting"}, "tables": {"list": []}, "writers": {"list": [{"eq": "pid 7, xid8 12, 6 min: select 1"}]}, "lockers": {"list": [{"eq": "pid 9 holds AccessShareLock"}]}}}}}}}
     },
     {
       "about": "A ring over its bound with a young oldest change, in a self-check report: the warning is its word alone, with every list empty.",
       "type": "SelfCheckReport",
-      "native": {"target": "parity_prices", "outcome": {"$word": "converged"}, "status": null, "divergences": [], "rows_compared": 2, "truncated": false, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": [], "ring": {"bytes": 2147483648, "oldest_undrained_age_ms": 2000, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "over_bound"}, "tables": [], "writers": [], "lockers": []}}},
+      "native": {"target": "parity_prices", "outcome": {"$word": "converged"}, "status": null, "divergences": [], "rows_compared": 2, "truncated": false, "checked_through": "1/16B3748", "held_keys": null, "drain_failures": [], "ring": {"bytes": 2147483648, "oldest_undrained_age_ms": 2000, "pending_fan_out": 0, "oldest_fan_out_age_ms": null, "warn_bytes": 1073741824, "warning": {"kind": {"$word": "over_bound"}, "tables": [], "writers": [], "lockers": []}}},
       "expect": {"record": "SelfCheckReport", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 2147483648}, "oldest_undrained_age_ms": {"eq": 2000}, "warn_bytes": {"eq": 1073741824}, "warning": {"record": "RingWarning", "fields": {"kind": {"word": "over_bound"}, "tables": {"list": []}, "writers": {"list": []}, "lockers": {"list": []}}}}}}}
     },
     {
@@ -690,7 +692,7 @@
     {
       "about": "A ring with nothing waiting and no size bound (zero checks none): no age and no warning.",
       "type": "Status",
-      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 8192, "oldest_undrained_age_ms": null, "warn_bytes": 0, "warning": null}},
+      "native": {"status": {"$word": "live"}, "backfill_failure": null, "capture_wait": null, "capture_failure": null, "held_keys": null, "drain_failure": null, "source_index_gaps": [], "extreme_index_gaps": [], "paused_upstream_columns": [], "correcting": [], "build_wait_xid": null, "version_handover": null, "below_catalog_floor": null, "maintenance_refusals": [], "join": null, "floor": "0.2.0", "filter": null, "ring": {"bytes": 8192, "oldest_undrained_age_ms": null, "pending_fan_out": 0, "oldest_fan_out_age_ms": null, "warn_bytes": 0, "warning": null}},
       "expect": {"record": "Status", "fields": {"ring": {"record": "RingStatus", "fields": {"bytes": {"eq": 8192}, "oldest_undrained_age_ms": null, "warn_bytes": {"eq": 0}, "warning": null}}}}
     },
     {
