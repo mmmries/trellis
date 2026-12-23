@@ -1,6 +1,6 @@
-//! The pending 1-1 JOIN fan-out markers (`join1_fan_out`) `status` and the
-//! `trellis_join_fan_out_*` gauges report: how many wait, and the age of the
-//! oldest source change they hold back. A marker is work the drain has yet to
+//! The pending 1-1 JOIN fan-out markers (`join1_fan_out`) `status` reports:
+//! how many wait, and the age of the oldest source change they hold back,
+//! which the `trellis_ring_oldest_undrained_age_seconds` gauge also covers. A marker is work the drain has yet to
 //! do on a target, which the ring's own undrained age doesn't show.
 //!
 //! The age reads the markers' `src_changed`, the earliest source change each
@@ -24,14 +24,13 @@ pub struct PendingFanOut {
     pub oldest_age: Option<Duration>,
 }
 
-/// The aggregate columns every read selects: the count and the oldest age in
-/// seconds (null when no marker has a source-change time).
-pub(crate) const AGGREGATE_SQL: &str =
-    "count(*), extract(epoch from now() - min(src_changed))::float8";
+/// The age of the earliest source change the markers hold back, in seconds
+/// (null when none has a source-change time), as an aggregate.
+pub(crate) const OLDEST_AGE_SQL: &str = "extract(epoch from now() - min(src_changed))::float8";
 
-/// A [`PendingFanOut`] from [`AGGREGATE_SQL`]'s columns; `None` when none
+/// A [`PendingFanOut`] from a count and [`OLDEST_AGE_SQL`]; `None` when none
 /// are pending.
-pub(crate) fn from_aggregate(count: i64, age: Option<f64>) -> Option<PendingFanOut> {
+fn from_aggregate(count: i64, age: Option<f64>) -> Option<PendingFanOut> {
     (count > 0).then(|| PendingFanOut {
         count: count as u64,
         oldest_age: age.map(|age| Duration::from_secs_f64(age.max(0.0))),
@@ -43,7 +42,10 @@ pub(crate) async fn all(
     client: &impl GenericClient,
 ) -> Result<Option<PendingFanOut>, tokio_postgres::Error> {
     let row = client
-        .query_one(&format!("select {AGGREGATE_SQL} from join1_fan_out"), &[])
+        .query_one(
+            &format!("select count(*), {OLDEST_AGE_SQL} from join1_fan_out"),
+            &[],
+        )
         .await?;
     Ok(from_aggregate(row.get(0), row.get(1)))
 }
@@ -55,7 +57,9 @@ pub(crate) async fn for_transform(
 ) -> Result<Option<PendingFanOut>, tokio_postgres::Error> {
     let row = client
         .query_one(
-            &format!("select {AGGREGATE_SQL} from join1_fan_out where transform_id = $1"),
+            &format!(
+                "select count(*), {OLDEST_AGE_SQL} from join1_fan_out where transform_id = $1"
+            ),
             &[&transform_id],
         )
         .await?;

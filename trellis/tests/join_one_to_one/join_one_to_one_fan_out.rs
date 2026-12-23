@@ -768,3 +768,61 @@ async fn the_hidden_snapshot_under_a_pending_fan_out_is_exact_up_to_its_cursor()
         assert_exact(&mut d, kind, "the fan-out").await;
     }
 }
+
+/// The latency observations of `transform` in `metric`: its `_count`.
+fn latency_count(metric: &str, transform: &str) -> u64 {
+    let rendered = trellis::metrics::Metrics::new().render_prometheus();
+    rendered
+        .lines()
+        .find(|line| {
+            line.starts_with(&format!("{metric}_count{{"))
+                && line.contains(&format!("transform=\"{transform}\""))
+        })
+        .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A chunk records its latency once per target row it rewrites, in the
+/// per-transform and (the target being terminal) end-to-end series, as a page
+/// records one per folded change. The name is this test's own: the registry
+/// is process-wide.
+#[tokio::test]
+async fn a_chunk_records_a_latency_per_row_it_rewrites() {
+    let mut d = Driver::start(
+        &format!(
+            "{DDL}; insert into public.a values {A_ROWS}; insert into public.b values {B_ROWS}"
+        ),
+        &[
+            ("id", int4()),
+            ("k", int4()),
+            ("x", int4()),
+            ("y", ValueType::Text),
+        ],
+        &[
+            "TRANSFORM fan_out_latency FROM public.a LEFT JOIN public.b ON a.k = b.k \
+           SELECT a.x + COALESCE(b.w, 0) AS total, b.tag AS tag, a.y AS y",
+        ],
+        &["public.a", "public.b"],
+    )
+    .await;
+    d.set_fan_out_chunk_rows(CHUNK);
+    let (transform, end_to_end) = (
+        "trellis_transform_latency_seconds",
+        "trellis_end_to_end_latency_seconds",
+    );
+    step(&mut d, "update public.b set w = 900 where id = 1").await;
+    let before = (
+        latency_count(transform, "fan_out_latency"),
+        latency_count(end_to_end, "fan_out_latency"),
+    );
+    assert!(before.0 >= 1, "the page observed its change");
+    one_chunk(&d).await;
+    assert_eq!(
+        (
+            latency_count(transform, "fan_out_latency"),
+            latency_count(end_to_end, "fan_out_latency"),
+        ),
+        (before.0 + CHUNK as u64, before.1 + CHUNK as u64),
+        "one observation per rewritten row"
+    );
+}

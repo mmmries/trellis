@@ -413,6 +413,11 @@ impl FanOutStep {
 struct Loaded {
     shape: Arc<JoinShape>,
     versions: Vec<(String, Option<i64>)>,
+    /// The definition's target as its latency series label it.
+    transform: String,
+    /// Its persisted, qualified target table: whether a definition reads it
+    /// decides the end-to-end series.
+    target_table: String,
 }
 
 /// Loads `id`'s shape, or `None` when it is gone or is no 1-1 `JOIN`.
@@ -451,6 +456,8 @@ async fn load(pool: &Pool, id: i64) -> Result<Option<Loaded>, ApplyError> {
     Ok(Some(Loaded {
         shape: plan.shape,
         versions,
+        transform: definition.def.target.clone(),
+        target_table: definition.target_table.clone(),
     }))
 }
 
@@ -532,6 +539,7 @@ async fn run_chunk(
 ) -> Result<Chunk, ApplyError> {
     let shape = &*loaded.shape;
     let held = held::Held::default();
+    let mut rewritten = None;
     {
         let mut client = pool.get().await?;
         let raw: &mut tokio_postgres::Client = &mut client;
@@ -546,7 +554,7 @@ async fn run_chunk(
         #[cfg(not(any(test, feature = "test-util")))]
         let lock_timeout = super::super::build::CHUNK_LOCK_TIMEOUT;
         crate::locks::set_local_lock_timeout(&*txn, lock_timeout).await?;
-        match chunk_in(&txn, loaded, at, key, &held).await {
+        match chunk_in(&txn, loaded, at, key, &held, &mut rewritten).await {
             Ok(Chunk::Ran) => txn.commit().await?,
             Ok(other) => {
                 txn.rollback().await?;
@@ -578,6 +586,9 @@ async fn run_chunk(
             }
         }
     }
+    if let Some((rows, src_changed)) = rewritten {
+        record_latency(pool, loaded, rows, src_changed).await;
+    }
     let rows = held.take();
     if !rows.is_empty()
         && let Err(err) = held::charge(pool, shape, &rows).await
@@ -592,13 +603,36 @@ async fn run_chunk(
     Ok(Chunk::Ran)
 }
 
+/// Records a committed chunk's latency, now less the marker's `src_changed`,
+/// once per target row it changed, as a page records one per folded change:
+/// into the per-transform series, and the end-to-end one when no definition
+/// reads the target. A failed reader lookup records only the former: the
+/// chunk has committed, so it must not fail now.
+async fn record_latency(pool: &Pool, loaded: &Loaded, rows: usize, src_changed: SystemTime) {
+    let terminal = crate::defs::catalog::transforms_for_source(pool, &loaded.target_table)
+        .await
+        .is_ok_and(|readers| readers.is_empty());
+    let latency = SystemTime::now()
+        .duration_since(src_changed)
+        .unwrap_or_default();
+    for _ in 0..rows {
+        crate::metrics::record_transform_latency(&loaded.transform, latency);
+        if terminal {
+            crate::metrics::record_end_to_end_latency(&loaded.transform, latency);
+        }
+    }
+}
+
 /// [`run_chunk`]'s transaction, which the caller commits on [`Chunk::Ran`].
+/// Sets `rewritten` to the target rows it changed and the marker's
+/// `src_changed`, when it knows one.
 async fn chunk_in(
     txn: &Transaction<'_>,
     loaded: &Loaded,
     at: &JoinedPosition,
     key: &[String],
     held: &held::Held,
+    rewritten: &mut Option<(usize, SystemTime)>,
 ) -> Result<Chunk, ApplyError> {
     let shape = &*loaded.shape;
     let versions = loaded
@@ -661,9 +695,10 @@ async fn chunk_in(
     };
     let cursor: Option<String> = marker.get(0);
     let seg_seq: i64 = marker.get(1);
+    let src_changed = marker.get::<_, Option<SystemTime>>(3);
     let origin = held::HeldOrigin::of_parts(
         marker.get::<_, Option<PgLsn>>(2),
-        marker.get::<_, Option<SystemTime>>(3),
+        src_changed,
         marker.get::<_, i32>(4),
     );
     // Test-only pause point. See `super::super::interleave`.
@@ -689,7 +724,7 @@ async fn chunk_in(
     )
     .await?;
     let mut mutations = TargetMutations::new();
-    super::write_fan_out(
+    let (written, deleted) = super::write_fan_out(
         txn,
         shape,
         at,
@@ -700,6 +735,9 @@ async fn chunk_in(
         held,
     )
     .await?;
+    *rewritten = src_changed
+        .filter(|_| written + deleted > 0)
+        .map(|src_changed| (written + deleted, src_changed));
     let n_params = n + 1;
     match &next {
         Some(next) => {

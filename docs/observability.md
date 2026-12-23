@@ -66,7 +66,8 @@ follow:
 The two histograms are:
 
 * `trellis_transform_latency_seconds{transform}` — per-transform latency, one
-  observation per folded change.
+  observation per folded change, and one per target row a 1-1 `JOIN`'s
+  deferred fan-out rewrites, from the oldest source change it carries.
 * `trellis_end_to_end_latency_seconds{transform}` — end-to-end latency, recorded
   only for a terminal transform (one whose target nothing else reads), summed
   across every source feeding it, and never for an intermediate hop.
@@ -175,7 +176,11 @@ below, and the histograms above, also carries the `trellis_instance` label
     fully drained has waited since its seal, as of the read. When that batch
     is the active one, it is the active batch's age once a committed row is
     in no fence (a seal is due), and 0 otherwise: an open transaction adds no
-    age. Between two reads the gauge holds its last value.
+    age. A pending 1-1 `JOIN` fan-out that has waited longer, from the oldest
+    source change it carries, sets it instead: its target rows are stale while
+    the ring may be empty
+    ([`pending_fan_out`](status-reference.md#pending_fan_out)). Between two
+    reads the gauge holds its last value.
   * `ring_reclaim_age_seconds` is how long the oldest `retiring` ring slot has
     waited to be truncated since its rotation, and 0 while none is. It grows
     while a ring writer still open from before the rotation, or a row not
@@ -187,13 +192,6 @@ below, and the histograms above, also carries the `trellis_instance` label
     the batches below it have drained too, and the active batch always
     counts. A table whose rows have all drained reads 0 for one read, then
     its series expires. The split shows which tables hold the backlog.
-
-* `join_fan_out_pending` and `join_fan_out_oldest_age_seconds` — the pending
-  1-1 `JOIN` fan-out markers and the age of the earliest source change they
-  hold back, read by the same statement. The ring gauges don't count them: a
-  target can be stale behind them while the ring is empty. The age is 0 while
-  none is pending or none knows its source change's time
-  ([`pending_fan_out`](status-reference.md#pending_fan_out)).
 
 * `ring_slot_unindexed{slot}` — 1 for a ring slot without a valid
   [`row_txid` index](staging-and-claiming/02-the-staging-ring.md#the-objects),
@@ -259,7 +257,6 @@ the new leader's series side by side for up to 60 s.
 | A column's fuse tripped | `max by (trellis_instance) (trellis_quarantined_columns) > 0` |
 | A definition reads a paused column | `max by (trellis_instance) (trellis_definitions_reading_paused_columns) > 0` |
 | The pipeline is behind | `max by (trellis_instance) (trellis_ring_oldest_undrained_age_seconds) > 60` |
-| A JOIN fan-out is stuck | `max by (trellis_instance) (trellis_join_fan_out_oldest_age_seconds) > 300` |
 | The ring is large | `max by (trellis_instance) (trellis_ring_bytes) > 1073741824` |
 | Reclaim is waiting (a dump or an old transaction) | `max by (trellis_instance) (trellis_ring_reclaim_age_seconds) > 300` |
 | No staging worker | `sum by (trellis_instance) (trellis_staging_leader) < 1 or absent(trellis_staging_leader)` |

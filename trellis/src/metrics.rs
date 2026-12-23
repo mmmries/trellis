@@ -115,13 +115,6 @@ const RING_OLDEST_UNDRAINED_AGE_METRIC: &str = "trellis_ring_oldest_undrained_ag
 /// ([`RingGauges::reclaim_age`]).
 const RING_RECLAIM_AGE_METRIC: &str = "trellis_ring_reclaim_age_seconds";
 
-/// The pending 1-1 JOIN fan-out markers ([`RingGauges::fan_out_pending`]).
-const JOIN_FAN_OUT_PENDING_METRIC: &str = "trellis_join_fan_out_pending";
-
-/// The age of the earliest source change the pending 1-1 JOIN fan-out
-/// markers hold back ([`RingGauges::fan_out_oldest_age`]).
-const JOIN_FAN_OUT_OLDEST_AGE_METRIC: &str = "trellis_join_fan_out_oldest_age_seconds";
-
 /// The ring bytes still to drain, labeled `source_table`
 /// ([`RingGauges::undrained_bytes`]).
 const RING_UNDRAINED_BYTES_METRIC: &str = "trellis_ring_undrained_bytes";
@@ -533,24 +526,13 @@ fn describe_metrics() {
         metrics::Unit::Seconds,
         "How long the staging ring's oldest batch not fully drained has waited since its seal; \
          for the active batch, since it became active once it holds a row, and 0 while it \
-         holds none."
+         holds none. A pending 1-1 JOIN fan-out counts from its oldest source change."
     );
     metrics::describe_gauge!(
         RING_RECLAIM_AGE_METRIC,
         metrics::Unit::Seconds,
         "How long the staging ring's oldest retiring slot has waited to be truncated since \
          its rotation; 0 while no slot is retiring."
-    );
-    metrics::describe_gauge!(
-        JOIN_FAN_OUT_PENDING_METRIC,
-        "Pending 1-1 JOIN fan-out markers: joined-table changes the drain has yet to fan out \
-         to the target rows reading them. Not counted by the ring gauges."
-    );
-    metrics::describe_gauge!(
-        JOIN_FAN_OUT_OLDEST_AGE_METRIC,
-        metrics::Unit::Seconds,
-        "The age of the earliest source change the pending 1-1 JOIN fan-out markers hold \
-         back; 0 while none is pending or none knows its source change's time."
     );
     metrics::describe_gauge!(
         RING_SLOT_UNINDEXED_METRIC,
@@ -674,17 +656,13 @@ pub(crate) struct RingGauges {
     pub(crate) rows: u64,
     /// Bytes on disk of all four slots, heap and index.
     pub(crate) bytes: u64,
-    /// How long the oldest batch that has not fully drained has waited, as
-    /// of the read (`staging::ring_gauges`). `ZERO` when none waits.
+    /// How long the oldest batch that has not fully drained, or the oldest
+    /// source change a pending 1-1 JOIN fan-out holds back, has waited, as of
+    /// the read (`staging::ring_gauges`). `ZERO` when none waits.
     pub(crate) oldest_undrained_age: Duration,
     /// How long the oldest `retiring` ring slot has waited since its
     /// rotation, as of the read. `ZERO` when no slot is retiring.
     pub(crate) reclaim_age: Duration,
-    /// Pending 1-1 JOIN fan-out markers (`join1_fan_out`), all transforms.
-    pub(crate) fan_out_pending: u64,
-    /// The age of the earliest source change they hold back. `ZERO` when none
-    /// is pending or none knows its source change's time.
-    pub(crate) fan_out_oldest_age: Duration,
     /// Bytes of the ring rows not yet drained, split by source table.
     pub(crate) undrained_bytes: BTreeMap<String, u64>,
 }
@@ -734,10 +712,6 @@ fn publish_ring_gauges(label: &str, ring: &RingGauges) {
         .set(ring.oldest_undrained_age.as_secs_f64());
     metrics::gauge!(RING_RECLAIM_AGE_METRIC, INSTANCE_LABEL => label.to_string())
         .set(ring.reclaim_age.as_secs_f64());
-    metrics::gauge!(JOIN_FAN_OUT_PENDING_METRIC, INSTANCE_LABEL => label.to_string())
-        .set(ring.fan_out_pending as f64);
-    metrics::gauge!(JOIN_FAN_OUT_OLDEST_AGE_METRIC, INSTANCE_LABEL => label.to_string())
-        .set(ring.fan_out_oldest_age.as_secs_f64());
     for (table, bytes) in &ring.undrained_bytes {
         metrics::gauge!(RING_UNDRAINED_BYTES_METRIC, INSTANCE_LABEL => label.to_string(), "source_table" => table.clone())
             .set(*bytes as f64);
@@ -1271,8 +1245,6 @@ mod tests {
             rows: 7,
             bytes: 4096,
             oldest_undrained_age: Duration::from_secs(90),
-            fan_out_pending: 4,
-            fan_out_oldest_age: Duration::from_secs(700),
             reclaim_age: Duration::from_secs(30),
             undrained_bytes: tables
                 .iter()
@@ -1309,12 +1281,6 @@ mod tests {
                 "{rendered}"
             );
             assert_eq!(gauge(RING_RECLAIM_AGE_METRIC), Some(30.0), "{rendered}");
-            assert_eq!(gauge(JOIN_FAN_OUT_PENDING_METRIC), Some(4.0), "{rendered}");
-            assert_eq!(
-                gauge(JOIN_FAN_OUT_OLDEST_AGE_METRIC),
-                Some(700.0),
-                "{rendered}"
-            );
             assert_eq!(table(&rendered, "public.a"), Some(300.0), "{rendered}");
             assert_eq!(table(&rendered, "public.b"), Some(100.0), "{rendered}");
 

@@ -343,8 +343,8 @@ the earliest source change they hold back: how long those rows have been
 stale. A marker a build or a re-derive staged knows no source change's time
 and counts without aging; `oldest_age` is unset when none knows one. The ring
 doesn't count markers, so a ring with nothing undrained can sit beside a stale
-target. The ring's `pending_fan_out` is the same reading over every
-definition.
+target; the `ring_oldest_undrained_age_seconds` gauge covers both. The ring's
+`pending_fan_out` is the same reading over every definition.
 
 ### `drain_failure`
 
@@ -632,8 +632,7 @@ The Elixir and Ruby bindings report it as `maintenance_refusals`, each a
 The staging ring, the same on every definition: `bytes` (`pg_total_relation_size`
 of the ring slots, drained segments awaiting retirement included),
 `oldest_undrained_age` (how long the oldest batch not fully drained has
-waited, as the `ring_oldest_undrained_age_seconds` gauge reads it; unset when
-none is), `pending_fan_out` ([as above](#pending_fan_out), all definitions),
+waited; unset when none is), `pending_fan_out` ([as above](#pending_fan_out), all definitions),
 `warn_bytes` (the bound checked, the handle's `ring_warn_bytes`) and
 `warning`. `Trellis::ring_status` returns the
 same reading without a definition. Each call reads it from the database, so it
