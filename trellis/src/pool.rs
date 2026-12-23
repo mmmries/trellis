@@ -1103,7 +1103,7 @@ pub(crate) fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// `col` (an SQL expression) as every row image carries it: its type's
+/// `col` (an SQL expression) as a row image carries it: its type's
 /// output function's text, or `NULL`. A capture trigger's image and a live
 /// re-read of a row (`staging::apply::row_as_text_jsonb_sql`) both render
 /// through this, so they agree byte for byte.
