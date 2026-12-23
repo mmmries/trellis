@@ -787,6 +787,113 @@ fn slot_zero_probed_by_index_cond(plan: &str) -> bool {
         })
 }
 
+/// Canned plans for `slot_zero_probed_by_index_cond`: one `Append` arm per
+/// `seg_0` scan, `scan` being the scan node and its subtree.
+fn canned_plan(arms: &[&str]) -> String {
+    let mut plan = String::from("Result\n  InitPlan 1 (returns $0)\n    ->  Append\n");
+    for (n, scan) in arms.iter().enumerate() {
+        plan.push_str(&format!(
+            "          ->  Subquery Scan on \"*SELECT* {}\"\n",
+            n + 1
+        ));
+        for line in scan.lines() {
+            plan.push_str("                ");
+            plan.push_str(line);
+            plan.push('\n');
+        }
+    }
+    plan.push_str("  InitPlan 2 (returns $1)\n    ->  Seq Scan on poison_held\n");
+    plan
+}
+
+const PLAIN_RANGE: &str = "\
+->  Index Scan using seg_0_row_txid_idx on seg_0
+      Index Cond: (row_txid >= '765'::xid8)
+      Filter: ((origin_lsn IS NULL) OR (origin_lsn <= '0/10'::pg_lsn))";
+
+const BITMAP_RANGE: &str = "\
+->  Bitmap Heap Scan on seg_0
+      Recheck Cond: (row_txid >= '765'::xid8)
+      Filter: ((origin_lsn IS NULL) OR (origin_lsn <= '0/10'::pg_lsn))
+      ->  Bitmap Index Scan on seg_0_row_txid_idx
+            Index Cond: (row_txid >= '765'::xid8)";
+
+const BITMAP_LIST: &str = "\
+->  Bitmap Heap Scan on seg_0 seg_0_1
+      Recheck Cond: (row_txid = ANY ('{465,466}'::xid8[]))
+      Filter: ((origin_lsn IS NULL) OR (origin_lsn <= '0/10'::pg_lsn))
+      ->  Bitmap Index Scan on seg_0_row_txid_idx
+            Index Cond: (row_txid = ANY ('{465,466}'::xid8[]))";
+
+#[test]
+fn the_index_cond_probe_accepts_plain_and_single_bitmap_scans() {
+    assert!(slot_zero_probed_by_index_cond(&canned_plan(&[PLAIN_RANGE])));
+    assert!(slot_zero_probed_by_index_cond(&canned_plan(&[
+        BITMAP_RANGE,
+        BITMAP_LIST
+    ])));
+    assert!(slot_zero_probed_by_index_cond(&canned_plan(&[
+        PLAIN_RANGE,
+        BITMAP_LIST
+    ])));
+}
+
+#[test]
+fn the_index_cond_probe_rejects_other_shapes() {
+    let bitmap_or = "\
+->  Bitmap Heap Scan on seg_0
+      Recheck Cond: ((row_txid >= '765'::xid8) OR (row_txid = ANY ('{465}'::xid8[])))
+      ->  BitmapOr
+            ->  Bitmap Index Scan on seg_0_row_txid_idx
+                  Index Cond: (row_txid >= '765'::xid8)
+            ->  Bitmap Index Scan on seg_0_row_txid_idx
+                  Index Cond: (row_txid = ANY ('{465}'::xid8[]))";
+    let two_children = "\
+->  Bitmap Heap Scan on seg_0
+      Recheck Cond: (row_txid >= '765'::xid8)
+      ->  Bitmap Index Scan on seg_0_row_txid_idx
+            Index Cond: (row_txid >= '765'::xid8)
+      ->  Bitmap Index Scan on seg_0_row_txid_idx
+            Index Cond: (row_txid >= '765'::xid8)";
+    let row_txid_filter = "\
+->  Bitmap Heap Scan on seg_0
+      Recheck Cond: (origin_lsn <= '0/10'::pg_lsn)
+      Filter: (row_txid >= '765'::xid8)
+      ->  Bitmap Index Scan on seg_0_row_txid_idx
+            Index Cond: (row_txid >= '765'::xid8)";
+    let other_cond = "\
+->  Bitmap Heap Scan on seg_0
+      Recheck Cond: (origin_lsn <= '0/10'::pg_lsn)
+      Filter: ((row_txid >= '765'::xid8))
+      ->  Bitmap Index Scan on seg_0_origin_lsn_idx
+            Index Cond: (origin_lsn <= '0/10'::pg_lsn)";
+    let other_cond_same_index = "\
+->  Bitmap Heap Scan on seg_0
+      Recheck Cond: (src_table = 'orders'::text)
+      ->  Bitmap Index Scan on seg_0_row_txid_idx
+            Index Cond: (src_table = 'orders'::text)";
+    let plain_filter = "\
+->  Index Scan using seg_0_row_txid_idx on seg_0
+      Index Cond: (row_txid >= '765'::xid8)
+      Filter: (row_txid <> '7'::xid8)";
+    let seq = "\
+->  Seq Scan on seg_0
+      Filter: (row_txid >= '765'::xid8)";
+    for bad in [
+        bitmap_or,
+        two_children,
+        row_txid_filter,
+        other_cond,
+        other_cond_same_index,
+        plain_filter,
+        seq,
+    ] {
+        let plan = canned_plan(&[BITMAP_RANGE, bad]);
+        assert!(!slot_zero_probed_by_index_cond(&plan), "{plan}");
+    }
+    assert!(!slot_zero_probed_by_index_cond(&canned_plan(&[])));
+}
+
 /// The convergence check's last statement finds the tail's rows the newest
 /// fence doesn't show through each fenced slot's `row_txid` index, as the
 /// idle rule does: one index scan per arm (the range, the in-progress
