@@ -643,6 +643,31 @@ class Residue(unittest.TestCase):
         self.assertEqual(sum(q.startswith("vacuum") for q in h.sql), canary.VACUUM_TRIES)
 
 
+class Converge(unittest.TestCase):
+    def converge(self, undrained):
+        c = mock.Mock(targets=lambda: ["acct_view"], status={"phase": "p"})
+        h = mock.Mock()
+        now = [0.0]
+        with (
+            mock.patch.object(canary.chaos, "definition_states", return_value={"public.acct_view": "live"}),
+            mock.patch.object(canary.chaos, "wait_drained", return_value=undrained),
+            mock.patch.object(canary.chaos, "oracle", return_value={"acct_view": 0}) as oracle,
+            mock.patch.object(canary.time, "time", lambda: now[0]),
+            mock.patch.object(canary.time, "sleep", lambda s: now.__setitem__(0, now[0] + s)),
+        ):
+            return canary.converge(c, h, secs=5)[0], oracle.called
+
+    def test_drained_runs_the_oracle(self):
+        self.assertEqual(self.converge(None), ([], True))
+
+    def test_pending_work_fails_as_not_converged_without_an_oracle_diff(self):
+        pending = "not converged after 0s: 2 fan-out markers pending, 0 undrained ring bytes"
+        self.assertEqual(
+            self.converge(pending),
+            (["not converged after 5s: 2 fan-out markers pending, 0 undrained ring bytes"], False),
+        )
+
+
 class QuietPointWiring(unittest.TestCase):
     def point(self, converged, check, residue, c=None):
         with tempfile.TemporaryDirectory() as d:
