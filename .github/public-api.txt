@@ -214,6 +214,7 @@ struct NotOwner
 struct OtherProcess
 struct PartialsWarning
 struct PendingCall
+struct PendingFanOut
 struct PoisonEntry
 struct PoisonSample
 struct QuarantineEntry

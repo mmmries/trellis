@@ -334,6 +334,18 @@ can't hide one. With the automatic retry on, it also carries
 [operations — Releasing held keys](operations.md#releasing-held-keys) says
 how to clear them.
 
+### `pending_fan_out`
+
+Set while a 1-1 `JOIN` definition has pending fan-out markers: joined-table
+changes the drain has yet to fan out to the target rows reading them, which
+stay stale until it does. `count` is how many, and `oldest_age` the age of
+the earliest source change they hold back: how long those rows have been
+stale. A marker a build or a re-derive staged knows no source change's time
+and counts without aging; `oldest_age` is unset when none knows one. The ring
+doesn't count markers, so a ring with nothing undrained can sit beside a stale
+target; the `ring_oldest_undrained_age_seconds` gauge covers both. The ring's
+`pending_fan_out` is the same reading over every definition.
+
 ### `drain_failure`
 
 Set while the drain keeps failing on a page holding changes to a table the
@@ -620,9 +632,9 @@ The Elixir and Ruby bindings report it as `maintenance_refusals`, each a
 The staging ring, the same on every definition: `bytes` (`pg_total_relation_size`
 of the ring slots, drained segments awaiting retirement included),
 `oldest_undrained_age` (how long the oldest batch not fully drained has
-waited, as the `ring_oldest_undrained_age_seconds` gauge reads it; unset when
-none is), `warn_bytes` (the bound checked, the
-handle's `ring_warn_bytes`) and `warning`. `Trellis::ring_status` returns the
+waited; unset when none is), `pending_fan_out` ([as above](#pending_fan_out), all definitions),
+`warn_bytes` (the bound checked, the handle's `ring_warn_bytes`) and
+`warning`. `Trellis::ring_status` returns the
 same reading without a definition. Each call reads it from the database, so it
 is right with no Trellis process running; it is unset when the ring can't be
 read, or a ring slot stays locked `ACCESS EXCLUSIVE` for a second.
@@ -649,11 +661,14 @@ minutes, and names the likely cause:
 It pauses, drops and slows nothing; [operations](operations.md#other-stops-and-waits)
 says what to do. `self_check` reports it with every audit, as `ring`.
 `trellis status` prints a `Ring:` line after the definitions, with the warning
-under it, and takes `--ring-warn-bytes <BYTES>`. The Elixir and Ruby bindings
-report it as `ring` on a status and a `self_check` report, and as
-`ring_status`, each `RingStatus` with a `RingWarning`; the age is
-`oldest_undrained_age_ms`, in whole milliseconds, and the warning's `kind` is a
-word (`drain_behind`, `reclaim_waiting`, `over_bound`).
+under it (and a `JOIN fan-out pending:` line while markers wait; each
+definition with some has its own line), and takes `--ring-warn-bytes <BYTES>`.
+The Elixir and Ruby bindings report it as `ring` on a status and a
+`self_check` report, and as `ring_status`, each `RingStatus` with a
+`RingWarning`; the ages are `oldest_undrained_age_ms` and
+`oldest_fan_out_age_ms`, in whole milliseconds, the marker count is
+`pending_fan_out`, and the warning's `kind` is a word (`drain_behind`,
+`reclaim_waiting`, `over_bound`).
 
 ### `floor`
 

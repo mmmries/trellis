@@ -1458,6 +1458,11 @@ impl Trellis {
                     .await?;
                 }
             }
+            let pending_fan_out = if let Some(row) = &row {
+                crate::staging::fan_out_status::for_transform(&*txn, row.get(1)).await?
+            } else {
+                None
+            };
             let version_handover = if row.is_some() {
                 version_handover_on(&*txn, &self.config, self.claim_grace_period).await?
             } else {
@@ -1491,6 +1496,7 @@ impl Trellis {
                 source_index_gaps,
                 extreme_index_gaps,
                 join,
+                pending_fan_out,
                 correcting,
                 paused_upstream_columns,
                 build_wait: row
@@ -2734,6 +2740,11 @@ pub struct DefinitionStatus {
     /// definition that isn't a `JOIN`. Read live on each call; a warning
     /// only, it never changes the definition's status.
     pub join: Option<JoinStatus>,
+    /// Set while the definition has pending 1-1 JOIN fan-out markers: keys
+    /// whose joined-table change the drain has yet to fan out to the target
+    /// rows reading them, which stay stale until it does. The count, and how
+    /// long the oldest marker has waited. `None` when none are pending.
+    pub pending_fan_out: Option<crate::PendingFanOut>,
     /// The partitions of its partitioned source the definition is being
     /// corrected for (ADR-0017): one entry per node whose attach, detach,
     /// drop or truncate (or rows routing to no current leaf) the staging
