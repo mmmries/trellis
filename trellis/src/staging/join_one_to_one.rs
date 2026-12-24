@@ -1135,7 +1135,7 @@ pub(crate) async fn apply_page(
         &a_rederive,
         (&k, &fan_k),
         seg_seq,
-        mutations.wrote(shape.table(Side::From)),
+        mutations.settled(shape.table(Side::From)),
     )
     .await?;
     let mut b_read = Vec::with_capacity(b.len());
@@ -1153,7 +1153,7 @@ pub(crate) async fn apply_page(
                 &b_rederive[i],
                 (&k, &fan_k),
                 seg_seq,
-                mutations.wrote(shape.table(side)),
+                mutations.settled(shape.table(side)),
             )
             .await?,
         );

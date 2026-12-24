@@ -289,8 +289,8 @@ pub(crate) struct ReadRows {
 /// **The page's own transaction.** Inside the page, once a later
 /// transaction has committed, `pg_current_snapshot()` leaves the page's own
 /// xid out of `xip`, so it counts as seen. The read saw only the page's
-/// writes made before it, so unless `own_writes_read` (the page already
-/// wrote `source_table`, a target settled earlier in the page) the snapshot
+/// writes made before it, so unless `own_writes_read` (`source_table` is a
+/// target whose settle step already ran in the page) the snapshot
 /// lists the page's xid as in progress ([`SNAPSHOT_WITHOUT_OWN_XACT_SQL`]):
 /// the page's own seam row for the key, from a later write to the source,
 /// must apply. When the read did see it, the seam row re-applies the same

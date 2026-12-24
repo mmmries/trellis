@@ -3701,7 +3701,7 @@ async fn settle_one_to_one_target(
             &plan.pk,
             &plan.row_columns,
             &rederive_keys,
-            mutations.wrote(&plan.qualified_source),
+            mutations.settled(&plan.qualified_source),
         )
         .await?;
         (read.rows, Some(read.snapshot), seg_seq.max(read.seg))
@@ -4453,6 +4453,7 @@ pub(crate) async fn apply_page(
             &mut mutations,
         )
         .await?;
+        mutations.mark_settled(&target_plan.qualified_target);
         keys_written += written;
         keys_deleted += deleted;
     }
@@ -4461,6 +4462,7 @@ pub(crate) async fn apply_page(
     for group_plan in plan.group_targets.values() {
         let (written, deleted) =
             super::group_basis::apply_group_target(txn, group_plan, &mut mutations).await?;
+        mutations.mark_settled(&group_plan.target);
         keys_written += written;
         keys_deleted += deleted;
     }
@@ -4469,6 +4471,7 @@ pub(crate) async fn apply_page(
     for join_plan in plan.join_targets.values() {
         let (written, deleted) =
             super::join::apply_join_target(txn, join_plan, &mut mutations).await?;
+        mutations.mark_settled(&join_plan.target);
         keys_written += written;
         keys_deleted += deleted;
     }
@@ -4510,6 +4513,7 @@ pub(crate) async fn apply_page(
             &mut mutations,
         )
         .await?;
+        mutations.mark_settled(&join1_plan.shape.target);
         keys_written += written;
         keys_deleted += deleted;
     }

@@ -228,8 +228,8 @@ image; Phase 3 settles each 1-1 target's records in one pass:
    `pg_current_snapshot()`, in one statement, after the lock. A key with no
    row is a delete. Inside the page that snapshot counts the page's own
    transaction as committed once a later one has, but the read saw only the
-   page's writes before it. So unless the page has already written the
-   source (a target settled earlier in the page), the snapshot lists the
+   page's writes before it. So unless the source is a target the page has
+   already settled (a truncate's clear doesn't count), the snapshot lists the
    page's own transaction as in progress: the page's seam row for the key
    then applies, re-applying the same image at worst. A 1-1 `JOIN`'s `R` and
    `M` reads follow the same rule.

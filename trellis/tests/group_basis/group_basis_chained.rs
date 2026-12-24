@@ -1148,6 +1148,49 @@ async fn a_rederive_in_the_page_that_writes_its_upstream_keeps_the_pages_write()
     assert_equal(&mut d, A2, ORACLE).await;
 }
 
+/// As above, with the page's source change a `TRUNCATE` and a later insert
+/// into the same group. The truncate clears `agg`'s groups before any 1-1
+/// target settles, so by the Re-derive the page has already changed `agg`,
+/// but it re-writes group 1 only after the read: its seam row for group 1
+/// must still apply.
+#[tokio::test]
+async fn a_rederive_after_an_upstream_truncate_clear_keeps_the_pages_later_write() {
+    let mut d = start(
+        AGG_G,
+        "TRANSFORM a2 FROM public.agg SELECT total AS total, n AS n",
+        &agg_g_columns(),
+        1,
+    )
+    .await;
+    install(
+        &d,
+        "TRANSFORM roll FROM public.agg GROUP BY n WITHOUT SOURCE INDEX SELECT COUNT(*) AS c",
+        &agg_g_columns(),
+    )
+    .await;
+    trellis::intake::harness::settle_builds(d.pool()).await;
+    d.settle().await;
+    const A2: &str = "select g, total, n from public.a2 order by g";
+    const ORACLE: &str = "select g, sum(v), count(*) from public.src group by g order by g";
+    d.step_settle("insert into public.src values (1, 1, 0, 5)")
+        .await;
+    assert_equal(&mut d, A2, ORACLE).await;
+
+    d.stage_recomputes("public.agg", &["1"]).await;
+    d.write("truncate public.src; insert into public.src values (2, 1, 0, 7)")
+        .await;
+    let batch = d.seal().await;
+    let mut page = d
+        .drain_frozen(batch, "page", &[(PausePoint::AfterEntryLock, "public.a2")])
+        .await;
+    page.reached(PausePoint::AfterEntryLock).await;
+    d.write("begin; select pg_current_xact_id(); commit").await;
+    d.release(&mut page, PausePoint::AfterEntryLock).await;
+    page.finish().await;
+    assert_equal(&mut d, A2, ORACLE).await;
+    assert_eq!(d.rows(A2).await, ["(1,7,1)"]);
+}
+
 /// The same for a group-basis reader that recomputes a group in a page
 /// that then writes its upstream, which settles after it (group-basis
 /// targets settle in target order, and `roll` sorts before `zagg`). Its
