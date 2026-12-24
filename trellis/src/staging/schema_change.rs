@@ -1357,8 +1357,16 @@ pub(crate) async fn pause_readers_of_retyped(
             .or_default()
             .push((table.to_string(), column));
     }
-    for (id, columns) in &by_reader {
-        key_types::record(&*client, *id, columns).await?;
+    if !by_reader.is_empty() {
+        // A definition dropped since this pass read the catalog is skipped:
+        // a row for it would fail the foreign key and lose the pass.
+        let txn = crate::fence::begin(client).await?;
+        let ids: Vec<i64> = by_reader.keys().copied().collect();
+        let present = key_types::lock_present(&txn, &ids).await?;
+        for (id, columns) in by_reader.iter().filter(|(id, _)| present.contains(id)) {
+            key_types::record(&*txn, *id, columns).await?;
+        }
+        txn.commit().await?;
     }
     let mut widened: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
     for (id, column) in widened_keys {
@@ -1374,10 +1382,18 @@ pub(crate) async fn pause_readers_of_retyped(
     restamps.retain(|(id, _)| !pauses.iter().any(|p| p.id == *id));
     if !widened.is_empty() || !restamps.is_empty() {
         let txn = crate::fence::begin(client).await?;
-        for (id, columns) in &widened {
+        let ids: Vec<i64> = widened
+            .keys()
+            .copied()
+            .chain(restamps.iter().map(|(id, _)| *id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let present = key_types::lock_present(&txn, &ids).await?;
+        for (id, columns) in widened.iter().filter(|(id, _)| present.contains(id)) {
             key_types::rerecord(&*txn, *id, columns).await?;
         }
-        for &(id, floor) in &restamps {
+        for &(id, floor) in restamps.iter().filter(|(id, _)| present.contains(id)) {
             crate::defs::floor::store(&*txn, id, floor).await?;
         }
         txn.commit().await?;
