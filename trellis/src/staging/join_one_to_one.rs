@@ -1064,19 +1064,19 @@ pub(crate) async fn apply_page(
         key_set(txn, shape, Side::From, &a, &live, &[], &mut root_k, None).await?;
     }
     // The joined keys, and of them the fan-out budget's candidates: the keys
-    // of the changes that may move a recompute ([`quiet_changes`]).
+    // of the changes that may move a recompute ([`key_set`]).
     let mut joined_k = shape.empty_keys();
     let mut candidates = shape.empty_keys();
     for (side, i) in joined_sides() {
         let live = live_keys(txn, shape, side, &m_pk[i], &b_rederive[i]).await?;
-        let quiet = quiet_changes(&shape.positions[i], &b[i]);
+        let checked = checked_changes(&b[i]);
         key_set(
             txn,
             shape,
             side,
             &b[i],
             &live,
-            &quiet,
+            &checked,
             &mut joined_k,
             Some(&mut candidates),
         )
@@ -1673,9 +1673,15 @@ async fn live_keys(
 /// also its old key from its first change's pre-image, the key the side's
 /// entry holds for each of `records`, and the `live` keys, as the sorted set
 /// of their texts at each position ([`JoinShape::split_key`]). Each key is
-/// cast to `J`'s types. A key with a `NULL` part is left out. Each key some
-/// record not in `quiet` reaches (a `live` key always) is also added to
-/// `fan`, the page's fan-out budget candidates.
+/// cast to `J`'s types. A key with a `NULL` part is left out.
+///
+/// With `fan`, each key a record may move a recompute on (a `live` key
+/// always) is also added to it, the page's fan-out budget candidates. A
+/// record of `checked` ([`checked_changes`]) can't move one while `M` stays
+/// as this unlocked read finds it, and its keys are left out, when its entry
+/// is live, holds its post-image's text in every column `M` holds, and is
+/// the only live entry on its key: what [`fan_out_keys`] checks after the
+/// lock, under which a left-out key that does move goes to a marker.
 #[allow(clippy::too_many_arguments)]
 async fn key_set(
     txn: &Transaction<'_>,
@@ -1683,7 +1689,7 @@ async fn key_set(
     side: Side,
     records: &BTreeMap<&str, &Record>,
     live: &[Vec<Option<String>>],
-    quiet: &[&str],
+    checked: &[&str],
     k: &mut PageKeys,
     mut fan: Option<&mut PageKeys>,
 ) -> Result<(), ApplyError> {
@@ -1739,20 +1745,58 @@ async fn key_set(
     } else {
         ""
     };
-    let quiet_param = 4 + n;
-    // `fan`: whether a record not in `quiet` reaches the key.
+    let key = quote_ident(schema::KEY_COLUMN);
+    let ledger = &shape.ledger(side).ident;
+    // `q`: the records of `checked` that leave `M` as it is.
+    let checks = matches!(side, Side::Joined(_)) && fan.is_some();
+    let quiet = match side {
+        Side::Joined(position) if checks => {
+            let tomb = quote_ident(schema::TOMBSTONE_COLUMN);
+            let at = shape.joined(position);
+            let same: Vec<String> = at
+                .m_columns
+                .iter()
+                .map(|c| {
+                    let (name, col) = (quote_literal(&c.name), quote_ident(&c.name));
+                    format!(
+                        "u.img::jsonb ? {name} and (case when num_nulls(l.{col}) = 1 then null \
+                         else format('%s', l.{col}) end) collate \"C\" \
+                         is not distinct from (u.img::jsonb ->> {name}) collate \"C\""
+                    )
+                })
+                .collect();
+            let same_key: Vec<String> = at
+                .m_key
+                .iter()
+                .map(|c| format!("o.{c} = l.{c}", c = quote_ident(c)))
+                .collect();
+            format!(
+                "select u.k from unnest($1::text[], $2::text[]) as u(k, img) \
+                 join {ledger} l on l.{key} = u.k \
+                 where u.k = any(${}::text[]) and u.img is not null and not l.{tomb} \
+                 and {} and not exists (select 1 from {ledger} o \
+                     where {} and o.{key} <> l.{key} and not o.{tomb})",
+                4 + n,
+                same.join(" and "),
+                same_key.join(" and "),
+            )
+        }
+        _ => "select null::text as k where false".to_string(),
+    };
     let sql = format!(
-        "with ch as (select u.img::jsonb as img, u.k <> all(${quiet_param}::text[]) as fan \
+        "with q as ({quiet}), \
+         ch as (select u.img::jsonb as img, \
+                       not exists (select 1 from q where q.k = u.k) as fan \
                      from unnest($1::text[], $2::text[]) as u(k, img) \
                      where u.img is not null \
                      union all \
-                     select u.img::jsonb, u.k <> all(${quiet_param}::text[]) \
+                     select u.img::jsonb, not exists (select 1 from q where q.k = u.k) \
                      from unnest($1::text[], $3::text[]) as u(k, img) \
                      where u.img is not null), \
          cand as ( \
              select {from_image}, ch.fan from ch \
              union \
-             select {from_held}, l.{key} <> all(${quiet_param}::text[]) \
+             select {from_held}, not exists (select 1 from q where q.k = l.{key}) \
              from {ledger} l where {held} l.{key} = any($1::text[]) \
              union \
              select {from_live}, true from unnest({live_arrays}) as lv({live_names}) \
@@ -1769,14 +1813,14 @@ async fn key_set(
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
             .join(", "),
-        ledger = shape.ledger(side).ident,
-        key = quote_ident(schema::KEY_COLUMN),
     );
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![&keys, &images, &old_images];
     for column in &live_columns {
         params.push(column);
     }
-    params.push(&quiet);
+    if checks {
+        params.push(&checked);
+    }
     let rows = super::ledger::query_by_entry_key(txn, &sql, &params).await?;
     for row in &rows {
         let parts = key_parts(row, 0, n);
@@ -1790,31 +1834,13 @@ async fn key_set(
     Ok(())
 }
 
-/// The entries of `records` (a page's changes of the joined table at `at`)
-/// whose change can't move a recompute unless `M` holds something other
-/// than its pre-image: an Apply whose pre-image and post-image agree on
-/// every column `M` holds (its join key and every column a field or the
-/// `WHERE` reads). Their keys are left out of the page's fan-out budget
-/// ([`fan_out::budget`]), so they take none of it and the page locks none
-/// of their rows' `R` entries; [`fan_out_keys`] still decides, after the
-/// lock, whether they fan out. A Re-derive, an insert and a delete are
-/// never quiet.
-fn quiet_changes<'r>(at: &JoinedPosition, records: &BTreeMap<&'r str, &Record>) -> Vec<&'r str> {
-    let parse = |image: &str| serde_json::from_str::<serde_json::Value>(image).ok();
+/// The entries of `records` (a page's changes of a joined table) that
+/// [`key_set`] checks against `M`: each Apply with a post-image. A
+/// Re-derive and a delete always stay fan-out budget candidates.
+fn checked_changes<'r>(records: &BTreeMap<&'r str, &Record>) -> Vec<&'r str> {
     records
         .iter()
-        .filter(|(_, r)| {
-            let (Some((_, _, Some(new))), Some(old)) = (&r.apply, &r.old_image) else {
-                return false;
-            };
-            let (Some(new), Some(old)) = (parse(new), parse(old)) else {
-                return false;
-            };
-            at.m_columns.iter().all(|c| {
-                let (n, o) = (new.get(&c.name), old.get(&c.name));
-                n.is_some() && n == o
-            })
-        })
+        .filter(|(_, r)| matches!(r.apply, Some((_, _, Some(_)))))
         .map(|(key, _)| *key)
         .collect()
 }

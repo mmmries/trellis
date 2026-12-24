@@ -1032,12 +1032,12 @@ async fn a_change_no_field_reads_leaves_the_budget_and_r_locks_to_keys_that_fan_
     }
 }
 
-/// A change left out of the budget because its images agree on what `M`
-/// holds still fans out when `M` held something else: drained ahead of an
-/// earlier change to a read column, its key goes to a marker, though the
-/// key would fit the page's budget.
+/// A change to a column no field reads, drained ahead of an earlier change
+/// to a read column, moves the key's recompute: `M` still holds the old tag.
+/// Its post-image differs from what `M` holds, so the key stays a budget
+/// candidate and the page recomputes it itself, with no marker.
 #[tokio::test]
-async fn a_change_left_out_of_the_budget_that_moves_fans_out_through_a_marker() {
+async fn an_unread_change_ahead_of_an_earlier_read_change_is_recomputed_in_the_page() {
     for kind in KINDS {
         let mut d = start_imaging_note(kind).await;
         d.set_fan_out_chunk_rows(100);
@@ -1047,19 +1047,60 @@ async fn a_change_left_out_of_the_budget_that_moves_fans_out_through_a_marker() 
         write(&d, "update public.b set note = 'unread' where id = 1").await;
         let b2 = d.seal().await;
         d.drain(b2, "the unread change first").await;
+        assert!(
+            markers(&d, kind).await.is_empty(),
+            "{kind:?}: key 10 fit the budget"
+        );
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "read"),
+            "{kind:?}: the page recomputed key 10"
+        );
+        d.drain(b1, "the earlier read change").await;
+        assert_exact(&mut d, kind, "the out-of-order pair").await;
+    }
+}
+
+/// A key left out of the budget because its change's post-image is what `M`
+/// held, unlocked, still fans out when `M` changed before the page's `J`
+/// lock: through a marker, though the key would fit the budget.
+#[tokio::test]
+async fn a_key_left_out_of_the_budget_that_moves_after_the_lock_fans_out_through_a_marker() {
+    for kind in KINDS {
+        let mut d = start(kind).await;
+        d.set_fan_out_chunk_rows(100);
+        step(&mut d, "update public.b set tag = 'y' where id = 1").await;
+        write(&d, "update public.b set tag = 'z' where id = 1").await;
+        let b1 = d.seal().await;
+        write(&d, "update public.b set tag = 'y' where id = 1").await;
+        let b2 = d.seal().await;
+        let target = kind.target();
+        // `M` holds tag `y`, the later change's post-image: key 10 is left
+        // out of its page's budget.
+        let mut late = d
+            .drain_frozen(b2, "late", &[(PausePoint::BeforeJoin1Lock, &target)])
+            .await;
+        late.reached(PausePoint::BeforeJoin1Lock).await;
+        d.drain(b1, "the earlier change, in between").await;
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "z"),
+            "{kind:?}: the earlier change recomputed key 10 in its page"
+        );
+        d.release(&mut late, PausePoint::BeforeJoin1Lock).await;
+        late.finish().await;
         assert_eq!(
             markers(&d, kind).await,
             ["({10},1,)"],
-            "{kind:?}: M held the old tag, so key 10 fans out, through a marker"
+            "{kind:?}: M moved from z back to y, so key 10 fans out, through a marker"
         );
         all_chunks(&d).await;
         assert_eq!(
             key_rows(&d, kind).await,
-            joined(1..=7, 100, "read"),
+            joined(1..=7, 100, "y"),
             "{kind:?}"
         );
-        d.drain(b1, "the earlier read change").await;
-        assert_exact(&mut d, kind, "the out-of-order pair").await;
+        assert_exact(&mut d, kind, "the change left out of the budget").await;
     }
 }
 
