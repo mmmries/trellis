@@ -462,8 +462,9 @@ pub(crate) fn retyped_error(
 /// TRANSFORM` deleting one waits for the caller's transaction; one already
 /// deleted is absent from the result, so the caller records nothing for it
 /// (its rows reference the definition, and a write for a dropped one fails
-/// the foreign key). A key share lock conflicts only with that delete or a
-/// key change, so it queues behind no pause's `FOR UPDATE` order.
+/// the foreign key). Taken in one sorted statement, as every taker of
+/// several rows takes them (ADR-0028 I5), so it waits behind a `FOR UPDATE`
+/// holder (a pause, a drop) without forming a cycle with it.
 pub(crate) async fn lock_present(
     txn: &tokio_postgres::Transaction<'_>,
     ids: &[i64],
@@ -796,12 +797,12 @@ mod tests {
             )
             .await
             .expect("drop");
-        let txn = client.transaction().await.expect("txn");
+        let txn = crate::fence::begin(&mut client).await.expect("txn");
         let present = lock_present(&txn, &[kept, dropped]).await.expect("lock");
         assert_eq!(present, vec![kept]);
         let cols = [("public.s".to_string(), "x".to_string())];
         for id in present {
-            rerecord(&txn, id, &cols).await.expect("record");
+            rerecord(&*txn, id, &cols).await.expect("record");
         }
         txn.commit().await.expect("commit");
         let recorded: i64 = client
