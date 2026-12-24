@@ -2365,9 +2365,14 @@ mod tests {
         // define, which queues on the first gate holding nothing, and a page
         // that arrives after the define queues behind it at that gate
         // rather than sharing beside the first page, then misses the fence.
-        // The last round left the first fence at 5.
-        let held: BTreeMap<String, Option<i64>> =
-            tables.iter().map(|t| (t.clone(), Some(5))).collect();
+        // The last round's blocker and define left the first fence at 5 and
+        // the define alone the rest at 4: the page reads them current, so a
+        // miss can only come from waiting out the define.
+        let held: BTreeMap<String, Option<i64>> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), Some(if i == 0 { 5 } else { 4 })))
+            .collect();
         let (mut blocker, _) = connect().await;
         let blocking = crate::fence::begin(&mut blocker).await.expect("begin");
         let first: BTreeMap<String, Option<i64>> = [(tables[0].clone(), Some(5))].into();
