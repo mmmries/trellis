@@ -555,7 +555,7 @@ impl TestCluster {
         let mut attempt = 1;
         let mut attempt_log_start = 0;
         loop {
-            let Err(failure) = cluster.poll_ready() else {
+            let Err(failure) = cluster.poll_ready(&log_path, attempt_log_start) else {
                 return cluster;
             };
             // Only what this attempt logged: an earlier attempt's bind
@@ -596,8 +596,8 @@ impl TestCluster {
 
     /// Waits until the server accepts connections, panicking, with the log,
     /// if it exits or does not within 15 s.
-    fn wait_ready(&self, log_path: &Path) {
-        if let Err(failure) = self.poll_ready() {
+    fn wait_ready(&self, log_path: &Path, log_start: usize) {
+        if let Err(failure) = self.poll_ready(log_path, log_start) {
             let log = fs::read_to_string(log_path).unwrap_or_default();
             panic!("postgres {failure}; log:\n{log}");
         }
@@ -606,8 +606,12 @@ impl TestCluster {
     /// Polls `pg_isready` until it succeeds, the server exits, or 60 s pass
     /// (a loaded CI runner can take over 10 s).
     /// Returns as soon as the server has exited rather than waiting out the
-    /// deadline, reaping it.
-    fn poll_ready(&self) -> Result<(), ReadyFailure> {
+    /// deadline, reaping it. A server that has written nothing to the log
+    /// past `log_start` (its length when this server was spawned) after
+    /// [`SILENT_LIMIT`] is stuck before startup: it logs within
+    /// milliseconds of running, so that fails early with its own message.
+    fn poll_ready(&self, log_path: &Path, log_start: usize) -> Result<(), ReadyFailure> {
+        let started = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let status = Command::new("pg_isready")
@@ -634,6 +638,11 @@ impl TestCluster {
             }
             if Instant::now() >= deadline {
                 return Err(ReadyFailure::TimedOut);
+            }
+            if started.elapsed() >= SILENT_LIMIT
+                && fs::metadata(log_path).map_or(0, |m| m.len() as usize) <= log_start
+            {
+                return Err(ReadyFailure::Silent);
             }
 
             // Real startup takes ~15 ms; a coarse poll would be the bulk of it.
@@ -753,7 +762,7 @@ impl TestCluster {
             server: Mutex::new(server),
             _permit: permit,
         };
-        cluster.wait_ready(&log_path);
+        cluster.wait_ready(&log_path, 0);
         cluster
     }
 
@@ -805,6 +814,7 @@ impl TestCluster {
         let _ = server.wait();
         while_down();
         let log_path = self.root.join("postgres.log");
+        let log_start = fs::metadata(&log_path).map_or(0, |m| m.len() as usize);
         *server = spawn_server(
             &self.data_dir,
             &self.socket_dir,
@@ -815,7 +825,7 @@ impl TestCluster {
             self.clock.as_ref(),
         );
         drop(server);
-        self.wait_ready(&log_path);
+        self.wait_ready(&log_path, log_start);
     }
 
     /// Creates an empty database called `name` on this instance and returns
@@ -1137,15 +1147,26 @@ const ADDRESS_IN_USE: &str = "Address already in use";
 enum ReadyFailure {
     /// The server process exited (and has been reaped).
     Exited(std::process::ExitStatus),
-    /// The server was still running but not accepting connections after 15 s.
+    /// The server was still running but not accepting connections after 60 s.
     TimedOut,
+    /// The server was running but had logged nothing after [`SILENT_LIMIT`].
+    Silent,
 }
+
+/// How long a started server may log nothing before it counts as stuck.
+const SILENT_LIMIT: Duration = Duration::from_secs(20);
 
 impl std::fmt::Display for ReadyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ReadyFailure::Exited(status) => write!(f, "exited ({status}) before becoming ready"),
             ReadyFailure::TimedOut => write!(f, "did not become ready in time"),
+            ReadyFailure::Silent => write!(
+                f,
+                "is running but logged nothing in {} s: it is stuck before startup \
+                 (a server on a fake clock: libfaketime's init, #2546)",
+                SILENT_LIMIT.as_secs()
+            ),
         }
     }
 }
