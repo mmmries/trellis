@@ -204,6 +204,9 @@ mod tests {
             ])
             .stdout(std::process::Stdio::piped());
         clock.apply(&mut command);
+        // A name leaked before this test (by an earlier run on the shared
+        // `/dev/shm`) is not this process's doing; pids wrap.
+        let spawned = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
         let mut child = command.spawn().expect("spawn python3");
         let pid = child.id();
         let mut up = String::new();
@@ -218,7 +221,10 @@ mod tests {
             format!("/dev/shm/faketime_shm_{pid}"),
             format!("/dev/shm/sem.faketime_sem_{pid}"),
         ] {
-            assert!(!Path::new(&object).exists(), "{object} leaked");
+            let created_now = fs::metadata(&object)
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| modified >= spawned);
+            assert!(!created_now, "{object} leaked");
         }
         fs::remove_dir_all(&dir).expect("remove the dir");
     }

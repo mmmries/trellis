@@ -595,7 +595,7 @@ impl TestCluster {
     }
 
     /// Waits until the server accepts connections, panicking, with the log,
-    /// if it exits or does not within 15 s.
+    /// if it exits or does not within the [`TestCluster::poll_ready`] deadline.
     fn wait_ready(&self, log_path: &Path, log_start: usize) {
         if let Err(failure) = self.poll_ready(log_path, log_start) {
             let log = fs::read_to_string(log_path).unwrap_or_default();
@@ -606,12 +606,10 @@ impl TestCluster {
     /// Polls `pg_isready` until it succeeds, the server exits, or 60 s pass
     /// (a loaded CI runner can take over 10 s).
     /// Returns as soon as the server has exited rather than waiting out the
-    /// deadline, reaping it. A server that has written nothing to the log
-    /// past `log_start` (its length when this server was spawned) after
-    /// [`SILENT_LIMIT`] is stuck before startup: it logs within
-    /// milliseconds of running, so that fails early with its own message.
+    /// deadline, reaping it. A timeout with nothing logged past `log_start`
+    /// (the log's length when this server was spawned) is reported apart:
+    /// the server hung before its first log line, not in startup.
     fn poll_ready(&self, log_path: &Path, log_start: usize) -> Result<(), ReadyFailure> {
-        let started = Instant::now();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let status = Command::new("pg_isready")
@@ -637,12 +635,12 @@ impl TestCluster {
                 return Err(ReadyFailure::Exited(status));
             }
             if Instant::now() >= deadline {
-                return Err(ReadyFailure::TimedOut);
-            }
-            if started.elapsed() >= SILENT_LIMIT
-                && fs::metadata(log_path).map_or(0, |m| m.len() as usize) <= log_start
-            {
-                return Err(ReadyFailure::Silent);
+                let logged = fs::metadata(log_path).map_or(0, |m| m.len() as usize);
+                return Err(if logged <= log_start {
+                    ReadyFailure::Silent
+                } else {
+                    ReadyFailure::TimedOut
+                });
             }
 
             // Real startup takes ~15 ms; a coarse poll would be the bulk of it.
@@ -1149,12 +1147,9 @@ enum ReadyFailure {
     Exited(std::process::ExitStatus),
     /// The server was still running but not accepting connections after 60 s.
     TimedOut,
-    /// The server was running but had logged nothing after [`SILENT_LIMIT`].
+    /// As `TimedOut`, but the server had logged nothing since it was spawned.
     Silent,
 }
-
-/// How long a started server may log nothing before it counts as stuck.
-const SILENT_LIMIT: Duration = Duration::from_secs(20);
 
 impl std::fmt::Display for ReadyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1163,9 +1158,8 @@ impl std::fmt::Display for ReadyFailure {
             ReadyFailure::TimedOut => write!(f, "did not become ready in time"),
             ReadyFailure::Silent => write!(
                 f,
-                "is running but logged nothing in {} s: it is stuck before startup \
-                 (a server on a fake clock: libfaketime's init, #2546)",
-                SILENT_LIMIT.as_secs()
+                "is running but logged nothing before the deadline: it hung before \
+                 startup (on a fake clock, suspect libfaketime's init)"
             ),
         }
     }
