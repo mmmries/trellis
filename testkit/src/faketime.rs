@@ -198,7 +198,10 @@ mod tests {
         // is on an immediate stop or a teardown, cannot clean up after itself.
         let mut command = Command::new("python3");
         command
-            .args(["-c", "import time; time.time(); print('up', flush=True); time.sleep(60)"])
+            .args([
+                "-c",
+                "import time; time.time(); print('up', flush=True); time.sleep(60)",
+            ])
             .stdout(std::process::Stdio::piped());
         clock.apply(&mut command);
         let mut child = command.spawn().expect("spawn python3");
