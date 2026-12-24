@@ -1061,12 +1061,26 @@ pub(crate) async fn apply_page(
     let mut root_k = shape.empty_keys();
     if !a.is_empty() {
         let live = live_keys(txn, shape, Side::From, &shape.pk, &a_rederive).await?;
-        key_set(txn, shape, Side::From, &a, &live, &mut root_k).await?;
+        key_set(txn, shape, Side::From, &a, &live, &[], &mut root_k, None).await?;
     }
+    // The joined keys, and of them the fan-out budget's candidates: the keys
+    // of the changes that may move a recompute ([`quiet_changes`]).
     let mut joined_k = shape.empty_keys();
+    let mut candidates = shape.empty_keys();
     for (side, i) in joined_sides() {
         let live = live_keys(txn, shape, side, &m_pk[i], &b_rederive[i]).await?;
-        key_set(txn, shape, side, &b[i], &live, &mut joined_k).await?;
+        let quiet = quiet_changes(&shape.positions[i], &b[i]);
+        key_set(
+            txn,
+            shape,
+            side,
+            &b[i],
+            &live,
+            &quiet,
+            &mut joined_k,
+            Some(&mut candidates),
+        )
+        .await?;
     }
     let k: PageKeys = root_k
         .iter()
@@ -1106,10 +1120,12 @@ pub(crate) async fn apply_page(
     // 4. The `R` entries, the root's and every position's fan-out rows in
     // one statement (the R-entry rule), then each position's `M` entries in
     // position order. A joined change's fan-out keys are its keys in K, and
-    // the budget picks those the page recomputes itself, whose rows it locks.
+    // the budget picks, of the candidates, those the page recomputes itself,
+    // whose rows it locks. A key the page finds moving after the lock that
+    // the budget didn't pick goes to a pending marker.
     let fan_k: PageKeys = joined_k;
     let inline = if plan.fan_out {
-        fan_out::budget(txn, shape, &fan_k).await?
+        fan_out::budget(txn, shape, &candidates).await?
     } else {
         shape.empty_keys()
     };
@@ -1657,14 +1673,19 @@ async fn live_keys(
 /// also its old key from its first change's pre-image, the key the side's
 /// entry holds for each of `records`, and the `live` keys, as the sorted set
 /// of their texts at each position ([`JoinShape::split_key`]). Each key is
-/// cast to `J`'s types. A key with a `NULL` part is left out.
+/// cast to `J`'s types. A key with a `NULL` part is left out. Each key some
+/// record not in `quiet` reaches (a `live` key always) is also added to
+/// `fan`, the page's fan-out budget candidates.
+#[allow(clippy::too_many_arguments)]
 async fn key_set(
     txn: &Transaction<'_>,
     shape: &JoinShape,
     side: Side,
     records: &BTreeMap<&str, &Record>,
     live: &[Vec<Option<String>>],
+    quiet: &[&str],
     k: &mut PageKeys,
+    mut fan: Option<&mut PageKeys>,
 ) -> Result<(), ApplyError> {
     let types = shape.side_key_types(side);
     let n = types.len();
@@ -1718,20 +1739,25 @@ async fn key_set(
     } else {
         ""
     };
+    let quiet_param = 4 + n;
+    // `fan`: whether a record not in `quiet` reaches the key.
     let sql = format!(
-        "with ch as (select u.img::jsonb as img from unnest($2::text[]) as u(img) \
+        "with ch as (select u.img::jsonb as img, u.k <> all(${quiet_param}::text[]) as fan \
+                     from unnest($1::text[], $2::text[]) as u(k, img) \
                      where u.img is not null \
                      union all \
-                     select u.img::jsonb from unnest($3::text[]) as u(img) \
+                     select u.img::jsonb, u.k <> all(${quiet_param}::text[]) \
+                     from unnest($1::text[], $3::text[]) as u(k, img) \
                      where u.img is not null), \
          cand as ( \
-             select {from_image} from ch \
+             select {from_image}, ch.fan from ch \
              union \
-             select {from_held} from {ledger} l where {held} l.{key} = any($1::text[]) \
+             select {from_held}, l.{key} <> all(${quiet_param}::text[]) \
+             from {ledger} l where {held} l.{key} = any($1::text[]) \
              union \
-             select {from_live} from unnest({live_arrays}) as lv({live_names}) \
+             select {from_live}, true from unnest({live_arrays}) as lv({live_names}) \
          ) \
-         select {texts} from cand where {present}",
+         select {texts}, bool_or(fan) from cand where {present} group by {groups}",
         from_image = from_image.join(", "),
         from_held = from_held.join(", "),
         from_live = from_live.join(", "),
@@ -1739,6 +1765,10 @@ async fn key_set(
         live_names = aliases("c").join(", "),
         texts = texts.join(", "),
         present = present.join(" or "),
+        groups = (1..=n)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
         ledger = shape.ledger(side).ident,
         key = quote_ident(schema::KEY_COLUMN),
     );
@@ -1746,11 +1776,47 @@ async fn key_set(
     for column in &live_columns {
         params.push(column);
     }
+    params.push(&quiet);
     let rows = super::ledger::query_by_entry_key(txn, &sql, &params).await?;
     for row in &rows {
-        add_keys(shape, side, &key_parts(row, 0, n), k);
+        let parts = key_parts(row, 0, n);
+        add_keys(shape, side, &parts, k);
+        if let Some(fan) = fan.as_deref_mut()
+            && row.get::<_, bool>(n)
+        {
+            add_keys(shape, side, &parts, fan);
+        }
     }
     Ok(())
+}
+
+/// The entries of `records` (a page's changes of the joined table at `at`)
+/// whose change can't move a recompute unless `M` holds something other
+/// than its pre-image: an Apply whose pre-image and post-image agree on
+/// every column `M` holds (its join key and every column a field or the
+/// `WHERE` reads). Their keys are left out of the page's fan-out budget
+/// ([`fan_out::budget`]), so they take none of it and the page locks none
+/// of their rows' `R` entries; [`fan_out_keys`] still decides, after the
+/// lock, whether they fan out. A Re-derive, an insert and a delete are
+/// never quiet.
+fn quiet_changes<'r>(at: &JoinedPosition, records: &BTreeMap<&'r str, &Record>) -> Vec<&'r str> {
+    let parse = |image: &str| serde_json::from_str::<serde_json::Value>(image).ok();
+    records
+        .iter()
+        .filter(|(_, r)| {
+            let (Some((_, _, Some(new))), Some(old)) = (&r.apply, &r.old_image) else {
+                return false;
+            };
+            let (Some(new), Some(old)) = (parse(new), parse(old)) else {
+                return false;
+            };
+            at.m_columns.iter().all(|c| {
+                let (n, o) = (new.get(&c.name), old.get(&c.name));
+                n.is_some() && n == o
+            })
+        })
+        .map(|(key, _)| *key)
+        .collect()
 }
 
 /// `keys` as one text array per key column, for [`key_unnest`].

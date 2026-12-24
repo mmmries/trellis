@@ -949,6 +949,120 @@ async fn an_unread_change_fans_out_while_its_key_holds_a_second_live_entry() {
     }
 }
 
+/// How many of `kind`'s `R` entries on key `k` no transaction holds locked.
+async fn r_unlocked_on(d: &Driver, kind: Kind, k: i32) -> i64 {
+    let id: i64 = d
+        .ctl
+        .query_one(
+            "select id from transform_definitions where target_table = $1",
+            &[&kind.target()],
+        )
+        .await
+        .expect("the definition")
+        .get(0);
+    d.ctl
+        .query_one(
+            &format!(
+                "select count(*) from (select 1 from join1_{id}_r where k = $1 \
+                 for update skip locked) s"
+            ),
+            &[&k],
+        )
+        .await
+        .expect("probe R's locks")
+        .get(0)
+}
+
+/// A page's fan-out budget and `R` locks go to the keys whose changes can
+/// move a recompute. With a chunk of seven, key 10 (seven rows) would use
+/// the whole budget and push key 20 (one row) to a marker. Its change is to
+/// a column no field reads (old and new image agree on what `M` holds), so
+/// it is left out before the lock: key 20 is recomputed in the page, and key
+/// 10's `R` entries are never locked.
+#[tokio::test]
+async fn a_change_no_field_reads_leaves_the_budget_and_r_locks_to_keys_that_fan_out() {
+    for kind in KINDS {
+        let mut d = start_imaging_note(kind).await;
+        d.set_fan_out_chunk_rows(7);
+        // The first page after the build Re-derives: the next is an Apply.
+        step(
+            &mut d,
+            "update public.b set note = 'first' where id in (1, 2)",
+        )
+        .await;
+        write(
+            &d,
+            "update public.b set note = 'unread' where id = 1; \
+             update public.b set w = 201 where id = 2",
+        )
+        .await;
+        let batch = d.seal().await;
+        let target = kind.target();
+        let mut page = d
+            .drain_frozen(
+                batch,
+                "page",
+                &[(PausePoint::BeforeJoin1Recompute, &target)],
+            )
+            .await;
+        page.reached(PausePoint::BeforeJoin1Recompute).await;
+        assert_eq!(
+            r_unlocked_on(&d, kind, 10).await,
+            7,
+            "{kind:?}: the page leaves key 10's R entries unlocked"
+        );
+        assert_eq!(
+            r_unlocked_on(&d, kind, 20).await,
+            0,
+            "{kind:?}: the page holds key 20's R entry"
+        );
+        d.release(&mut page, PausePoint::BeforeJoin1Recompute).await;
+        page.finish().await;
+        assert!(
+            markers(&d, kind).await.is_empty(),
+            "{kind:?}: key 20 fit the budget"
+        );
+        assert_eq!(
+            d.rows(&format!("select id, total from {target} where id = 8"))
+                .await,
+            ["(8,209)"],
+            "{kind:?}: the page recomputed key 20"
+        );
+        assert_exact(&mut d, kind, "the unread and read changes").await;
+    }
+}
+
+/// A change left out of the budget because its images agree on what `M`
+/// holds still fans out when `M` held something else: drained ahead of an
+/// earlier change to a read column, its key goes to a marker, though the
+/// key would fit the page's budget.
+#[tokio::test]
+async fn a_change_left_out_of_the_budget_that_moves_fans_out_through_a_marker() {
+    for kind in KINDS {
+        let mut d = start_imaging_note(kind).await;
+        d.set_fan_out_chunk_rows(100);
+        step(&mut d, "update public.b set note = 'first' where id = 1").await;
+        write(&d, "update public.b set tag = 'read' where id = 1").await;
+        let b1 = d.seal().await;
+        write(&d, "update public.b set note = 'unread' where id = 1").await;
+        let b2 = d.seal().await;
+        d.drain(b2, "the unread change first").await;
+        assert_eq!(
+            markers(&d, kind).await,
+            ["({10},1,)"],
+            "{kind:?}: M held the old tag, so key 10 fans out, through a marker"
+        );
+        all_chunks(&d).await;
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "read"),
+            "{kind:?}"
+        );
+        d.drain(b1, "the earlier read change").await;
+        assert_exact(&mut d, kind, "the out-of-order pair").await;
+    }
+}
+
 /// A column only the `WHERE` reads is a column the transform reads: a change
 /// to it fans out, moving the key's rows out of the target and back. A
 /// column only another transform reads (`w`, imaged for `b_ws`) fans out
