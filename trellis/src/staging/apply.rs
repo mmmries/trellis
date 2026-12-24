@@ -1831,7 +1831,7 @@ mod tests {
                 .expect("scans")
                 .get(0);
             let rederived = crate::staging::one_to_one_ledger::read_rows(
-                &txn, table, table, &pk, &columns, &keys,
+                &txn, table, table, &pk, &columns, &keys, false,
             )
             .await
             .expect("re-derive read");
@@ -3701,6 +3701,7 @@ async fn settle_one_to_one_target(
             &plan.pk,
             &plan.row_columns,
             &rederive_keys,
+            mutations.wrote(&plan.qualified_source),
         )
         .await?;
         (read.rows, Some(read.snapshot), seg_seq.max(read.seg))

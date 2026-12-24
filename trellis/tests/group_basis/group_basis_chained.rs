@@ -1105,7 +1105,6 @@ async fn a_change_from_before_an_upstream_truncate_is_refused_after_the_build() 
 /// page's own seam row as already reflected, and the reader would stay one
 /// change behind (#2543).
 #[tokio::test]
-#[ignore = "#2543: awaits a design decision on how a page's basis treats its own transaction"]
 async fn a_rederive_in_the_page_that_writes_its_upstream_keeps_the_pages_write() {
     let mut d = start(
         AGG_G,
@@ -1154,9 +1153,9 @@ async fn a_rederive_in_the_page_that_writes_its_upstream_keeps_the_pages_write()
 /// targets settle in target order, and `roll` sorts before `zagg`). Its
 /// basis would count the page's own seam side as summed, and the group
 /// would keep the recomputed value with the page's delta missing for good
-/// (#2543).
+/// (#2543, open for group bases as #2544).
 #[tokio::test]
-#[ignore = "#2543: awaits a design decision on how a page's basis treats its own transaction"]
+#[ignore = "#2544: a group-basis basis still counts the page's own transaction as seen"]
 async fn a_group_recompute_in_the_page_that_writes_its_upstream_keeps_the_pages_delta() {
     let mut d = start(
         "TRANSFORM zagg FROM public.src GROUP BY g WITHOUT SOURCE INDEX \

@@ -391,6 +391,11 @@ impl TargetMutations {
             });
     }
 
+    /// Whether this transaction has changed any key of `target` so far.
+    pub(crate) fn wrote(&self, target: &str) -> bool {
+        self.touched.contains_key(target)
+    }
+
     /// Turns every recorded key of a target with an applying reader into its
     /// downstream `Recompute` row at `hop_gen + 1`, or, for a target on the
     /// image feed, its CDC-shaped row (re-reading each key's new image; see
