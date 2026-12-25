@@ -45,6 +45,49 @@ class ParseStep(unittest.TestCase):
                     chaos.parse_step(s)
 
 
+class DefineDropTolerance(unittest.TestCase):
+    """A define/drop that finds the target already in the wanted state skips; a timeout is its own outcome."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.h = chaos.Harness(self.tmp.name, 56999)
+        os.makedirs(self.h.run_dir, exist_ok=True)
+        self.applied = []
+        patches = [
+            mock.patch.object(chaos, "apply_statement", lambda h, st: self.applied.append(st)),
+            mock.patch.object(chaos, "definition_states", lambda h: self.states),
+            mock.patch.object(chaos, "wait_states_live", lambda *a, **k: None),
+            mock.patch.object(chaos, "capture_triggers", lambda h, t: 0),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_drop_of_a_missing_target_is_skipped(self):
+        self.states = {"public.acct_view": "live"}
+        chaos.drop(self.h, "region_scores")
+        self.assertEqual(self.applied, [])
+        self.assertEqual(self.h.steps_skipped, 1)
+        self.assertEqual(self.h.failures, [])
+
+    def test_define_of_an_existing_target_is_not_redefined(self):
+        self.states = {"public.acct_profile": "backfilling"}
+        chaos.define(self.h, "acct_profile")
+        self.assertEqual(self.applied, [])
+        self.assertEqual(self.h.steps_skipped, 1)
+
+    def test_timeout_is_one_outcome_and_does_not_raise(self):
+        def boom(h, target):
+            raise chaos.StepTimeout("after defining x, not live in 1s")
+
+        with mock.patch.dict(chaos.ACTIONS, {"define": (boom, "u")}):
+            chaos.run_step(self.h, "define:acct_view")
+        self.assertEqual(self.h.step_timeouts, 1)
+        self.assertEqual(len(self.h.failures), 1)
+        self.assertTrue(self.h.failures[0].startswith("TIMEOUT step define:acct_view"))
+
+
 class PidFiles(unittest.TestCase):
     """A pid is signalled only if its command line names this harness's port."""
 
@@ -862,7 +905,9 @@ class Surface(unittest.TestCase):
         h = self.drop_harness(0)
         with (
             mock.patch.object(chaos, "apply_statement") as apply,
-            mock.patch.object(chaos, "definition_states", return_value={}),
+            mock.patch.object(
+                chaos, "definition_states", return_value={"public.region_scores": "live", "public.acct_profile": "live"}
+            ),
         ):
             chaos.drop(h, "region_scores,acct_profile")
         self.assertEqual(
@@ -881,7 +926,9 @@ class Surface(unittest.TestCase):
         h = self.drop_harness(0, before=0)  # e.g. a trigger-name pattern that matches nothing
         with (
             mock.patch.object(chaos, "apply_statement"),
-            mock.patch.object(chaos, "definition_states", return_value={}),
+            mock.patch.object(
+                chaos, "definition_states", return_value={"public.region_scores": "live", "public.acct_profile": "live"}
+            ),
         ):
             chaos.drop(h, "region_scores,acct_profile")
         self.assertIn("regions had no capture triggers before", h.fail.call_args.args[0])
@@ -890,7 +937,9 @@ class Surface(unittest.TestCase):
         h = self.drop_harness(2)
         with (
             mock.patch.object(chaos, "apply_statement"),
-            mock.patch.object(chaos, "definition_states", return_value={}),
+            mock.patch.object(
+                chaos, "definition_states", return_value={"public.region_scores": "live", "public.acct_profile": "live"}
+            ),
             mock.patch.object(chaos, "CAPTURE_GONE_SECS", 0),
         ):
             chaos.drop(h, "region_scores,acct_profile")
@@ -898,7 +947,11 @@ class Surface(unittest.TestCase):
 
     def test_define_brings_a_target_back(self):
         h = mock.Mock(dropped={"acct_profile", "region_scores"})
-        with mock.patch.object(chaos, "apply_statement") as apply, mock.patch.object(chaos, "wait_states_live"):
+        with (
+            mock.patch.object(chaos, "apply_statement") as apply,
+            mock.patch.object(chaos, "wait_states_live"),
+            mock.patch.object(chaos, "definition_states", return_value={}),
+        ):
             chaos.define(h, "acct_profile")
         self.assertTrue(apply.call_args.args[1].startswith("TRANSFORM acct_profile FROM accounts"))
         self.assertEqual(h.dropped, {"region_scores"})

@@ -84,6 +84,8 @@ class Harness:
         self.step_log = []  # (epoch, step text)
         self.oracle_failed = False  # a mid-run `oracle` step found a diff
         self.oracles_skipped = 0  # mid-run `oracle` steps that found no quiet point
+        self.steps_skipped = 0  # define/drop targets found already in the wanted state
+        self.step_timeouts = 0  # steps that ran out of time waiting (reported once, as TIMEOUT)
         self.dropped = set()  # defs.txt targets a `drop:` step dropped and no `define:` brought back
         self.new_bin = None  # what `handover:candidate` starts (run --new-bin)
         for d in (self.sock, self.pids, self.run_dir, os.path.join(root, "tmp")):
@@ -1089,6 +1091,11 @@ NEW_TARGET = "soak_new"
 NEW_DEF = f"TRANSFORM {NEW_TARGET} FROM accounts SELECT name AS uname"
 
 
+class StepTimeout(RuntimeError):
+    """A step ran out of time waiting for the system (e.g. a DEFINE still backfilling), as
+    opposed to refusing or finding a wrong state. It is reported once and later steps go on."""
+
+
 def apply_statement(h, statement):
     r = h.sh([h.bin, "apply", "-d", h.dsn(), statement], check=False, capture_output=True)
     if r.returncode:
@@ -1104,7 +1111,7 @@ def wait_states_live(h, what, max_secs=300.0):
         if not not_live:
             return
         if time.time() > deadline:
-            raise RuntimeError(f"after {what}, not live in {max_secs:.0f}s: {not_live}")
+            raise StepTimeout(f"after {what}, not live in {max_secs:.0f}s: {not_live}")
         h.sleep(2)
 
 
@@ -1174,7 +1181,13 @@ def define(h, targets, max_secs="900"):
     """Define defs.txt's TARGETs in order (after a `drop:`), each live within MAX_SECS: a build under load."""
     defs = def_by_target()
     for t in targets.split(","):
-        apply_statement(h, defs[t])
+        if t in {bare(k) for k in definition_states(h)}:
+            # Still there: an earlier define timed out, or a drop never ran. Redefining is
+            # refused (T0141); waiting for it to go live keeps the oracle on a real target.
+            h.event(f"define {t}: already defined, waiting for it to go live instead")
+            h.steps_skipped += 1
+        else:
+            apply_statement(h, defs[t])
         h.dropped.discard(t)
         wait_states_live(h, f"defining {t}", secs(max_secs))
 
@@ -1199,6 +1212,11 @@ def drop(h, targets):
     before = set().union(*(def_reads(defs[t]) for t in expected_targets(h)))
     had = {table: capture_triggers(h, table) for table in sorted(before - set(defs))}
     for t in targets.split(","):
+        if t not in {bare(k) for k in definition_states(h)}:
+            h.event(f"drop {t} SKIPPED: no such transform (an earlier define never created it)")
+            h.steps_skipped += 1
+            h.dropped.add(t)
+            continue
         apply_statement(h, f"PAUSE TRANSFORM {t}")  # a live definition can't be dropped
         apply_statement(h, f"DROP TRANSFORM {t}")
         h.dropped.add(t)
@@ -1678,6 +1696,10 @@ def run_step(h, text):
     def one(fn, args):
         try:
             fn(h, *args)
+        except StepTimeout as exc:
+            # Its own outcome, reported once; the steps after it find the state and tolerate it.
+            h.step_timeouts += 1
+            h.fail(f"TIMEOUT step {text}: {exc}")
         except Exception as exc:
             errors.append(f"{fn.__name__}: {exc}")
 
@@ -2275,6 +2297,12 @@ def cmd_run(args):
             f"peak RSS {h.peak_rss_kb / 1024:.0f} MB, peak age {h.peak_age:.0f}s; load err {totals['err']}"
             + (f"; failures: {'; '.join(h.failures)}" if h.failures else "")
             + (f"; gates logged, not applied: {'; '.join(unapplied)}" if unapplied else "")
+            + (
+                f"; {h.steps_skipped} define/drop targets already in the wanted state (skipped)"
+                if h.steps_skipped
+                else ""
+            )
+            + (f"; {h.step_timeouts} steps TIMED OUT" if h.step_timeouts else "")
             + (f"; {h.oracles_skipped} mid-run oracles SKIPPED (no quiet point)" if h.oracles_skipped else "")
             + f"; {short}"
         )

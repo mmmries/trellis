@@ -101,7 +101,9 @@ Operator actions (`chaos.py actions` has the usage). Each waits for every defini
   `pause-resume:SECS[:TARGET]` pauses one and resumes it.
 - `drop:T1,T2` pauses and drops `defs.txt` targets in order; a source left with no reader must
   lose its capture triggers within 2 minutes. `define:T1,T2` defines them again, a build
-  under load. `rename-region[:N]` renames regions, a joined row's fan-out.
+  under load. A `drop:` of a missing target, or a `define:` of one that exists (it waits for that
+  one to go live), is skipped and counted, not failed. A step that times out waiting is reported
+  once as `TIMEOUT` and the later steps go on. `rename-region[:N]` renames regions, a joined row's fan-out.
 - `oracle[:MAX_SECS]`, at an idle point, waits for the drain and fan-out, then for 0 diffs;
   a diff left after `MAX_SECS` fails the run and writes sample rows to `oracle-<time>.txt`.
   Outside an idle with 2 minutes left (an earlier step overran) it is skipped and logged.
