@@ -935,9 +935,8 @@ mod tests {
         assert!(after_resume("r", Ok(()), &state("paused", Some("r")), Some(false), None).is_err());
     }
 
-    /// An accepted `RESUME` that waits behind an upstream whose own `RESUME`
-    /// refused ends paused, with the upstream's code; a live or quarantined
-    /// definition is not excused by it.
+    /// A `RESUME` the engine accepted and refused once it re-validated ends
+    /// refused with that refusal's code.
     #[test]
     fn a_resume_refused_after_it_was_accepted_ends_refused() {
         let refused = "capture: the resume was refused: define would refuse the definition \
@@ -960,6 +959,9 @@ mod tests {
         );
     }
 
+    /// An accepted `RESUME` that waits behind an upstream whose own `RESUME`
+    /// refused ends paused, with the upstream's code; a live or quarantined
+    /// definition is not excused by it.
     #[test]
     fn a_resume_queued_behind_a_refused_upstream_ends_refused() {
         assert_eq!(
