@@ -63,9 +63,15 @@ async fn backfill_repairs_a_trimmed_char_copy_in_a_one_to_one_target_and_a_join(
             .await[0]
             .trim_matches(|c| c == '(' || c == ')')
     );
-    assert_eq!(d.rows(&shown("public.c")).await, [padded.clone()]);
-    assert_eq!(d.rows(&shown("public.j")).await, [padded.clone()]);
-    assert_eq!(d.rows(&shown(&r)).await, [padded.clone()]);
+    assert_eq!(
+        d.rows(&shown("public.c")).await,
+        std::slice::from_ref(&padded)
+    );
+    assert_eq!(
+        d.rows(&shown("public.j")).await,
+        std::slice::from_ref(&padded)
+    );
+    assert_eq!(d.rows(&shown(&r)).await, std::slice::from_ref(&padded));
     assert_eq!(verdict(&trellis, "public.c").await, "Converged");
 
     // What <= 0.4.x left behind: the same value, without its blanks.
@@ -87,7 +93,11 @@ async fn backfill_repairs_a_trimmed_char_copy_in_a_one_to_one_target_and_a_join(
     trellis::staging::build::settle_builds(d.pool()).await;
     d.settle().await;
     for table in ["public.c", "public.j", &r] {
-        assert_eq!(d.rows(&shown(table)).await, [padded.clone()], "{table}");
+        assert_eq!(
+            d.rows(&shown(table)).await,
+            std::slice::from_ref(&padded),
+            "{table}"
+        );
     }
     assert_eq!(verdict(&trellis, "public.c").await, "Converged");
     trellis.shutdown().await.expect("shutdown");
