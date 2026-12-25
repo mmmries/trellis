@@ -73,13 +73,13 @@ pub(crate) fn min_rows_to_split() -> i64 {
 /// toward the share denominator claim-time sizing divides by.
 pub const DEFAULT_DRAINER_WINDOW: Duration = Duration::from_secs(30);
 
-/// Upserts a set of drainer ids: the registration write shared by
-/// [`register_drainers`] and the heartbeat daemon (`liveness`). The two writers hit overlapping ids concurrently, so
-/// the rows must be locked in one order or the statements deadlock. `order by d` fixes the
-/// order; Postgres executes `INSERT ... SELECT ... ORDER BY ... ON CONFLICT`
-/// by pulling rows from the sorted SELECT one at a time, so conflicting rows
-/// are locked in that order (an implementation property, not a documented
-/// guarantee).
+/// The drainer upsert shared by [`register_drainers`] and the heartbeat
+/// daemon (`liveness`), which write overlapping ids concurrently. `order by d`
+/// makes both lock rows in one order, so they can't deadlock: the insert
+/// pulls rows from the sorted select one at a time and locks each conflicting
+/// row as it arrives (Postgres's executor behaviour, not a documented
+/// guarantee; `claims::the_drainer_upsert_locks_rows_in_sorted_order` pins it).
+/// `distinct`: one statement can't update the same row twice.
 pub(super) const DRAINER_REFRESH_SQL: &str = "\
     insert into drainers (drainer_id, last_seen) \
     select distinct d, now() from unnest($1::text[]) as d order by d \
@@ -328,19 +328,5 @@ impl HeldShare {
             i64::from(self.bucket_count),
             buckets.iter().map(|&b| i64::from(b)).collect(),
         )
-    }
-}
-
-#[cfg(test)]
-mod drainer_refresh_sql_tests {
-    use super::DRAINER_REFRESH_SQL;
-
-    /// Both drainer writers share this statement; rows must be locked in
-    /// sorted order or concurrent upserts of overlapping ids deadlock.
-    #[test]
-    fn drainer_upsert_locks_rows_in_sorted_order() {
-        let sql = DRAINER_REFRESH_SQL;
-        let order = sql.find("order by d").expect("orders its input");
-        assert!(order < sql.find("on conflict").unwrap());
     }
 }
