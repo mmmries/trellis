@@ -87,6 +87,7 @@ class Harness:
         self.steps_skipped = 0  # define/drop targets found already in the wanted state
         self.step_timeouts = 0  # steps that ran out of time waiting (reported once, as TIMEOUT)
         self.dropped = set()  # defs.txt targets a `drop:` step dropped and no `define:` brought back
+        self.unsettled = set()  # targets a timed-out `define:` left half-built or never applied
         self.new_bin = None  # what `handover:candidate` starts (run --new-bin)
         for d in (self.sock, self.pids, self.run_dir, os.path.join(root, "tmp")):
             os.makedirs(d, exist_ok=True)
@@ -1180,16 +1181,23 @@ def check_targets(targets, *_):
 def define(h, targets, max_secs="900"):
     """Define defs.txt's TARGETs in order (after a `drop:`), each live within MAX_SECS: a build under load."""
     defs = def_by_target()
-    for t in targets.split(","):
-        if t in {bare(k) for k in definition_states(h)}:
-            # Still there: an earlier define timed out, or a drop never ran. Redefining is
-            # refused (T0141); waiting for it to go live keeps the oracle on a real target.
-            h.event(f"define {t}: already defined, waiting for it to go live instead")
+    ts = targets.split(",")
+    for i, t in enumerate(ts):
+        if t in h.unsettled and t in {bare(k) for k in definition_states(h)}:
+            # An earlier define of this text timed out after applying it. Redefining is refused
+            # (T0141); waiting for it to go live keeps the oracle on a real target. Without an
+            # earlier timeout an existing target is a real failure, so the apply below refuses.
+            h.event(f"define {t}: already defined by a timed-out define, waiting for it to go live instead")
             h.steps_skipped += 1
         else:
             apply_statement(h, defs[t])
         h.dropped.discard(t)
-        wait_states_live(h, f"defining {t}", secs(max_secs))
+        try:
+            wait_states_live(h, f"defining {t}", secs(max_secs))
+        except StepTimeout:
+            h.unsettled.update(ts[i:])
+            raise
+        h.unsettled.discard(t)
 
 
 define.check = check_targets
@@ -1213,13 +1221,20 @@ def drop(h, targets):
     had = {table: capture_triggers(h, table) for table in sorted(before - set(defs))}
     for t in targets.split(","):
         if t not in {bare(k) for k in definition_states(h)}:
-            h.event(f"drop {t} SKIPPED: no such transform (an earlier define never created it)")
-            h.steps_skipped += 1
-            h.dropped.add(t)
+            if t in h.unsettled:
+                h.event(f"drop {t} SKIPPED: no such transform (a timed-out define never created it)")
+                h.steps_skipped += 1
+            else:
+                h.fail(f"drop {t}: no such transform, though no timed-out define explains it")
+            h.dropped.add(t)  # either way it's absent: the oracle must not query it
+            h.unsettled.discard(t)
             continue
         apply_statement(h, f"PAUSE TRANSFORM {t}")  # a live definition can't be dropped
         apply_statement(h, f"DROP TRANSFORM {t}")
         h.dropped.add(t)
+        h.unsettled.discard(t)
+        if t in {bare(k) for k in definition_states(h)}:
+            h.fail(f"drop {t}: DROP TRANSFORM succeeded but the definition is still registered")
     after = set().union(*(def_reads(defs[t]) for t in expected_targets(h)))
     if NEW_TARGET in {bare(k) for k in definition_states(h)}:
         after |= def_reads(NEW_DEF)

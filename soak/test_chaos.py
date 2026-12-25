@@ -64,18 +64,57 @@ class DefineDropTolerance(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_drop_of_a_missing_target_is_skipped(self):
+    def test_drop_of_a_target_a_timed_out_define_never_created_is_skipped(self):
         self.states = {"public.acct_view": "live"}
+        self.h.unsettled = {"region_scores"}
         chaos.drop(self.h, "region_scores")
         self.assertEqual(self.applied, [])
         self.assertEqual(self.h.steps_skipped, 1)
         self.assertEqual(self.h.failures, [])
+        self.assertIn("region_scores", self.h.dropped)
+        self.assertEqual(self.h.unsettled, set())
 
-    def test_define_of_an_existing_target_is_not_redefined(self):
+    def test_drop_of_an_unexplained_missing_target_fails(self):
+        self.states = {"public.acct_view": "live"}
+        chaos.drop(self.h, "region_scores")
+        self.assertEqual(self.applied, [])
+        self.assertEqual(self.h.steps_skipped, 0)
+        self.assertIn("region_scores", self.h.dropped)  # absent either way: the oracle skips it
+        self.assertEqual(len(self.h.failures), 1)
+        self.assertIn("no such transform", self.h.failures[0])
+
+    def test_drop_that_leaves_the_definition_registered_fails(self):
+        self.states = {"public.region_scores": "live"}  # DROP "succeeds", the catalog keeps it
+        chaos.drop(self.h, "region_scores")
+        self.assertEqual(len(self.h.failures), 1)
+        self.assertIn("still registered", self.h.failures[0])
+
+    def test_define_of_a_target_a_timed_out_define_left_is_not_redefined(self):
         self.states = {"public.acct_profile": "backfilling"}
+        self.h.unsettled = {"acct_profile", "region_scores"}
+        self.h.dropped = {"acct_profile", "region_scores"}
         chaos.define(self.h, "acct_profile")
         self.assertEqual(self.applied, [])
         self.assertEqual(self.h.steps_skipped, 1)
+        self.assertEqual(self.h.unsettled, {"region_scores"})
+        self.assertEqual(self.h.dropped, {"region_scores"})
+
+    def test_define_of_an_unexplained_existing_target_is_applied_and_refused(self):
+        self.states = {"public.acct_profile": "live"}
+        chaos.define(self.h, "acct_profile")
+        self.assertEqual(len(self.applied), 1)  # the real apply refuses it (T0141): a step failure
+        self.assertEqual(self.h.steps_skipped, 0)
+
+    def test_define_timeout_marks_the_rest_unsettled(self):
+        self.states = {}
+
+        def starve(h, what, max_secs=300.0):
+            raise chaos.StepTimeout(f"after {what}, not live")
+
+        with mock.patch.object(chaos, "wait_states_live", starve), self.assertRaises(chaos.StepTimeout):
+            chaos.define(self.h, "acct_profile,region_scores")
+        self.assertEqual(len(self.applied), 1)
+        self.assertEqual(self.h.unsettled, {"acct_profile", "region_scores"})
 
     def test_timeout_is_one_outcome_and_does_not_raise(self):
         def boom(h, target):
@@ -897,17 +936,20 @@ class Surface(unittest.TestCase):
 
     def drop_harness(self, triggers, before=5):
         """`before` capture triggers on each source until the drops, `triggers` after."""
-        h = mock.Mock(dropped=set())
+        h = mock.Mock(dropped=set(), unsettled=set())
         h.psql.side_effect = lambda sql, **kw: str(triggers if h.dropped else before) if "pg_trigger" in sql else ""
         return h
+
+    @staticmethod
+    def live_until_dropped(h):
+        """definition_states for drop_harness: both targets live until a drop removes them."""
+        return lambda _h: {f"public.{t}": "live" for t in ("region_scores", "acct_profile") if t not in h.dropped}
 
     def test_drop_checks_capture_of_a_table_left_without_reader(self):
         h = self.drop_harness(0)
         with (
             mock.patch.object(chaos, "apply_statement") as apply,
-            mock.patch.object(
-                chaos, "definition_states", return_value={"public.region_scores": "live", "public.acct_profile": "live"}
-            ),
+            mock.patch.object(chaos, "definition_states", self.live_until_dropped(h)),
         ):
             chaos.drop(h, "region_scores,acct_profile")
         self.assertEqual(
@@ -926,9 +968,7 @@ class Surface(unittest.TestCase):
         h = self.drop_harness(0, before=0)  # e.g. a trigger-name pattern that matches nothing
         with (
             mock.patch.object(chaos, "apply_statement"),
-            mock.patch.object(
-                chaos, "definition_states", return_value={"public.region_scores": "live", "public.acct_profile": "live"}
-            ),
+            mock.patch.object(chaos, "definition_states", self.live_until_dropped(h)),
         ):
             chaos.drop(h, "region_scores,acct_profile")
         self.assertIn("regions had no capture triggers before", h.fail.call_args.args[0])
@@ -937,16 +977,14 @@ class Surface(unittest.TestCase):
         h = self.drop_harness(2)
         with (
             mock.patch.object(chaos, "apply_statement"),
-            mock.patch.object(
-                chaos, "definition_states", return_value={"public.region_scores": "live", "public.acct_profile": "live"}
-            ),
+            mock.patch.object(chaos, "definition_states", self.live_until_dropped(h)),
             mock.patch.object(chaos, "CAPTURE_GONE_SECS", 0),
         ):
             chaos.drop(h, "region_scores,acct_profile")
         self.assertIn("kept 2 capture triggers", h.fail.call_args.args[0])
 
     def test_define_brings_a_target_back(self):
-        h = mock.Mock(dropped={"acct_profile", "region_scores"})
+        h = mock.Mock(dropped={"acct_profile", "region_scores"}, unsettled=set())
         with (
             mock.patch.object(chaos, "apply_statement") as apply,
             mock.patch.object(chaos, "wait_states_live"),
