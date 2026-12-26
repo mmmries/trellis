@@ -346,8 +346,8 @@ than one chunk of 10k `R` entries:
   whole loses its marker. A later page on a pending key sets the cursor back
   to the start and keeps the earlier origin: the rows behind the cursor joined
   the older `b` row, and every row must join the newer one.
-- **A chunk** is one transaction, run by a drain worker as build work, after
-  its segments and before any build chunk. In the page's lock order it takes
+- **A chunk** is one transaction, run by a drain worker, with the progress
+  guarantee of ADR-0027, rule 6. In the page's lock order it takes
   every table's version fence, the definition row `FOR KEY SHARE` (a chunk
   may hold a row, as a page's fan-out may), the lock row `FOR SHARE`,
   `J[i, k]`, the marker, and then the `R` entries of its batch, before it
