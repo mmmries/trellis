@@ -29,6 +29,28 @@ re-derives. A start a release before 0.5.0 recorded has only `build_seg`,
 the segment then active, and a page whose oldest batch is at or below it
 predates. An aggregate's sides commute and need no such rule.
 
+## Build turns
+
+Drain threads run all build work: plan jobs, chunks, sweeps and 1-1 `JOIN`
+fan-out chunks (`join1_fan_out` markers). No kind of it waits for the ring to
+empty or for another kind to run out:
+
+- A pass that drained no segment takes one round: one fan-out chunk and one
+  Re-derive step.
+- A pass that drained takes a turn once a second: rounds of both for up to
+  200 ms, after its drain has committed and released its claims. The drain
+  keeps the rest of the thread's time.
+- A process's threads take their first turns spread across the second, so
+  they don't all leave the ring at once.
+
+A step that runs past the budget finishes, since each is one transaction; a
+plan job may hold its thread for its whole build. The next turn then waits at
+least 800 ms. A step that fails ends the turn, warns at most once a minute and
+is retried on the next turn. Plan jobs and fan-out chunks run at any backlog;
+chunks and sweeps wait for its bound (below). A load the threads can't keep up
+with shows as growing staleness: a growing ring, or fan-out that lags
+([`ring_oldest_undrained_age_seconds`](../observability.md#metrics)).
+
 ## A 1-1 build: Re-derive over chunks
 
 1. **Plan.** A drain thread walks the source's primary key and enqueues
@@ -60,10 +82,10 @@ short backoff without a charge (I7). A resume supersedes held chunks through
 the claim fence, so no stale write lands after it. A pause freezes the build
 where it is.
 
-Drain threads take build work only after their segments, and a chunk only
-while the ring's undrained backlog is under its bound and the next rotation
-has a slot (`chunk_allowed`), so a build never starves the drain or grows the
-active slot while rotation is deferred.
+A chunk or a sweep batch runs only while the ring's undrained backlog is
+under its bound and the next rotation has a slot (`chunk_allowed`), so a build
+never competes with a backlogged drain or grows the active slot while rotation
+is deferred. When a drain thread runs one is in [build turns](#build-turns).
 
 **Rebuild and resume.** A paused or quarantined definition keeps its ledger.
 Its resume, `request_backfill` and a capture re-install start a Re-derive build
