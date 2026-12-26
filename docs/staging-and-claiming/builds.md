@@ -45,9 +45,10 @@ empty or for another kind to run out:
 
 A step that runs past the budget finishes, since each is one transaction; a
 plan job may hold its thread for its whole build. The next turn then waits at
-least 800 ms. A step that fails ends the turn, warns at most once a minute and
-is retried on the next turn. Plan jobs and fan-out chunks run at any backlog;
-chunks and sweeps wait for its bound (below). A load the threads can't keep up
+least 800 ms. A step that fails counts as no work, so the turn ends unless the
+other kind has work; it warns at most once a minute and is retried in the next
+round. Plan jobs and fan-out chunks run at any backlog; chunks and sweeps wait
+for the ring's backlog bound (below). A load the threads can't keep up
 with shows as growing staleness: a growing ring, or fan-out that lags
 ([`ring_oldest_undrained_age_seconds`](../observability.md#metrics)).
 

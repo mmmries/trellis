@@ -3011,8 +3011,8 @@ async fn build_step(
     }
     let mut progressed = false;
     loop {
-        // A failing step reads as no progress (`StepFailures` warns), so it
-        // ends the turn and the loop goes back to its segments.
+        // A failing step reads as no progress (`StepFailures` warns), so
+        // the turn ends unless the other kind did work.
         let fanned = fan_out_step(pool, failures).await;
         let built = rederive_build_step(pool, claimed_by, build_options, failures).await;
         progressed |= fanned || built;
