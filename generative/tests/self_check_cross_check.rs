@@ -427,9 +427,11 @@ fn corrupted_field_value_type(def: &TransformDef, field_index: usize, source: &T
     generative::oracle::field_types(def, &source_columns)[field_index].1
 }
 
-/// A `(SQL literal expression, its exact ::text rendering)` pair to write
-/// into a `value_type`-typed cell whose current `::text` reading is
-/// `current` — guaranteed to actually change the cell (never a no-op
+/// A `(SQL literal expression, its output-function text)` pair to write
+/// into a `value_type`-typed cell whose current output-function reading is
+/// `current`. `self_check` reads cells with the type's output function
+/// (`format('%s', v)`), which differs from `::text` for a boolean (`t`, not
+/// `true`) — guaranteed to actually change the cell (never a no-op
 /// corruption) by picking between two fixed literals per type and returning
 /// whichever one's rendering doesn't already equal `current`.
 ///
@@ -439,7 +441,7 @@ fn corrupted_field_value_type(def: &TransformDef, field_index: usize, source: &T
 /// `every_type_the_generator_can_produce_has_a_tamper_value` test below
 /// pins that, so a type added to the generator without a tamper value here
 /// fails that test instead of panicking mid-property). Each type has two
-/// fixed literals; the one whose `::text` rendering differs from the cell's
+/// fixed literals; the one whose output-function rendering differs from the cell's
 /// current reading is used, so the corruption is never a no-op. It is **not**
 /// every possible corruption shape (e.g. corrupting the primary key column
 /// itself, or a schema-level change). Bucket 6 is "detection-focused": the
@@ -461,9 +463,9 @@ fn corruption_literal(value_type: ValueType, current: &Option<String>) -> (Strin
         ),
         ValueType::Boolean => (
             "true::boolean".to_string(),
-            "true".to_string(),
+            "t".to_string(),
             "false::boolean".to_string(),
-            "false".to_string(),
+            "f".to_string(),
         ),
         ValueType::Text => (
             "'zzz_tampered_a'::text".to_string(),
@@ -641,7 +643,8 @@ fn run_swept_tampering_case(
             let current: Option<String> = client
                 .query_one(
                     format!(
-                        "select {field_ident}::text from {qualified} where {pk_ident}::text = $1"
+                        "select format('%s', {field_ident}) from {qualified} where \
+                         {pk_ident}::text = $1"
                     )
                     .as_str(),
                     &[&pk_text],
@@ -672,6 +675,8 @@ fn run_swept_tampering_case(
             let sql = sql_oracle(&pool, def, &source.pk_col)
                 .await
                 .expect("sql oracle");
+            // The oracle renders `::text`; `self_check` renders with the
+            // output function, which differs for a boolean only.
             let expected_recompute: Option<String> = sql
                 .get(&pk_text)
                 .unwrap_or_else(|| {
@@ -688,6 +693,11 @@ fn run_swept_tampering_case(
                         "sql_oracle's row for pk {pk_text:?} on target {:?} has no column {:?}",
                         def.target, field.name
                     )
+                })
+                .map(|text| match (value_type, text.as_str()) {
+                    (ValueType::Boolean, "true") => "t".to_string(),
+                    (ValueType::Boolean, "false") => "f".to_string(),
+                    _ => text,
                 });
 
             let trellis = Trellis::connect(config, TrellisOptions::default())
