@@ -492,6 +492,25 @@ class Gates(unittest.TestCase):
         (seg,) = chaos.summarize(start, segments, [], samples, [], [], [])["segments"]
         self.assertEqual((seg["xmin_hold_s_max"], seg["xmin_hold_s_settled_max"]), (30, 1))  # settle = 100 s
 
+    def test_summarize_wal_rate_waits_out_an_injected_step(self):
+        start = 1000.0
+        segments = loadgen.parse_schedule("idle:400", 10)
+        # The step at 150 s kills a worker: its burst lands at 160 s and autovacuum's at 220 s.
+        samples = [
+            {"epoch": start + t, "wal_bytes": str(w), "xmin_hold_s": "0", "xmin_age": "0", "idle_in_txn": "0",
+             "rss_kb": 1024}
+            for t, w in ((100, 0), (150, 100), (160, 500_000), (220, 900_000), (270, 900_100), (390, 900_220))
+        ]  # fmt: skip
+        (seg,) = chaos.summarize(start, segments, [], samples, [], [], [(start + 150, "worker-outage:5")])["segments"]
+        self.assertEqual(seg["wal_bytes_per_hour_settled"], 3600)  # 120 bytes over the 120 s from 270 s
+        (seg,) = chaos.summarize(start, segments, [], samples, [], [], [])["segments"]
+        self.assertGreater(seg["wal_bytes_per_hour_settled"], 10_000_000)  # from settle (100 s), bursts and all
+        # A step that starts too late to leave 30 s after its settling fails the gate, not skips it.
+        (seg,) = chaos.summarize(start, segments, [], samples, [], [], [(start + 250, "pg-restart:fast")])["segments"]
+        self.assertNotIn("wal_bytes_per_hour_settled", seg)
+        (msg,) = chaos.check_gates({"segments": [seg], "after_idle": [], "steady_latency_p50": None})
+        self.assertIn("idle WAL (segment 1) unmeasured", msg)
+
 
 class Sawtooth(unittest.TestCase):
     def test_schedule_accepts_saw(self):

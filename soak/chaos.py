@@ -6,7 +6,7 @@
   soak/chaos.py stop        stop the workers, the load and Postgres, by pid file
   soak/chaos.py actions     list the fault actions and the scenarios
 
-`setup` builds the cluster, seeds it, defines the six transforms in defs.txt, waits for
+`setup` builds the cluster, seeds it, defines the transforms in defs.txt, waits for
 them to go live and snapshots the result. Each `run` restores that snapshot, starts the
 workers and the load, runs its steps in order, waits for the load to end, and then waits
 for oracle.sql to report no differences. It reserves and finishes its own logbook entry,
@@ -727,6 +727,17 @@ def num(sample, key):
         return None
 
 
+STEP_SETTLE_SECS = 120  # a segment's WAL rate is measured from this long after its last injected step
+
+
+def wal_rate(wal, since, until):
+    """Bytes per hour between `since` and `until` over (epoch, bytes) samples; None under 30 s."""
+    settled = [w for w in wal if since <= w[0] <= until]
+    if len(settled) < 2 or settled[-1][0] - settled[0][0] < 30:
+        return None
+    return round((settled[-1][1] - settled[0][1]) / (settled[-1][0] - settled[0][0]) * 3600)
+
+
 def summarize(start, segments, loadgen_segments, samples, probes, log_lines, steps):
     """Per-segment operational metrics, plus first-write latency after idle against steady."""
     out = {"segments": [], "after_idle": []}
@@ -761,14 +772,18 @@ def summarize(start, segments, loadgen_segments, samples, probes, log_lines, ste
         seg["gauges_missing"] = sum(1 for x in alive if num(x, "ring_rows") is None or num(x, "live") is None)
         seg["gauge_samples"] = len(alive)
         # WAL: the whole segment, and its rate after a settling time (the drain of what the
-        # load before it left, and the autovacuum after it).
+        # load before it left, and the autovacuum after it) and after each injected step's own
+        # cleanup: a killed session drops its temporary tables, one per definition it drained,
+        # and autovacuum's next pass vacuums the catalog behind them.
         wal = [(x["epoch"], num(x, "wal_bytes")) for x in within if num(x, "wal_bytes") is not None]
+        quiet = max([settle] + [at + STEP_SETTLE_SECS for at, _ in steps if s <= at < e])
         if len(wal) >= 2:
             seg["wal_bytes"] = wal[-1][1] - wal[0][1]
-            settled = [w for w in wal if settle <= w[0] <= e - 2]
-            if len(settled) >= 2 and settled[-1][0] - settled[0][0] >= 30:
-                span = settled[-1][0] - settled[0][0]
-                seg["wal_bytes_per_hour_settled"] = round((settled[-1][1] - settled[0][1]) / span * 3600)
+            rate = wal_rate(wal, quiet, e - 2)
+            if rate is not None:
+                seg["wal_bytes_per_hour_settled"] = rate
+            elif wal_rate(wal, settle, e - 2) is not None:
+                seg["wal_window_lost_to_steps"] = True  # a late step must not take the gate away silently
         logs = [(at, lvl, tpl) for at, lvl, tpl in log_lines if s <= at < e]
         for lvl in ("WARN", "ERROR"):
             counts = {}
@@ -880,6 +895,8 @@ def check_gates(m, after_idle_floor_s=0.0):
             out.append(
                 f"idle WAL (segment {n}) {wal / 1048576:.2f} MB/h settled, over {GATE_IDLE_WAL_MB_PER_HOUR} MB/h"
             )
+        if profile == "idle" and seg.get("wal_window_lost_to_steps"):
+            out.append(f"idle WAL (segment {n}) unmeasured: its last step left under 30 s after STEP_SETTLE_SECS")
         hold = seg.get("xmin_hold_s_settled_max")
         deliberate = any(step.startswith(HOLDS_XMIN_STEPS) for step in seg["steps"])
         if hold is not None and hold > GATE_XMIN_HOLD_SECS and not deliberate:
@@ -1783,8 +1800,11 @@ SCENARIOS = {
     ),
     "soak": ({"load_secs": 10800, "tps": 1000}, []),
     # Load profiles (#2189). Steps at an idle point address it with until:SEGMENT:OFFSET.
+    # The spike is x5, not x10, since defs.txt went from 6 transforms to 12: 2 workers don't drain
+    # 2000 writes/s into 12 targets. The idle with the faults is long enough to measure its WAL
+    # rate STEP_SETTLE_SECS after the last one.
     "profiles-short": (
-        {"schedule": "steady:90,trickle:120,idle:240,spike:60:x10,idle:60", "tps": 200, "threads": 16},
+        {"schedule": "steady:90,trickle:120,idle:360,spike:60:x5,idle:60", "tps": 200, "threads": 16},
         ["until:3:60", "worker-outage:5", "until:3:150", "pg-restart:fast"],
     ),
     "daily": (
