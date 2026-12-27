@@ -83,8 +83,7 @@ async fn backfill_repairs_a_trimmed_char_copy_in_a_one_to_one_target_and_a_join(
         .await
         .expect("trim the copies by hand");
     assert_ne!(verdict(&trellis, "public.c").await, "Converged");
-    // The 1-1 `JOIN` audit renders by `::text` on this branch and can't see the
-    // trim; #2533 teaches it to, so the `JOIN` is not asserted here.
+    assert_ne!(verdict(&trellis, "public.j").await, "Converged");
 
     trellis
         .request_backfill("public.a")
@@ -100,5 +99,6 @@ async fn backfill_repairs_a_trimmed_char_copy_in_a_one_to_one_target_and_a_join(
         );
     }
     assert_eq!(verdict(&trellis, "public.c").await, "Converged");
+    assert_eq!(verdict(&trellis, "public.j").await, "Converged");
     trellis.shutdown().await.expect("shutdown");
 }
