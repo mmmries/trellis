@@ -427,20 +427,26 @@ fn corrupted_field_value_type(def: &TransformDef, field_index: usize, source: &T
     generative::oracle::field_types(def, &source_columns)[field_index].1
 }
 
-/// A `(SQL literal expression, its exact ::text rendering)` pair to write
-/// into a `value_type`-typed cell whose current `::text` reading is
-/// `current` — guaranteed to actually change the cell (never a no-op
-/// corruption) by picking between two fixed literals per type and returning
-/// whichever one's rendering doesn't already equal `current`.
+/// The text `self_check` reads a cell as: the type's output function, with
+/// `NULL` kept (the shape of `trellis::pool::value_text_sql`). It differs
+/// from `::text` for some types (a boolean reads `t`, a host-mask `inet`
+/// drops its `/32`), so every text this file compares with a
+/// `Divergence::Cell` is rendered by Postgres through this.
+fn output_text_sql(expr: &str) -> String {
+    format!("case when num_nulls({expr}) = 1 then null else format('%s', {expr}) end")
+}
+
+/// Two distinct SQL literals of `value_type`, to write into a cell
+/// out-of-band. [`run_swept_tampering_case`] renders both with
+/// [`output_text_sql`] and writes whichever differs from the cell's current
+/// reading, so the corruption is never a no-op.
 ///
 /// **Design choice: corruption covers every [`ValueType`] the expression
 /// generator can type a field as** ([`generative::expr_gen::universe`] and
 /// every rule's output type; the
 /// `every_type_the_generator_can_produce_has_a_tamper_value` test below
 /// pins that, so a type added to the generator without a tamper value here
-/// fails that test instead of panicking mid-property). Each type has two
-/// fixed literals; the one whose `::text` rendering differs from the cell's
-/// current reading is used, so the corruption is never a no-op. It is **not**
+/// fails that test instead of panicking mid-property). It is **not**
 /// every possible corruption shape (e.g. corrupting the primary key column
 /// itself, or a schema-level change). Bucket 6 is "detection-focused": the
 /// property's job is proving `self_check` catches an arbitrary *value*
@@ -448,80 +454,57 @@ fn corrupted_field_value_type(def: &TransformDef, field_index: usize, source: &T
 /// would change *which row* is being audited rather than what value it
 /// holds, a different (also legitimate) bucket-6 question left for a
 /// follow-up.
-fn corruption_literal(value_type: ValueType, current: &Option<String>) -> (String, String) {
+fn corruption_literals(value_type: ValueType) -> [String; 2] {
     use generative::expr_gen::{Magnitude, typed_literal_samples};
     use trellis::dev::defs::typed_literal::TYPED_LITERALS;
-    let (a_sql, a_text, b_sql, b_text) = match value_type {
+    match value_type {
         // One pair for every numeric type: 123 and -45 fit all of them.
-        ValueType::Numeric | ValueType::Integer(_) | ValueType::Float(_) => (
-            format!("123::{value_type}"),
-            "123".to_string(),
-            format!("-45::{value_type}"),
-            "-45".to_string(),
-        ),
-        ValueType::Boolean => (
-            "true::boolean".to_string(),
-            "true".to_string(),
-            "false::boolean".to_string(),
-            "false".to_string(),
-        ),
-        ValueType::Text => (
+        ValueType::Numeric | ValueType::Integer(_) | ValueType::Float(_) => {
+            [format!("123::{value_type}"), format!("-45::{value_type}")]
+        }
+        ValueType::Boolean => ["true::boolean".to_string(), "false::boolean".to_string()],
+        ValueType::Text => [
             "'zzz_tampered_a'::text".to_string(),
-            "zzz_tampered_a".to_string(),
             "'zzz_tampered_b'::text".to_string(),
-            "zzz_tampered_b".to_string(),
-        ),
-        ValueType::Uuid => (
+        ],
+        ValueType::Uuid => [
             "'00000000-0000-0000-0000-0000000000a1'::uuid".to_string(),
-            "00000000-0000-0000-0000-0000000000a1".to_string(),
             "'00000000-0000-0000-0000-0000000000b2'::uuid".to_string(),
-            "00000000-0000-0000-0000-0000000000b2".to_string(),
-        ),
+        ],
         // The one generated type with no typed literal (its canonical form is
-        // not yet checkable, see `TYPED_LITERALS`), so spelled here. The
-        // connection pins `TimeZone = 'UTC'`, so `::text` renders as
-        // `YYYY-MM-DD HH:MM:SS[.f]+00`; the two instants are far from any
-        // value the generator draws.
-        ValueType::Other(PgType::TimestampTz) => (
+        // not yet checkable, see `TYPED_LITERALS`), so spelled here; the two
+        // instants are far from any value the generator draws.
+        ValueType::Other(PgType::TimestampTz) => [
             "'1999-12-31 23:59:59+00'::timestamptz".to_string(),
-            "1999-12-31 23:59:59+00".to_string(),
             "'2001-02-03 04:05:06.5+00'::timestamptz".to_string(),
-            "2001-02-03 04:05:06.5+00".to_string(),
-        ),
+        ],
         // A type only a typed literal produces: two of its canonical
-        // spellings, whose text is the spelling itself.
+        // spellings.
         ValueType::Other(_) => {
             let spec = TYPED_LITERALS
                 .iter()
                 .find(|spec| spec.value_type == value_type)
                 .unwrap_or_else(|| {
                     panic!(
-                        "corruption_literal: no tamper value for {value_type}; add one to \
-                         corruption_literal (or exclude the type from generation, saying why)"
+                        "corruption_literals: no tamper value for {value_type}; add one to \
+                         corruption_literals (or exclude the type from generation, saying why)"
                     )
                 });
             let samples = typed_literal_samples(spec.keyword, Magnitude::Small);
             let sql_type = spec.keyword.to_lowercase();
-            (
+            [
                 format!("'{}'::{sql_type}", samples[0]),
-                samples[0].to_string(),
                 format!("'{}'::{sql_type}", samples[1]),
-                samples[1].to_string(),
-            )
+            ]
         }
-    };
-    if current.as_deref() == Some(a_text.as_str()) {
-        (b_sql, b_text)
-    } else {
-        (a_sql, a_text)
     }
 }
 
-/// Every type the expression generator can type a field as has a tamper
-/// value, and that value differs from the cell's current reading whichever
-/// of the two fixed literals that reading equals. A type the generator
-/// gains without a tamper value here fails this test, rather than
-/// panicking inside the (ignored, slow) tampering property.
+/// Every type the expression generator can type a field as has two
+/// distinct tamper literals. A type the generator gains without them here
+/// fails this test, rather than panicking inside the (ignored, slow)
+/// tampering property. That the two also *render* differently is checked
+/// against Postgres in [`run_swept_tampering_case`].
 #[test]
 fn every_type_the_generator_can_produce_has_a_tamper_value() {
     use generative::expr_gen::{rules, universe};
@@ -537,12 +520,9 @@ fn every_type_the_generator_can_produce_has_a_tamper_value() {
         "the generator no longer emits timestamptz; the regression this test pins is gone"
     );
     for ty in types {
-        let (first_sql, first_text) = corruption_literal(ty, &None);
-        assert!(!first_sql.is_empty(), "{ty}: empty tamper literal");
-        // A cell already holding the first literal gets the second.
-        let (second_sql, second_text) = corruption_literal(ty, &Some(first_text.clone()));
-        assert_ne!(first_text, second_text, "{ty}: tamper is a no-op");
-        assert_ne!(first_sql, second_sql, "{ty}: tamper literal repeats");
+        let [first, second] = corruption_literals(ty);
+        assert!(!first.is_empty(), "{ty}: empty tamper literal");
+        assert_ne!(first, second, "{ty}: tamper literal repeats");
     }
 }
 
@@ -641,7 +621,8 @@ fn run_swept_tampering_case(
             let current: Option<String> = client
                 .query_one(
                     format!(
-                        "select {field_ident}::text from {qualified} where {pk_ident}::text = $1"
+                        "select {} from {qualified} where {pk_ident}::text = $1",
+                        output_text_sql(&field_ident)
                     )
                     .as_str(),
                     &[&pk_text],
@@ -650,8 +631,26 @@ fn run_swept_tampering_case(
                 .expect("read the cell about to be corrupted")
                 .get(0);
 
-            let (corruption_sql, corruption_text) = corruption_literal(value_type, &current);
-            let (corruption_sql, corruption_text) = (corruption_sql.as_str(), corruption_text.as_str());
+            let [a_sql, b_sql] = corruption_literals(value_type);
+            let rendered = client
+                .query_one(
+                    format!(
+                        "select {}, {}",
+                        output_text_sql(&a_sql),
+                        output_text_sql(&b_sql)
+                    )
+                    .as_str(),
+                    &[],
+                )
+                .await
+                .expect("render the tamper literals");
+            let (a_text, b_text): (String, String) = (rendered.get(0), rendered.get(1));
+            assert_ne!(a_text, b_text, "{value_type}: tamper literals render alike");
+            let (corruption_sql, corruption_text) = if current.as_deref() == Some(a_text.as_str()) {
+                (b_sql.as_str(), b_text.as_str())
+            } else {
+                (a_sql.as_str(), a_text.as_str())
+            };
             client
                 .execute(
                     format!(
@@ -663,6 +662,18 @@ fn run_swept_tampering_case(
                 )
                 .await
                 .expect("corrupt target cell out-of-band");
+            // The oracle renders `::text`; re-render its value in the
+            // column's type through the output function to compare it with
+            // `self_check`'s reading.
+            let column_type: String = client
+                .query_one(
+                    "select format_type(atttypid, atttypmod) from pg_attribute \
+                     where attrelid = $1::text::regclass and attname = $2",
+                    &[&qualified, &field.name],
+                )
+                .await
+                .expect("read the corrupted column's type")
+                .get(0);
             drop(client);
 
             // generative::oracle's own independent recompute — the value
@@ -672,7 +683,7 @@ fn run_swept_tampering_case(
             let sql = sql_oracle(&pool, def, &source.pk_col)
                 .await
                 .expect("sql oracle");
-            let expected_recompute: Option<String> = sql
+            let oracle_text: Option<String> = sql
                 .get(&pk_text)
                 .unwrap_or_else(|| {
                     panic!(
@@ -689,6 +700,18 @@ fn run_swept_tampering_case(
                         def.target, field.name
                     )
                 });
+            let expected_recompute: Option<String> = pool
+                .get()
+                .await
+                .expect("pool connection")
+                .query_one(
+                    format!("select {}", output_text_sql(&format!("$1::text::{column_type}")))
+                        .as_str(),
+                    &[&oracle_text],
+                )
+                .await
+                .expect("render the oracle's value with the output function")
+                .get(0);
 
             let trellis = Trellis::connect(config, TrellisOptions::default())
                 .await
@@ -750,6 +773,44 @@ fn run_swept_tampering_case(
             Ok(())
         })
     })
+}
+
+/// [`run_swept_tampering_case`] on every column of a fixed program, whose
+/// derived field is a host-mask `inet` literal: `self_check` renders cells
+/// with the output function, which differs from `::text` for a boolean
+/// (`t`/`true`) and a host-mask `inet` (`10.0.0.1`/`10.0.0.1/32`), so both
+/// run here every time rather than when the property happens to draw them.
+#[test]
+fn tampering_reads_every_column_type_with_the_output_function() {
+    use generative::generate::{DerivedShape, TableSpec, build_program_multi_with_derived};
+    let inet = trellis::dev::defs::parse("TRANSFORM tgt FROM src SELECT INET '10.0.0.1/32' AS v")
+        .expect("the template parses")
+        .fields
+        .remove(0)
+        .expr;
+    let program = build_program_multi_with_derived(
+        &[TableSpec {
+            seed_values: vec![(Some(1), Some(2)), (Some(3), Some(4))],
+            text_values: vec![Some("a".to_string()), None],
+            bool_values: vec![Some("true".to_string()), Some("false".to_string())],
+            uuid_values: vec![
+                Some("123e4567-e89b-42d3-a456-426614174000".to_string()),
+                None,
+            ],
+            grain_values: vec![None, None],
+            mutates: vec![],
+        }],
+        &[0],
+        &[DerivedShape::from_expr(inet)],
+    );
+    let fields = program.defs[0].fields.len();
+    for cell in 0..2 {
+        for field in 0..fields {
+            if let Err(err) = run_swept_tampering_case(&program, cell, field) {
+                panic!("cell {cell} field {field}: {err}");
+            }
+        }
+    }
 }
 
 proptest! {
