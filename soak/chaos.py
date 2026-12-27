@@ -730,6 +730,14 @@ def num(sample, key):
 STEP_SETTLE_SECS = 120  # a segment's WAL rate is measured from this long after its last injected step
 
 
+def wal_rate(wal, since, until):
+    """Bytes per hour between `since` and `until` over (epoch, bytes) samples; None under 30 s."""
+    settled = [w for w in wal if since <= w[0] <= until]
+    if len(settled) < 2 or settled[-1][0] - settled[0][0] < 30:
+        return None
+    return round((settled[-1][1] - settled[0][1]) / (settled[-1][0] - settled[0][0]) * 3600)
+
+
 def summarize(start, segments, loadgen_segments, samples, probes, log_lines, steps):
     """Per-segment operational metrics, plus first-write latency after idle against steady."""
     out = {"segments": [], "after_idle": []}
@@ -771,10 +779,11 @@ def summarize(start, segments, loadgen_segments, samples, probes, log_lines, ste
         quiet = max([settle] + [at + STEP_SETTLE_SECS for at, _ in steps if s <= at < e])
         if len(wal) >= 2:
             seg["wal_bytes"] = wal[-1][1] - wal[0][1]
-            settled = [w for w in wal if quiet <= w[0] <= e - 2]
-            if len(settled) >= 2 and settled[-1][0] - settled[0][0] >= 30:
-                span = settled[-1][0] - settled[0][0]
-                seg["wal_bytes_per_hour_settled"] = round((settled[-1][1] - settled[0][1]) / span * 3600)
+            rate = wal_rate(wal, quiet, e - 2)
+            if rate is not None:
+                seg["wal_bytes_per_hour_settled"] = rate
+            elif wal_rate(wal, settle, e - 2) is not None:
+                seg["wal_window_lost_to_steps"] = True  # a late step must not take the gate away silently
         logs = [(at, lvl, tpl) for at, lvl, tpl in log_lines if s <= at < e]
         for lvl in ("WARN", "ERROR"):
             counts = {}
@@ -886,6 +895,8 @@ def check_gates(m, after_idle_floor_s=0.0):
             out.append(
                 f"idle WAL (segment {n}) {wal / 1048576:.2f} MB/h settled, over {GATE_IDLE_WAL_MB_PER_HOUR} MB/h"
             )
+        if profile == "idle" and seg.get("wal_window_lost_to_steps"):
+            out.append(f"idle WAL (segment {n}) unmeasured: its last step left under 30 s after STEP_SETTLE_SECS")
         hold = seg.get("xmin_hold_s_settled_max")
         deliberate = any(step.startswith(HOLDS_XMIN_STEPS) for step in seg["steps"])
         if hold is not None and hold > GATE_XMIN_HOLD_SECS and not deliberate:

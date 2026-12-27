@@ -74,9 +74,9 @@ A run with an idle segment is gated on these thresholds (`GATE_*` in `chaos.py`)
 the run (outcome `fail`) with a message naming the metric and segment:
 
 - first write after an idle at most 2.0x the steady p50, and it must reach its target;
-- idle WAL at most 6.5 MB/h once settled, and from 2 minutes after the segment's last injected
-  step (a killed session drops a temporary table per definition it drained, and autovacuum then
-  vacuums the catalog);
+- idle WAL at most 6.5 MB/h once settled, and from 2 minutes after the start of the segment's
+  last injected step (a killed session drops a temporary table per definition it drained, and
+  autovacuum then vacuums the catalog); a step too late to leave 30 s of that fails the gate;
 - `backend_xmin` hold at most 2 s once settled, in every segment except one that starts a
   `long-txn`, `pg-dump`, `held-page`, `define` or `pause-resume` step (those hold the horizon on
   purpose: an aggregate's or a `JOIN`'s build is one transaction);
