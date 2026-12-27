@@ -24,10 +24,11 @@
 //! - **Sweep** ([`run_sweep`]): a rebuild's pass over what no chunk
 //!   re-derived. For an aggregate or a `JOIN` it is the rebuild in place
 //!   ([`run_group_rebuild`]).
-//! - **Work order** ([`work_once`]): a drain worker takes segments first, then
-//!   a plan job, then one chunk, and a chunk only under the ring's backlog
-//!   bound ([`chunk_allowed`]). A chunk's entry lock gives up after
-//!   [`CHUNK_LOCK_TIMEOUT`].
+//! - **Work order** ([`work_once`]): a drain worker's step takes a plan job,
+//!   else one chunk, and a chunk only under the ring's backlog bound
+//!   ([`chunk_allowed`]); when a worker takes a step is in
+//!   `docs/staging-and-claiming/builds.md#build-turns`. A chunk's entry lock
+//!   gives up after [`CHUNK_LOCK_TIMEOUT`].
 //! - **Live** ([`try_complete`]): the strict flip, under the definition's row
 //!   lock.
 //!
@@ -1146,8 +1147,8 @@ impl Step {
     }
 }
 
-/// One step of the Re-derive builds' work for a drain worker, which runs it
-/// after its segments: a plan job, else one chunk, a sweep batch
+/// One step of the Re-derive builds' work for a drain worker, in its build
+/// turn: a plan job, else one chunk, a sweep batch
 /// run or a partition correction's turn (`super::partition_correction`) if the
 /// ring's backlog allows ([`chunk_allowed`]). A building definition with
 /// nothing left to do is moved to `live` ([`try_complete`]).

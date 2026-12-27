@@ -952,7 +952,8 @@ async fn run(
     };
     let mut drain_wakes = drain_wakes.into_iter();
     let mut app_worker_tasks = Vec::with_capacity(options.application_threads + 1);
-    for claimed_by in drainer_ids {
+    let loops = drainer_ids.len();
+    for (loop_index, claimed_by) in drainer_ids.into_iter().enumerate() {
         let alive = live_workers.enter(claimed_by.clone());
         let worker_config = AppWorkerConfig {
             pool: pool.clone(),
@@ -971,6 +972,8 @@ async fn run(
             active: active_rx.clone(),
             drain_batch_cap: options.drain_batch_cap,
             build_chunk_rows: options.build_chunk_rows.max(1),
+            loop_index,
+            loops,
         };
         app_worker_tasks.push(tokio::spawn(crate::fence::background_task(
             app_worker_loop(worker_config, shutdown_rx.clone()),
@@ -2677,6 +2680,10 @@ struct AppWorkerConfig {
     drain_batch_cap: usize,
     /// [`ClientOptions::build_chunk_rows`], at least one.
     build_chunk_rows: i64,
+    /// This loop's index among the process's `loops` drain loops, which
+    /// staggers their build turns ([`BuildTurns::new`]).
+    loop_index: usize,
+    loops: usize,
 }
 
 /// Whether a drain worker must hold back: a logical restore was detected by
@@ -2780,6 +2787,8 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
         mut active,
         drain_batch_cap,
         build_chunk_rows,
+        loop_index,
+        loops,
     } = config;
 
     // A build chunk's claim heartbeats at the same margin under
@@ -2795,6 +2804,7 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
     let mut drain_failures = DrainFailures::default();
     let mut build_failures = StepFailures::default();
     let mut backoff = IdleBackoff::new(poll_interval, idle_wake_cap);
+    let mut turns = BuildTurns::new(crate::clock::now(), loop_index, loops);
 
     if !wait_out_restore(&mut active, poll_interval, &mut shutdown_rx, || {
         restore_pending(&pool)
@@ -2833,9 +2843,18 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
                 // No claimable segment this tick (or the lookup itself
                 // failed): build work comes next. Only actually
                 // wait if it made no progress — otherwise loop straight
-                // back around without an idle wait.
-                let step =
-                    build_step(&pool, &claimed_by, &build_options, &mut build_failures).await;
+                // back around without an idle wait. One round of each kind,
+                // so the ring is looked at again between rounds.
+                let started = crate::clock::now();
+                let step = build_step(
+                    &pool,
+                    &claimed_by,
+                    &build_options,
+                    &mut build_failures,
+                    started,
+                )
+                .await;
+                turns.ran(started, crate::clock::now());
                 // Only here is the worker idle: no segment to look at (a
                 // lookup that failed found nothing out, so it isn't "none")
                 // and, when the probe is answered, no build work either.
@@ -2919,14 +2938,31 @@ async fn app_worker_loop(config: AppWorkerConfig, mut shutdown_rx: watch::Receiv
         // Only `Ok(Some(_))` re-loops immediately, to grab the next batch
         // promptly. The poll floor (or a wake/shutdown) bounds the idle wait.
         let drained = matches!(outcome, Ok(Some(_)));
-        // Segments first, for every kind of build work. A worker
-        // that drained loops straight back to the ring; one that won nothing
-        // there takes build work instead.
-        let build_progress = !drained
-            && matches!(
-                build_step(&pool, &claimed_by, &build_options, &mut build_failures).await,
-                BuildStep::Progress
-            );
+        // After this pass's drain has committed and its claims are released:
+        // a pass that won nothing takes one round of build work; one that
+        // drained takes a turn only when one is due, so a ring that never
+        // empties still lets builds progress
+        // (docs/staging-and-claiming/builds.md#build-turns).
+        let started = crate::clock::now();
+        let build_progress = if !drained || turns.due(started) {
+            let deadline = if drained {
+                turns.deadline(started)
+            } else {
+                started
+            };
+            let step = build_step(
+                &pool,
+                &claimed_by,
+                &build_options,
+                &mut build_failures,
+                deadline,
+            )
+            .await;
+            turns.ran(started, crate::clock::now());
+            step == BuildStep::Progress
+        } else {
+            false
+        };
         backoff.reset();
         let made_progress = drained || build_progress;
         if !made_progress
@@ -2951,18 +2987,21 @@ enum BuildStep {
     Waiting,
 }
 
-/// A drain worker's build work for one pass of its loop, after its segments:
-/// one chunk of a 1-1 `JOIN`'s pending fan-out ([`fan_out_step`]), or else
-/// one step of the Re-derive builds' work ([`rederive_build_step`]).
+/// A drain worker's build work for one turn: rounds of
+/// one chunk of a 1-1 `JOIN`'s pending fan-out ([`fan_out_step`]) and one
+/// step of the Re-derive builds' work ([`rederive_build_step`]), while a
+/// round did work and `deadline` hasn't passed. Always at least one round,
+/// and both kinds in each, so neither waits for the other to run out.
 async fn build_step(
     pool: &Pool,
     claimed_by: &str,
     build_options: &staging::build::WorkerOptions,
     failures: &mut StepFailures,
+    deadline: Instant,
 ) -> BuildStep {
-    // One probe when there is nothing to do: the step below would look
-    // on every idle wake. An error is not "nothing": run the step, which
-    // reports its own.
+    // One probe when there is nothing to do: the steps below would look
+    // on every idle wake. An error is not "nothing": run the steps, which
+    // report their own.
     if let Ok(probe) = staging::build::work_probe(pool).await
         && !probe.may_exist
     {
@@ -2970,16 +3009,65 @@ async fn build_step(
             next_due: probe.next_due,
         };
     }
-    // A 1-1 `JOIN`'s pending fan-out first: it is a `b` change on its way to
-    // the target, which a reader waits on, where a build is a whole
-    // target's.
-    if fan_out_step(pool, failures).await {
-        return BuildStep::Progress;
+    let mut progressed = false;
+    loop {
+        // A failing step reads as no progress (`StepFailures` warns), so
+        // the turn ends unless the other kind did work.
+        let fanned = fan_out_step(pool, failures).await;
+        let built = rederive_build_step(pool, claimed_by, build_options, failures).await;
+        progressed |= fanned || built;
+        if !(fanned || built) || crate::clock::now() >= deadline {
+            break;
+        }
     }
-    if rederive_build_step(pool, claimed_by, build_options, failures).await {
+    if progressed {
         BuildStep::Progress
     } else {
         BuildStep::Waiting
+    }
+}
+
+/// How often a drain loop that keeps draining gives build work a turn.
+const BUILD_TURN_PERIOD: Duration = Duration::from_secs(1);
+
+/// How long a build turn keeps starting rounds. A step that runs past it
+/// finishes: a chunk is one transaction.
+const BUILD_TURN_BUDGET: Duration = Duration::from_millis(200);
+
+/// When a drain loop owes build work a turn after a pass that drained
+/// (docs/staging-and-claiming/builds.md#build-turns). Pure, so the schedule
+/// is tested without a database or a clock.
+struct BuildTurns {
+    next_due: Instant,
+}
+
+impl BuildTurns {
+    /// Loop `index` of `loops` takes its first turn `index / loops` of a
+    /// period after `start`, so a process's loops don't all yield at once.
+    fn new(start: Instant, index: usize, loops: usize) -> Self {
+        let loops = u32::try_from(loops.max(1)).unwrap_or(u32::MAX);
+        let index = u32::try_from(index).unwrap_or(0) % loops;
+        Self {
+            next_due: start + BUILD_TURN_PERIOD * index / loops,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        now >= self.next_due
+    }
+
+    /// The time a turn starting at `started` stops starting rounds.
+    fn deadline(&self, started: Instant) -> Instant {
+        started + BUILD_TURN_BUDGET
+    }
+
+    /// Records build work that ran from `started` to `ended`. The next turn
+    /// is a period after this one started, and never sooner than the period
+    /// less the budget after it ended: a step that overran the budget (a
+    /// plan job) still leaves the loop that long for its segments.
+    fn ran(&mut self, started: Instant, ended: Instant) {
+        self.next_due =
+            (started + BUILD_TURN_PERIOD).max(ended + (BUILD_TURN_PERIOD - BUILD_TURN_BUDGET));
     }
 }
 
@@ -3191,7 +3279,7 @@ async fn self_check_step(
 }
 
 /// One step of the running Re-derive builds' work
-/// ([`staging::build::work_once`]), after this worker's segments.
+/// ([`staging::build::work_once`]), in this worker's build turn.
 /// Returns whether it did work. A failure of the step itself (not of a chunk,
 /// which `chunk_queue::fail_chunk` records and logs) is logged at
 /// warn and retried on the next pass.
@@ -4491,6 +4579,63 @@ mod wake_listener_tests {
         let mut off = IdleBackoff::new(ms(200), ms(10));
         assert_eq!(off.idle_wait(true, None), ms(200));
         assert_eq!(off.idle_wait(true, None), ms(200));
+    }
+
+    /// A process's loops take their first turns spread across one period,
+    /// in index order, the first at once.
+    #[test]
+    fn build_turns_stagger_the_first_turn_by_loop_index() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let first_due = |index| {
+            let turns = BuildTurns::new(start, index, 4);
+            (0..=1000u64)
+                .map(ms)
+                .find(|&at| turns.due(start + at))
+                .expect("due within a period")
+        };
+        assert_eq!(
+            (0..4).map(first_due).collect::<Vec<_>>(),
+            [ms(0), ms(250), ms(500), ms(750)]
+        );
+        // An index past the count wraps; a count of zero is one loop.
+        assert_eq!(first_due(5), ms(250));
+        assert!(BuildTurns::new(start, 3, 0).due(start));
+    }
+
+    /// A loop that keeps draining owes a turn once per period from the
+    /// start of the last one, and a turn stops starting rounds after the
+    /// budget.
+    #[test]
+    fn build_turns_come_once_a_period() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut turns = BuildTurns::new(start, 0, 1);
+        assert!(turns.due(start));
+        assert_eq!(turns.deadline(start), start + BUILD_TURN_BUDGET);
+        // A turn that used its whole budget.
+        turns.ran(start, start + BUILD_TURN_BUDGET);
+        assert!(!turns.due(start + ms(999)));
+        assert!(turns.due(start + BUILD_TURN_PERIOD));
+        // A turn that found nothing is a turn too: the next is a period on.
+        let at = start + ms(1500);
+        turns.ran(at, at + ms(1));
+        assert!(!turns.due(at + ms(999)));
+        assert!(turns.due(at + BUILD_TURN_PERIOD));
+    }
+
+    /// A step that overruns the budget (a long plan job) still leaves the
+    /// loop the period less the budget for its segments, so the build share
+    /// of a loop stays bounded however slow a step is.
+    #[test]
+    fn build_turns_after_a_slow_step_leave_the_drain_its_share() {
+        let start = Instant::now();
+        let mut turns = BuildTurns::new(start, 0, 1);
+        let ended = start + Duration::from_secs(5);
+        turns.ran(start, ended);
+        let drain_share = BUILD_TURN_PERIOD - BUILD_TURN_BUDGET;
+        assert!(!turns.due(ended + drain_share - Duration::from_millis(1)));
+        assert!(turns.due(ended + drain_share));
     }
 
     /// The supervisor reopens a closed session after `base`, backs off
@@ -6849,6 +6994,8 @@ mod restore_gate_tests {
             active: watch::channel(true).1,
             drain_batch_cap: staging::DEFAULT_DRAIN_BATCH_CAP,
             build_chunk_rows: staging::build::DEFAULT_CHUNK_ROWS,
+            loop_index: 0,
+            loops: 1,
         };
         let waiting = || {
             captured.0.lock().unwrap().iter().any(|e| {
@@ -6937,6 +7084,8 @@ mod restore_gate_tests {
             active,
             drain_batch_cap: staging::DEFAULT_DRAIN_BATCH_CAP,
             build_chunk_rows: staging::build::DEFAULT_CHUNK_ROWS,
+            loop_index: 0,
+            loops: 1,
         };
         let failed_check = || {
             captured.0.lock().unwrap().iter().any(|e| {

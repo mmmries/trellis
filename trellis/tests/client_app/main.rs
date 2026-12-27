@@ -15,6 +15,7 @@ mod app_await_busy_stream;
 mod app_await_quiet_stream;
 mod app_converge;
 mod blocking_trellis;
+mod build_turns;
 mod call_deadline;
 mod call_fence;
 mod chained_define_before_build;
