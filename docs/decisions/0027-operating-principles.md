@@ -6,7 +6,7 @@ deciders: Michael Ries
 
 # Operating Principles
 
-Five decisions shape every feature that watches a source, a target or
+Six decisions shape every feature that watches a source, a target or
 Trellis's own state. Without one statement of them, each feature ADR restates
 them and the copies drift. This ADR states them once, as numbered rules to cite
 ("ADR-0027, rule 3"). Mechanisms stay in the feature ADRs and stage docs.
@@ -69,6 +69,25 @@ more. Capture triggers sit on application tables, so they fall under rule 2
 instead.
 
 This rules out designing for misbehaviour reachable only through such writes.
+
+## 6. No kind of background work waits for another to go idle
+
+Trellis's background work comes in kinds: draining captured changes, a 1-1
+`JOIN`'s pending fan-out, and builds (`DEFINE`, `RESUME`, rebuilds). Under
+steady writes the drain never runs out of work, so a kind that runs only when
+another has none never runs. Every kind with pending work makes progress within
+about a second on each drain thread, at any load, while the ring is under its
+backpressure bound. The drain keeps most of each thread's time.
+
+A statement that needs a lock exclusively, such as a `DROP`'s version bump,
+waits only for the holders it finds, never for a stream of later shared
+holders.
+
+This rules out scheduling one kind only when another is idle, and lock waits
+that last until shared holders happen to leave a gap. A load the workers can't
+keep up with still shows as growing staleness
+([ring growth](0002-async-data-flow.md)); this rule decides only that no kind
+stops altogether.
 
 ## Example
 

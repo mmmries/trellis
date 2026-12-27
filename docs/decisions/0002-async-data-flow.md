@@ -765,8 +765,9 @@ The steps are in [builds](../staging-and-claiming/builds.md).
   `lock_timeout`), and a captured-change batch never waits inside its
   transaction for a chunk's lock.
 - **Must (backpressure):** build work yields to sealing and to the drain of
-  captured changes, and the sealer is never refused for the duration of a
-  build. *Evidence:* in my 10M chunked-build runs without backpressure the
+  captured changes, up to its share (ADR-0027, rule 6): a build chunk waits
+  while the ring's backlog is over its bound, and the sealer is never refused
+  for the duration of a build. *Evidence:* in my 10M chunked-build runs without backpressure the
   seal was refused for the whole build, with a tail of 90–213 s after `live`;
   in the 100M run a 6.09M-row segment sat undrained.
 - **Must (acceptance):** per-row build cost is independent of table size;
