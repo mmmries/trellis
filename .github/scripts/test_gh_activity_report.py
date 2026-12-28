@@ -1,4 +1,4 @@
-"""Unit tests for the open-issue bucket replay in gh-activity-report.
+"""Unit tests for the open-issue bucket replay and the logbook totals in gh-activity-report.
 
 Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 """
@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+import tempfile
 import unittest
 from datetime import date, datetime, timezone
 
@@ -150,6 +151,49 @@ class ReplayMismatches(unittest.TestCase):
     def test_closed_issue_matches_when_replay_ends_closed(self):
         i = issue("2026-10-01T00:00:00Z", [closed("2026-10-02T00:00:00Z")], closed_at="2026-10-02T00:00:00Z")
         self.assertEqual(report.replay_mismatches([i]), [])
+
+
+def run(started, finished, rows=0):
+    return {"state": "done", "started_at": started, "finished_at": finished, "rows": str(rows)}
+
+
+class AggregateLogbook(unittest.TestCase):
+    NOW = datetime(2026, 12, 5, 6, tzinfo=timezone.utc)
+
+    def totals(self, *entries):
+        days = report.aggregate_logbook(list(entries), self.NOW)
+        return {d["date"][5:]: (d["runs"], d["hours"], d["rows_validated"]) for d in days if d["runs"] or d["hours"]}
+
+    def test_a_run_within_one_day_stays_on_it(self):
+        r = run("2026-12-02T01:00:00-08:00", "2026-12-02T03:30:00-08:00", 100)
+        self.assertEqual(self.totals(r), {"12-02": (1, 2.5, 100)})
+
+    def test_a_long_run_is_spread_over_its_days_and_counts_once(self):
+        # Local midnights of the logged offset, not UTC ones.
+        r = run("2026-12-01T18:00:00-08:00", "2026-12-03T12:00:00-08:00", 420)
+        self.assertEqual(self.totals(r), {"12-01": (0, 6.0, 60), "12-02": (0, 24.0, 240), "12-03": (1, 12.0, 120)})
+
+    def test_split_rows_add_up_to_the_logged_rows(self):
+        r = run("2026-12-01T23:00:00-08:00", "2026-12-04T07:13:00-08:00", 1000001)
+        self.assertEqual(sum(v[2] for v in self.totals(r).values()), 1000001)
+
+    def test_parallel_runs_add_up(self):
+        r = run("2026-12-02T00:00:00-08:00", "2026-12-02T20:00:00-08:00")
+        self.assertEqual(self.totals(r, r), {"12-02": (2, 40.0, 0)})
+
+    def test_an_instant_run_still_counts(self):
+        r = run("2026-12-02T01:00:00-08:00", "2026-12-02T01:00:00-08:00", 5)
+        self.assertEqual(self.totals(r), {"12-02": (1, 0.0, 5)})
+
+    def test_an_open_background_run_adds_its_hours_so_far(self):
+        r = {"state": "background", "started_at": "2026-12-04T20:00:00+00:00", "finished_at": "", "rows": ""}
+        self.assertEqual(self.totals(r), {"12-04": (0, 4.0, 0), "12-05": (0, 6.0, 0)})
+
+    def test_only_done_and_background_rows_are_read(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".tsv") as f:
+            f.write("id\tstate\tfinished_at\na\tdone\t2026-12-02T01:00:00-08:00\nb\trunning\t\nc\tbackground\t\n")
+            f.flush()
+            self.assertEqual([r["id"] for r in report.read_logbook(f.name)], ["a", "c"])
 
 
 if __name__ == "__main__":
