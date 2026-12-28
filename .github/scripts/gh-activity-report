@@ -320,36 +320,64 @@ def aggregate(issues: list[dict], prs: list[dict]) -> list[dict]:
 
 def read_logbook(path: str) -> list[dict]:
     """Parse local_docs/logbook.tsv (see .claude/scripts/logbook and the
-    eng-manager skill's "Validation logbook" section). Only "done" rows carry
-    a finished_at/duration/rows; a "running" reservation (not yet finished)
-    is skipped."""
+    eng-manager skill's "Validation logbook" section). Keeps finished rows and
+    open "background" ones (the canary, whose entry stays open for weeks). A
+    "running" reservation is skipped: an abandoned one would accrue hours
+    forever."""
     if not os.path.exists(path):
         return []
     with open(path, newline="") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
-    return [r for r in rows if r.get("state") == "done" and r.get("finished_at")]
+    return [r for r in rows if r.get("state") == "background" or (r.get("state") == "done" and r.get("finished_at"))]
 
 
-def aggregate_logbook(entries: list[dict]) -> list[dict]:
+def split_by_day(start: datetime, end: datetime) -> list[tuple[date, float]]:
+    """The hours of [start, end) that fall on each calendar day, by `end`'s UTC offset."""
+    start = start.astimezone(end.tzinfo)
+    parts = []
+    while start < end:
+        midnight = datetime.combine(start.date() + timedelta(days=1), datetime.min.time(), tzinfo=end.tzinfo)
+        stop = min(end, midnight)
+        parts.append((start.date(), (stop - start).total_seconds() / 3600))
+        start = stop
+    return parts or [(end.date(), 0.0)]
+
+
+def aggregate_logbook(entries: list[dict], now: datetime | None = None) -> list[dict]:
+    """Per-day totals. A run's hours and rows are spread over the days it ran
+    on (rows in proportion to hours); the run itself counts once, on the day it
+    finished. An open background run adds its hours so far; its rows and its
+    count wait for the finish."""
+    now = now or datetime.now(LOCAL_TZ)
     runs = defaultdict(int)
     hours = defaultdict(float)
     rows_validated = defaultdict(int)
     seen_dates = set()
 
     for entry in entries:
-        # finished_at already carries its own UTC offset (e.g. -07:00), so its
-        # calendar date is the local day the run actually finished on.
-        d = datetime.fromisoformat(entry["finished_at"]).date()
-        runs[d] += 1
-        hours[d] += int(entry["duration_s"]) / 3600
-        rows_validated[d] += int(entry["rows"])
-        seen_dates.add(d)
+        done = entry["state"] == "done"
+        finished = datetime.fromisoformat(entry["finished_at"]) if done else now
+        parts = split_by_day(datetime.fromisoformat(entry["started_at"]), finished)
+        if done:
+            runs[finished.date()] += 1
+        total_rows = int(entry["rows"]) if done else 0
+        total_hours = sum(h for _, h in parts)
+        elapsed = 0.0
+        assigned = 0
+        for i, (d, h) in enumerate(parts):
+            hours[d] += h
+            # Round the running total, so the days add up to exactly total_rows.
+            elapsed += h
+            upto = total_rows if i == len(parts) - 1 else round(total_rows * elapsed / total_hours)
+            rows_validated[d] += upto - assigned
+            assigned = upto
+            seen_dates.add(d)
 
     if not seen_dates:
         return []
 
     start = min(seen_dates)
-    end = max(max(seen_dates), datetime.now(LOCAL_TZ).date())
+    end = max(max(seen_dates), now.date())
 
     days = []
     d = start
@@ -569,7 +597,7 @@ HTML_TEMPLATE = """<!doctype html>
   </div>
 
   <h2>Validation logbook</h2>
-  <p class="subtitle">Benchmark, generative sweep, soak/chaos, acceptance and long repro runs &mdash; see the eng-manager skill's "Validation logbook"</p>
+  <p class="subtitle">Benchmark, generative sweep, soak/chaos, acceptance and long repro runs &mdash; hours and rows are spread over the days a run covered, so parallel runs can pass 24h in a day; the run counts on the day it finished</p>
 
   <div class="mini-grid" id="logbookGrid">
     <div class="chart-card mini">
@@ -1103,12 +1131,10 @@ def main() -> None:
     if args.logbook_json:
         with open(args.logbook_json) as f:
             logbook_days = json.load(f)
-        logbook_run_count = sum(d["runs"] for d in logbook_days)
     else:
         logbook_path = args.logbook or os.path.join(repo_root(), "local_docs", "logbook.tsv")
-        logbook_entries = read_logbook(logbook_path)
-        logbook_days = aggregate_logbook(logbook_entries)
-        logbook_run_count = len(logbook_entries)
+        logbook_days = aggregate_logbook(read_logbook(logbook_path))
+    logbook_run_count = sum(d["runs"] for d in logbook_days)
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     tz_label = datetime.now(LOCAL_TZ).strftime("%Z")
