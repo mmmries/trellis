@@ -2,44 +2,44 @@
   {
     "date": "2026-10-02",
     "runs": 9,
-    "hours": 4.58,
-    "rows_validated": 328187304
+    "hours": 4.9,
+    "rows_validated": 330194752
   },
   {
     "date": "2026-10-03",
     "runs": 38,
-    "hours": 16.84,
-    "rows_validated": 1709108578
+    "hours": 16.51,
+    "rows_validated": 1707101130
   },
   {
     "date": "2026-10-04",
     "runs": 29,
-    "hours": 13.17,
+    "hours": 13.19,
     "rows_validated": 1008140920
   },
   {
     "date": "2026-10-05",
     "runs": 46,
-    "hours": 7.27,
-    "rows_validated": 1089533952
+    "hours": 7.33,
+    "rows_validated": 1089696027
   },
   {
     "date": "2026-10-06",
     "runs": 17,
-    "hours": 5.31,
-    "rows_validated": 39630300
+    "hours": 5.23,
+    "rows_validated": 39468225
   },
   {
     "date": "2026-10-07",
     "runs": 21,
-    "hours": 9.77,
-    "rows_validated": 663001107
+    "hours": 10.19,
+    "rows_validated": 664176798
   },
   {
     "date": "2026-10-08",
     "runs": 18,
-    "hours": 7.03,
-    "rows_validated": 58303440
+    "hours": 6.61,
+    "rows_validated": 57127749
   },
   {
     "date": "2026-10-09",
@@ -92,32 +92,32 @@
   {
     "date": "2026-10-17",
     "runs": 17,
-    "hours": 5.1,
-    "rows_validated": 1120088436
+    "hours": 7.75,
+    "rows_validated": 1625431763
   },
   {
     "date": "2026-10-18",
     "runs": 16,
-    "hours": 7.44,
-    "rows_validated": 672621894
+    "hours": 4.79,
+    "rows_validated": 167278567
   },
   {
     "date": "2026-10-19",
     "runs": 5,
-    "hours": 9.78,
-    "rows_validated": 103444890
+    "hours": 10.58,
+    "rows_validated": 209497396
   },
   {
     "date": "2026-10-20",
     "runs": 7,
-    "hours": 17.22,
-    "rows_validated": 343905000
+    "hours": 16.58,
+    "rows_validated": 237906688
   },
   {
     "date": "2026-10-21",
     "runs": 32,
-    "hours": 11.52,
-    "rows_validated": 246456022
+    "hours": 11.35,
+    "rows_validated": 246401828
   },
   {
     "date": "2026-10-22",
@@ -128,20 +128,20 @@
   {
     "date": "2026-10-23",
     "runs": 14,
-    "hours": 8.85,
-    "rows_validated": 664434210
+    "hours": 9.95,
+    "rows_validated": 666460071
   },
   {
     "date": "2026-10-24",
     "runs": 30,
-    "hours": 19.36,
-    "rows_validated": 2740833000
+    "hours": 18.32,
+    "rows_validated": 2748220509
   },
   {
     "date": "2026-10-25",
     "runs": 26,
-    "hours": 14.27,
-    "rows_validated": 609345750
+    "hours": 14.2,
+    "rows_validated": 599932380
   },
   {
     "date": "2026-10-26",
@@ -206,32 +206,32 @@
   {
     "date": "2026-11-05",
     "runs": 24,
-    "hours": 13.47,
-    "rows_validated": 190799792
+    "hours": 13.79,
+    "rows_validated": 190835696
   },
   {
     "date": "2026-11-06",
     "runs": 26,
-    "hours": 13.58,
-    "rows_validated": 71347050
+    "hours": 15.25,
+    "rows_validated": 71572326
   },
   {
     "date": "2026-11-07",
     "runs": 31,
-    "hours": 13.6,
-    "rows_validated": 39944150
+    "hours": 11.7,
+    "rows_validated": 39790566
   },
   {
     "date": "2026-11-08",
     "runs": 19,
-    "hours": 17.39,
-    "rows_validated": 2477276776
+    "hours": 17.74,
+    "rows_validated": 2499775181
   },
   {
     "date": "2026-11-09",
     "runs": 29,
-    "hours": 20.21,
-    "rows_validated": 1733650100
+    "hours": 19.77,
+    "rows_validated": 1711044099
   },
   {
     "date": "2026-11-10",
@@ -248,14 +248,14 @@
   {
     "date": "2026-11-12",
     "runs": 28,
-    "hours": 14.9,
-    "rows_validated": 192421574
+    "hours": 15.41,
+    "rows_validated": 197736341
   },
   {
     "date": "2026-11-13",
     "runs": 16,
-    "hours": 10.8,
-    "rows_validated": 229103458
+    "hours": 10.3,
+    "rows_validated": 223788691
   },
   {
     "date": "2026-11-14",
@@ -266,14 +266,14 @@
   {
     "date": "2026-11-15",
     "runs": 18,
-    "hours": 15.23,
-    "rows_validated": 900820454
+    "hours": 15.6,
+    "rows_validated": 933875798
   },
   {
     "date": "2026-11-16",
     "runs": 19,
-    "hours": 9.8,
-    "rows_validated": 333821838
+    "hours": 9.43,
+    "rows_validated": 300766494
   },
   {
     "date": "2026-11-17",
@@ -284,26 +284,26 @@
   {
     "date": "2026-11-18",
     "runs": 7,
-    "hours": 2.34,
-    "rows_validated": 6647114
+    "hours": 14.8,
+    "rows_validated": 29429687
   },
   {
     "date": "2026-11-19",
     "runs": 24,
-    "hours": 27.96,
-    "rows_validated": 331506229
+    "hours": 16.69,
+    "rows_validated": 308729304
   },
   {
     "date": "2026-11-20",
     "runs": 46,
-    "hours": 16.52,
-    "rows_validated": 125732078
+    "hours": 19.64,
+    "rows_validated": 126027131
   },
   {
     "date": "2026-11-21",
     "runs": 3,
-    "hours": 6.18,
-    "rows_validated": 5044563
+    "hours": 1.86,
+    "rows_validated": 4743862
   },
   {
     "date": "2026-11-22",
@@ -326,205 +326,205 @@
   {
     "date": "2026-11-25",
     "runs": 4,
-    "hours": 2.07,
-    "rows_validated": 6085315
+    "hours": 31.74,
+    "rows_validated": 26627042
   },
   {
     "date": "2026-11-26",
     "runs": 12,
-    "hours": 55.77,
-    "rows_validated": 31482255
+    "hours": 26.11,
+    "rows_validated": 10940528
   },
   {
     "date": "2026-11-27",
     "runs": 9,
-    "hours": 4.74,
-    "rows_validated": 553663632
+    "hours": 22.0,
+    "rows_validated": 554745934
   },
   {
     "date": "2026-11-28",
     "runs": 10,
-    "hours": 8.57,
-    "rows_validated": 376179864
+    "hours": 32.01,
+    "rows_validated": 375398224
   },
   {
     "date": "2026-11-29",
     "runs": 12,
-    "hours": 59.44,
-    "rows_validated": 10020396
+    "hours": 20.73,
+    "rows_validated": 121129247
   },
   {
     "date": "2026-11-30",
     "runs": 17,
-    "hours": 13.29,
-    "rows_validated": 226376812
+    "hours": 22.05,
+    "rows_validated": 115040351
   },
   {
     "date": "2026-12-01",
     "runs": 21,
-    "hours": 17.86,
-    "rows_validated": 1102129212
+    "hours": 41.86,
+    "rows_validated": 1102292262
   },
   {
     "date": "2026-12-02",
     "runs": 15,
-    "hours": 63.48,
-    "rows_validated": 235046246
+    "hours": 34.42,
+    "rows_validated": 244666603
   },
   {
     "date": "2026-12-03",
     "runs": 6,
-    "hours": 6.45,
-    "rows_validated": 52297516
+    "hours": 27.82,
+    "rows_validated": 42594880
   },
   {
     "date": "2026-12-04",
     "runs": 4,
-    "hours": 1.96,
-    "rows_validated": 6091238
+    "hours": 25.96,
+    "rows_validated": 6227677
   },
   {
     "date": "2026-12-05",
     "runs": 8,
-    "hours": 9.81,
-    "rows_validated": 2253707532
+    "hours": 34.22,
+    "rows_validated": 2625292055
   },
   {
     "date": "2026-12-06",
     "runs": 52,
-    "hours": 64.93,
-    "rows_validated": 3753792565
+    "hours": 91.73,
+    "rows_validated": 3389382271
   },
   {
     "date": "2026-12-07",
     "runs": 7,
-    "hours": 6.63,
-    "rows_validated": 64492745
+    "hours": 27.43,
+    "rows_validated": 57727835
   },
   {
     "date": "2026-12-08",
     "runs": 4,
-    "hours": 2.11,
-    "rows_validated": 6088709
+    "hours": 26.11,
+    "rows_validated": 6225149
   },
   {
     "date": "2026-12-09",
     "runs": 5,
-    "hours": 2.25,
-    "rows_validated": 75092481
+    "hours": 26.25,
+    "rows_validated": 75228920
   },
   {
     "date": "2026-12-10",
     "runs": 4,
-    "hours": 1.96,
-    "rows_validated": 6079679
+    "hours": 25.96,
+    "rows_validated": 6216119
   },
   {
     "date": "2026-12-11",
     "runs": 7,
-    "hours": 2.45,
-    "rows_validated": 6103521
+    "hours": 26.45,
+    "rows_validated": 6239960
   },
   {
     "date": "2026-12-12",
     "runs": 4,
-    "hours": 3.22,
-    "rows_validated": 6348435
+    "hours": 27.22,
+    "rows_validated": 6484875
   },
   {
     "date": "2026-12-13",
     "runs": 4,
-    "hours": 3.11,
-    "rows_validated": 6380284
+    "hours": 27.11,
+    "rows_validated": 6516723
   },
   {
     "date": "2026-12-14",
     "runs": 4,
-    "hours": 2.89,
-    "rows_validated": 6320855
+    "hours": 26.89,
+    "rows_validated": 6457295
   },
   {
     "date": "2026-12-15",
     "runs": 4,
-    "hours": 2.96,
-    "rows_validated": 6352160
+    "hours": 26.96,
+    "rows_validated": 6488599
   },
   {
     "date": "2026-12-16",
     "runs": 4,
-    "hours": 3.1,
-    "rows_validated": 6340955
+    "hours": 27.1,
+    "rows_validated": 6477395
   },
   {
     "date": "2026-12-17",
     "runs": 7,
-    "hours": 6.38,
-    "rows_validated": 98658630
+    "hours": 30.38,
+    "rows_validated": 98795069
   },
   {
     "date": "2026-12-18",
     "runs": 5,
-    "hours": 3.66,
-    "rows_validated": 6409975
+    "hours": 28.0,
+    "rows_validated": 6546415
   },
   {
     "date": "2026-12-19",
     "runs": 17,
-    "hours": 9.43,
-    "rows_validated": 1052578804
+    "hours": 33.09,
+    "rows_validated": 1052715243
   },
   {
     "date": "2026-12-20",
     "runs": 5,
-    "hours": 3.51,
-    "rows_validated": 6543699
+    "hours": 27.51,
+    "rows_validated": 6680139
   },
   {
     "date": "2026-12-21",
     "runs": 19,
-    "hours": 9.44,
-    "rows_validated": 513574648
+    "hours": 33.44,
+    "rows_validated": 513711087
   },
   {
     "date": "2026-12-22",
     "runs": 44,
-    "hours": 485.48,
-    "rows_validated": 583572277
+    "hours": 34.39,
+    "rows_validated": 587549145
   },
   {
     "date": "2026-12-23",
     "runs": 18,
-    "hours": 40.6,
-    "rows_validated": 35866435
+    "hours": 44.18,
+    "rows_validated": 35031955
   },
   {
     "date": "2026-12-24",
     "runs": 9,
-    "hours": 20.26,
-    "rows_validated": 28791669
+    "hours": 46.65,
+    "rows_validated": 32735798
   },
   {
     "date": "2026-12-25",
     "runs": 6,
-    "hours": 17.61,
-    "rows_validated": 36999646
+    "hours": 35.63,
+    "rows_validated": 27604122
   },
   {
     "date": "2026-12-26",
     "runs": 12,
-    "hours": 9.14,
-    "rows_validated": 86094623
+    "hours": 33.14,
+    "rows_validated": 86223616
   },
   {
     "date": "2026-12-27",
     "runs": 10,
-    "hours": 108.04,
-    "rows_validated": 8031690
+    "hours": 29.96,
+    "rows_validated": 7601970
   },
   {
     "date": "2026-12-28",
     "runs": 4,
-    "hours": 3.12,
+    "hours": 14.61,
     "rows_validated": 6240436
   }
 ]
