@@ -686,9 +686,12 @@ pub(crate) async fn describe(
         )
         .await?
         .into_iter()
-        .map(|row| Dependent {
-            kind: row.get::<_, Option<String>>(0).unwrap_or_default(),
-            description: row.get(1),
+        // Undescribed when it is dropped after `pg_depend` is read.
+        .filter_map(|row| {
+            Some(Dependent {
+                kind: row.get::<_, Option<String>>(0).unwrap_or_default(),
+                description: row.get::<_, Option<String>>(1)?,
+            })
         })
         .collect();
     Ok(TableDescription {
@@ -790,11 +793,7 @@ async fn check_access(
         }
         .into());
     }
-    // Null when the table is dropped after the lookup.
-    let Some(owned) = found.get::<_, Option<bool>>(3) else {
-        return Err(NotAdoptable::Missing.into());
-    };
-    if !owned {
+    if !found.get::<_, bool>(3) {
         return Err(NotAdoptable::NotOwner {
             owner: found.get(2),
         }
@@ -808,6 +807,7 @@ async fn check_access(
             )
             .await?
             .get(0);
+        // Null when the table is dropped after the lookup.
         let Some(held) = held else {
             return Err(NotAdoptable::Missing.into());
         };
@@ -872,6 +872,54 @@ mod tests {
             kind: kind.to_string(),
             description: format!("a {kind}"),
         }
+    }
+
+    /// An object dropped between the two lookups of a read: a view on the
+    /// table is no dependent, and the table itself is missing. The
+    /// repeatable-read snapshot holds the first lookup before the drop,
+    /// while the second reads the catalog as it is now.
+    #[tokio::test]
+    async fn an_object_dropped_between_two_lookups_is_gone() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let user = db.pool.get().await.expect("connection");
+        user.batch_execute(
+            "create table public.t (id bigint primary key); \
+             create view public.v as select id from public.t",
+        )
+        .await
+        .expect("the table and its view");
+        let mut client = db.pool.get().await.expect("connection");
+        let txn = crate::fence::build(&mut client)
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .expect("begin");
+        let oid: u32 = txn
+            .query_one("select 'public.t'::regclass::oid", &[])
+            .await
+            .expect("the snapshot and the oid")
+            .get(0);
+        user.batch_execute("drop view public.v")
+            .await
+            .expect("drop the view");
+        let kinds: Vec<String> = describe(&*txn, oid)
+            .await
+            .expect("describe")
+            .dependents
+            .into_iter()
+            .map(|d| d.kind)
+            .collect();
+        assert!(!kinds.contains(&"view".to_string()), "{kinds:?}");
+        user.batch_execute("drop table public.t")
+            .await
+            .expect("drop the table");
+        let access = check_access(&txn, "public", "t").await;
+        assert!(
+            matches!(access, Err(AdoptError::Refused(NotAdoptable::Missing))),
+            "{access:?}"
+        );
     }
 
     /// What define would create for a 1-1 target keyed by `id`.

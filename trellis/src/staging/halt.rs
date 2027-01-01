@@ -726,6 +726,49 @@ mod tests {
         );
     }
 
+    /// A schema dropped between the two lookups of one read lacks nothing,
+    /// like a table that isn't there. The repeatable-read snapshot holds the
+    /// first lookup before the drop, while the privilege check reads the
+    /// catalog as it is now (for a superuser it doesn't look at all).
+    #[tokio::test]
+    async fn a_schema_dropped_during_the_privilege_check_lacks_nothing() {
+        async fn connect(dsn: &str) -> tokio_postgres::Client {
+            let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+        }
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let admin = connect(db.dsn()).await;
+        admin
+            .batch_execute(
+                "create role drainer login; \
+                 create schema gone; create table gone.t (id int primary key)",
+            )
+            .await
+            .expect("a role and a schema");
+        let drainer = connect(&db.dsn().replace("user=postgres", "user=drainer")).await;
+        drainer
+            .batch_execute("begin isolation level repeatable read")
+            .await
+            .expect("begin");
+        drainer.query("select 1", &[]).await.expect("the snapshot");
+        admin
+            .batch_execute("drop schema gone cascade")
+            .await
+            .expect("drop");
+        assert_eq!(
+            missing_privileges(&drainer, "gone.t", &["SELECT"])
+                .await
+                .expect("read the catalog"),
+            None
+        );
+    }
+
     /// What a `42501` halt seeds from, read off the catalog as the
     /// drain's own role. A source it can't select from seeds its readers; a
     /// target it can't write, or whose policies apply to it, seeds its
