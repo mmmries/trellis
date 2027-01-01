@@ -185,9 +185,9 @@ per value. So:
   deterministic.
 - **`STRPOS` and `REGEXP_COUNT` need a deterministic collation** on the column
   they read, directly or through `COALESCE` or another field. Postgres refuses
-  them under a nondeterministic one (`STRPOS` only before version 18), while
-  Trellis would compute them from the exact text. `CHAR_LENGTH` and
-  `OCTET_LENGTH` accept any column.
+  them under a nondeterministic one, except `STRPOS` from version 18 on, which
+  then finds text that differs. `CHAR_LENGTH` and `OCTET_LENGTH` accept any
+  column.
 - **Text comparisons need a deterministic collation** on the column they
   read (`=`, `<>`, `!=`, `IS [NOT] DISTINCT FROM`, `NULLIF`), directly or
   through `COALESCE`, a `CASE` result or another field: such a collation's `=`
