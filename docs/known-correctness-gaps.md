@@ -66,8 +66,8 @@ self-check` runs it from the CLI.
 
 Some gaps need a change made, or made and undone, "within one pass" or
 "between two passes". The staging worker runs a reconcile pass every 5 seconds
-by default. None runs while no staging worker does, so stopping it for a deploy
-or maintenance makes the window that long.
+by default, and none while it's stopped, so a deploy or maintenance can make the
+window much longer.
 
 ## Preconditions
 
@@ -86,19 +86,20 @@ while every rule holds.
   ([embedding — What the staging worker needs from the database](embedding.md#what-the-staging-worker-needs-from-the-database)).
 * **Restore or upgrade the database as a whole: a physical backup, PITR,
   `pg_upgrade` or a logical dump.** A physical backup and PITR need nothing.
-  Before a `pg_upgrade`, let a reconcile pass run after the last DDL. A
-  logical dump (`pg_dump`, `pg_restore`) pauses every definition until it is
-  resumed ([operations](operations.md#runbooks)). Restoring part of the
+  Let a reconcile pass run between a `pg_upgrade` and any DDL before or after
+  it. A logical dump (`pg_dump`, `pg_restore`) pauses every definition until it
+  is resumed ([operations](operations.md#runbooks)). Restoring part of the
   database breaks the guarantee.
 * **Use logged tables as sources.** Postgres empties an unlogged table on a
   crash, a failover or a physical restore.
 * **On a partitioned source, change a partition key with `UPDATE`** (or
-  `DELETE` and `INSERT`), not `MERGE`; rename, move or re-parent the source
-  only while its transforms are paused
+  `DELETE` and `INSERT`), not `MERGE`
+  ([below](#a-merge-that-moves-a-row-to-another-partition)); rename, move or
+  re-parent the source only while its transforms are paused
   ([below](#a-partitioned-source-renamed-or-re-parented-and-back-within-one-pass));
   and let a reconcile pass run between creating or attaching a leaf beside a
   `DEFAULT` partition and removing it
-  ([below](#a-merge-that-moves-a-row-to-another-partition)).
+  ([below](#a-short-lived-leaf-beside-a-default-partition)).
 * **Run PostgreSQL 15.20, 16.16, 17.12, 18.7 or a later minor** if a `MERGE`
   inserts into and updates a partitioned source
   ([below](#a-merge-that-inserts-a-row-then-updates-others)).
@@ -110,9 +111,10 @@ while every rule holds.
 * **Change a read column to a nondeterministic collation only while the
   transforms that read it are paused**
   ([below](#a-read-column-given-a-nondeterministic-collation)).
-* **Repair after changing the collation of a column `REGEXP_COUNT` reads**
-  ([below](#a-regexp_count-column-given-another-collation)), and call it in a
-  1-1 transform, not an aggregate, over a column whose collation isn't the
+* **Repair after a column `REGEXP_COUNT` reads gets another collation, or an
+  upgrade changes its collation's letters**
+  ([below](#a-regexp_count-column-given-another-collation)). Call it in a 1-1
+  transform, not an aggregate, over a column whose collation isn't the
   database's default
   ([below](#an-aggregates-regexp_count-over-a-column-with-its-own-collation)).
 * **Run every Trellis process as the one Trellis role**, which owns the
@@ -288,20 +290,22 @@ is checked on every reconcile pass, which pauses its readers. A read column's
 type is unchanged, so the pass's retype check doesn't see the change, and the
 readers stay `live`.
 
-**What goes wrong:** a target holds results of both comparisons, or of the
-old one only:
+**What goes wrong:** under the new collation `status = 'open'` also holds for
+`'OPEN'`, and not everything Trellis computes follows it:
 
-* A one-table 1-1 target mixes them. Rows computed after the change compare
-  under the new collation (`status = 'open'` holds for `'OPEN'`), and earlier
-  rows keep the old result. A `WHERE` gets membership wrong the same way.
-* A 1-1 `JOIN` keeps comparing under the old one.
-* An aggregate, with or without a `JOIN`, applies each captured change under
-  the old one. A rebuild counts under the new one, so after a
+* A one-table 1-1 target mixes the two. Rows computed after the change compare
+  under the new collation, and earlier rows keep their old result. A `WHERE`
+  gets membership wrong the same way.
+* A 1-1 `JOIN` keeps comparing exactly, after a `request_backfill` too.
+* An aggregate, with or without a `JOIN`, compares each captured change
+  exactly. A rebuild compares under the new collation, so after a
   `request_backfill` a group can hold a value neither gives.
 
-Postgres refuses some text functions (`STRPOS`) under a nondeterministic
-collation. A one-table 1-1 transform that calls one has its changed keys held,
-which is reported.
+`STRPOS` splits the same way on PostgreSQL 18. Earlier versions refuse it under
+a nondeterministic collation, and every version refuses `REGEXP_COUNT`. Where
+it's refused, a one-table 1-1 transform has its changed keys held, which is
+reported. An aggregate or 1-1 `JOIN` goes on computing from the exact text, and
+its `self_check` fails.
 
 **Detected by:** `self_check`.
 
@@ -328,8 +332,8 @@ deterministic collation that puts some character in other classes
 ALTER TABLE reviews ALTER COLUMN body TYPE text COLLATE "C";
 ```
 
-A major version can change the classes too. PostgreSQL 18's `pg_c_utf8` counts
-letters that 17's doesn't, so a `pg_upgrade` has the same effect.
+An upgrade of Postgres, ICU or the system's C library can have the same effect:
+PostgreSQL 18's `pg_c_utf8` counts letters that 17's doesn't.
 
 **What goes wrong:** rows computed before the change keep the old count. A 1-1
 target's row is repaired by the next write that changes a column it reads. An
@@ -339,7 +343,9 @@ keep the old collation, so rows written later are wrong too.
 **Detected by:** `self_check`.
 
 **Repair:** `request_backfill` the table. A 1-1 `JOIN` needs `PAUSE` and
-`RESUME` instead.
+`RESUME` instead. An aggregate goes wrong again unless the new collation is the
+database's default
+([below](#an-aggregates-regexp_count-over-a-column-with-its-own-collation)).
 
 **Ends with:** [#1568](https://github.com/salesforce-misc/trellis/issues/1568).
 
@@ -407,9 +413,8 @@ A trigger disabled and enabled again by name is seen. These aren't:
   ```
 
 * a capture function is replaced by hand and put back before the next pass;
-* capture is disrupted and put back, and the database is then upgraded with
-  `pg_upgrade` before a pass sees it: the first pass after an upgrade records
-  the triggers it finds;
+* capture is disrupted and put back with no pass between that and a
+  `pg_upgrade`: the first pass after an upgrade records the triggers it finds;
 * a logical-replication subscription gains the table and loses it again
   before the next pass. The apply worker fires no statement trigger.
 
@@ -644,12 +649,12 @@ table's. It doesn't compare a 1-1 target's `__ledger` or Trellis's schema.
 rest:
 
 * a data-only reload into Trellis's schema;
-* the targets alone, tables and all or data only.
+* the targets alone, their tables recreated or only their data reloaded.
 
-Restoring Trellis's schema with `pg_restore`, alone or with the sources, is
-loud: it recreates the tables, so every transform pauses, and `RESUME` repairs
-it. Restoring the sources alone is loud the same way for their readers. A
-data-only reload of a source goes through its capture triggers.
+These aren't silent: a `pg_restore` that recreates Trellis's schema pauses every
+transform, one that recreates the sources alone pauses their readers, and
+`RESUME` repairs both. A data-only reload of a source goes through its capture
+triggers.
 
 **What goes wrong:** the catalog, the ring and the targets disagree about
 what has been applied. A reload of Trellis's schema loses the changes the ring
@@ -922,8 +927,10 @@ them: it can clear a repair made ahead of it
 * **A whole-database physical backup and restore, PITR or `pg_upgrade`.**
   Sources and Trellis's state stay in step, except an unlogged source's data
   after a physical restore or PITR
-  ([above](#an-unlogged-source-emptied-by-a-crash-or-failover)), and DDL no
-  reconcile pass saw before a `pg_upgrade` ([above](#preconditions)).
+  ([above](#an-unlogged-source-emptied-by-a-crash-or-failover)), DDL with no
+  reconcile pass between it and a `pg_upgrade` ([above](#preconditions)), and a
+  `REGEXP_COUNT` whose letters the new version changes
+  ([above](#a-regexp_count-column-given-another-collation)).
 * **A whole-database logical dump and restore.** The ordering state in the
   dump belongs to the original cluster's WAL and transaction counter, so the
   capture pass pauses every definition, discards the changes staged before it
