@@ -67,6 +67,7 @@ use super::group_basis::{
     self, Arg, ColumnCollations, GroupCollations, GroupShape, GroupTargetPlan, NO_SCALES, Partial,
     SumPart, Writer,
 };
+use super::ledger::{ClearLock, TruncatePoint};
 use super::target_mutations::TargetMutations;
 
 /// Whether `def` is a `JOIN`, which always applies.
@@ -107,6 +108,24 @@ impl SidePlan {
         !self.recompute && !self.plan.sides.is_empty() && self.plan.staged_map_free(i)
     }
 
+    /// Stages every cell the side's hidden table holds into its deltas, whole:
+    /// those a `TRUNCATE`'s clear kept, each a change from nothing.
+    fn kept_cells_sql(&self) -> String {
+        let (mut columns, mut values) = (
+            quoted(&self.plan.shape.group_cols),
+            quoted(&self.plan.shape.group_cols),
+        );
+        columns.extend(self.plan.shape.each_partial(|p| p.name("__d")));
+        values.extend(self.plan.shape.each_partial(|p| p.hidden()));
+        format!(
+            "insert into {} ({}) select {} from {}",
+            self.deltas,
+            columns.join(", "),
+            values.join(", "),
+            self.plan.hidden(),
+        )
+    }
+
     /// Whether this side writes its cells: it has sides to apply or cells
     /// to recompute.
     fn writes(&self) -> bool {
@@ -143,11 +162,10 @@ impl SidePlan {
 /// [`Position::FIRST`] ([`Self::joined_floor`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Truncate {
-    /// The `FROM` table's truncate's `lsn`: the floor it raises.
-    pub(crate) from: Option<PgLsn>,
-    /// Each truncated joined position's truncate's `lsn`: the floor it
-    /// raises on that position's ledger.
-    pub(crate) joined: BTreeMap<Position, PgLsn>,
+    /// The `FROM` table's truncate.
+    pub(crate) from: Option<TruncatePoint>,
+    /// Each truncated joined position's truncate.
+    pub(crate) joined: BTreeMap<Position, TruncatePoint>,
     pub(crate) hop_gen: i32,
     pub(crate) src_changed: Option<std::time::SystemTime>,
     pub(crate) origin_lsn: Option<PgLsn>,
@@ -160,7 +178,7 @@ impl Truncate {
     pub(crate) fn add(
         truncate: &mut Option<Truncate>,
         side: Side,
-        lsn: PgLsn,
+        at: TruncatePoint,
         change: &FoldedChange,
     ) {
         let truncate = truncate.get_or_insert_with(|| Truncate {
@@ -174,10 +192,10 @@ impl Truncate {
             super::apply::earliest_src_changed(truncate.src_changed, change.src_changed);
         truncate.origin_lsn = earliest_origin(truncate.origin_lsn, change.origin_lsn);
         match side {
-            Side::From => truncate.from = Some(truncate.from.map_or(lsn, |f| f.max(lsn))),
+            Side::From => truncate.from = truncate.from.take().max(Some(at)),
             Side::Joined(position) => {
-                let floor = truncate.joined.entry(position).or_insert(lsn);
-                *floor = (*floor).max(lsn);
+                let last = truncate.joined.entry(position).or_insert(at.clone());
+                *last = last.clone().max(at);
             }
         }
     }
@@ -187,10 +205,10 @@ impl Truncate {
         !self.joined.is_empty()
     }
 
-    /// The floor a `TRUNCATE` of the aggregate `JOIN`'s one joined table
-    /// raises, if the page has one.
-    pub(crate) fn joined_floor(&self) -> Option<PgLsn> {
-        self.joined.values().copied().max()
+    /// The page's `TRUNCATE` of the aggregate `JOIN`'s one joined table, if
+    /// it has one.
+    pub(crate) fn of_joined(&self) -> Option<&TruncatePoint> {
+        self.joined.values().max()
     }
 }
 
@@ -622,8 +640,8 @@ impl JoinTargetPlan {
     /// (`super::apply::claimable_segments`). A page of the other table may
     /// drain on either side: the clear raises only the truncated side's
     /// floor, and the joined side's refill of `T` reads only `P`.
-    pub(crate) fn truncate(&mut self, side: Side, lsn: PgLsn, change: &FoldedChange) {
-        Truncate::add(&mut self.truncate, side, lsn, change);
+    pub(crate) fn truncate(&mut self, side: Side, at: TruncatePoint, change: &FoldedChange) {
+        Truncate::add(&mut self.truncate, side, at, change);
         self.t.note(change);
     }
 
@@ -1426,30 +1444,35 @@ async fn write_locked(
 }
 
 /// A page's `TRUNCATE` clear, under the lock row held `FOR UPDATE` and
-/// before its `J` locks: empties the truncated sides' cells and raises their
-/// floors (so a change from before the truncate that still reaches a page
-/// is refused), zeroes every `J.matches` for the joined side, empties `T`
+/// before its `J` locks: removes the truncated sides' cells whose basis
+/// doesn't see the truncate ([`super::ledger::clear_read_before`]) and raises
+/// their floors (so a change from before the truncate that still reaches a
+/// page is refused), zeroes every `J.matches` for the joined side, empties `T`
 /// and the visible target (through the seam), and for the joined side
 /// refills `T`'s staging from `P` (`LEFT` only). Returns how many visible
 /// rows it deleted.
 ///
-/// The hidden tables are emptied by `DELETE`, not `TRUNCATE`: another writer
-/// (a release) may hold a hidden table's `ACCESS SHARE` from its working
-/// tables' `create … as select` while it queues on the lock row.
+/// `T` is always emptied, since it has no basis of its own. So a cell that
+/// stays goes into its side's deltas whole, and the page's product adds its
+/// rows to `T` again and its count to `J.matches`.
 async fn clear(
     txn: &Transaction<'_>,
     plan: &JoinTargetPlan,
     truncate: &Truncate,
     mutations: &mut TargetMutations,
 ) -> Result<usize, ApplyError> {
-    for (side, lsn) in [
-        (&plan.from, truncate.from),
-        (&plan.joined, truncate.joined_floor()),
+    for (side, at) in [
+        (&plan.from, truncate.from.as_ref()),
+        (&plan.joined, truncate.of_joined()),
     ] {
-        if let Some(lsn) = lsn {
+        if let Some(at) = at {
             let hidden = side.plan.hidden();
-            txn.batch_execute(&format!("delete from {hidden}")).await?;
-            super::ledger::raise_truncate_floor(txn, hidden, lsn).await?;
+            if super::ledger::clear_read_before(txn, hidden, at, ClearLock::LockRow).await? {
+                // The cells' maps may be set where the page's sides' aren't.
+                side.plan.set_staged_parts(None);
+                txn.batch_execute(&side.kept_cells_sql()).await?;
+            }
+            super::ledger::raise_truncate_floor(txn, hidden, at.lsn).await?;
             // Planted bug: a joined-side truncate raises `P`'s floor too. See
             // `crate::plant`.
             #[cfg(any(test, feature = "test-util"))]
@@ -1457,7 +1480,7 @@ async fn clear(
                 crate::plant::Plant::JoinTruncateRaisesFromFloor,
                 std::ptr::eq(side, &plan.joined),
             ) {
-                super::ledger::raise_truncate_floor(txn, plan.from.plan.hidden(), lsn).await?;
+                super::ledger::raise_truncate_floor(txn, plan.from.plan.hidden(), at.lsn).await?;
             }
         }
     }
@@ -1477,10 +1500,13 @@ async fn clear(
         truncate.hop_gen,
         truncate.src_changed,
         truncate.origin_lsn,
+        None,
         mutations,
     )
     .await?;
-    if truncate.truncates_joined() && plan.left {
+    // Not when `a` is truncated too: every cell `P` still has is in the
+    // page's deltas, whole, and would count twice.
+    if truncate.truncates_joined() && plan.left && truncate.from.is_none() {
         txn.execute(&plan.refill_sql(), &[]).await?;
     }
     Ok(deleted)

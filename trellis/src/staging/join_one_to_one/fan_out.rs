@@ -351,11 +351,11 @@ async fn mark(
 }
 
 /// Deletes every marker of `shape`'s definition, at every position: a
-/// `TRUNCATE` of any of its tables, in its page, under the lock row held
-/// `FOR UPDATE`. `truncated` names the joined positions the page truncates
-/// (none for a `TRUNCATE` of the root alone); a truncate of one position
-/// drops the markers of every other one too, since its rebuild recomputes
-/// every row whatever position a marker named.
+/// `TRUNCATE` after which no fan-out is owed (the caller decides), in its
+/// page, under the lock row held `FOR UPDATE`. `truncated` names the joined
+/// positions the page truncates (none for a `TRUNCATE` of the root alone); a
+/// truncate of one position drops the markers of every other one too, since
+/// its rebuild recomputes every row whatever position a marker named.
 pub(super) async fn clear_all(
     txn: &Transaction<'_>,
     shape: &JoinShape,

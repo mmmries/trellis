@@ -558,7 +558,7 @@ fn fold_sql(
     let last = "(array_agg(array[new_image, op, lsn::text, row_txid::text] \
                                 order by lsn desc, change_id desc) \
                      filter (where (old_image is not null or new_image is not null \
-                                    or op = 'delete') \
+                                    or op in ('delete', 'truncate')) \
                                and op <> 'recompute'))";
     // A group-basis aggregate's unfolded rows (`FoldedChange::group_sides`).
     let group_sides = {

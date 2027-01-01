@@ -68,6 +68,7 @@ use super::apply::ApplyError;
 use super::fold::FoldedChange;
 use super::join::{LockRowMode, Truncate, lock_row_sql};
 use super::keyset::{ArmSql, Keyset};
+use super::ledger::{ClearLock, TruncatePoint};
 use super::one_to_one_ledger::{self as ledger, EntryChange, LedgerRef};
 use super::one_to_one_render::{ImageColumn, OneToOneRender};
 use super::target_mutations::TargetMutations;
@@ -743,10 +744,9 @@ impl JoinOneToOnePlan {
             .is_some_and(Truncate::truncates_joined)
     }
 
-    /// Adds a `TRUNCATE` of the table on `side`, `change`, whose ring `lsn`
-    /// is `lsn`, the floor it raises.
-    pub(crate) fn truncate(&mut self, side: Side, lsn: PgLsn, change: &FoldedChange) {
-        Truncate::add(&mut self.truncate, side, lsn, change);
+    /// Adds a `TRUNCATE` of the table on `side`, `change`, which is `at`.
+    pub(crate) fn truncate(&mut self, side: Side, at: TruncatePoint, change: &FoldedChange) {
+        Truncate::add(&mut self.truncate, side, at, change);
     }
 
     /// Adds `change` of the table on `side`.
@@ -1504,12 +1504,13 @@ pub(crate) fn definition_locks<'a>(
 
 /// A page's `TRUNCATE` of any of its tables, under the lock row held `FOR
 /// UPDATE`, before the page's changes: each truncated table's ledger (`R`,
-/// or the `M` of its position) is emptied and its floor raised to the
-/// truncate's `lsn`, so a change from before it that still reaches a page is
-/// refused (ADR-0002 I2); and a truncated `a` empties the target, through
-/// the seam. `J` keeps its rows. A truncated `b`, at any position, leaves
-/// the target to the one rebuild [`start_rebuilds`] starts. Returns how many
-/// target rows it deleted.
+/// or the `M` of its position) loses every entry whose basis doesn't see the
+/// truncate ([`super::ledger::clear_read_before`]) and its floor is raised to
+/// the truncate's `lsn`, so a change from before it that still reaches a page
+/// is refused (ADR-0002 I2); and a truncated `a` deletes the target rows whose
+/// `R` entry went, through the seam. `J` keeps its rows. A truncated `b`, at
+/// any position, leaves the target to the one rebuild [`start_rebuilds`]
+/// starts. Returns how many target rows it deleted.
 async fn truncate_sides(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -1519,21 +1520,25 @@ async fn truncate_sides(
     // Planted bug: the clear keeps rows joined after the truncate. See
     // `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]
-    let kept = match truncate.from {
-        Some(lsn) => planted_keep_later_joined(txn, shape, lsn).await?,
+    let kept = match &truncate.from {
+        Some(at) => planted_keep_later_joined(txn, shape, at.lsn).await?,
         None => false,
     };
     let sides = truncate
         .from
-        .map(|lsn| (Side::From, lsn))
+        .as_ref()
+        .map(|at| (Side::From, at))
         .into_iter()
         .chain(
             truncate
                 .joined
                 .iter()
-                .map(|(position, lsn)| (Side::Joined(*position), *lsn)),
+                .map(|(position, at)| (Side::Joined(*position), at)),
         );
-    for (side, lsn) in sides {
+    // Whether rows of `a` read after its truncate stay, with their target
+    // rows.
+    let mut rows_stay = false;
+    for (side, at) in sides {
         let ledger = shape.ledger(side);
         // Planted bugs: the entries stay, or the floor doesn't rise. See
         // `crate::plant`.
@@ -1554,20 +1559,25 @@ async fn truncate_sides(
         // ledger before it takes the lock row this page holds, and would wait
         // for the page while a `TRUNCATE` waited for its read.
         if !keep {
-            txn.batch_execute(&format!("delete from {}", ledger.ident))
+            let stay = super::ledger::clear_read_before(txn, &ledger.ident, at, ClearLock::LockRow)
                 .await?;
+            rows_stay |= stay && side == Side::From;
         }
         if !no_floor {
-            ledger::raise_floor(txn, ledger, lsn).await?;
+            ledger::raise_floor(txn, ledger, at.lsn).await?;
         }
     }
-    // Every pending fan-out goes: a truncated `b` starts a rebuild, which
-    // recomputes every row, and a truncated `a` leaves no row to recompute.
+    // A truncated `b` starts a rebuild, which recomputes every row, so every
+    // pending fan-out goes. So do they when no row of `a` stays. Otherwise a
+    // marker may still owe a row that stays its recompute.
     let truncated: Vec<Position> = truncate.joined.keys().copied().collect();
-    fan_out::clear_all(txn, shape, &truncated).await?;
+    if !rows_stay || !truncated.is_empty() {
+        fan_out::clear_all(txn, shape, &truncated).await?;
+    }
     if truncate.from.is_none() {
         return Ok(0);
     }
+    let keep = rows_stay.then(|| ledger::has_live_entry_sql(&shape.r, &shape.pk));
     let cleared = super::apply::clear_target(
         txn,
         &shape.target,
@@ -1575,6 +1585,7 @@ async fn truncate_sides(
         truncate.hop_gen,
         truncate.src_changed,
         truncate.origin_lsn,
+        keep.as_deref(),
         mutations,
     )
     .await?;

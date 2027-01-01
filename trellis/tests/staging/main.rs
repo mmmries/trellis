@@ -29,6 +29,7 @@ mod pause_and_drop;
 mod pipeline_helpers;
 mod quarantine;
 mod quarantine_recompute_null_group_key;
+mod rebuild_over_truncate;
 mod rederive_build;
 mod release_held_key;
 mod retire;

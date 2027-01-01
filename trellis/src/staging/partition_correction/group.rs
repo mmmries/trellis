@@ -256,14 +256,20 @@ async fn routed_groups(
         Cells::Join(side) => {
             let names = join_spec::side_key_columns(&definition.def, side);
             let bare = HiddenTable::partials(side).name(definition.id);
+            let hidden = format!("{schema}.{}", quote_ident(&bare));
             let types = {
                 let client = pool.get().await?;
-                hidden_column_types(&**client, pool.schema(), &bare, &names).await?
+                group_basis::hidden_column_types(&**client, &hidden, &names).await?
             };
+            if types.len() != names.len() {
+                return Err(CorrectionError::Unroutable(format!(
+                    "the hidden table {hidden} lacks a column of {names:?}"
+                )));
+            }
             (
                 names,
                 types,
-                format!("{schema}.{}", quote_ident(&bare)),
+                hidden,
                 ddl::qualified_source_table(&correction.table),
             )
         }
@@ -359,43 +365,6 @@ async fn routed_groups(
         txn.query(&sql, &[&correction.table]).await?
     };
     txn.commit().await?;
-    Ok(rows.into_iter().map(|row| row.get(0)).collect())
-}
-
-/// The exact type (`format_type`) of each of `columns` of the hidden table
-/// `bare` in `schema`, in `columns`' order, each followed by ` collate <name>`
-/// when the column has a collation. Read after `::`, it makes a value of the
-/// hidden column's type and collation: a source column re-collated after
-/// define (a change between deterministic collations pauses nothing) then
-/// unions and deduplicates with the hidden table's own cells.
-async fn hidden_column_types(
-    client: &impl tokio_postgres::GenericClient,
-    schema: &str,
-    bare: &str,
-    columns: &[String],
-) -> Result<Vec<String>, CorrectionError> {
-    let rows = client
-        .query(
-            &format!(
-                "select {} || coalesce(' collate ' || (select pg_catalog.format('%I.%I', n.nspname, co.collname) \
-                                    from pg_catalog.pg_collation co \
-                                    join pg_catalog.pg_namespace n on n.oid = co.collnamespace \
-                                    where co.oid = a.attcollation), '') \
-                 from unnest($3::text[]) with ordinality as c(name, ord) \
-                 join pg_catalog.pg_attribute a \
-                   on a.attrelid = pg_catalog.to_regclass(pg_catalog.format('%I.%I', $1::text, $2::text)) \
-                  and a.attname = c.name and not a.attisdropped \
-                 order by c.ord",
-                crate::defs::copy_type::type_sql("a.atttypid")
-            ),
-            &[&schema, &bare, &columns],
-        )
-        .await?;
-    if rows.len() != columns.len() {
-        return Err(CorrectionError::Unroutable(format!(
-            "the hidden table {schema}.{bare} lacks a column of {columns:?}"
-        )));
-    }
     Ok(rows.into_iter().map(|row| row.get(0)).collect())
 }
 

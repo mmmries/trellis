@@ -1,0 +1,673 @@
+//! A rebuild made while a `TRUNCATE` of its source is still in the ring
+//! (ADR-0002, I2): the truncate's page removes only what was read before the
+//! truncate, so what the rebuild read after it stays.
+//!
+//! Each case brings a definition live, truncates and reloads one of its
+//! tables, makes a change the ring doesn't carry ([`unstaged`]), and runs one
+//! rebuild to its commit. Only then does the ring drain. A rebuild the clear
+//! wiped would lose that change, since no page applies it. Every target is
+//! compared with its own `SELECT`.
+//!
+//! - [`scope`]: every kind of target against every kind of rebuild.
+//! - [`partitions`]: partition maintenance after a `TRUNCATE` of the root,
+//!   where the ring still carries rows of a partition that is gone.
+//! - `both_tables_truncated_in_one_page`,
+//!   `a_kept_cells_numeric_sums_stay_whole`, `equal_group_keys_stay`: what
+//!   the clear itself has to get right.
+//!
+//! Nothing here polls: every pass, build, page and correction is run by hand.
+
+use testkit::{TestCluster, TestDatabase};
+use tokio_postgres::Client;
+use trellis::Trellis;
+use trellis::defs::TransformStatus;
+use trellis::staging::build::settle_builds;
+use trellis::staging::partition_correction::{self, Options};
+
+use crate::support::pipeline;
+use pipeline::{bring_live_all, capture_pass, connect, definer, reconcile_pass, settle, statuses};
+
+/// Definitions over tables whose names start with the case's prefix `{p}`.
+struct Kind {
+    ddl: &'static str,
+    /// Upstream first: `(target, definition, the target's SELECT)`.
+    defs: &'static [(&'static str, &'static str, &'static str)],
+}
+
+const PLAIN: &str = "create table {p}a (id int primary key, g int, k int, v int); \
+     create index on {p}a (g, v); \
+     insert into {p}a select i, i % 3, i % 5, i from generate_series(1, 30) i; \
+     create table {p}b (id int primary key, h int, k int unique, v int); \
+     insert into {p}b select i, i % 2, i, 100 * i from generate_series(0, 5) i; \
+     create table {p}c (id int primary key, h int, k int unique, v int); \
+     insert into {p}c select i, i % 2, i, 1000 * i from generate_series(0, 5) i;";
+
+/// `a` partitioned by its group, with an empty partition and a `DEFAULT`.
+const PARTITIONED_A: &str = "create table {p}a (id int, g int, k int, v int, primary key (g, k, id)) \
+         partition by list (g); \
+     create table {p}a_0 partition of {p}a for values in (0); \
+     create table {p}a_1 partition of {p}a for values in (1); \
+     create table {p}a_3 partition of {p}a for values in (3); \
+     create table {p}a_d partition of {p}a default; \
+     insert into {p}a select i, i % 3, i % 5, i from generate_series(1, 30) i; \
+     create table {p}b (id int primary key, h int, k int unique, v int); \
+     insert into {p}b select i, i % 2, i, 100 * i from generate_series(0, 5) i;";
+
+/// `b` partitioned by its join column, the same way.
+const PARTITIONED_B: &str = "create table {p}a (id int primary key, g int, k int, v int); \
+     insert into {p}a select i, i % 3, i % 5, i from generate_series(1, 30) i; \
+     create table {p}b (id int, h int, k int, v int, primary key (k, id)) partition by list (k); \
+     create table {p}b_0 partition of {p}b for values in (0); \
+     create table {p}b_1 partition of {p}b for values in (1); \
+     create table {p}b_3 partition of {p}b for values in (3); \
+     create table {p}b_d partition of {p}b default; \
+     insert into {p}b select i, i % 2, i % 3, 100 * i from generate_series(0, 5) i;";
+
+const AGGREGATE: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[(
+        "agg",
+        "FROM {p}a GROUP BY g \
+         SELECT SUM(v) AS s, COUNT(*) AS n, MIN(v) AS lo, MAX(v) AS hi",
+        "select g, sum(v), count(*), min(v), max(v) from {p}a group by g",
+    )],
+};
+const ONE_TO_ONE: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[("one", "FROM {p}a SELECT v AS v", "select id, v from {p}a")],
+};
+const JOIN_INNER: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[(
+        "ji",
+        "FROM {p}a JOIN {p}b ON {p}a.k = {p}b.k GROUP BY {p}a.g WITHOUT SOURCE INDEX \
+         SELECT {p}a.g AS g, SUM({p}a.v) AS s, SUM({p}b.v) AS w, COUNT(*) AS n",
+        "select a.g, sum(a.v), sum(b.v), count(*) from {p}a a join {p}b b on a.k = b.k group by a.g",
+    )],
+};
+const JOIN_LEFT: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[(
+        "jl",
+        "FROM {p}a LEFT JOIN {p}b ON {p}a.k = {p}b.k GROUP BY {p}a.g WITHOUT SOURCE INDEX \
+         SELECT {p}a.g AS g, SUM({p}a.v) AS s, SUM({p}b.v) AS w, COUNT(*) AS n",
+        "select a.g, sum(a.v), sum(b.v), count(*) from {p}a a left join {p}b b on a.k = b.k group by a.g",
+    )],
+};
+const JOIN_ONE_TO_ONE: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[(
+        "j1",
+        "FROM {p}a LEFT JOIN {p}b ON {p}a.k = {p}b.k SELECT {p}a.v AS v, {p}b.v AS w",
+        "select a.id, a.v, b.v from {p}a a left join {p}b b on a.k = b.k",
+    )],
+};
+const STAR: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[(
+        "star",
+        "FROM {p}a LEFT JOIN {p}b ON {p}a.k = {p}b.k INNER JOIN {p}c ON {p}a.g = {p}c.k \
+         SELECT {p}a.v AS v, {p}b.v AS w, {p}c.v AS x",
+        "select a.id, a.v, b.v, c.v \
+         from {p}a a left join {p}b b on a.k = b.k join {p}c c on a.g = c.k",
+    )],
+};
+const PARTITIONED_AGGREGATE: Kind = Kind {
+    ddl: PARTITIONED_A,
+    defs: &[(
+        "pagg",
+        "FROM {p}a GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(v) AS s, COUNT(*) AS n",
+        "select g, sum(v), count(*) from {p}a group by g",
+    )],
+};
+const PARTITIONED_FROM: Kind = Kind {
+    ddl: PARTITIONED_A,
+    defs: JOIN_LEFT.defs,
+};
+const PARTITIONED_JOINED: Kind = Kind {
+    ddl: PARTITIONED_B,
+    defs: JOIN_LEFT.defs,
+};
+const OVER_AN_AGGREGATE: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[
+        (
+            "up",
+            "FROM {p}a GROUP BY g, k WITHOUT SOURCE INDEX SELECT SUM(v) AS s",
+            "select g, k, sum(v) from {p}a group by g, k",
+        ),
+        (
+            "down",
+            "FROM {p}up GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(s) AS s, COUNT(*) AS n",
+            "select g, sum(s), count(*) \
+             from (select g, k, sum(v) as s from {p}a group by g, k) u group by g",
+        ),
+    ],
+};
+const OVER_A_ONE_TO_ONE: Kind = Kind {
+    ddl: PLAIN,
+    defs: &[
+        (
+            "up",
+            "FROM {p}a SELECT g AS g, v + 1 AS w",
+            "select id, g, v + 1 from {p}a",
+        ),
+        (
+            "down",
+            "FROM {p}up GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(w) AS s, COUNT(*) AS n",
+            "select g, sum(v + 1), count(*) from {p}a group by g",
+        ),
+    ],
+};
+
+/// What rebuilds the definition between the truncate and its drain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rebuild {
+    /// The pass's own, after a rewrite of a read column.
+    Rewrite,
+    RequestBackfill,
+    /// `PAUSE` and `RESUME`, with capture left in place.
+    Resume,
+    /// The definition is new: others kept its tables captured.
+    Define,
+    /// `PAUSE`, `TRUNCATE`, a load nothing captures (every reader of the
+    /// table is paused), `RESUME`.
+    PausedLoad,
+    /// The corrections partition maintenance queues.
+    Corrections,
+}
+
+async fn exec(client: &Client, sql: &str) {
+    client
+        .batch_execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+}
+
+/// `sql` as a transaction whose changes never reach the ring, whatever let
+/// them past capture: the rows it staged are taken out again.
+fn unstaged(sql: &str) -> String {
+    let take_out: String = (0..trellis::staging::append::RING_SIZE)
+        .map(|slot| {
+            format!("; delete from seg_{slot} where row_txid = pg_catalog.pg_current_xact_id()")
+        })
+        .collect();
+    format!("begin; {sql}{take_out}; commit")
+}
+
+/// Truncates `table` and puts its rows back, captured, in one transaction.
+fn reload(table: &str) -> String {
+    format!(
+        "begin; create temp table keep on commit drop as select * from {table}; \
+         truncate {table}; insert into {table} select * from keep; commit"
+    )
+}
+
+/// One test's database, its cases' tables told apart by prefix.
+struct Lab {
+    _cluster: TestCluster,
+    db: TestDatabase,
+    raw: Client,
+    trellis: Trellis,
+    cases: usize,
+}
+
+impl Lab {
+    async fn new() -> Lab {
+        let cluster = TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let raw = connect(db.dsn()).await;
+        let trellis = definer(db.dsn()).await;
+        Lab {
+            _cluster: cluster,
+            db,
+            raw,
+            trellis,
+            cases: 0,
+        }
+    }
+
+    /// The next case's table prefix, with `kind`'s tables made and filled.
+    async fn tables(&mut self, kind: &Kind) -> String {
+        self.cases += 1;
+        let p = format!("public.c{}_", self.cases);
+        exec(&self.raw, &kind.ddl.replace("{p}", &p)).await;
+        p
+    }
+
+    async fn apply(&self, statement: &str) {
+        self.trellis
+            .apply(statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e:?}"));
+    }
+
+    async fn define(&self, p: &str, kind: &Kind) {
+        for (target, definition, _) in kind.defs {
+            // The `ON` and the `SELECT` name a table without its schema.
+            let bare = p.trim_start_matches("public.");
+            let definition = definition
+                .replace("FROM {p}", &format!("FROM {p}"))
+                .replace("JOIN {p}", &format!("JOIN {p}"))
+                .replace("{p}", bare);
+            self.apply(&format!("TRANSFORM {bare}{target} {definition}"))
+                .await;
+        }
+    }
+
+    /// Passes and builds with no drain: what a worker does while its ring
+    /// stands still.
+    async fn build_only(&mut self) {
+        for _ in 0..3 {
+            reconcile_pass(&mut self.raw, &self.db.pool).await;
+            settle_builds(&self.db.pool).await;
+        }
+    }
+
+    /// Runs `rebuild` of `kind` after `script`, and then a captured write
+    /// `after`, all before the ring drains. The targets are then exact.
+    async fn case(
+        &mut self,
+        what: &str,
+        kind: &Kind,
+        script: &[String],
+        rebuild: Rebuild,
+        after: &str,
+    ) {
+        let p = self.tables(kind).await;
+        let bare = p.trim_start_matches("public.").to_string();
+        if rebuild == Rebuild::Define {
+            self.keep_captured(&p, kind).await;
+        } else {
+            self.define(&p, kind).await;
+        }
+        bring_live_all(&mut self.raw, &self.db.pool).await;
+        let app = connect(self.db.dsn()).await;
+        if rebuild == Rebuild::PausedLoad {
+            for (target, _, _) in kind.defs.iter().rev() {
+                self.apply(&format!("PAUSE TRANSFORM {bare}{target}")).await;
+            }
+        }
+        for (i, sql) in script.iter().enumerate() {
+            exec(&app, &sql.replace("{p}", &p)).await;
+            if rebuild == Rebuild::PausedLoad && i == 0 {
+                // Drops the triggers: nothing that applies reads the table.
+                capture_pass(&mut self.raw, &self.db.pool).await;
+            }
+        }
+        let mut sealed = None;
+        match rebuild {
+            Rebuild::Rewrite => self.build_only().await,
+            Rebuild::RequestBackfill => {
+                for t in ["a", "b", "c"] {
+                    if script.iter().any(|sql| sql.contains(&format!("{{p}}{t}"))) {
+                        self.trellis
+                            .request_backfill(&format!("{p}{t}"))
+                            .await
+                            .expect("request a backfill");
+                    }
+                }
+                settle_builds(&self.db.pool).await;
+            }
+            Rebuild::Resume => {
+                for (target, _, _) in kind.defs.iter().rev() {
+                    self.apply(&format!("PAUSE TRANSFORM {bare}{target}")).await;
+                }
+                for (target, _, _) in kind.defs {
+                    self.apply(&format!("RESUME TRANSFORM {bare}{target}"))
+                        .await;
+                }
+                self.build_only().await;
+            }
+            Rebuild::Define => {
+                self.define(&p, kind).await;
+                self.build_only().await;
+            }
+            Rebuild::PausedLoad => {
+                for (target, _, _) in kind.defs {
+                    self.apply(&format!("RESUME TRANSFORM {bare}{target}"))
+                        .await;
+                }
+                self.build_only().await;
+            }
+            Rebuild::Corrections => {
+                // The seal queues a truncated partition's correction, the
+                // pass every other one's.
+                sealed = Some(pipeline::seal(&mut self.raw).await);
+                capture_pass(&mut self.raw, &self.db.pool).await;
+                let ran = partition_correction::run_pending(&self.db.pool, &Options::default())
+                    .await
+                    .expect("run the corrections");
+                assert!(ran.completed > 0, "{what}: no correction ran: {ran:?}");
+            }
+        }
+        exec(&app, &after.replace("{p}", &p)).await;
+        if let Some(batch) = sealed {
+            pipeline::drain(&self.db.pool, batch, "w").await;
+        }
+        settle(&self.db.pool, &mut self.raw).await;
+        bring_live_all(&mut self.raw, &self.db.pool).await;
+        let wrong = self.wrong(&p, kind).await;
+        assert!(wrong.is_empty(), "{what}, {rebuild:?}: {wrong:#?}");
+    }
+
+    /// Definitions that keep every table of `kind` captured, each column
+    /// read.
+    async fn keep_captured(&self, p: &str, kind: &Kind) {
+        let bare = p.trim_start_matches("public.");
+        for t in ["a", "b", "c"] {
+            if !kind.ddl.contains(&format!("create table {{p}}{t} ")) {
+                continue;
+            }
+            let (column, partition_column) = if t == "a" { ("g", "g") } else { ("h", "k") };
+            let body = if kind.ddl.contains(&format!("partition of {{p}}{t} ")) {
+                format!(
+                    "GROUP BY {partition_column} WITHOUT SOURCE INDEX \
+                     SELECT SUM(id) AS i, SUM(h_or_k) AS x, SUM(v) AS v"
+                )
+                .replace("h_or_k", if t == "a" { "k" } else { "h" })
+            } else {
+                format!("SELECT {column} AS c, k AS k, v AS v")
+            };
+            self.apply(&format!("TRANSFORM {bare}{t}_keep FROM {p}{t} {body}"))
+                .await;
+        }
+    }
+
+    /// The rows each target of `kind` has too many (`+`) and too few (`-`),
+    /// and a target that isn't live.
+    async fn wrong(&self, p: &str, kind: &Kind) -> Vec<String> {
+        let mut out = Vec::new();
+        let statuses = statuses(&self.raw).await;
+        for (target, _, select) in kind.defs {
+            let bare = format!("{}{target}", p.trim_start_matches("public."));
+            if statuses.get(&bare) != Some(&TransformStatus::Live) {
+                out.push(format!("{bare} is {:?}", statuses.get(&bare)));
+            }
+            let target = format!("{p}{target}");
+            let select = select.replace("{p}", p);
+            let rows = pipeline::rows(
+                &self.raw,
+                &format!(
+                    "with t as (select row(t.*)::text as r from {target} t), \
+                          o as (select row(o.*)::text as r from ({select}) o) \
+                     select '+' || r from (select r from t except all select r from o) x \
+                     union all \
+                     select '-' || r from (select r from o except all select r from t) x"
+                ),
+            )
+            .await;
+            out.extend(rows.into_iter().map(|row| format!("{target} {row}")));
+        }
+        out
+    }
+}
+
+/// Every kind of rebuild of `kind` over an undrained `TRUNCATE` of each of
+/// `tables`.
+async fn scope(kind: &Kind, tables: &[&str]) {
+    let mut lab = Lab::new().await;
+    for t in tables {
+        let table = format!("{{p}}{t}");
+        let (insert, load) = if *t == "a" {
+            (
+                "insert into {p}a (id, g, k, v) values (900, 1, 1, 7), (901, 9, 2, 8)".to_string(),
+                "insert into {p}a (id, g, k, v) \
+                 select i, i % 3, i % 5, i from generate_series(1, 20) i"
+                    .to_string(),
+            )
+        } else {
+            (
+                format!("insert into {table} (id, k, v) values (900, 900, 7)"),
+                format!(
+                    "insert into {table} (id, h, k, v) \
+                     select i, i % 2, i, 7 * i from generate_series(0, 4) i"
+                ),
+            )
+        };
+        let missed = unstaged(&format!(
+            "{insert}; update {table} set v = v + 1 where id = 1; delete from {table} where id = 4"
+        ));
+        let rewrite = format!("alter table {table} alter column v type int using v * 10");
+        // Newer than the rebuild, so it still applies to what the clear keeps.
+        let after = format!(
+            "update {table} set v = v + 5 where id = 2; delete from {table} where id = 3; \
+             insert into {table} (id, {c}, k, v) values (950, 1, {k}, 3)",
+            c = if *t == "a" { "g" } else { "h" },
+            k = if *t == "a" { 1 } else { 950 },
+        );
+        for (rebuild, script) in [
+            (Rebuild::Rewrite, vec![reload(&table), rewrite]),
+            (
+                Rebuild::RequestBackfill,
+                vec![reload(&table), missed.clone()],
+            ),
+            (Rebuild::Resume, vec![reload(&table), missed.clone()]),
+            (Rebuild::Define, vec![reload(&table), missed]),
+            (Rebuild::PausedLoad, vec![format!("truncate {table}"), load]),
+        ] {
+            lab.case(&format!("TRUNCATE {t}"), kind, &script, rebuild, &after)
+                .await;
+        }
+    }
+}
+
+macro_rules! scope {
+    ($($name:ident: $kind:ident, $tables:expr;)*) => {
+        mod scope {
+            use super::*;
+            $(#[tokio::test]
+            async fn $name() {
+                super::scope(&$kind, &$tables).await;
+            })*
+        }
+    };
+}
+
+scope! {
+    an_aggregate: AGGREGATE, ["a"];
+    a_one_to_one: ONE_TO_ONE, ["a"];
+    an_inner_join_aggregate: JOIN_INNER, ["a", "b"];
+    a_left_join_aggregate: JOIN_LEFT, ["a", "b"];
+    a_one_to_one_join: JOIN_ONE_TO_ONE, ["a", "b"];
+    a_star: STAR, ["a", "b", "c"];
+    a_partitioned_aggregate: PARTITIONED_AGGREGATE, ["a"];
+    a_join_aggregate_from_a_partitioned_table: PARTITIONED_FROM, ["a", "b"];
+    a_join_aggregate_to_a_partitioned_table: PARTITIONED_JOINED, ["a", "b"];
+    an_aggregate_over_an_aggregate: OVER_AN_AGGREGATE, ["a"];
+    an_aggregate_over_a_one_to_one: OVER_A_ONE_TO_ONE, ["a"];
+}
+
+/// Partition maintenance after a `TRUNCATE` of the root `{r}`, whose
+/// partitions are as [`PARTITIONED_A`]'s: `_1` held rows before the truncate,
+/// `_3` never did. A removed partition's rows are still in the ring, so its
+/// groups must not come back.
+async fn partitions(kind: &Kind, root: &str) {
+    let mut lab = Lab::new().await;
+    let r = format!("{{p}}{root}");
+    let (column, other) = if root == "a" { ("g", "k") } else { ("k", "h") };
+    let rows = |table: &str, value: i32, from: i32| {
+        format!(
+            "insert into {table} (id, {column}, {other}, v) \
+             select i, {value}, i % 5, i from generate_series({from}, {from} + 9) i"
+        )
+    };
+    // Captured, and for the partitions that go below still undrained.
+    let loaded = format!(
+        "truncate {r}; {}; {}; {}",
+        rows(&r, 0, 100),
+        rows(&r, 1, 200),
+        rows(&r, 3, 300)
+    );
+    let attach = format!(
+        "create table {r}_2 (like {r} including all); {}; \
+         alter table {r} attach partition {r}_2 for values in (2)",
+        rows(&format!("{r}_2"), 2, 400)
+    );
+    let after = format!("update {r} set v = v + 5 where {column} = 0");
+    for (what, maintenance) in [
+        ("truncate partitions", format!("truncate {r}_1, {r}_3")),
+        (
+            "detach partitions",
+            format!(
+                "alter table {r} detach partition {r}_1; alter table {r} detach partition {r}_3"
+            ),
+        ),
+        ("drop partitions", format!("drop table {r}_1, {r}_3")),
+        ("attach a filled partition", attach.clone()),
+    ] {
+        lab.case(
+            what,
+            kind,
+            &[loaded.clone(), maintenance],
+            Rebuild::Corrections,
+            &after,
+        )
+        .await;
+    }
+    for rebuild in [Rebuild::Resume, Rebuild::Define] {
+        lab.case(
+            "attach a filled partition",
+            kind,
+            &[loaded.clone(), attach.clone()],
+            rebuild,
+            &after,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn partitions_of_an_aggregates_source() {
+    partitions(&PARTITIONED_AGGREGATE, "a").await;
+}
+
+#[tokio::test]
+async fn partitions_of_a_joins_from_table() {
+    partitions(&PARTITIONED_FROM, "a").await;
+}
+
+#[tokio::test]
+async fn partitions_of_a_joins_joined_table() {
+    partitions(&PARTITIONED_JOINED, "b").await;
+}
+
+/// Both tables of a `JOIN` are truncated in one page and reloaded before its
+/// rebuild: each kept row counts once, whatever its match.
+#[tokio::test]
+async fn both_tables_truncated_in_one_page() {
+    let mut lab = Lab::new().await;
+    for (name, kind) in [
+        ("inner", &JOIN_INNER),
+        ("left", &JOIN_LEFT),
+        ("one-to-one", &JOIN_ONE_TO_ONE),
+        ("star", &STAR),
+    ] {
+        // Matched, unmatched and `NULL` join keys.
+        let load = unstaged(
+            "insert into {p}a (id, g, k, v) \
+             select i, i % 3, nullif(i % 7, 6), i from generate_series(1, 21) i; \
+             insert into {p}b (id, h, k, v) select i, 1, i, 7 * i from generate_series(0, 2) i",
+        );
+        for rebuild in [Rebuild::RequestBackfill, Rebuild::Resume] {
+            lab.case(
+                &format!("TRUNCATE a, b, {name}"),
+                kind,
+                &["truncate {p}a, {p}b".to_string(), load.clone()],
+                rebuild,
+                "update {p}b set v = v + 1 where id = 1; update {p}a set v = v + 1 where id < 4",
+            )
+            .await;
+        }
+    }
+}
+
+/// A `JOIN`'s kept cell is joined again with its `numeric` sums' counts of
+/// values its column's scale doesn't cover (`NaN`), also when no change in
+/// the page has such a value.
+#[tokio::test]
+async fn a_kept_cells_numeric_sums_stay_whole() {
+    let kind = Kind {
+        ddl: "create table {p}a (id int primary key, g int, k int, v numeric(12, 2)); \
+              insert into {p}a select i, i % 3, i % 5, i from generate_series(1, 30) i; \
+              create table {p}b (id int primary key, h int, k int unique, v numeric(12, 2)); \
+              insert into {p}b select i, i % 2, i, 100 * i from generate_series(0, 5) i;",
+        defs: JOIN_LEFT.defs,
+    };
+    let (load_a, load_b) = (
+        "insert into {p}a select i, i % 3, i % 5, case i when 2 then 'NaN' else i::numeric end \
+         from generate_series(1, 20) i",
+        "insert into {p}b select i, 1, i, case i when 1 then 'NaN' else i::numeric end \
+         from generate_series(0, 3) i",
+    );
+    let mut lab = Lab::new().await;
+    for (tables, load) in [
+        ("{p}a", load_a.to_string()),
+        ("{p}b", load_b.to_string()),
+        ("{p}a, {p}b", format!("{load_a}; {load_b}")),
+    ] {
+        lab.case(
+            &format!("TRUNCATE {tables}"),
+            &kind,
+            &[format!("truncate {tables}"), unstaged(&load)],
+            Rebuild::RequestBackfill,
+            "insert into {p}a values (900, 1, 1, 5), (901, 1, 7, 6); \
+             insert into {p}b values (907, 1, 7, 3)",
+        )
+        .await;
+    }
+}
+
+/// A group whose key the reload spells another way is still the group the
+/// rebuild wrote. `(the group columns' DDL, their names, the old key, the new
+/// key)`.
+#[tokio::test]
+async fn equal_group_keys_stay() {
+    let mut lab = Lab::new().await;
+    for (ddl, columns, old, new) in [
+        ("g int", "g", "1", "1"),
+        ("g numeric", "g", "1.0", "1.00"),
+        ("g char(4)", "g", "'a'", "'a '"),
+        ("g varchar(4)", "g", "'a'", "'a'"),
+        ("g text collate \"C\"", "g", "'a'", "'a'"),
+        ("g numeric", "g", "null", "null"),
+        ("g numeric, h text", "g, h", "1.0, null", "1.00, null"),
+        ("g numeric, h text", "g, h", "1.0, 'x'", "1.00, 'x'"),
+    ] {
+        let kind = Kind {
+            ddl: format!(
+                "create table {{p}}a (id int primary key, v int, {ddl}); \
+                 insert into {{p}}a (id, v, {columns}) \
+                 select i, i, {old} from generate_series(1, 30) i;"
+            )
+            .leak(),
+            defs: &[],
+        };
+        let p = lab.tables(&kind).await;
+        let bare = p.trim_start_matches("public.");
+        lab.apply(&format!(
+            "TRANSFORM {bare}agg FROM {p}a GROUP BY {columns} WITHOUT SOURCE INDEX \
+             SELECT SUM(v) AS s"
+        ))
+        .await;
+        bring_live_all(&mut lab.raw, &lab.db.pool).await;
+        exec(&lab.raw, &format!("truncate {p}a")).await;
+        exec(
+            &lab.raw,
+            &unstaged(&format!(
+                "insert into {p}a (id, v, {columns}) \
+                 select i, 1, {new} from generate_series(1, 7) i"
+            )),
+        )
+        .await;
+        // A resume's build writes the group state from nothing, so in the
+        // reload's spelling; the target's row keeps the old one.
+        for statement in ["PAUSE", "RESUME"] {
+            lab.apply(&format!("{statement} TRANSFORM {bare}agg")).await;
+        }
+        lab.build_only().await;
+        settle(&lab.db.pool, &mut lab.raw).await;
+        let sums = pipeline::rows(&lab.raw, &format!("select s from {p}agg")).await;
+        assert_eq!(sums, ["(7)"], "{ddl}: {old} reloaded as {new}");
+    }
+}
