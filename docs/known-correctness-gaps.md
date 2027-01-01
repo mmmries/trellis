@@ -10,8 +10,10 @@ you find one that isn't here, this page has a bug.
 
 Anything Trellis reports isn't a gap: a refusal at define, a pause with a
 `capture_failure`, a held key, a drain holdup, a failing build. Those are
-stops, and [operations](operations.md) says what to do about each one. A gap
-leaves this page when Trellis repairs it, or starts reporting it.
+stops, and [operations](operations.md) says what to do about each one. The time
+between DDL or a `TRUNCATE` and the next reconcile pass isn't a gap either:
+[`live` doesn't cover it](decisions/0002-async-data-flow.md#what-live-promises).
+A gap leaves this page when Trellis repairs it, or starts reporting it.
 
 An aggregate keeps each group's partials (its row count and running sums) and
 applies each captured change to them as a delta, and a `JOIN` does the same for
