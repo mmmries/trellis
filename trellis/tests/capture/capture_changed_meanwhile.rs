@@ -593,6 +593,45 @@ async fn a_function_replaced_before_a_migrate_pauses() {
     }
 }
 
+/// A `RESUME` keeps the table's trigger record while another reader applies
+/// its changes. Forgotten, a change made before the next pass has nothing to
+/// be judged by, and is lost for that reader.
+#[tokio::test]
+async fn a_change_right_after_another_readers_resume_pauses() {
+    let cluster = TestCluster::start();
+    let mut wrong = Vec::new();
+    for (source, rel) in [(Source::Plain, "t"), (Source::Tree(3), "t_l1")] {
+        for change in changes(&[rel]) {
+            // `later` pauses for the loss of its own column.
+            let mut lab = Lab::new(&cluster, source, Work::DroppedReader).await;
+            run(&lab.app, "alter table public.t drop column c").await;
+            for _ in 0..2 {
+                reconcile_pass(&mut lab.raw, &lab.db.pool).await;
+                settle(&lab.db.pool, &mut lab.raw).await;
+            }
+            let statuses = lab.statuses().await;
+            assert!(
+                statuses.contains("s:live") && statuses.contains("later:paused"),
+                "{statuses}"
+            );
+            run(&lab.app, "alter table public.t add column c integer").await;
+            lab.apply("RESUME TRANSFORM later").await;
+            run(&lab.app, &change.sql).await;
+            capture_pass(&mut lab.raw, &lab.db.pool).await;
+            if !lab.paused().await {
+                let statuses = lab.statuses().await;
+                wrong.push(format!("{source:?}, {}: {statuses}", change.name));
+                continue;
+            }
+            lab.resume_all().await;
+            if let Err(what) = lab.live_and_exact().await {
+                wrong.push(format!("{source:?}, {}, resumed: {what}", change.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// After a `pg_upgrade` no record applies. Capture that isn't as Trellis left
 /// it is installed again and the readers rebuilt. Triggers put back by name
 /// can't be told apart

@@ -4762,14 +4762,6 @@ async fn complete_resume(
     // (`staging::schema_change::pause_readers_of_missing`). A key column
     // changed again since the re-validation above is the next pass's to
     // pause (`pause_readers_of_retyped`), against the types just recorded.
-    // The capture the definition was paused over is recorded afresh by
-    // the next pass, which installs it again if the triggers were disrupted.
-    txn.execute(
-        "delete from capture_triggers where table_name in \
-             (select source_table from capture_failures where transform_id = $1)",
-        &[&id],
-    )
-    .await?;
     // A partitioned source whose root is no longer the one recorded
     // (dropped and created again, swapped in by renames, renamed away) is seen
     // as new by the next pass: its recorded tree and queued corrections name
@@ -4782,6 +4774,19 @@ async fn complete_resume(
         .await?
     {
         let table: String = row.get(0);
+        // The capture the definition was paused over is recorded afresh by
+        // the next pass, which installs it again if it was disrupted. Not
+        // while another reader applies the table's changes: a disruption
+        // would have paused that one too, so the record still holds, and one
+        // made before the next pass could be told by nothing else.
+        let applying = super::build::rebuild_candidates(txn, std::slice::from_ref(&table)).await?;
+        if applying.is_empty() {
+            txn.execute(
+                "delete from capture_triggers where table_name = $1",
+                &[&table],
+            )
+            .await?;
+        }
         txn.execute(
             "delete from partition_corrections where table_name = $1 and exists ( \
                  select 1 from partition_sources s where s.table_name = $1 \
