@@ -356,10 +356,13 @@ A trigger disabled and enabled again by name is seen. These aren't:
   COMMIT;
   ```
 
-* a capture function is replaced by hand and put back before the next pass;
-* capture is disrupted and put back, and the database is then restored from a
-  dump, or upgraded with `pg_upgrade`, before a pass sees it: a restore
-  records the triggers it finds;
+* a capture function is replaced by hand and put back before the next pass, or
+  replaced in the instant before the pass re-creates it without a column that
+  nothing reads any more;
+* capture is disrupted and put back before a `pg_upgrade` and no pass runs in
+  between, or after the upgrade and before the first pass has finished. The
+  upgrade gives every trigger a new identity, so that pass records the
+  triggers it finds;
 * a logical-replication subscription gains the table and loses it again
   before the next pass. The apply worker fires no statement trigger.
 
@@ -376,7 +379,7 @@ removes them.
 **Ends with:** [#1654](https://github.com/salesforce-misc/trellis/issues/1654)
 studies a signal for the attach and inherit shapes. The others are documented:
 a replaced function's footprint also moves on routine `GRANT`s and owner
-changes, and a restore leaves nothing to compare.
+changes, and a `pg_upgrade` leaves nothing to compare.
 
 <a id="unlogged-source-reset"></a>
 
