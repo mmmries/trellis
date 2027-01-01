@@ -14,14 +14,19 @@
 //! - `both_tables_truncated_in_one_page`,
 //!   `a_kept_cells_numeric_sums_stay_whole`, `equal_group_keys_stay`: what
 //!   the clear itself has to get right.
+//! - [`random_schedules`]: truncates, missed writes, repairs and half-done
+//!   builds in any order, a few pages at a time.
 //!
 //! Nothing here polls: every pass, build, page and correction is run by hand.
+
+use std::collections::{BTreeSet, VecDeque};
 
 use testkit::{TestCluster, TestDatabase};
 use tokio_postgres::Client;
 use trellis::Trellis;
 use trellis::defs::TransformStatus;
-use trellis::staging::build::settle_builds;
+use trellis::staging::apply::{DrainHooks, drain_many_with_hooks};
+use trellis::staging::build::{WorkerOptions, settle_builds, settle_builds_with, work_once};
 use trellis::staging::partition_correction::{self, Options};
 
 use crate::support::pipeline;
@@ -670,4 +675,266 @@ async fn equal_group_keys_stay() {
         let sums = pipeline::rows(&lab.raw, &format!("select s from {p}agg")).await;
         assert_eq!(sums, ["(7)"], "{ddl}: {old} reloaded as {new}");
     }
+}
+
+/// xorshift: a seed's schedule is the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Sealed batches, oldest first, drained a few pages at a time.
+#[derive(Default)]
+struct Batches(VecDeque<i64>);
+
+impl Batches {
+    async fn drain_pages(&mut self, db: &TestDatabase, pages: usize, keys: usize) {
+        let Some(batch) = self.0.front().copied() else {
+            return;
+        };
+        let outcome = drain_many_with_hooks(
+            &db.pool,
+            &[batch],
+            "w",
+            1,
+            pipeline::WAKE,
+            keys,
+            &mut DrainHooks {
+                stop_after_pages: Some(pages),
+                ..DrainHooks::default()
+            },
+        )
+        .await
+        .expect("drain a page");
+        if outcome.is_none_or(|o| o.segments_drained.iter().any(|(_, drained)| *drained)) {
+            self.0.pop_front();
+        }
+    }
+}
+
+/// One random write of `table`, in template form.
+fn random_write(r: &mut Rng, id: u64, table: &str) -> String {
+    let (g, k, v, m) = (r.below(3), r.below(5), r.below(100), 2 + r.below(4));
+    if table.ends_with('b') {
+        return match r.below(4) {
+            0 => {
+                format!("insert into {table} values ({id}, {g}, {id}, {v}) on conflict do nothing")
+            }
+            1 => format!("delete from {table} where id % {m} = 1"),
+            2 => format!(
+                "insert into {table} select i, i % 2, i, {v} from generate_series(0, 5) i \
+                 on conflict do nothing"
+            ),
+            _ => format!("update {table} set v = v + {v} where id % {m} = 0"),
+        };
+    }
+    match r.below(6) {
+        0 | 1 => format!(
+            "insert into {table} select {id} + i, {g}, (i + {k}) % 5, {v} \
+             from generate_series(1, 6) i"
+        ),
+        2 => format!("delete from {table} where id % {m} = 1"),
+        3 => format!("update {table} set g = {g} where id % {m} = 0"),
+        4 => format!("update {table} set k = {k} where id % {m} = 0"),
+        _ => format!("update {table} set v = v + {v} where id % {m} = 0"),
+    }
+}
+
+/// Random schedules of captured writes, truncates and reloads of both tables,
+/// writes the ring misses, repairs, passes, single build chunks and single
+/// pages. Each missed write is followed by one repair, wherever the ring and
+/// the builds are by then. Once settled, every target is exact.
+async fn random_schedules(kind: &Kind, seeds: &[u64]) {
+    let mut bad = Vec::new();
+    let mut lab = Lab::new().await;
+    let sweep: Vec<u64> = std::env::var("SWEEP").map_or_else(
+        |_| seeds.to_vec(),
+        |s| {
+            let (from, to) = s.split_once('-').unwrap();
+            (from.parse().unwrap()..=to.parse().unwrap()).collect()
+        },
+    );
+    for (i, &seed) in sweep.iter().enumerate() {
+        if i > 0 && i % 10 == 0 {
+            lab = Lab::new().await;
+        }
+        let (log, wrong) = Box::pin(random_schedule(&mut lab, kind, seed)).await;
+        if !wrong.is_empty() {
+            println!("SWEEP-WRONG {} {seed}", kind.defs[0].0);
+            bad.push(format!("seed {seed}: {log:#?}\n{wrong:#?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
+}
+
+macro_rules! random_schedules {
+    ($($name:ident: $kind:ident, $seeds:expr;)*) => {
+        mod random_schedules {
+            use super::*;
+            $(#[tokio::test]
+            async fn $name() {
+                super::random_schedules(&$kind, &$seeds).await;
+            })*
+        }
+    };
+}
+
+// Seeds that end wrong when a truncate removes every row.
+random_schedules! {
+    an_aggregate: AGGREGATE, [1, 2, 3];
+    a_one_to_one: ONE_TO_ONE, [1, 2, 3];
+    an_inner_join_aggregate: JOIN_INNER, [1, 2, 3];
+    a_left_join_aggregate: JOIN_LEFT, [1, 2, 3];
+    a_one_to_one_join: JOIN_ONE_TO_ONE, [1, 2, 3];
+    a_star: STAR, [1, 2, 3];
+    a_partitioned_aggregate: PARTITIONED_AGGREGATE, [1, 2, 3];
+    a_join_aggregate_from_a_partitioned_table: PARTITIONED_FROM, [1, 2, 3];
+    an_aggregate_over_an_aggregate: OVER_AN_AGGREGATE, [1, 2, 3];
+    an_aggregate_over_a_one_to_one: OVER_A_ONE_TO_ONE, [1, 2, 3];
+}
+
+/// Runs `seed`'s schedule over `kind`: what it did, and what ended wrong.
+async fn random_schedule(lab: &mut Lab, kind: &Kind, seed: u64) -> (Vec<String>, Vec<String>) {
+    let mut r = Rng::new(seed);
+    let options = WorkerOptions {
+        chunk_rows: 7,
+        drain_batch_cap: usize::MAX,
+        heartbeat_interval: std::time::Duration::from_secs(5),
+        reclaim_ttl: std::time::Duration::from_secs(60),
+    };
+    let partitioned = std::ptr::eq(kind.ddl, PARTITIONED_A);
+    let two = kind.defs[0].1.contains("JOIN");
+    let p = lab.tables(kind).await;
+    let bare = p.trim_start_matches("public.").to_string();
+    lab.define(&p, kind).await;
+    bring_live_all(&mut lab.raw, &lab.db.pool).await;
+    let app = connect(lab.db.dsn()).await;
+    let (a, b) = (format!("{p}a"), format!("{p}b"));
+    let mut batches = Batches::default();
+    let mut log: Vec<String> = Vec::new();
+    // Tables with a missed write not repaired yet.
+    let mut owed: BTreeSet<String> = BTreeSet::new();
+    for step in 0..30 {
+        let id = 1000 + 10 * step;
+        let t = if two && r.below(3) == 0 { &b } else { &a };
+        let sql = match r.below(22) {
+            0..=4 => {
+                let writes: Vec<String> = (0..1 + r.below(3))
+                    .map(|i| random_write(&mut r, id + 100_000 * i, t))
+                    .collect();
+                format!("begin; {}; commit", writes.join("; "))
+            }
+            5 | 6 => format!("truncate {t}"),
+            7 | 8 => reload(t),
+            9 if partitioned && t == &a => format!("truncate {a}_{}", r.below(2)),
+            9 if two => format!("truncate {a}, {b}"),
+            10 | 11 => {
+                owed.insert(t.clone());
+                unstaged(&random_write(&mut r, id, t))
+            }
+            12 | 13 => {
+                let owed = std::mem::take(&mut owed);
+                let (target, _, _) = kind.defs[0];
+                if kind.defs.len() == 1 && r.below(2) == 0 {
+                    // A definition a build still holds refuses one of them.
+                    let paused = lab
+                        .trellis
+                        .apply(&format!("PAUSE TRANSFORM {bare}{target}"))
+                        .await;
+                    if r.below(2) == 0 {
+                        // Its tables' capture goes, and the load is missed.
+                        reconcile_pass(&mut lab.raw, &lab.db.pool).await;
+                        exec(
+                            &app,
+                            &format!(
+                                "insert into {a} select {id} + i, i % 3, i % 5, 9 \
+                                 from generate_series(1, 5) i"
+                            ),
+                        )
+                        .await;
+                    }
+                    let resumed = lab
+                        .trellis
+                        .apply(&format!("RESUME TRANSFORM {bare}{target}"))
+                        .await;
+                    log.push(format!("pause {paused:?}, resume {resumed:?}"));
+                } else {
+                    for table in &owed {
+                        lab.trellis
+                            .request_backfill(table)
+                            .await
+                            .expect("request a backfill");
+                    }
+                    log.push(format!("request a backfill of {owed:?}"));
+                }
+                reconcile_pass(&mut lab.raw, &lab.db.pool).await;
+                continue;
+            }
+            14 => {
+                reconcile_pass(&mut lab.raw, &lab.db.pool).await;
+                log.push("a pass".to_string());
+                continue;
+            }
+            15 | 16 => {
+                let steps = 1 + r.below(3);
+                for _ in 0..steps {
+                    work_once(&lab.db.pool, "b", &options)
+                        .await
+                        .expect("a build step");
+                }
+                log.push(format!("{steps} build steps"));
+                continue;
+            }
+            17 => {
+                batches.0.push_back(pipeline::seal(&mut lab.raw).await);
+                log.push("a seal".to_string());
+                continue;
+            }
+            18 => {
+                settle_builds_with(&lab.db.pool, 7).await;
+                log.push("every build".to_string());
+                continue;
+            }
+            _ => {
+                if batches.0.is_empty() {
+                    batches.0.push_back(pipeline::seal(&mut lab.raw).await);
+                }
+                let pages = 1 + usize::from(r.below(2) == 0);
+                // One key a page, or the truncate with every change after it.
+                let keys = if r.below(2) == 0 { 1 } else { 1000 };
+                batches.drain_pages(&lab.db, pages, keys).await;
+                log.push(format!("{pages} pages of {keys} keys"));
+                continue;
+            }
+        };
+        exec(&app, &sql).await;
+        log.push(sql);
+    }
+    // The last repair, wherever the ring is.
+    for table in &owed {
+        lab.trellis
+            .request_backfill(table)
+            .await
+            .expect("request a backfill");
+    }
+    log.push(format!("request a backfill of {owed:?}"));
+    reconcile_pass(&mut lab.raw, &lab.db.pool).await;
+    settle_builds_with(&lab.db.pool, 7).await;
+    while !batches.0.is_empty() {
+        batches.drain_pages(&lab.db, 100, 3).await;
+    }
+    settle(&lab.db.pool, &mut lab.raw).await;
+    bring_live_all(&mut lab.raw, &lab.db.pool).await;
+    let wrong = lab.wrong(&p, kind).await;
+    (log, wrong)
 }
