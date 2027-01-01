@@ -284,6 +284,58 @@ async fn a_join_counts_a_change_of_either_side_under_its_columns_collations() {
     }
 }
 
+/// A field that reads a `GROUP BY` key reads it under the source column's
+/// collation, in the build, on a page and in the check, though the hidden
+/// table keeps the key under the database's default. Two keys of different
+/// collations still meet in an expression no collation matters to.
+#[tokio::test]
+async fn a_field_over_a_group_key_reads_it_under_its_columns_collation() {
+    let count = |c: &str| format!("REGEXP_COUNT({c}, '[[:alpha:]]')");
+    let (g, nm, d_key) = (count("g"), count("nm"), count("d"));
+    let agg = format!(
+        "TRANSFORM agg FROM public.o GROUP BY g, h, nm, d WITHOUT SOURCE INDEX \
+         SELECT SUM(v) AS total, {g} AS gn, {nm} AS nn, {d_key} AS dn, \
+                CHAR_LENGTH(COALESCE(h, g)) AS len"
+    );
+    let mut d = Driver::start(
+        "create table public.o (id integer primary key, g text collate \"C\", \
+             h text collate \"POSIX\", nm name, d text, v integer); \
+         insert into public.o values (1, 'aé', null, 'éb', 'é', 1), (2, 'b', 'x', 'b', 'b', 2)",
+        &[
+            ("id", int4()),
+            ("g", ValueType::Text),
+            ("h", ValueType::Text),
+            ("nm", ValueType::Text),
+            ("d", ValueType::Text),
+            ("v", int4()),
+        ],
+        &[&agg],
+        &["public.o"],
+    )
+    .await;
+    let pairs = [(
+        "select g, h, nm, d, total, gn, nn, dn, len from public.agg",
+        "select g, h, nm, d, sum(v), regexp_count(g, '[[:alpha:]]'), \
+                regexp_count(nm, '[[:alpha:]]'), regexp_count(d, '[[:alpha:]]'), \
+                char_length(coalesce(h, g)) \
+         from public.o group by g, h, nm, d",
+    )];
+    assert_matches(&d, &pairs, "built").await;
+    assert_converged(&d, "public.agg", "built").await;
+    d.write(
+        "insert into public.o values (3, 'éé', 'é', 'é', 'éé', 3); \
+         update public.o set g = 'éa' where id = 1; delete from public.o where id = 2",
+    )
+    .await;
+    assert_compares_clean(&d, "public.agg", "not applied").await;
+    d.settle().await;
+    assert_matches(&d, &pairs, "applied").await;
+    assert_converged(&d, "public.agg", "applied").await;
+    rebuild(&d).await;
+    d.settle().await;
+    assert_matches(&d, &pairs, "rebuilt").await;
+}
+
 /// A check finds the group each change not applied yet lands in by the hidden
 /// table's index, though the index has the database's default collation and
 /// the image's column has its own: a comparison under the column's would read

@@ -804,6 +804,7 @@ database's default
 collation and each later change under the database's default. Where the two
 disagree about a character (`é` is a letter under `C.UTF-8`, not under `"C"`),
 the groups changed since their build are wrong, and the upgrade leaves them so.
+A field that counts in a `GROUP BY` column itself was wrong from the build on.
 
 **Detected by:** `self_check`.
 

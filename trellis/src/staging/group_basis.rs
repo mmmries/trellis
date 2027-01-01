@@ -227,14 +227,10 @@ pub(crate) struct GroupShape {
     /// by a `JOIN`'s writers, whose working tables copy the hidden table's
     /// columns ([`Writer`]).
     pub(super) group_types: Vec<String>,
-    /// The type a field reads each `GROUP BY` column as, where it isn't
-    /// [`Self::group_types`]', aligned with them: a `char(n)` or
-    /// `name` key is kept as `text`, its value family, and read as its
-    /// source type, as Postgres's own `GROUP BY` reads it, so a field's
-    /// `ch = 'ab  '` ignores trailing blanks. Read from the type
-    /// `definition_key_types` records for the key ([`Self::read_key_types`]);
-    /// `None` until read. A `JOIN`'s fields read no key.
-    pub(super) key_reads: Option<Vec<Option<&'static str>>>,
+    /// How a field reads each `GROUP BY` column, where not as the hidden
+    /// table keeps it, aligned with [`Self::group_cols`]. `None` until read
+    /// ([`Self::read_keys`]). A `JOIN`'s fields read no key.
+    pub(super) key_reads: Option<Vec<Option<KeyRead>>>,
     pub(super) args: Vec<Arg>,
     pub(super) aggs: Vec<Agg>,
     /// Each value field: its name, its type in the target, and its
@@ -383,14 +379,29 @@ impl GroupShape {
     }
 }
 
+/// How a field reads a `GROUP BY` column as the source's column
+/// ([`GroupShape::key_reads`]), as Postgres's own `GROUP BY` reads it. The
+/// hidden table keeps a key at its value family's type and the database's
+/// default collation.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct KeyRead {
+    /// Its source type, where a value of it doesn't read as the `text` the
+    /// key is kept as ([`key_type_read`]).
+    pub(super) pg_type: Option<&'static str>,
+    /// The source column's collation, qualified and quoted, where it isn't
+    /// the database's default: which letters `REGEXP_COUNT` counts depends
+    /// on it.
+    pub(super) collation: Option<String>,
+}
+
 /// The type a field reads a `GROUP BY` column whose source type is
-/// `type_oid` as, where it isn't the `text` the key is kept as
-/// ([`GroupShape::key_reads`]): a `char(n)`'s `=` ignores trailing blanks,
+/// `type_oid` as, where it isn't the `text` the key is kept as: a
+/// `char(n)`'s `=` ignores trailing blanks,
 /// and a string Postgres types `name` is truncated to 63 bytes. `text` and
 /// `varchar` read alike, and every other key is kept as its own type.
-fn key_read(type_oid: Option<u32>) -> Option<&'static str> {
+fn key_type_read(type_oid: u32) -> Option<&'static str> {
     use crate::defs::pg_type::oid;
-    match type_oid? {
+    match type_oid {
         oid::BPCHAR => Some("pg_catalog.bpchar"),
         oid::NAME => Some("pg_catalog.name"),
         _ => None,
@@ -1568,29 +1579,43 @@ impl GroupShape {
         }
     }
 
-    /// Sets the type each field reads each `GROUP BY` column as
-    /// ([`Self::key_reads`]), from the type definition `id` records for it
-    /// on its source `source` (`definition_key_types`, ADR-0020).
-    pub(crate) async fn read_key_types(
+    /// Sets how each field reads each `GROUP BY` column
+    /// ([`Self::key_reads`]): at the type definition `id` records for it on
+    /// its source `source` (`definition_key_types`, ADR-0020), and under the
+    /// source column's current collation, as an image is read
+    /// ([`ImageColumns`]).
+    pub(crate) async fn read_keys(
         &mut self,
         client: &impl tokio_postgres::GenericClient,
         id: i64,
         source: &str,
     ) -> Result<(), tokio_postgres::Error> {
-        let oids: HashMap<String, u32> = client
+        let rows = client
             .query(
-                "select column_name, type_oid from definition_key_types \
-                 where transform_id = $1 and table_name = $2 and column_name = any($3)",
-                &[&id, &source, &self.group_cols],
+                &format!(
+                    "select k.type_oid, {} \
+                     from unnest($3::text[]) with ordinality as u(name, ord) \
+                     left join definition_key_types k \
+                       on k.transform_id = $1 and k.table_name = $2 and k.column_name = u.name \
+                     left join pg_catalog.pg_attribute a \
+                       on a.attrelid = pg_catalog.to_regclass($4) and a.attname = u.name \
+                      and a.attnum > 0 and not a.attisdropped \
+                     order by u.ord",
+                    crate::defs::copy_type::collation_sql("a.attcollation")
+                ),
+                &[&id, &source, &self.group_cols, &ddl::regclass_arg(source)],
             )
-            .await?
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
+            .await?;
         self.key_reads = Some(
-            self.group_cols
-                .iter()
-                .map(|column| key_read(oids.get(column).copied()))
+            rows.iter()
+                .map(|row| {
+                    let type_oid: Option<u32> = row.get(0);
+                    let read = KeyRead {
+                        pg_type: type_oid.and_then(key_type_read),
+                        collation: row.get(1),
+                    };
+                    (read.pg_type.is_some() || read.collation.is_some()).then_some(read)
+                })
                 .collect(),
         );
         Ok(())
@@ -1609,12 +1634,12 @@ impl GroupShape {
             .any(|(_, _, expr)| reads(expr, &self.group_cols))
     }
 
-    /// Asserts, in a debug build, that the types a field reads the keys as
-    /// were read ([`Self::key_reads`]) when a field reads one.
-    pub(super) fn check_key_types_read(&self) {
+    /// Asserts, in a debug build, that how a field reads the keys was read
+    /// ([`Self::key_reads`]) when a field reads one.
+    pub(super) fn check_keys_read(&self) {
         debug_assert!(
             self.key_reads.is_some() || !self.a_field_reads_a_key(),
-            "a group-basis plan with a field over a key whose type was never read"
+            "a group-basis plan with a field over a key whose type and collation were never read"
         );
     }
 
@@ -1859,7 +1884,7 @@ impl GroupTargetPlan {
         shape: GroupShape,
     ) -> Self {
         shape.check_scales_read();
-        shape.check_key_types_read();
+        shape.check_keys_read();
         Self {
             target: target.to_string(),
             target_ident: ddl::qualified_target_table_ident(target),
@@ -1926,7 +1951,7 @@ impl GroupTargetPlan {
             )
             .await?;
         shape
-            .read_key_types(client, definition.id, &definition.source_table)
+            .read_keys(client, definition.id, &definition.source_table)
             .await?;
         let source_pk = ddl::source_primary_key_in_txn(client, &definition.source_table).await?;
         let identity = ddl::identity_key_columns(client, &definition.target_table).await?;
@@ -2744,14 +2769,17 @@ impl GroupTargetPlan {
                 )
             })
             .collect();
-        // Each key a field reads as another type, under its own name, so
-        // the field reads it from here.
+        // Each key a field reads as another type or under another collation,
+        // under its own name, so the field reads it from here.
         let mut aggs = aggs;
         let reads = self.shape.key_reads.as_deref().unwrap_or_default();
         for (column, read) in self.shape.group_cols.iter().zip(reads) {
-            if let Some(read) = read {
+            if let Some(KeyRead { pg_type, collation }) = read {
                 let column = quote_ident(column);
-                aggs.push(format!("({column})::{read} as {column}"));
+                let cast = pg_type.map_or_else(String::new, |t| format!("::{t}"));
+                let collate =
+                    (collation.as_ref()).map_or_else(String::new, |c| format!(" collate {c}"));
+                aggs.push(format!("({column}){cast}{collate} as {column}"));
             }
         }
         let fields: Vec<String> = self

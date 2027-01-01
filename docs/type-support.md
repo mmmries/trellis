@@ -90,8 +90,9 @@ from `-0` to `0` reach the copy, though each pair is equal as a value
 ([ADR-0020](decisions/0020-type-identity.md)). A `GROUP BY` key's column (in the target and its hidden table) takes its value family's type: `integer` or `bigint` by width, `text` for any
 string, unconstrained `numeric`, a temporal type at full precision. A `char(n)` key
 therefore holds `'ab'`, not `'ab  '`. A field
-reads a `char(n)` or `name` key as its source type, as Postgres's `GROUP BY`
-does, so `ch = 'ab  '` ignores trailing blanks. `OCTET_LENGTH` of such a key
+reads a `char(n)` or `name` key as its source type, and a text key under its
+source column's collation, as Postgres's `GROUP BY` does, so `ch = 'ab  '`
+ignores trailing blanks. `OCTET_LENGTH` of such a key
 read as `char(n)` would see the missing blanks, so it is refused
 ([T0246](errors.md#t0246-charkeypaddingfunction)). A `JOIN`
 holds its `GROUP BY` and `ON` columns in each column's type and collation, in

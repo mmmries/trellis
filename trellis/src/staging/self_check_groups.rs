@@ -566,9 +566,11 @@ fn page_sql(
     Ok(keyset.ranked_by_value(&ctes, &sides, &bounds, &extra))
 }
 
-/// A field over the hidden row's partials and keys, each key read as the
-/// type the field reads it as (`GroupShape::key_reads`): a `char(n)` key,
-/// kept as `text`, compares as a `char(n)`.
+/// A field over the hidden row's partials and keys, each key read at its
+/// source column's type and collation (`GroupShape::key_reads`): a `char(n)`
+/// key, kept as `text`, compares as a `char(n)`. A collation is applied in a
+/// sub-select, whose value carries it as a column does: an explicit `collate`
+/// beside another key's would be refused even where neither matters.
 fn render_field(shape: &GroupShape, expr: &Expr) -> String {
     struct Field<'s>(&'s GroupShape);
     impl AuditRender<'_> for Field<'_> {
@@ -582,10 +584,18 @@ fn render_field(shape: &GroupShape, expr: &Expr) -> String {
                 .group_cols
                 .iter()
                 .position(|key| key == name)
-                .and_then(|i| shape.key_reads.as_ref()?.get(i).copied().flatten());
-            Ok(match read {
-                Some(read) => format!("cast({} as {read})", quote_ident(name)),
-                None => quote_ident(name),
+                .and_then(|i| shape.key_reads.as_ref()?.get(i)?.as_ref());
+            let column = quote_ident(name);
+            let Some(read) = read else {
+                return Ok(column);
+            };
+            let value = match read.pg_type {
+                Some(pg_type) => format!("cast({column} as {pg_type})"),
+                None => column,
+            };
+            Ok(match &read.collation {
+                Some(collation) => format!("(select {value} collate {collation})"),
+                None => value,
             })
         }
     }
