@@ -335,6 +335,20 @@ async fn an_aggregate_over_columns_named_like_generated_aliases_builds_applies_c
     // Image-less changes (Re-derive) recompute their keys' groups, with and
     // without a prior image.
     d.stage_recomputes("public.src", &["1", "3"]).await;
+    // Before they drain, the check names the group of each key's current row,
+    // which it reads beside the source's own column `s`.
+    let scope = SelfCheckScope {
+        after: None,
+        limit: 100,
+    };
+    let unapplied = compare_page(d.pool(), "agg", scope)
+        .await
+        .expect("a comparison beside an image-less change");
+    assert_eq!(
+        (unapplied.divergences, unapplied.uncertain_keys),
+        (vec![], vec!["2".to_string()]),
+        "the current row of key 1 is in group 2"
+    );
     let batch = d.seal().await;
     d.drain(batch, "recompute").await;
     assert_matches_source(&d, "after a re-derive").await;

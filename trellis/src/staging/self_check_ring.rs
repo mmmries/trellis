@@ -440,7 +440,9 @@ impl Ring<'_> {
     /// subtracted may touch (`(__i)`, each an object over the source's
     /// columns): its own images, the current row of its key, and the parked
     /// image and groups of a held key whose parked origin is unknown. Empty
-    /// when there is no such row, without reading the source.
+    /// when there is no such row, without reading the source. The row is
+    /// `s.*`: a bare `s` would be the source's column of that name, if it has
+    /// one.
     pub(super) fn uncertain_images_sql(&self) -> String {
         let rows = self.cte("rows");
         let src = quote_literal(self.src_table);
@@ -460,7 +462,7 @@ impl Ring<'_> {
              union all \
              select g::jsonb from {held} and g is not null \
              union all \
-             select to_jsonb(s) from {source} s \
+             select to_jsonb(s.*) from {source} s \
              where (exists (select 1 from {rows} where __kind = 'uncertain') \
                     or exists (select 1 from {held})) \
                and {key} in (select __key from {rows} where __kind = 'uncertain' \
