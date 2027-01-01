@@ -368,6 +368,58 @@ async fn a_dropped_or_detached_leaf_with_undrained_changes_is_recomputed() {
     }
 }
 
+/// A key column made case-insensitive between the pass that queues a
+/// detached leaf's correction and the correction: each of the leaf's groups
+/// is still found by its exact text, `a`'s beside `A`'s, from the target's
+/// rows and from an undrained change's image.
+#[tokio::test]
+async fn a_correction_under_a_case_insensitive_key_merges_no_groups() {
+    let d = Driver::start(
+        "create collation public.ci (provider = icu, locale = 'und-u-ks-level2', \
+             deterministic = false); \
+         create table public.items (id integer not null, g integer not null, \
+             h text collate \"C\", v integer not null, primary key (g, id)) \
+             partition by list (g); \
+         create table public.items_p1 partition of public.items for values in (1); \
+         create table public.items_p2 partition of public.items for values in (2)",
+        &[
+            ("id", int4()),
+            ("g", int4()),
+            ("h", ValueType::Text),
+            ("v", int4()),
+        ],
+        &[
+            "TRANSFORM agg FROM public.items GROUP BY g, h WITHOUT SOURCE INDEX \
+           SELECT SUM(v) AS total",
+        ],
+        &[SOURCE],
+    )
+    .await;
+    let mut fx = Fx { d, filter: "" };
+    fx.pass().await;
+    fx.exec(
+        "insert into public.items values (1, 1, 'a', 1), (2, 1, 'A', 2), (3, 2, 'a', 3), \
+             (4, 2, 'A', 4)",
+    )
+    .await;
+    fx.d.settle().await;
+    fx.exec("insert into public.items values (5, 1, 'b', 5), (6, 1, 'B', 6)")
+        .await;
+    fx.exec("alter table public.items detach partition public.items_p1")
+        .await;
+    fx.pass().await;
+    assert_eq!(fx.kinds().await, ["gone_node"]);
+    fx.exec("alter table public.items alter column h type text collate public.ci")
+        .await;
+    assert_eq!(fx.run().await.completed, 1);
+    fx.d.settle().await;
+    fx.exec("alter table public.items alter column h type text collate \"C\"")
+        .await;
+    let mut groups = fx.d.rows("select g, h, total from public.agg").await;
+    groups.sort();
+    assert_eq!(groups, ["(2,A,4)", "(2,a,3)"]);
+}
+
 /// A filtered aggregate (#1991): the correction of a dropped, detached or
 /// truncated leaf recomputes its groups from member rows only, with
 /// undrained changes crossing the predicate both ways in the leaf, which

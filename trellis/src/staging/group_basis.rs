@@ -326,12 +326,6 @@ impl GroupShape {
         &self.args
     }
 
-    /// Each `GROUP BY` column's type in the target and hidden table, in
-    /// [`Self::group_columns`]' order.
-    pub(crate) fn group_types(&self) -> &[String] {
-        &self.group_types
-    }
-
     /// Its partials, in the order every statement and table lists them.
     pub(crate) fn partials(&self) -> Vec<Partial> {
         partials_of(self.args.iter().map(Arg::parts))
