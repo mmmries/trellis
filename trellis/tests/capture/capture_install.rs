@@ -1336,9 +1336,9 @@ async fn a_widen_waits_out_a_writer_running_the_old_function() {
     holder.batch_execute("commit").await.expect("commit");
 }
 
-/// A `TRUNCATE` staged before a widen or an install holds its gate: its page
-/// clears every applying target, so it would clear a build that started before
-/// it drained, with any row capture never staged.
+/// A `TRUNCATE` staged before a widen or an install holds its gate: after a
+/// rollback, the page of a release before 0.6.0 would clear a build that
+/// started before the truncate drained, with any row capture never staged.
 #[tokio::test]
 async fn an_undrained_truncate_holds_the_gate() {
     let cluster = TestCluster::start();

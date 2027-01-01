@@ -51,8 +51,6 @@ pub enum Gap {
     TrimmedCharCopyAcrossUpgrade,
     /// `docs/known-correctness-gaps.md#chained-aggregate-recomputed-before-upstream`
     ChainedAggregateRecomputedBeforeUpstream,
-    /// `docs/known-correctness-gaps.md#rebuild-over-undrained-truncate`
-    RebuildOverUndrainedTruncate,
 }
 
 /// The repair an entry documents, as the harness runs it: through library
@@ -77,7 +75,7 @@ pub enum Repair {
 
 impl Gap {
     /// Every entry, in the register's order.
-    pub const ALL: [Gap; 20] = [
+    pub const ALL: [Gap; 19] = [
         Gap::AlterTypeRewrite,
         Gap::EnumLabelReadded,
         Gap::ColumnNameSwap,
@@ -97,7 +95,6 @@ impl Gap {
         Gap::TruncateMarkerKeyAcrossUpgrade,
         Gap::TrimmedCharCopyAcrossUpgrade,
         Gap::ChainedAggregateRecomputedBeforeUpstream,
-        Gap::RebuildOverUndrainedTruncate,
     ];
 
     /// The entry's stable anchor in `docs/known-correctness-gaps.md`.
@@ -124,7 +121,6 @@ impl Gap {
             Gap::ChainedAggregateRecomputedBeforeUpstream => {
                 "chained-aggregate-recomputed-before-upstream"
             }
-            Gap::RebuildOverUndrainedTruncate => "rebuild-over-undrained-truncate",
         }
     }
 
@@ -152,8 +148,7 @@ impl Gap {
             | Gap::RepeatableReadOldKey
             | Gap::PreClaimBuildChunk
             | Gap::TruncateMarkerKeyAcrossUpgrade
-            | Gap::TrimmedCharCopyAcrossUpgrade
-            | Gap::RebuildOverUndrainedTruncate => Repair::RequestBackfill,
+            | Gap::TrimmedCharCopyAcrossUpgrade => Repair::RequestBackfill,
         }
     }
 }

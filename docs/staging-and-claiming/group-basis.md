@@ -148,5 +148,5 @@ from the build's start to its commit
 ([ADR-0002](../decisions/0002-async-data-flow.md#an-aggregates-build-is-one-absolute-write-per-structure)).
 While the ring is idle, a zero group stamped one past the empty active
 segment lives until the next two seals.
-A source `TRUNCATE` empties the hidden table, extremes included (Rx8;
-[05](05-apply-and-exactly-once-deltas.md#aggregate-groups-the-group-basis)).
+A source `TRUNCATE` removes each group whose basis doesn't see it, extremes
+included (Rx8; [05](05-apply-and-exactly-once-deltas.md#aggregate-groups-the-group-basis)).
