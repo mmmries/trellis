@@ -44,7 +44,9 @@ pub mod wait;
 pub mod xid;
 
 pub use blocking::{BlockedWatch, Blocker, wait_blocked_behind, watch_blocked};
-pub use cluster::{ClusterBackup, StopMode, TestCluster, TestDatabase};
+pub use cluster::{
+    ClusterBackup, CreatedDatabase, DroppedAt, LOG_LINE_PREFIX, StopMode, TestCluster, TestDatabase,
+};
 pub use lsn::wal_insert_lsn;
 #[cfg(feature = "engine-access")]
 pub use raw::connect_raw;
