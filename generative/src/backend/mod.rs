@@ -25,8 +25,8 @@ pub use manual::{
     await_pool_usable,
 };
 pub use roles::{
-    APP_ROLE, CaseDatabase, HEIR_ROLE, OTHER_OWNER_ROLE, Roles, TARGETS_SCHEMA, TRELLIS_ROLE,
-    WRITER_ROLE, as_role,
+    APP_ROLE, APP_SESSION, CaseDatabase, ENGINE_SESSION, HEIR_ROLE, OTHER_OWNER_ROLE, Roles,
+    TARGETS_SCHEMA, TRELLIS_ROLE, WRITER_ROLE, as_role, named,
 };
 pub use sql::{HeldKeys, Maintenance, PREPARED_GID_PREFIX};
 pub use subprocess::{

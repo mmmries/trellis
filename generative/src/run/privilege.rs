@@ -182,7 +182,7 @@ pub(super) async fn observe_refusal(
     backend: &ManualBackend,
     target: &str,
 ) -> Result<RefusalSeen, String> {
-    let config = Config::from_dsn(backend.trellis_dsn().to_string())
+    let config = Config::from_dsn(backend.engine_dsn().to_string())
         .and_then(|c| c.with_target_schema(backend.target_schema().to_string()))
         .map_err(|e| e.to_string())?;
     let facade = Trellis::connect(config, TrellisOptions::default())

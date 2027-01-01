@@ -334,7 +334,7 @@ impl PassStepper {
     /// Connects to `backend`'s database as the role the engine runs as.
     pub async fn connect(backend: &ManualBackend) -> Result<Self, String> {
         let config =
-            Config::from_dsn(backend.trellis_dsn().to_string()).map_err(|e| e.to_string())?;
+            Config::from_dsn(backend.engine_dsn().to_string()).map_err(|e| e.to_string())?;
         let (client, connection) = tokio_postgres::connect(config.dsn(), tokio_postgres::NoTls)
             .await
             .map_err(|e| e.to_string())?;

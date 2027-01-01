@@ -51,6 +51,20 @@ pub const OTHER_OWNER_ROLE: &str = "other_owner";
 /// `INHERIT`.
 pub const HEIR_ROLE: &str = "app_heir";
 
+/// The `application_name` of every session Trellis's own code runs on: the
+/// engine client's, and a facade's. A case with one role for everything can
+/// only tell those sessions from the application's by this.
+pub const ENGINE_SESSION: &str = "trellis";
+
+/// The `application_name` of a session that makes the application's writes.
+/// The harness's other sessions have none.
+pub const APP_SESSION: &str = "app";
+
+/// `dsn`, its sessions named `application_name`.
+pub fn named(dsn: &str, application_name: &str) -> String {
+    format!("{dsn} application_name={application_name}")
+}
+
 /// The connection strings of a case's three roles. [`Roles::single`] is the
 /// legacy shape: one role (the bootstrap superuser) for everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +119,8 @@ pub(super) async fn connect_app_as(
     dsn: &str,
     source_schema: Option<&str>,
 ) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-    let (app, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls).await?;
+    let dsn = named(dsn, APP_SESSION);
+    let (app, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -150,7 +165,8 @@ impl CaseDatabase {
             .batch_execute(&database_grants_sql(db.name()))
             .await
             .expect("grant the case roles");
-        let config = Config::from_dsn(roles.trellis.clone()).expect("trellis config");
+        let config =
+            Config::from_dsn(named(&roles.trellis, ENGINE_SESSION)).expect("trellis config");
         trellis::migrate(&config)
             .await
             .unwrap_or_else(|err| panic!("migrate as {TRELLIS_ROLE}: {err}"));
@@ -225,6 +241,14 @@ mod tests {
         assert_eq!(
             as_role("host=/tmp port=5 user=postgres dbname=x", APP_ROLE),
             "host=/tmp port=5 user=app_owner dbname=x"
+        );
+    }
+
+    #[test]
+    fn a_named_session_keeps_its_login() {
+        assert_eq!(
+            named("host=/tmp port=5 user=app_owner dbname=x", APP_SESSION),
+            "host=/tmp port=5 user=app_owner dbname=x application_name=app"
         );
     }
 
