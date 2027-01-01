@@ -61,7 +61,7 @@ async fn captured_table(dsn: &str) -> Client {
         .expect("install")
     {
         Progress::Done(_) => {}
-        Progress::Waiting(wait) => panic!("an install without a deadline landed: {wait}"),
+        stopped => panic!("an install without a deadline landed: {stopped:?}"),
     }
     raw
 }
@@ -421,7 +421,7 @@ async fn an_fk_actions_update_merged_into_one_capture_is_reread() {
             .expect("install")
         {
             Progress::Done(_) => {}
-            Progress::Waiting(wait) => panic!("an install without a deadline landed: {wait}"),
+            stopped => panic!("an install without a deadline landed: {stopped:?}"),
         }
     }
 
@@ -507,7 +507,7 @@ async fn an_equal_valued_key_move_without_a_reread_deletes_the_old_key() {
         .expect("install")
     {
         Progress::Done(_) => {}
-        Progress::Waiting(wait) => panic!("an install without a deadline landed: {wait}"),
+        stopped => panic!("an install without a deadline landed: {stopped:?}"),
     }
 
     raw.batch_execute("update public.n set id = 1.00")

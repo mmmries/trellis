@@ -255,6 +255,21 @@ pub enum PausePoint {
     /// pass holds no transaction, so a node it read, or a node's triggers,
     /// can be dropped here.
     BeforeLiveTriggerRead,
+    /// After the capture pass's trigger check (`capture::triggers::check`)
+    /// found nothing wrong with a recorded table, before the same pass reads
+    /// what is installed, for the table's unquoted `schema.table`. The pass
+    /// holds no transaction.
+    AfterTriggerCheck,
+    /// Before a planned install, widen, narrow or uninstall begins its first
+    /// transaction (`capture::install`), for the unquoted `schema.table` it
+    /// locks: the captured table's, or a node's in an install of a large
+    /// tree, which takes one transaction per table. The pass holds no
+    /// transaction.
+    BeforeInstallLock,
+    /// In an install of a large tree, after it decided whether it only adds
+    /// new nodes and before it lists the nodes that lack capture, for the
+    /// root's unquoted `schema.table`. The pass holds no transaction.
+    BeforeMissingNodesRead,
     /// Between a group-basis build's first statement and its ring statement,
     /// for the definition's target (`super::group_basis::rebuild`, its
     /// write-once form, `super::group_basis::enumerate_cells`): the first has

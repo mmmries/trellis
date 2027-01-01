@@ -1002,7 +1002,7 @@ async fn start_nullable(kind: Kind) -> Driver {
         .expect("capture b")
     {
         trellis::capture::install::Progress::Done(_) => {}
-        trellis::capture::install::Progress::Waiting(wait) => panic!("capture waited: {wait}"),
+        stopped => panic!("capture waited: {stopped:?}"),
     }
     trellis::intake::harness::settle_builds(d.pool()).await;
     d.settle().await;
@@ -1105,7 +1105,7 @@ async fn start_chained() -> Driver {
         .expect("capture a")
     {
         trellis::capture::install::Progress::Done(_) => {}
-        trellis::capture::install::Progress::Waiting(wait) => panic!("capture waited: {wait}"),
+        stopped => panic!("capture waited: {stopped:?}"),
     }
     trellis::intake::harness::settle_builds(d.pool()).await;
     d.settle().await;

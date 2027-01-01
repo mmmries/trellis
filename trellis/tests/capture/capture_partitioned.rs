@@ -48,10 +48,10 @@ fn flat(leaves: usize) -> String {
     ddl
 }
 
-fn landed<T>(progress: Progress<T>) -> T {
+fn landed<T: std::fmt::Debug>(progress: Progress<T>) -> T {
     match progress {
         Progress::Done(value) => value,
-        Progress::Waiting(wait) => panic!("an operation without a deadline landed: {wait}"),
+        stopped => panic!("an operation without a deadline landed: {stopped:?}"),
     }
 }
 
@@ -268,8 +268,8 @@ async fn a_tree_of_one_hundred_tables_installs_in_one_transaction_and_reinstalls
     );
     assert_eq!(trigger_oids(&client).await, before);
 
-    // A node that lost its triggers makes the install partial, and a repeat
-    // restores only that node.
+    // A node that lost its triggers makes the install partial, and a fresh
+    // one gives it them back.
     client
         .batch_execute(
             &drop_quoted_node_trigger_statements(DEFAULT_SCHEMA, "\"public\".\"r_7\"").join(";"),
@@ -282,12 +282,22 @@ async fn a_tree_of_one_hundred_tables_installs_in_one_transaction_and_reinstalls
             .expect("installed"),
         Installed::Partial { .. }
     ));
-    assert!(landed(
-        install::install(&mut client, DEFAULT_SCHEMA, &spec, None)
-            .await
-            .expect("repair")
-    ));
+    install_once_forgotten(&mut client, &spec).await;
     assert_every_node_carries_capture(&client, SINGLE_TRANSACTION_TABLES).await;
+}
+
+/// Installs `spec` after a recorded node lost its triggers. Nothing is
+/// installed over a change the record shows, which is for the pass's check
+/// to pause on, until a `RESUME` forgets that record.
+async fn install_once_forgotten(client: &mut Client, spec: &CaptureSpec) {
+    let refused = install::install(client, DEFAULT_SCHEMA, spec, None).await;
+    assert_eq!(refused.expect("install"), Progress::Changed);
+    client
+        .batch_execute("delete from capture_triggers")
+        .await
+        .expect("forget the record");
+    let installed = install::install(client, DEFAULT_SCHEMA, spec, None).await;
+    assert!(landed(installed.expect("install")));
 }
 
 async fn trigger_oids(client: &Client) -> Vec<(String, String)> {
@@ -394,7 +404,7 @@ async fn a_tree_of_one_hundred_and_one_leaves_installs_root_first_then_node_by_n
     .expect("install");
     let wait = match progress {
         Progress::Waiting(wait) => wait,
-        Progress::Done(_) => panic!("the install can't land past a held leaf"),
+        _ => panic!("the install can't land past a held leaf"),
     };
     assert_eq!(
         wait.table, "public.r",
@@ -511,8 +521,8 @@ async fn an_uninstall_removes_capture_from_every_node_and_the_reconcile_pass_kee
 }
 
 /// A table detached from the tree, stripped of its capture triggers and
-/// attached again is a bare node, and the next install gives it its triggers
-/// back.
+/// attached again is a bare node, and the install a `RESUME` leads to gives it
+/// its triggers back.
 #[tokio::test]
 async fn a_leaf_detached_stripped_and_reattached_gets_its_triggers_back() {
     let cluster = TestCluster::start();
@@ -548,11 +558,7 @@ async fn a_leaf_detached_stripped_and_reattached_gets_its_triggers_back() {
             .expect("installed"),
         Installed::Partial { .. }
     ));
-    assert!(landed(
-        install::install(&mut client, DEFAULT_SCHEMA, &spec, None)
-            .await
-            .expect("install"),
-    ));
+    install_once_forgotten(&mut client, &spec).await;
     assert_every_node_carries_capture(&client, 5).await;
 }
 
@@ -819,7 +825,7 @@ async fn a_whole_tree_install_waiting_on_a_leaf_writer_reports_that_writer() {
     .expect("install");
     let wait = match progress {
         Progress::Waiting(wait) => wait,
-        Progress::Done(_) => panic!("the install can't land past a leaf writer"),
+        _ => panic!("the install can't land past a leaf writer"),
     };
     assert_eq!(wait.table, "public.r");
     let pids: Vec<Option<i32>> = wait.blockers.iter().map(|b| b.pid).collect();

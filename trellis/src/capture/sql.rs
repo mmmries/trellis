@@ -598,6 +598,12 @@ pub fn body_hash(source: &str) -> String {
     format!("{:016x}", fnv1a64(source.as_bytes()))
 }
 
+/// Whether a capture function with this `source` isn't the one whose comment
+/// recorded `hash`. One with no recorded hash can't be judged: `false`.
+pub(crate) fn replaced_by_hand(source: &str, hash: Option<&str>) -> bool {
+    hash.is_some_and(|hash| hash != body_hash(source))
+}
+
 /// `CREATE OR REPLACE TRIGGER` plus `ALTER TABLE … ENABLE ALWAYS TRIGGER` for
 /// `spec`'s `event` trigger.
 pub fn trigger_ddl(

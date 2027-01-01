@@ -257,7 +257,7 @@ impl Driver {
                 .expect("install capture")
             {
                 Progress::Done(_) => {}
-                Progress::Waiting(wait) => panic!("an unbounded install waited: {wait}"),
+                stopped => panic!("an unbounded install waited: {stopped:?}"),
             }
         }
         phases.push(("capture_install", started.elapsed()));

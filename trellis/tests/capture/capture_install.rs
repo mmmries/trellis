@@ -62,10 +62,10 @@ async fn backend_pid(client: &Client) -> i32 {
 }
 
 /// A pass run without a deadline always lands.
-fn landed<T>(progress: Progress<T>) -> T {
+fn landed<T: std::fmt::Debug>(progress: Progress<T>) -> T {
     match progress {
         Progress::Done(value) => value,
-        Progress::Waiting(wait) => panic!("an operation without a deadline landed: {wait}"),
+        stopped => panic!("an operation without a deadline landed: {stopped:?}"),
     }
 }
 
@@ -437,6 +437,23 @@ async fn install_t_named(client: &mut Client, table: &str) -> CaptureSpec {
     spec
 }
 
+/// Brings `t` to `spec` after a change by hand. Nothing is installed over a
+/// change the record shows, which is for the pass's check to pause on, until
+/// a `RESUME` forgets that record.
+async fn install_once_forgotten(client: &mut Client, spec: &CaptureSpec) {
+    let refused = install::reconcile(client, DEFAULT_SCHEMA, spec, None).await;
+    assert_eq!(refused.expect("reconcile"), Progress::Changed);
+    client
+        .batch_execute("delete from capture_triggers")
+        .await
+        .expect("forget the record");
+    let installed = install::reconcile(client, DEFAULT_SCHEMA, spec, None).await;
+    assert_eq!(
+        landed(installed.expect("reconcile")),
+        CaptureAction::Install
+    );
+}
+
 #[tokio::test]
 async fn a_partial_install_is_reported_and_repaired() {
     let cluster = TestCluster::start();
@@ -466,14 +483,7 @@ async fn a_partial_install_is_reported_and_repaired() {
         "{faults:?}"
     );
 
-    assert_eq!(
-        landed(
-            install::reconcile(&mut client, DEFAULT_SCHEMA, &spec, None)
-                .await
-                .expect("reconcile")
-        ),
-        CaptureAction::Install
-    );
+    install_once_forgotten(&mut client, &spec).await;
     assert_eq!(
         install::installed(&client, DEFAULT_SCHEMA, "public.t")
             .await
@@ -484,7 +494,7 @@ async fn a_partial_install_is_reported_and_repaired() {
         }
     );
 
-    // A function body this build wouldn't generate is replaced too.
+    // So is a function replaced by hand.
     let insert_function = function_name("public.t", CaptureEvent::Insert).expect("name");
     client
         .batch_execute(&format!(
@@ -493,22 +503,17 @@ async fn a_partial_install_is_reported_and_repaired() {
         ))
         .await
         .expect("replace a function by hand");
-    let Installed::Complete { current, .. } =
-        install::installed(&client, DEFAULT_SCHEMA, "public.t")
-            .await
-            .expect("installed")
+    let Installed::Partial { faults } = install::installed(&client, DEFAULT_SCHEMA, "public.t")
+        .await
+        .expect("installed")
     else {
-        panic!("the comment and triggers still describe a complete install");
+        panic!("a replaced function makes the install partial");
     };
-    assert!(!current, "a hand-edited body isn't current");
-    assert_eq!(
-        landed(
-            install::reconcile(&mut client, DEFAULT_SCHEMA, &spec_of_t(&["a"]), None)
-                .await
-                .expect("reconcile")
-        ),
-        CaptureAction::Widen
+    assert!(
+        faults.len() == 1 && faults[0].contains("was replaced"),
+        "{faults:?}"
     );
+    install_once_forgotten(&mut client, &spec_of_t(&["a"])).await;
     // The replaced body reads back as current, so the repair doesn't repeat.
     assert_eq!(
         landed(

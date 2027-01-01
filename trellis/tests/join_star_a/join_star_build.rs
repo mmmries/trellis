@@ -790,8 +790,8 @@ async fn a_row_keyed_by_null_at_position_2_is_read_by_its_m_pass() {
                 .expect("capture the table")
             {
                 trellis::capture::install::Progress::Done(_) => {}
-                trellis::capture::install::Progress::Waiting(wait) => {
-                    panic!("capture waited: {wait}")
+                stopped => {
+                    panic!("capture waited: {stopped:?}")
                 }
             }
         }

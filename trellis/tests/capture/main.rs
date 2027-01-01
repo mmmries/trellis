@@ -10,6 +10,7 @@
 #[allow(dead_code, unused_imports)]
 mod support;
 
+mod capture_changed_meanwhile;
 mod capture_disruption;
 mod capture_disruption_join;
 mod capture_disruption_partitioned;

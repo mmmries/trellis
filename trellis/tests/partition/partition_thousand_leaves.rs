@@ -531,10 +531,10 @@ fn hash_tree(leaves: usize) -> String {
     ddl
 }
 
-fn landed<T>(progress: Progress<T>) -> T {
+fn landed<T: std::fmt::Debug>(progress: Progress<T>) -> T {
     match progress {
         Progress::Done(value) => value,
-        Progress::Waiting(wait) => panic!("an operation without a deadline landed: {wait}"),
+        stopped => panic!("an operation without a deadline landed: {stopped:?}"),
     }
 }
 
