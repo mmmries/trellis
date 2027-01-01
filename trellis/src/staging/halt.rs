@@ -441,7 +441,10 @@ async fn missing_privileges(
         return Ok(None);
     };
     let role: String = row.get(0);
-    let usage: bool = row.get(1);
+    // Null when the schema is dropped after the lookup: skipped like a missing table.
+    let Some(usage) = row.get::<_, Option<bool>>(1) else {
+        return Ok(None);
+    };
     let missing: Vec<String> = row.get(2);
     Ok(if !usage {
         Some(format!(

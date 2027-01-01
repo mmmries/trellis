@@ -790,20 +790,27 @@ async fn check_access(
         }
         .into());
     }
-    if !found.get::<_, bool>(3) {
+    // Null when the table is dropped after the lookup.
+    let Some(owned) = found.get::<_, Option<bool>>(3) else {
+        return Err(NotAdoptable::Missing.into());
+    };
+    if !owned {
         return Err(NotAdoptable::NotOwner {
             owner: found.get(2),
         }
         .into());
     }
     for privilege in PRIVILEGES {
-        let held: bool = txn
+        let held: Option<bool> = txn
             .query_one(
                 "select pg_catalog.has_table_privilege($1::oid, $2)",
                 &[&oid, privilege],
             )
             .await?
             .get(0);
+        let Some(held) = held else {
+            return Err(NotAdoptable::Missing.into());
+        };
         if !held {
             return Err(NotAdoptable::Privilege { privilege }.into());
         }
