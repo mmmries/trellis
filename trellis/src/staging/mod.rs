@@ -77,21 +77,35 @@ pub(crate) mod target_mutations;
 pub mod worker_registry;
 
 /// The source columns one reader reads of a ring image, each with its
-/// current type (`format_type`), sorted by name: the reader's columns and the
+/// current type and collation, sorted by name: the reader's columns and the
 /// source key. Every read of an image as a source row goes through
-/// [`Self::sql`], `jsonb_to_record` over these columns alone. A ring image
+/// [`Self::sql`], `jsonb_to_record` over these columns alone, so an
+/// expression over the image means what it means over the source's row:
+/// which letters `REGEXP_COUNT` counts depends on the collation. A ring image
 /// holds only the columns some reader of its table reads, at the type each
 /// had when captured, so no read parses the whole row: a column no reader
 /// reads is never filled (a `NOT NULL` domain would refuse its `NULL`,
 /// #2333), and one retyped since is parsed only by its own readers, which
 /// pause on the retype (#2313). A key the image lacks reads as `NULL`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ImageColumns(Vec<(String, String)>);
+pub(crate) struct ImageColumns(Vec<RecordColumn>);
+
+/// One column of [`ImageColumns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordColumn {
+    name: String,
+    /// `format_type`'s, with its modifier.
+    pg_type: String,
+    /// Its collation, qualified and quoted, where it isn't the one its type
+    /// has by itself: a column list gives a column with no `collate` its
+    /// type's.
+    collation: Option<String>,
+}
 
 impl ImageColumns {
-    /// The current types of `names` in `source_row` (quoted, qualified).
-    /// A name the source no longer has is left out, as a populated row type
-    /// would lack it.
+    /// The current types and collations of `names` in `source_row` (quoted,
+    /// qualified). A name the source no longer has is left out, as a
+    /// populated row type would lack it.
     pub(crate) async fn read<'a>(
         client: &impl tokio_postgres::GenericClient,
         source_row: &str,
@@ -100,15 +114,29 @@ impl ImageColumns {
         let names: Vec<&str> = names.into_iter().collect();
         let rows = client
             .query(
-                "select a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod) \
+                "select a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod), \
+                        pg_catalog.quote_ident(n.nspname) || '.' \
+                            || pg_catalog.quote_ident(co.collname) \
                  from pg_catalog.pg_attribute a \
+                 join pg_catalog.pg_type t on t.oid = a.atttypid \
+                 left join pg_catalog.pg_collation co \
+                   on co.oid = a.attcollation and a.attcollation <> t.typcollation \
+                 left join pg_catalog.pg_namespace n on n.oid = co.collnamespace \
                  where a.attrelid = $1::text::regclass and a.attnum > 0 \
                    and not a.attisdropped and a.attname = any($2::text[]) \
                  order by a.attname::text",
                 &[&source_row, &names],
             )
             .await?;
-        Ok(Self(rows.iter().map(|r| (r.get(0), r.get(1))).collect()))
+        Ok(Self(
+            rows.iter()
+                .map(|r| RecordColumn {
+                    name: r.get(0),
+                    pg_type: r.get(1),
+                    collation: r.get(2),
+                })
+                .collect(),
+        ))
     }
 
     /// `names` as `integer` columns, for SQL built with no database.
@@ -118,7 +146,11 @@ impl ImageColumns {
         Self(
             names
                 .into_iter()
-                .map(|n| (n.to_string(), "integer".to_string()))
+                .map(|n| RecordColumn {
+                    name: n.to_string(),
+                    pg_type: "integer".to_string(),
+                    collation: None,
+                })
                 .collect(),
         )
     }
@@ -129,9 +161,28 @@ impl ImageColumns {
         let list: Vec<String> = self
             .0
             .iter()
-            .map(|(name, ty)| format!("{} {ty}", crate::pool::quote_ident(name)))
+            .map(|c| {
+                let collate = c
+                    .collation
+                    .as_ref()
+                    .map(|name| format!(" collate {name}"))
+                    .unwrap_or_default();
+                format!(
+                    "{} {}{collate}",
+                    crate::pool::quote_ident(&c.name),
+                    c.pg_type
+                )
+            })
             .collect();
         format!("jsonb_to_record({image}) as {alias}({})", list.join(", "))
+    }
+
+    /// Whether `name` is read under a collation of its own, other than its
+    /// type's.
+    pub(crate) fn has_own_collation(&self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|c| c.name == name && c.collation.is_some())
     }
 
     /// The columns read through `alias`, as a select list: what a union of
@@ -139,7 +190,7 @@ impl ImageColumns {
     pub(crate) fn select(&self, alias: &str) -> String {
         self.0
             .iter()
-            .map(|(name, _)| format!("{alias}.{}", crate::pool::quote_ident(name)))
+            .map(|c| format!("{alias}.{}", crate::pool::quote_ident(&c.name)))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -244,3 +295,83 @@ pub use state::SegmentState;
 pub use target_mutations::TargetMutations;
 #[cfg(any(test, feature = "internals"))]
 pub use worker_registry::has_live_workers;
+
+#[cfg(test)]
+mod tests {
+    use super::ImageColumns;
+
+    /// An image's row has each source column's type, modifier and collation:
+    /// the column's own, its type's (a domain's), or the database's default
+    /// over a domain that has another.
+    #[tokio::test]
+    async fn an_image_is_read_at_each_columns_type_and_collation() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(
+                "create schema \"My.Sch\"; \
+                 create collation \"My.Sch\".\"c \"\"c\" (provider = libc, locale = 'C'); \
+                 create domain public.ascii as text collate \"C\"; \
+                 create table public.o (a text, b text collate \"C\", \
+                     c text collate \"My.Sch\".\"c \"\"c\", d varchar(9) collate \"POSIX\", \
+                     e text[] collate \"C\", f ascii, g ascii collate \"default\", \
+                     h ascii collate \"POSIX\", i name, j integer, k numeric(6,2), \
+                     \"L l\" char(3) collate \"C\")",
+            )
+            .await
+            .expect("the source");
+        let names: Vec<String> = ('a'..='k')
+            .map(String::from)
+            .chain(["L l".to_string(), "missing".to_string()])
+            .collect();
+        let columns = ImageColumns::read(
+            &client,
+            "\"public\".\"o\"",
+            names.iter().map(String::as_str),
+        )
+        .await
+        .expect("read the columns");
+        client
+            .batch_execute(&format!(
+                "create temp table image as select s.* from {}",
+                columns.sql("'{}'::jsonb", "s")
+            ))
+            .await
+            .expect("read an image");
+        let of = |table: &'static str| {
+            let client = &client;
+            async move {
+                client
+                    .query(
+                        "select attname::text, atttypid, atttypmod, attcollation \
+                         from pg_catalog.pg_attribute \
+                         where attrelid = $1::text::regclass and attnum > 0 \
+                         order by attname::text",
+                        &[&table],
+                    )
+                    .await
+                    .expect("the columns")
+                    .iter()
+                    .map(|r| -> (String, u32, i32, u32) {
+                        (r.get(0), r.get(1), r.get(2), r.get(3))
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let (source, image) = (of("public.o").await, of("pg_temp.image").await);
+        assert_eq!(source.len(), 12);
+        assert_eq!(image, source, "{}", columns.sql("x", "s"));
+        let own: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| columns.has_own_collation(name))
+            .collect();
+        assert_eq!(own, ["b", "c", "d", "e", "g", "h", "L l"]);
+    }
+}

@@ -2111,14 +2111,27 @@ impl GroupTargetPlan {
     /// after define still unions, deduplicates and matches with the cells
     /// the hidden table holds.
     fn group_values(&self) -> Vec<String> {
+        self.group_values_of(None)
+    }
+
+    /// [`Self::group_values`] over `s`, a row of images read as `record`'s
+    /// columns. A plain aggregate's hidden and session tables have the
+    /// database's default collation, so a column with its own is moved to
+    /// that: [`Self::stage_sql`] groups by these values, and a key column
+    /// made nondeterministic must not merge two groups' changes before the
+    /// capture pass pauses its readers.
+    fn group_values_of(&self, record: Option<&ImageColumns>) -> Vec<String> {
         self.shape
             .group_cols
             .iter()
             .zip(&self.shape.group_types)
             .enumerate()
-            .map(|(i, (c, t))| {
-                let c = quote_ident(c);
+            .map(|(i, (name, t))| {
+                let c = quote_ident(name);
                 match self.writer {
+                    Writer::Aggregate if record.is_some_and(|r| r.has_own_collation(name)) => {
+                        format!("s.{c}::{t} collate pg_catalog.\"default\" as {c}")
+                    }
                     Writer::Aggregate => format!("s.{c}::{t} as {c}"),
                     Writer::JoinPartials { .. } | Writer::JoinTarget => format!(
                         "{} as {c}",
@@ -2201,8 +2214,9 @@ impl GroupTargetPlan {
             .map(String::as_str)
     }
 
-    /// The columns this plan reads of an image, at the source's current
-    /// types ([`ImageColumns`]). Read once per statement that reads images.
+    /// The columns this plan reads of an image, at the source's current types
+    /// and collations ([`ImageColumns`]). Read once per statement that reads
+    /// images.
     pub(super) async fn image_columns(
         &self,
         txn: &Transaction<'_>,
@@ -2478,7 +2492,7 @@ impl GroupTargetPlan {
     /// ([`StagedParts::free`]).
     fn stage_sql(&self, record: &ImageColumns) -> String {
         let cols = quoted(&self.shape.group_cols).join(", ");
-        let mut values = self.group_values();
+        let mut values = self.group_values_of(Some(record));
         values.push("sd.__txid".to_string());
         values.push("sd.__lsn".to_string());
         values.push("sd.__sgn".to_string());

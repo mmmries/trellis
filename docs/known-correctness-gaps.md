@@ -52,8 +52,6 @@ self-check` runs it from the CLI.
 | **Changes made outside Trellis to what it owns** | | |
 | [Rows written into a target, a hidden table or Trellis's schema](#rows-written-into-a-target-a-hidden-table-or-trelliss-schema) | `self_check`, except a 1-1's ledger and Trellis's schema | documented |
 | [Part of the database restored from another point in time](#part-of-the-database-restored-from-another-point-in-time) | `self_check` | documented |
-| **Collations in aggregates** | | |
-| [An aggregate's `REGEXP_COUNT` over a column with its own collation](#an-aggregates-regexp_count-over-a-column-with-its-own-collation) | `self_check` | [#2583](https://github.com/salesforce-misc/trellis/issues/2583) |
 | **Transaction-id age** | | |
 | [An old key deleted and re-created under `REPEATABLE READ`](#an-old-key-deleted-and-re-created-under-repeatable-read) | `self_check` | documented |
 | **Connections through a pooler** | | |
@@ -62,6 +60,7 @@ self-check` runs it from the CLI.
 | [An old release's build chunk after the claim](#an-old-releases-build-chunk-after-the-claim) | `self_check` | closed from 0.4.0 on |
 | [A source key equal to the truncate marker across the 0.5.0 upgrade](#a-source-key-equal-to-the-truncate-marker-across-the-050-upgrade) | `self_check` | closed from 0.5.0 on |
 | [A `char(n)` copy trimmed by 0.4.x, after the upgrade](#a-charn-copy-trimmed-by-04x-after-the-upgrade) | `self_check` | repaired by `request_backfill` |
+| [An aggregate's `REGEXP_COUNT` from before 0.6.0, after the upgrade](#an-aggregates-regexp_count-from-before-060-after-the-upgrade) | `self_check` | repaired by `request_backfill` |
 | **Apply order** | | |
 | [A chained aggregate recomputed before its upstream in the same page](#a-chained-aggregate-recomputed-before-its-upstream-in-the-same-page) | `self_check` | [#2544](https://github.com/salesforce-misc/trellis/issues/2544) |
 | [A rebuild made while a `TRUNCATE` is still draining](#a-rebuild-made-while-a-truncate-is-still-draining) | `self_check` | [#2567](https://github.com/salesforce-misc/trellis/issues/2567) |
@@ -115,10 +114,7 @@ while every rule holds.
   ([below](#a-read-column-given-a-nondeterministic-collation)).
 * **Repair after a column `REGEXP_COUNT` reads gets another collation, or an
   upgrade changes its collation's letters**
-  ([below](#a-regexp_count-column-given-another-collation)). Call it in a 1-1
-  transform, not an aggregate, over a column whose collation isn't the
-  database's default
-  ([below](#an-aggregates-regexp_count-over-a-column-with-its-own-collation)).
+  ([below](#a-regexp_count-column-given-another-collation)).
 * **Run every Trellis process as the one Trellis role**, which owns the
   sources ([recommendations](recommendations.md#one-trellis-role)). A worker
   role that doesn't own a partitioned source misses changes through a new
@@ -298,15 +294,15 @@ readers stay `live`.
 * A one-table 1-1 target mixes the two. Rows computed after the change compare
   under the new collation, and earlier rows keep their old result. A `WHERE`
   gets membership wrong the same way.
+* An aggregate, with or without a `JOIN`, mixes them within a group. A later
+  update or delete subtracts an earlier row's result under the new collation,
+  so a group can hold a value neither gives.
 * A 1-1 `JOIN` keeps comparing exactly, after a `request_backfill` too.
-* An aggregate, with or without a `JOIN`, compares each captured change
-  exactly. A rebuild compares under the new collation, so after a
-  `request_backfill` a group can hold a value neither gives.
 
 `STRPOS` splits the same way on PostgreSQL 18. Earlier versions refuse it under
 a nondeterministic collation, and every version refuses `REGEXP_COUNT`. Where
-it's refused, a one-table 1-1 transform has its changed keys held, which is
-reported. An aggregate or 1-1 `JOIN` goes on computing from the exact text, and
+it's refused, a one-table 1-1 transform or an aggregate has its changed keys
+held, which is reported. A 1-1 `JOIN` goes on computing from the exact text, and
 its `self_check` fails.
 
 **Detected by:** `self_check`.
@@ -345,9 +341,7 @@ keep the old collation, so rows written later are wrong too.
 **Detected by:** `self_check`.
 
 **Repair:** `request_backfill` the table. A 1-1 `JOIN` needs `PAUSE` and
-`RESUME` instead. An aggregate goes wrong again unless the new collation is the
-database's default
-([below](#an-aggregates-regexp_count-over-a-column-with-its-own-collation)).
+`RESUME` instead.
 
 **Ends with:** [#1568](https://github.com/salesforce-misc/trellis/issues/1568).
 
@@ -670,28 +664,6 @@ TRANSFORM` and define each affected transform again.
 
 **Ends with:** documented.
 
-## Collations in aggregates
-
-<a id="regexp-count-aggregate-collation"></a>
-
-### An aggregate's `REGEXP_COUNT` over a column with its own collation
-
-**When:** an aggregate, with or without a `JOIN`, calls `REGEXP_COUNT` on a
-column whose collation isn't the database's default, and the two put some
-character in different classes: `SUM(REGEXP_COUNT(body, '[[:alpha:]]'))` over
-a `body text COLLATE "C"`, in a database whose default is `C.UTF-8`.
-
-**What goes wrong:** a build counts under the column's collation, and each
-captured change under the database's default. A group goes wrong at the first
-change to a row that holds such a character.
-
-**Detected by:** `self_check`.
-
-**Repair:** `request_backfill` the table. It lasts until the next such change,
-so count in a 1-1 transform, which is right, and aggregate its target.
-
-**Ends with:** [#2583](https://github.com/salesforce-misc/trellis/issues/2583).
-
 ## Transaction-id age
 
 <a id="repeatable-read-old-key"></a>
@@ -818,6 +790,26 @@ repairs it, so a key whose source row has not changed since stays trimmed.
 **Repair:** `request_backfill` the definition's source.
 
 **Ends with:** repaired by that backfill; no new damage from 0.5.0 on.
+
+<a id="regexp-count-aggregate-across-upgrade"></a>
+
+### An aggregate's `REGEXP_COUNT` from before 0.6.0, after the upgrade
+
+**When:** upgrading from 0.5.x or earlier, with an aggregate, with or without
+a `JOIN`, that calls `REGEXP_COUNT` on a column whose collation isn't the
+database's default
+([from a release before 0.6.0](upgrading.md#from-a-release-before-060)).
+
+**What goes wrong:** those releases counted a build under the column's
+collation and each later change under the database's default. Where the two
+disagree about a character (`é` is a letter under `C.UTF-8`, not under `"C"`),
+the groups changed since their build are wrong, and the upgrade leaves them so.
+
+**Detected by:** `self_check`.
+
+**Repair:** `request_backfill` the definition's source.
+
+**Ends with:** repaired by that backfill; no new damage from 0.6.0 on.
 
 ## Apply order
 

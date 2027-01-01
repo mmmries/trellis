@@ -43,8 +43,6 @@ pub enum Gap {
     OwnedTablesWritten,
     /// `docs/known-correctness-gaps.md#partial-restore`
     PartialRestore,
-    /// `docs/known-correctness-gaps.md#regexp-count-aggregate-collation`
-    RegexpCountAggregateCollation,
     /// `docs/known-correctness-gaps.md#repeatable-read-old-key`
     RepeatableReadOldKey,
     /// `docs/known-correctness-gaps.md#transaction-pooler`
@@ -55,6 +53,8 @@ pub enum Gap {
     TruncateMarkerKeyAcrossUpgrade,
     /// `docs/known-correctness-gaps.md#trimmed-char-copy-across-upgrade`
     TrimmedCharCopyAcrossUpgrade,
+    /// `docs/known-correctness-gaps.md#regexp-count-aggregate-across-upgrade`
+    RegexpCountAggregateAcrossUpgrade,
     /// `docs/known-correctness-gaps.md#chained-aggregate-recomputed-before-upstream`
     ChainedAggregateRecomputedBeforeUpstream,
     /// `docs/known-correctness-gaps.md#rebuild-over-undrained-truncate`
@@ -99,12 +99,12 @@ impl Gap {
         Gap::LeafReattachAroundUpgrade,
         Gap::OwnedTablesWritten,
         Gap::PartialRestore,
-        Gap::RegexpCountAggregateCollation,
         Gap::RepeatableReadOldKey,
         Gap::TransactionPooler,
         Gap::PreClaimBuildChunk,
         Gap::TruncateMarkerKeyAcrossUpgrade,
         Gap::TrimmedCharCopyAcrossUpgrade,
+        Gap::RegexpCountAggregateAcrossUpgrade,
         Gap::ChainedAggregateRecomputedBeforeUpstream,
         Gap::RebuildOverUndrainedTruncate,
     ];
@@ -127,12 +127,12 @@ impl Gap {
             Gap::LeafReattachAroundUpgrade => "leaf-reattach-around-upgrade",
             Gap::OwnedTablesWritten => "owned-tables-written",
             Gap::PartialRestore => "partial-restore",
-            Gap::RegexpCountAggregateCollation => "regexp-count-aggregate-collation",
             Gap::RepeatableReadOldKey => "repeatable-read-old-key",
             Gap::TransactionPooler => "transaction-pooler",
             Gap::PreClaimBuildChunk => "pre-claim-build-chunk",
             Gap::TruncateMarkerKeyAcrossUpgrade => "truncate-marker-key-across-upgrade",
             Gap::TrimmedCharCopyAcrossUpgrade => "trimmed-char-copy-across-upgrade",
+            Gap::RegexpCountAggregateAcrossUpgrade => "regexp-count-aggregate-across-upgrade",
             Gap::ChainedAggregateRecomputedBeforeUpstream => {
                 "chained-aggregate-recomputed-before-upstream"
             }
@@ -163,11 +163,11 @@ impl Gap {
             | Gap::CaptureDisruptedBetweenPasses
             | Gap::UnloggedSourceReset
             | Gap::MergeInsertsThenUpdates
-            | Gap::RegexpCountAggregateCollation
             | Gap::RepeatableReadOldKey
             | Gap::PreClaimBuildChunk
             | Gap::TruncateMarkerKeyAcrossUpgrade
             | Gap::TrimmedCharCopyAcrossUpgrade
+            | Gap::RegexpCountAggregateAcrossUpgrade
             | Gap::RebuildOverUndrainedTruncate => Repair::RequestBackfill,
         }
     }
