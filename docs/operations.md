@@ -497,7 +497,7 @@ it:
   partition state: the dump's partition oids and `HASH` bounds are no longer
   the live ones. `RESUME` each definition, which rebuilds it from the restored
   source ([After a restore or an upgrade](#runbooks)).
-* **`pg_upgrade` needs nothing.** The pass sees the new cluster, compares the
+* **`pg_upgrade` needs no repair.** The pass sees the new cluster, compares the
   recorded partitions by oid and bound, and records the upgrade's reset
   `pg_inherits` and `pg_class` `xmin`s and its rewritten bound texts without
   reading any partition as new, so no rebuild or correction runs. Let a pass run
@@ -574,8 +574,10 @@ so it doesn't fail an application transaction.
   * with neither, when `trellis status` prints `nothing undrained`, which a
     busy database may never do.
 * **After a restore or an upgrade:**
-  * a `pg_upgrade` needs nothing, and a whole-database physical backup or
-    PITR needs only a `request_backfill` of each unlogged source
+  * a `pg_upgrade` needs nothing if a reconcile pass ran after the last DDL
+    before it ([preconditions](known-correctness-gaps.md#preconditions)), and a
+    whole-database physical backup or PITR needs only a `request_backfill` of
+    each unlogged source
     ([known correctness gaps](known-correctness-gaps.md#an-unlogged-source-emptied-by-a-crash-or-failover));
   * a logical dump (`pg_dump`, `pg_restore`), into another cluster, another
     database or over the same one, pauses every transform of every kind on

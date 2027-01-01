@@ -199,7 +199,7 @@ per value. So:
 What happens when a collation changes after define is in
 [capture drift](staging-and-claiming/capture-drift.md#a-re-typed-key-column-or-an-outgrown-copy),
 and what that misses in
-[known correctness gaps](known-correctness-gaps.md#a-columns-values-rewritten-in-place-by-alter-column-type).
+[known correctness gaps](known-correctness-gaps.md#a-read-column-given-a-nondeterministic-collation).
 
 ## Exact integers
 
