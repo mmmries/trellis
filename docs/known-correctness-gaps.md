@@ -51,7 +51,7 @@ self-check` runs it from the CLI.
 | [Rows written into a target, a hidden table or Trellis's schema](#rows-written-into-a-target-a-hidden-table-or-trelliss-schema) | `self_check`, except a 1-1's ledger and Trellis's schema | documented |
 | [Part of the database restored from another point in time](#part-of-the-database-restored-from-another-point-in-time) | `self_check` | documented |
 | **Collations in aggregates** | | |
-| [An aggregate's `REGEXP_COUNT` over a column with its own collation](#an-aggregates-regexp_count-over-a-column-with-its-own-collation) | `self_check` | nothing filed |
+| [An aggregate's `REGEXP_COUNT` over a column with its own collation](#an-aggregates-regexp_count-over-a-column-with-its-own-collation) | `self_check` | [#2583](https://github.com/salesforce-misc/trellis/issues/2583) |
 | **Transaction-id age** | | |
 | [An old key deleted and re-created under `REPEATABLE READ`](#an-old-key-deleted-and-re-created-under-repeatable-read) | `self_check` | documented |
 | **Connections through a pooler** | | |
@@ -683,7 +683,7 @@ change to a row that holds such a character.
 **Repair:** `request_backfill` the table. It lasts until the next such change,
 so count in a 1-1 transform, which is right, and aggregate its target.
 
-**Ends with:** nothing filed.
+**Ends with:** [#2583](https://github.com/salesforce-misc/trellis/issues/2583).
 
 ## Transaction-id age
 
