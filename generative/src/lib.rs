@@ -22,6 +22,8 @@
 //!   per planted bug (`trellis::dev::plant`), judged on whether it catches each.
 //! - [`baseline_quarantine`] — the sweep's baseline bar and its checked-in
 //!   list of known, filed failures.
+//! - [`log_check`] — fails a case whose server log or engine log holds an
+//!   error the allowlist doesn't cover.
 //! - [`invariant`] — the 1-1 `JOIN` tier's in-run check of hidden state, which
 //!   reads that state through `trellis::dev` and judges it in pure code.
 
@@ -49,6 +51,8 @@ pub mod gaps;
 pub mod generate;
 #[cfg(feature = "engine-access")]
 pub mod invariant;
+#[cfg(feature = "engine-access")]
+pub mod log_check;
 #[cfg(feature = "engine-access")]
 pub mod model;
 #[cfg(feature = "engine-access")]

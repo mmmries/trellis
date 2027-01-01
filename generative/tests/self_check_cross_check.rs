@@ -59,12 +59,13 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use generative::backend::{Backend, CaseDatabase, ManualBackend};
+use generative::backend::{Backend, CaseDatabase, ENGINE_SESSION, ManualBackend, named};
 use generative::baseline_quarantine;
 use generative::generate::min_max::{
     Arg, Grouping, MinMaxDefDraw, MinMaxDraws, PK, build_min_max_program, min_max_def,
 };
 use generative::generate::trivial_one_to_one_program_with;
+use generative::log_check;
 use generative::model::{NamePool, Op, OpOutcome, Program, Table, group_key};
 use generative::oracle::sql_oracle;
 use generative::plant_sweep::{self, PlantPath, SweepTier, not_on_path, plant_path};
@@ -540,7 +541,7 @@ fn run_swept_tampering_case(
     field_selector: usize,
 ) -> Result<(), TestCaseError> {
     TAMPERING_HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let mut backend = ManualBackend::connect_as(db.roles())
                 .await
@@ -713,6 +714,8 @@ fn run_swept_tampering_case(
                 .expect("render the oracle's value with the output function")
                 .get(0);
 
+            let engine_dsn = named(db.dsn(), ENGINE_SESSION);
+            let config = Config::from_dsn(engine_dsn).expect("valid dsn");
             let trellis = Trellis::connect(config, TrellisOptions::default())
                 .await
                 .expect("connect read-only trellis");
@@ -771,7 +774,7 @@ fn run_swept_tampering_case(
             }
 
             Ok(())
-        })
+        }))
     })
 }
 
@@ -1060,7 +1063,7 @@ async fn same_value(
 fn run_extreme_tamper_case(case: &ExtremeTamperCase) -> Result<ExtremeTamper, String> {
     let program = case.program();
     TAMPERING_HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let mut backend = ManualBackend::connect_as(db.roles())
                 .await
@@ -1095,6 +1098,8 @@ fn run_extreme_tamper_case(case: &ExtremeTamperCase) -> Result<ExtremeTamper, St
             // Stopped before the tamper: the maintenance tick's GC collects
             // zero groups (Rx7), and could take the one a `LostZeroRow` reads
             // before its delete lands.
+            let engine_dsn = named(db.dsn(), ENGINE_SESSION);
+            let config = Config::from_dsn(engine_dsn).expect("valid dsn");
             let trellis = Trellis::connect(config, TrellisOptions::default())
                 .await
                 .expect("connect read-only trellis");
@@ -1324,7 +1329,7 @@ fn run_extreme_tamper_case(case: &ExtremeTamperCase) -> Result<ExtremeTamper, St
                 }
             }
             Ok(tamper)
-        })
+        }))
     })
 }
 

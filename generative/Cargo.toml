@@ -24,6 +24,9 @@ tokio-postgres = "0.7.13"
 # stays dev-only scaffolding itself (see its own doc comment) — it has no
 # production-facing dependents either.
 testkit = { path = "../testkit" }
+# `log_check` reads the engine's WARN and ERROR events through a subscriber of
+# its own.
+tracing = "0.1"
 # proptest powers the generator's strategies and integrated shrinking, but it
 # must never enter a normal `cargo build`: it's an optional dependency behind
 # the `proptest` feature, and the `generative` self dev-dependency below turns

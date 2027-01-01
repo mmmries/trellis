@@ -59,6 +59,7 @@ generate/   generators producing only valid programs from a Config. Makes no eng
 oracle/     independent recompute. Uses only the shared components named in §2.
 backend/    the ONLY module that drives the engine's pipeline and reads back.
 run/        drives a program through the backend, asserts the properties.
+log_check/  fails a case on an error in the server's or the engine's log (§6).
 tests/      property declarations, hand-built pins, meta-tests.
 ```
 
@@ -131,6 +132,10 @@ so an assumption only a superuser satisfies fails the run.
 - the bootstrap superuser runs only `CHECKPOINT` and `VACUUM FREEZE`
   (`execute_admin`), the cluster-wide xid aging, and the privilege tier's
   grants and owner changes (§7).
+
+Each session also names what runs on it, for the log check (§6): an
+`application_name` of `trellis` is the engine's, `app` the application's, and
+the harness's own have none.
 
 Targets go in `public` or in `trellis_targets`, which `trellis_runner` owns,
 drawn from the program's digest at the first install.
@@ -1021,6 +1026,35 @@ generator refactors. Three artifact kinds:
   as documentation, immune to generator refactors.
 - **A control test beside each finding** — a case that must *converge* — proving the
   harness can tell green from red.
+
+### The log check
+
+The oracle judges where a target ends, so an error the engine retries past
+passes it. `log_check::case` wraps every end-to-end case, and fails it on any
+error in the Postgres server log, or any engine event of `WARN` or above, that
+`log_check::allowed` doesn't list. The failure quotes the line and its
+statement. It is a case failure like any other, so it shrinks and prints its
+seed. `tests/meta.rs` holds every tier to the wrapper.
+
+- **Whose lines.** Both logs name the database on each line, and every case has
+  its own, so cases can share a server. Lines after the case starts to drop its
+  database are teardown's.
+- **The list** is the one place that says what is expected. An entry gives its
+  reason, a sample line, and the SQLSTATE or module, the message and the
+  sessions it covers. `COMMON` holds for every tier. A tier that restarts the
+  server, runs hostile DDL or fails rows on purpose passes its own short list
+  as well.
+- **Deadlocks** are judged on every session in the cycle. Between two of the
+  application's own transactions one is allowed. With a session of Trellis in
+  it, it fails the case, whichever was the victim.
+- **An error that looks like a product bug** is listed as `Why::Pending` with
+  its issue, never as expected, and the entry goes with the fix.
+- **Widen an entry only with a sample that needs it.** To survey a new tier, run
+  it with `GENERATIVE_LOG_CHECK=report`, which prints each `LOG_CHECK` line and
+  lets the case pass.
+
+A process with a planted bug armed skips the check: a sweep measures what the
+tier's oracles catch. Its baseline is checked.
 
 ### The baseline bar: no unknown failures
 

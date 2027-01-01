@@ -17,6 +17,7 @@ use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
     db_admin_plan_for, db_admin_plan_with_clock_for, trivial_program,
 };
+use generative::log_check::{self, allowed};
 use generative::model::{
     ClockStep, CounterLimit, DbAdminAction, DbAdminEvent, DbAdminPlan, EngineClockStep, Op,
     Program, RestartMode,
@@ -70,30 +71,34 @@ async fn run_counting(
     program: &Program,
     plan: &DbAdminPlan,
 ) -> Result<(i64, Vec<i64>), String> {
-    let db = CaseDatabase::provision(cluster).await;
-    let mut backend = ManualBackend::connect_as(db.roles())
-        .await
-        .expect("connect manual backend");
-    let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
+    log_check::case(cluster, &[allowed::SERVER_RESTARTS], async {
+        let db = CaseDatabase::provision(cluster).await;
+        let mut backend = ManualBackend::connect_as(db.roles())
+            .await
+            .expect("connect manual backend");
+        let pool =
+            Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
 
-    match run_convergence_with_db_admin(&mut backend, &pool, program, plan, cluster).await {
-        Ok(outcome) if outcome.as_pass() => Ok((
-            backend
-                .counter_high_water()
-                .await
-                .expect("read the counters"),
-            backend
-                .definition_ids()
-                .await
-                .expect("read the definitions"),
-        )),
-        Ok(outcome) => Err(format!("run did not pass: {outcome}")),
-        Err(RunError::Diverged(d)) => Err(format!(
-            "convergence diverged after op {} (target {}) with db-admin plan {plan:?}:\n{}",
-            d.op_index, d.def_target, d.report
-        )),
-        Err(other) => Err(format!("run error with db-admin plan {plan:?}: {other:?}")),
-    }
+        match run_convergence_with_db_admin(&mut backend, &pool, program, plan, cluster).await {
+            Ok(outcome) if outcome.as_pass() => Ok((
+                backend
+                    .counter_high_water()
+                    .await
+                    .expect("read the counters"),
+                backend
+                    .definition_ids()
+                    .await
+                    .expect("read the definitions"),
+            )),
+            Ok(outcome) => Err(format!("run did not pass: {outcome}")),
+            Err(RunError::Diverged(d)) => Err(format!(
+                "convergence diverged after op {} (target {}) with db-admin plan {plan:?}:\n{}",
+                d.op_index, d.def_target, d.report
+            )),
+            Err(other) => Err(format!("run error with db-admin plan {plan:?}: {other:?}")),
+        }
+    })
+    .await
 }
 
 /// A program and a plan sized to it, drawn together so the plan shrinks

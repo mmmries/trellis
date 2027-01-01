@@ -17,6 +17,7 @@ use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
     trivial_program,
 };
+use generative::log_check::{self, allowed};
 use generative::model::{
     ConcurrentPlan, Program, Rewrite, SourceDdl, SourceDdlEvent, SourceDdlPlan, Timing, Wiring,
 };
@@ -67,26 +68,30 @@ async fn run(
     wiring: &[Wiring],
     plan: &SourceDdlPlan,
 ) -> Result<SourceDdlRun, String> {
-    let db = CaseDatabase::provision(cluster).await;
-    let mut backend = ManualBackend::connect_as(db.roles())
-        .await
-        .expect("connect manual backend");
-    backend.set_wiring(wiring);
-    let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
-    match run_convergence_with_source_ddl(&mut backend, &pool, program, plan).await {
-        Ok(run) => Ok(run),
-        Err(RunError::NeverSilentlyWrong {
-            op_index,
-            target,
-            problem,
-            detail,
-        }) => Err(format!(
-            "after op {op_index}, {target}: {problem}\nplan: {plan:?}\nwiring: {wiring:?}\n{detail}"
-        )),
-        Err(other) => Err(format!(
-            "run error with plan {plan:?} and wiring {wiring:?}: {other:?}"
-        )),
-    }
+    log_check::case(cluster, &[allowed::PRIVILEGES], async {
+        let db = CaseDatabase::provision(cluster).await;
+        let mut backend = ManualBackend::connect_as(db.roles())
+            .await
+            .expect("connect manual backend");
+        backend.set_wiring(wiring);
+        let config = Config::from_dsn(db.dsn().to_string()).expect("config");
+        let pool = Pool::new(&config).expect("pool");
+        match run_convergence_with_source_ddl(&mut backend, &pool, program, plan).await {
+            Ok(run) => Ok(run),
+            Err(RunError::NeverSilentlyWrong {
+                op_index,
+                target,
+                problem,
+                detail,
+            }) => Err(format!(
+                "after op {op_index}, {target}: {problem}\nplan: {plan:?}\nwiring: {wiring:?}\n{detail}"
+            )),
+            Err(other) => Err(format!(
+                "run error with plan {plan:?} and wiring {wiring:?}: {other:?}"
+            )),
+        }
+    })
+    .await
 }
 
 fn program_with_privilege_plan() -> impl Strategy<Value = (Program, Vec<Wiring>, SourceDdlPlan)> {

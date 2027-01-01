@@ -21,6 +21,7 @@ use generative::generate::{
     Mutate, TableSpec, build_program, build_program_multi, reordered_by_commute_groups,
     trivial_program,
 };
+use generative::log_check;
 use generative::model::{Op, OpOutcome, Program};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence, TestCaseError};
@@ -98,7 +99,7 @@ async fn run_ops_to_snapshot(cluster: &TestCluster, program: &Program, ops: &[Op
 fn run_one(program: &Program) -> Result<(), TestCaseError> {
     let reordered = reordered_by_commute_groups(program);
     HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let original_snapshot = run_ops_to_snapshot(&h.cluster, program, &program.ops).await;
             let reordered_snapshot =
                 run_ops_to_snapshot(&h.cluster, &reordered, &reordered.ops).await;
@@ -111,7 +112,7 @@ fn run_one(program: &Program) -> Result<(), TestCaseError> {
                 )));
             }
             Ok(())
-        })
+        }))
     })
 }
 

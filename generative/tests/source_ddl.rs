@@ -18,6 +18,7 @@ use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
     partition_table,
 };
+use generative::log_check::{self, allowed};
 use generative::model::{
     Collation, IndexChange, PartitionStrategy, Program, RetypeShape, Server, SourceDdl,
     SourceDdlEvent, SourceDdlPlan, SqlType, reads,
@@ -71,25 +72,30 @@ async fn run(
     program: &Program,
     plan: &SourceDdlPlan,
 ) -> Result<SourceDdlRun, String> {
-    let db = CaseDatabase::provision(cluster).await;
-    // As many drain workers as the plan has lanes, so the lanes' changes
-    // are claimed by several at once.
-    let mut backend = ManualBackend::connect_as_with_options(db.roles(), plan.lanes.max(1), None)
-        .await
-        .expect("connect manual backend");
-    let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
-    match run_convergence_with_source_ddl(&mut backend, &pool, program, plan).await {
-        Ok(run) => Ok(run),
-        Err(RunError::NeverSilentlyWrong {
-            op_index,
-            target,
-            problem,
-            detail,
-        }) => Err(format!(
-            "after op {op_index}, {target}: {problem}\nplan: {plan:?}\n{detail}"
-        )),
-        Err(other) => Err(format!("run error with plan {plan:?}: {other:?}")),
-    }
+    log_check::case(cluster, &[allowed::SOURCE_DDL], async {
+        let db = CaseDatabase::provision(cluster).await;
+        // As many drain workers as the plan has lanes, so the lanes' changes
+        // are claimed by several at once.
+        let mut backend =
+            ManualBackend::connect_as_with_options(db.roles(), plan.lanes.max(1), None)
+                .await
+                .expect("connect manual backend");
+        let pool =
+            Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
+        match run_convergence_with_source_ddl(&mut backend, &pool, program, plan).await {
+            Ok(run) => Ok(run),
+            Err(RunError::NeverSilentlyWrong {
+                op_index,
+                target,
+                problem,
+                detail,
+            }) => Err(format!(
+                "after op {op_index}, {target}: {problem}\nplan: {plan:?}\n{detail}"
+            )),
+            Err(other) => Err(format!("run error with plan {plan:?}: {other:?}")),
+        }
+    })
+    .await
 }
 
 /// A program from [`source_ddl_program`]: a plain one, one whose first

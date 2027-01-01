@@ -173,6 +173,10 @@ pub async fn run_convergence_with_restore<C: BackupRestore>(
     // from: it and the restored cluster are each a full copy of the server.
     let restored_cluster = C::restore(&backup);
     drop(backup);
+    let _log = KeptLog {
+        cluster: &restored_cluster,
+        database,
+    };
     let dsn = restored_cluster.database_dsn(database);
     let mut restored = backend
         .connect_to_restore(dsn)
@@ -236,6 +240,19 @@ pub async fn run_convergence_with_restore<C: BackupRestore>(
         .await
         .map_err(|e| restore_error(last, "stop the restored engine", e))?;
     Ok(Outcome::Ran)
+}
+
+/// Hands the restored server's log to the log check before the server goes,
+/// however the run ends.
+struct KeptLog<'a, C: BackupRestore> {
+    cluster: &'a C,
+    database: &'a str,
+}
+
+impl<C: BackupRestore> Drop for KeptLog<'_, C> {
+    fn drop(&mut self) {
+        crate::log_check::keep_server_log(self.database, self.cluster.server_log());
+    }
 }
 
 /// Waits for the restored engine to catch up with `op_index`, then runs

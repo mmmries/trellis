@@ -30,7 +30,8 @@ pub use roles::{
 };
 pub use sql::{HeldKeys, Maintenance, PREPARED_GID_PREFIX};
 pub use subprocess::{
-    REACH_FILE_ENV, SubprocessBackend, SubprocessBackendError, reach_request, write_reach,
+    ENGINE_LOG_ENV, REACH_FILE_ENV, SubprocessBackend, SubprocessBackendError, reach_request,
+    write_reach,
 };
 
 use std::collections::BTreeMap;
@@ -399,6 +400,9 @@ pub trait BackupRestore: Sized {
 
     /// The connection string for database `name` on this server.
     fn database_dsn(&self, name: &str) -> String;
+
+    /// What the server has logged since it started.
+    fn server_log(&self) -> String;
 }
 
 impl BackupRestore for testkit::TestCluster {
@@ -414,6 +418,10 @@ impl BackupRestore for testkit::TestCluster {
 
     fn database_dsn(&self, name: &str) -> String {
         testkit::TestCluster::database_dsn(self, name)
+    }
+
+    fn server_log(&self) -> String {
+        crate::log_check::server::read_from(&self.log_path(), 0)
     }
 }
 

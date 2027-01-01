@@ -287,6 +287,7 @@ use generative::generate::{
     partitioned_hot_key_case, partitioned_program, schedule_restart, schedule_scale_out,
     steady_load_case,
 };
+use generative::log_check;
 use generative::plant_sweep::{self, PLANT_CHILD_ENV, PLANT_TIER_ENV, SweepTier};
 use generative::run::{
     RunError, check_program, run_convergence, run_convergence_bursty, run_convergence_concurrent,
@@ -471,7 +472,7 @@ fn run_one(program: &generative::model::Program, burst_size: usize) -> Result<()
     HARNESS.with(|h| {
         h.coverage.borrow_mut().record_program(program);
 
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let mut backend =
                 ManualBackend::connect_as_with_options(db.roles(), PROPERTY_WORKERS, None)
@@ -503,7 +504,7 @@ fn run_one(program: &generative::model::Program, burst_size: usize) -> Result<()
                     "run error (burst_size {burst_size}): {other:?}"
                 ))),
             }
-        })
+        }))
     })
 }
 
@@ -524,6 +525,15 @@ fn divergence_reports(d: &generative::run::Divergence) -> String {
         .map(|(target, report)| format!("target {target}:\n{report}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+impl From<log_check::LogFailure> for CaseFailure {
+    fn from(failure: log_check::LogFailure) -> Self {
+        CaseFailure {
+            targets: Vec::new(),
+            message: failure.into(),
+        }
+    }
 }
 
 impl From<CaseFailure> for TestCaseError {
@@ -547,7 +557,7 @@ fn run_concurrent_case(
             .borrow_mut()
             .record_concurrent_plan(&case.program, &case.plan);
 
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let mut backend = ManualBackend::connect_as_with_options(
                 db.roles(),
@@ -632,7 +642,7 @@ fn run_concurrent_case(
                     message: format!("run error ({shape}): {other:?}"),
                 }),
             }
-        })
+        }))
     })
 }
 
