@@ -1,8 +1,9 @@
 //! Statements shared by the 1-1 side ledger (`super::one_to_one_ledger`) and
 //! the writers around it: the plan settings every entry-keyed statement runs
-//! under, the entry lock, ADR-0002 I2's apply predicate, the build-start
-//! check a page makes, and a truncate's clear and the raise of its floor,
-//! which the group-basis writers share.
+//! under, the entry lock, ADR-0002 I2's apply predicate, the snapshot an
+//! absolute write in a page stores as its basis, the build-start check a page
+//! makes, and a truncate's clear and the raise of its floor. The group-basis
+//! writers share the last four.
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::PgLsn;
@@ -39,6 +40,46 @@ pub(super) fn apply_predicate_without(no_visibility: bool, no_position: bool) ->
          and not exists (select 1 from fl where v.__lsn <= fl.floor)"
     )
 }
+
+/// `pg_current_snapshot()` with the current transaction's xid, if it has one
+/// and the snapshot sees it, added to `xip` (and `xmin` lowered to it if need
+/// be): the snapshot as a concurrent reader would take it. The basis of a
+/// page's absolute write whose read came before the page's own change to the
+/// source.
+///
+/// Postgres never lists the current xid as in progress, so its own snapshot
+/// counts it as seen once a later transaction has completed, and not before,
+/// whatever the read saw. `pg_snapshot`'s text form requires `xip` sorted,
+/// `xmin <= xip < xmax`.
+pub(super) const SNAPSHOT_WITHOUT_OWN_XACT_SQL: &str = "(select case \
+       when x is null or not pg_catalog.pg_visible_in_snapshot(x, s) then s \
+       else (least(pg_catalog.pg_snapshot_xmin(s), x)::text || ':' \
+         || pg_catalog.pg_snapshot_xmax(s)::text || ':' \
+         || (select pg_catalog.string_agg(v::text, ',' order by v) \
+             from (select pg_catalog.pg_snapshot_xip(s) as v union select x) u) \
+         )::pg_catalog.pg_snapshot end \
+     from (select pg_catalog.pg_current_snapshot() as s, \
+                  pg_catalog.pg_current_xact_id_if_assigned() as x) c)";
+
+/// `pg_current_snapshot()` with the current transaction's xid, if it has one
+/// and the snapshot doesn't see it, counted as seen: the basis of a page's
+/// absolute write whose read came after the page's own change to the source.
+///
+/// An xid the snapshot doesn't see is at or past `xmax`, which moves just past
+/// it. Every xid from the old `xmax` up to it was assigned earlier and had not
+/// completed, so each joins `xip`. `xmax` then no longer says when the
+/// snapshot was taken, so a ledger's entries, which a rebuild's sweep orders
+/// by it (`super::one_to_one_ledger::stale_entries`), must not store this one.
+pub(super) const SNAPSHOT_WITH_OWN_XACT_SQL: &str = "(select case \
+       when x is null or pg_catalog.pg_visible_in_snapshot(x, s) then s \
+       else (pg_catalog.pg_snapshot_xmin(s)::text || ':' || (x::text::bigint + 1)::text || ':' \
+         || coalesce((select pg_catalog.string_agg(v::text, ',' order by v) \
+             from (select pg_catalog.pg_snapshot_xip(s)::text::bigint as v \
+                   union select pg_catalog.generate_series( \
+                       pg_catalog.pg_snapshot_xmax(s)::text::bigint, x::text::bigint - 1)) u), '') \
+         )::pg_catalog.pg_snapshot end \
+     from (select pg_catalog.pg_current_snapshot() as s, \
+                  pg_catalog.pg_current_xact_id_if_assigned() as x) c)";
 
 /// A source `TRUNCATE` as its page applies it: its ring `lsn`, which the
 /// target's floor rises to, and its transaction, which decides what the clear
@@ -461,5 +502,128 @@ mod tests {
                 .unwrap(),
             "looked up by a hidden name, no definition is found"
         );
+    }
+
+    /// Opens a transaction on `client` and assigns it an xid.
+    async fn begin_with_xid(client: &tokio_postgres::Client) -> u64 {
+        client.batch_execute("begin").await.expect("begin");
+        text(client, "pg_current_xact_id()")
+            .await
+            .parse()
+            .expect("an xid")
+    }
+
+    /// `expression`'s value on `client`, as text.
+    async fn text(client: &tokio_postgres::Client, expression: &str) -> String {
+        client
+            .query_one(&format!("select ({expression})::text"), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{expression}: {e}"))
+            .get(0)
+    }
+
+    async fn commit(client: &tokio_postgres::Client) {
+        client.batch_execute("commit").await.expect("commit");
+    }
+
+    /// Postgres's snapshot on `client`, then the one without its own
+    /// transaction and the one with it.
+    async fn snapshots(client: &tokio_postgres::Client) -> [String; 3] {
+        [
+            text(client, "pg_current_snapshot()").await,
+            text(client, SNAPSHOT_WITHOUT_OWN_XACT_SQL).await,
+            text(client, SNAPSHOT_WITH_OWN_XACT_SQL).await,
+        ]
+    }
+
+    /// Which of `xids` `snapshot` sees.
+    async fn sees(client: &tokio_postgres::Client, snapshot: &str, xids: &[u64]) -> Vec<u64> {
+        let mut seen = Vec::new();
+        for xid in xids {
+            let visible =
+                format!("pg_visible_in_snapshot('{xid}'::xid8, '{snapshot}'::pg_snapshot)");
+            if text(client, &visible).await == "true" {
+                seen.push(*xid);
+            }
+        }
+        seen
+    }
+
+    /// Postgres never lists the current xid as in progress, so its snapshot
+    /// counts it as seen once a later transaction has completed and not
+    /// before. Each rewritten snapshot says one thing in both cases, and the
+    /// same as Postgres's of every other transaction.
+    #[tokio::test]
+    async fn a_basis_counts_its_own_transaction_as_asked() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let [before, own, after, later] = [
+            db.connect_raw().await,
+            db.connect_raw().await,
+            db.connect_raw().await,
+            db.connect_raw().await,
+        ];
+
+        // No xid yet: nothing of its own to count.
+        own.batch_execute("begin").await.expect("begin");
+        let [raw, without, with] = snapshots(&own).await;
+        assert_eq!([&without, &with], [&raw, &raw]);
+        commit(&own).await;
+
+        // Nothing else running, and nothing completed since: the own xid is
+        // `xmax`.
+        let o = begin_with_xid(&own).await;
+        let [raw, without, with] = snapshots(&own).await;
+        assert_eq!(raw, format!("{o}:{o}:"));
+        assert_eq!(without, raw);
+        assert_eq!(with, format!("{o}:{}:", o + 1));
+        commit(&own).await;
+
+        // The same, with running xids below and above the own one: the one
+        // below joins `xip`, the one above stays past `xmax`.
+        let b = begin_with_xid(&before).await;
+        let o = begin_with_xid(&own).await;
+        let a = begin_with_xid(&after).await;
+        let [raw, without, with] = snapshots(&own).await;
+        assert_eq!(raw, format!("{b}:{b}:"));
+        assert_eq!(without, raw);
+        assert_eq!(with, format!("{b}:{}:{b}", o + 1));
+        assert_eq!(sees(&own, &without, &[b, o, a]).await, [0_u64; 0]);
+        assert_eq!(sees(&own, &with, &[b, o, a]).await, [o]);
+
+        // A later one completes: Postgres's now sees the own xid.
+        let l = begin_with_xid(&later).await;
+        commit(&later).await;
+        let [raw, without, with] = snapshots(&own).await;
+        assert_eq!(raw, format!("{b}:{}:{b},{a}", l + 1));
+        assert_eq!(without, format!("{b}:{}:{b},{o},{a}", l + 1));
+        assert_eq!(with, raw);
+        assert_eq!(sees(&own, &without, &[b, o, a, l]).await, [l]);
+        assert_eq!(sees(&own, &with, &[b, o, a, l]).await, [o, l]);
+
+        // A running xid between `xmax` and the own one, with others listed
+        // already: it joins them, in order.
+        commit(&own).await;
+        let g = begin_with_xid(&later).await;
+        let o = begin_with_xid(&own).await;
+        let [raw, without, with] = snapshots(&own).await;
+        assert_eq!(raw, format!("{b}:{g}:{b},{a}"));
+        assert_eq!(without, raw);
+        assert_eq!(with, format!("{b}:{}:{b},{a},{g}", o + 1));
+        assert_eq!(sees(&own, &with, &[b, a, l, g, o]).await, [l, o]);
+        for c in [&before, &own, &after, &later] {
+            commit(c).await;
+        }
+
+        // Nothing else running, and a later one completed.
+        let o = begin_with_xid(&own).await;
+        let l = begin_with_xid(&later).await;
+        commit(&later).await;
+        let [raw, without, with] = snapshots(&own).await;
+        assert_eq!(without, format!("{o}:{}:{o}", l + 1));
+        assert_eq!(with, raw);
+        assert_eq!(sees(&own, &without, &[o, l]).await, [l]);
+        assert_eq!(sees(&own, &with, &[o, l]).await, [o, l]);
+        commit(&own).await;
     }
 }

@@ -70,6 +70,16 @@ updates the hidden rows in the order they are stored
 ([W2](../decisions/0028-locking-and-writing.md#w2-a-bulk-write-writes-in-the-destinations-order)).
 Pages keep applying, against the new bases once it commits.
 
+**The page's own transaction.** A page that recomputes or probes a group can
+also write the group's source, when that is another definition's target. The
+basis it stores counts the page's own transaction exactly when the page has
+already settled that target, its truncate clear included: only then did the
+read see the page's change, and a later page weighs the change's seam row
+against the basis. Postgres's snapshot can't say: it counts the page's own
+transaction exactly when a later one has completed. Each side of a `JOIN` keeps
+its own basis, so its upstreams may settle on both sides of its step. A write
+outside a page writes none of its sources.
+
 A plain aggregate's fresh build or resume writes each group once
 ([ADR-0002](../decisions/0002-async-data-flow.md#an-aggregates-build-is-one-absolute-write-per-structure)):
 its first statement takes the snapshot and copies the source's `GROUP BY` into
@@ -140,7 +150,9 @@ boundary, or for an `interval` has the server divide it (`interval / float8`).
 
 An all-zero group has no visible row, but its hidden row stays until the
 contiguous drained prefix reaches its stamp and `__xstamp`: a change its basis
-or a probe saw may not have drained. The maintenance loop's tombstone pass
+or a probe saw may not have drained. The prefix's fence must also see every
+transaction they count, since [the page's own](#absolute-writes) can land in a
+batch past the stamp. The maintenance loop's tombstone pass
 (`staging::retire::collect_tombstones`) collects such rows `for update skip
 locked`, so it never waits on a page; a page that meets one being deleted waits
 and inserts it afresh. It skips an aggregate under a fresh build or a resume,

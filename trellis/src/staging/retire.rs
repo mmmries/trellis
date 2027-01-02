@@ -749,9 +749,10 @@ fn hidden_tables_sql() -> String {
 /// cells and groups of every `JOIN`'s `P`, `M` and `T`
 /// ([`hidden_tables_sql`]), that no change can still need (ADR-0002 R4):
 /// each hidden row whose partials are all zero (`__zero`) and that has no
-/// basis, or whose stamp is at or below the contiguous drained prefix
-/// `through`. `T` has no basis, so each of its zero groups goes. Returns how
-/// many went. Why that is sound:
+/// basis, or one whose changes have all drained through the contiguous
+/// drained prefix `through` (`super::group_basis`'s `basis_drained_sql`). `T`
+/// has no basis, so each of its zero groups goes. Returns how many went. Why
+/// that is sound:
 /// docs/staging-and-claiming/group-basis.md#zero-groups-r4-rx7.
 ///
 /// Batched as [`collect_tombstones`]' ledgers are: each batch is a short

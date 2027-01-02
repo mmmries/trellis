@@ -394,9 +394,8 @@ impl TargetMutations {
             });
     }
 
-    /// Records that `target`'s own settle step in this transaction is done:
-    /// the transaction writes it no further. A truncate's clear, which runs
-    /// before the step, doesn't count.
+    /// Records that `target`'s own settle step in this transaction, its
+    /// truncate clear included, is done: the transaction writes it no further.
     pub(crate) fn mark_settled(&mut self, target: &str) {
         self.settled.insert(target.to_string());
     }

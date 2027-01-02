@@ -248,7 +248,7 @@ pub(crate) async fn fold_limited(
 ///
 /// A truncate's page route is `-1` (by `op`, not by key), below every real
 /// key's (a real route is masked to 31 bits, never negative), so the clear
-/// always lands on page 1, before any key of the segment applies. Truncate
+/// always lands on page 1, before any key of its table applies. Truncate
 /// segments seal with one bucket, so one worker runs their pages in order.
 ///
 /// Stored per bucket in `drain_cursor` as the last key a committed page

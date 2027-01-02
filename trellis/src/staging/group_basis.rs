@@ -1349,11 +1349,11 @@ impl GroupShape {
 /// (schema-qualified and quoted), whose zero-group index keys on
 /// `group_cols` (quoted, joined): deletes up to `$1` zero groups, claimed
 /// `for update skip locked` in key order. With `basis` (the table has a
-/// basis column), only those that have no basis or whose stamp is at or
-/// below `$2`, the contiguous drained prefix; without (a `JOIN`'s `T`),
-/// every zero group. With `xbasis` too (the table keeps extremes), only
-/// those whose extremes' basis is missing or whose `__xstamp` is at or below
-/// `$2` as well (Rx7). A basis with no stamp keeps its group.
+/// basis column), only those that have no basis or whose basis has drained
+/// through `$2`, the contiguous drained prefix ([`basis_drained_sql`]);
+/// without (a `JOIN`'s `T`), every zero group. With `xbasis` too (the table
+/// keeps extremes), only those whose extremes' basis is missing or has
+/// drained as well (Rx7). A basis with no stamp keeps its group.
 /// `super::retire::collect_tombstones` runs it
 /// (`docs/staging-and-claiming/group-basis.md#zero-groups-r4-rx7`).
 ///
@@ -1379,18 +1379,36 @@ pub(crate) fn collect_zero_groups_sql(
     #[cfg(any(test, feature = "test-util"))]
     let xbasis =
         xbasis && !crate::plant::fires(crate::plant::Plant::GbxGcIgnoresXstamp, basis && xbasis);
-    let rule = match (basis, xbasis) {
-        (true, true) => {
-            " and (__basis is null or __stamp <= $2) and (__xbasis is null or __xstamp <= $2)"
+    let mut rule = String::new();
+    if basis {
+        rule += &format!(" and {}", basis_drained_sql("__basis", "__stamp"));
+        if xbasis {
+            rule += &format!(" and {}", basis_drained_sql("__xbasis", "__xstamp"));
         }
-        (true, false) => " and (__basis is null or __stamp <= $2)",
-        (false, _) => "",
-    };
+    }
     format!(
         "delete from {hidden} where ctid = any(array( \
              select ctid from {hidden} \
              where __zero{rule} \
              order by {group_cols} limit $1 for update skip locked))"
+    )
+}
+
+/// Whether every change `basis` counts is at or below `$2`, the contiguous
+/// drained prefix: there is no basis, or the prefix reaches `stamp` and its
+/// fence sees every transaction the basis does.
+///
+/// The stamp alone answers for a transaction that had committed at the
+/// basis's snapshot, but not for the page's own ([`page_basis_sql`]): it
+/// commits later, so any number of batches can be sealed between the stamp's
+/// read and the one that holds its seam rows.
+fn basis_drained_sql(basis: &str, stamp: &str) -> String {
+    let fence = "(select fence_snapshot from segments where seg_seq = $2)";
+    format!(
+        "({basis} is null or ({stamp} <= $2 \
+           and pg_snapshot_xmax({basis}) <= pg_snapshot_xmax({fence}) \
+           and not exists (select from pg_snapshot_xip({fence}) x \
+                           where pg_visible_in_snapshot(x, {basis}))))"
     )
 }
 
@@ -3363,8 +3381,9 @@ impl GroupTargetPlan {
     /// the extremes' basis and that stamp. It reads and
     /// writes no partial: the partials keep their own basis. `up` returns
     /// each partial's value with a change of zero, and each extreme's prior
-    /// and new value, for [`Self::visible_tail_sql`].
-    fn probe_sql(&self, image_columns: Option<&[String]>) -> String {
+    /// and new value, for [`Self::visible_tail_sql`]. `basis` is the snapshot
+    /// ([`page_basis_sql`]).
+    fn probe_sql(&self, image_columns: Option<&[String]>, basis: &str) -> String {
         let extremes = self.shape.extremes();
         let mut held = vec!["x.ctid".to_string()];
         let mut held_names = vec!["__hc".to_string()];
@@ -3409,7 +3428,7 @@ impl GroupTargetPlan {
         };
         let probes = format!("cross join lateral (select {}) as p", probes.join(", "));
         self.absolute_write_sql(
-            &snapshot_and_stamp(),
+            &snapshot_and_stamp(basis),
             &self.probed,
             &self.hidden_read_sql(
                 "h.*, p.*",
@@ -3431,7 +3450,7 @@ impl GroupTargetPlan {
     /// and writes them with the snapshot as the group's basis and that
     /// stamp. A group with no source row keeps its hidden
     /// row at zero with the basis (R4). `image_columns` as
-    /// [`Self::apply_sql`]'s.
+    /// [`Self::apply_sql`]'s; `basis` is the snapshot ([`page_basis_sql`]).
     ///
     /// `node` (quoted and qualified) reads the groups' rows from one
     /// partition of the source instead of through the root, in one
@@ -3439,7 +3458,12 @@ impl GroupTargetPlan {
     /// partition correction's ([`recompute_routed`]), whose caller has
     /// established that the node holds every row of every group in the set
     /// and no row of a group outside it.
-    fn recompute_sql(&self, image_columns: Option<&[String]>, node: Option<&str>) -> String {
+    fn recompute_sql(
+        &self,
+        image_columns: Option<&[String]>,
+        node: Option<&str>,
+        basis: &str,
+    ) -> String {
         let mut old = self.shape.each_partial(|p| format!("x.{}", p.hidden()));
         let mut old_names = self.shape.each_partial(|p| p.name("__o"));
         // The scan form's partials, `NULL` for a group the node has no row of.
@@ -3493,8 +3517,8 @@ impl GroupTargetPlan {
             }
         };
         self.absolute_write_sql(
-            // Spaced as written before the constant, so the text is unchanged.
-            &format!(" {} ", snapshot_and_stamp()),
+            // The spaces are the golden text's.
+            &format!(" {} ", snapshot_and_stamp(basis)),
             &self.recomputed,
             &r,
             &self.absolute_sets(),
@@ -3509,7 +3533,7 @@ impl GroupTargetPlan {
 
     /// An absolute write (R1, R5): over the groups of `groups`, already
     /// locked, takes the snapshot and reads the stamp
-    /// (`snap`, [`SNAPSHOT_AND_STAMP`]) in this one statement; reads each
+    /// (`snap`, [`snapshot_and_stamp`]) in this one statement; reads each
     /// group's hidden row and new values into `r` (a CTE over `rg`, the
     /// groups); writes `sets` to each hidden row `by` finds (`r`'s `__hc`);
     /// and hands `tail` the group columns, then `returning`, as `up`.
@@ -3610,7 +3634,7 @@ impl GroupTargetPlan {
              select false as __meta, null::pg_snapshot as __snap, null::bigint as __seg, f.* \
              from ({fresh}) as f \
              union all \
-             select true, pg_catalog.pg_current_snapshot(), {stamp}, {nulls}",
+             select true, {BUILD_BASIS_SQL}, {stamp}, {nulls}",
             table = grouped.trim_start_matches("pg_temp."),
             stamp = planted_stamp(super::seal::STAMP_SQL),
             fresh = self.fresh_select(&self.group_values(), node, strict),
@@ -4003,7 +4027,7 @@ impl GroupTargetPlan {
             ),
         };
         #[cfg_attr(not(any(test, feature = "test-util")), allow(unused_mut))]
-        let mut snap = snapshot_and_stamp().into_owned();
+        let mut snap = snapshot_and_stamp(BUILD_BASIS_SQL);
         #[cfg(any(test, feature = "test-util"))]
         if let RebuildRead::Early(early) = read {
             snap = format!("select __snap, __seg from {early} where __rn is null limit 1");
@@ -4031,8 +4055,8 @@ impl GroupTargetPlan {
     /// (`super::interleave::pause_in_statement`).
     fn write_once_read_sql(&self, read: &str, from: &str, pause: Option<&str>) -> String {
         let snap = match pause {
-            Some(pause) => format!("{} from {pause}", snapshot_and_stamp()),
-            None => snapshot_and_stamp().into_owned(),
+            Some(pause) => format!("{} from {pause}", snapshot_and_stamp(BUILD_BASIS_SQL)),
+            None => snapshot_and_stamp(BUILD_BASIS_SQL),
         };
         // The first branch names the columns; its `NULL`s take the types of
         // the `GROUP BY`'s.
@@ -4155,7 +4179,7 @@ impl GroupTargetPlan {
                 conflict = "do nothing";
             }
             if fires(Plant::GbBuildBasisFromLockStatement, true) {
-                snap = snapshot_and_stamp().into_owned();
+                snap = snapshot_and_stamp(BUILD_BASIS_SQL);
             }
         }
         format!(
@@ -5253,15 +5277,20 @@ pub(super) async fn recompute_locked_groups_from(
     node: Option<&str>,
     mutations: &mut TargetMutations,
 ) -> Result<(usize, usize), ApplyError> {
+    let basis = page_basis_sql(plan, mutations);
     // A `JOIN` side writes no visible row: it adds each cell's change to
     // its deltas table, as its apply does.
     if let Writer::JoinPartials { .. } = plan.writer {
-        txn.query_one(&plan.recompute_sql(None, node), &[]).await?;
+        txn.query_one(&plan.recompute_sql(None, node, basis), &[])
+            .await?;
         return Ok((0, 0));
     }
     let image_columns = mutations.image_columns(txn, &plan.target).await?;
     let rows = txn
-        .query(&plan.recompute_sql(image_columns.as_deref(), node), &[])
+        .query(
+            &plan.recompute_sql(image_columns.as_deref(), node, basis),
+            &[],
+        )
         .await?;
     let (_, written, deleted) = written_groups(plan, rows, mutations);
     Ok((written, deleted))
@@ -5282,9 +5311,10 @@ pub(crate) async fn probe_locked_groups(
     plan: &GroupTargetPlan,
     mutations: &mut TargetMutations,
 ) -> Result<(usize, usize), ApplyError> {
+    let basis = page_basis_sql(plan, mutations);
     let image_columns = mutations.image_columns(txn, &plan.target).await?;
     let rows = txn
-        .query(&plan.probe_sql(image_columns.as_deref()), &[])
+        .query(&plan.probe_sql(image_columns.as_deref(), basis), &[])
         .await?;
     let (_, written, deleted) = written_groups(plan, rows, mutations);
     Ok((written, deleted))
@@ -5512,18 +5542,33 @@ pub(crate) struct RebuildScope {
     pub read_node: bool,
 }
 
-/// An absolute write's snapshot, its basis, and its stamp
-/// ([`super::seal::STAMP_SQL`]), read in one statement.
-const SNAPSHOT_AND_STAMP: &str = concat!(
-    "select pg_catalog.pg_current_snapshot() as __snap, ",
-    super::seal::stamp_sql!(),
-    " as __seg"
-);
+/// The select of an absolute write's snapshot, its basis (`snapshot`, a
+/// `pg_snapshot` expression), and its stamp ([`super::seal::STAMP_SQL`]),
+/// read in one statement.
+fn snapshot_and_stamp(snapshot: &str) -> String {
+    format!(
+        "select {snapshot} as __snap, {} as __seg",
+        planted_stamp(super::seal::STAMP_SQL)
+    )
+}
 
-/// [`SNAPSHOT_AND_STAMP`], or without R5's `+ 1` when the `seal_stamp_plus0`
-/// plant is armed.
-fn snapshot_and_stamp() -> std::borrow::Cow<'static, str> {
-    planted_stamp(SNAPSHOT_AND_STAMP)
+/// The snapshot a build stores as its basis: Postgres's own. A build's
+/// transaction writes one definition's target and none of its sources, so
+/// what that snapshot says about the transaction itself is never asked.
+const BUILD_BASIS_SQL: &str = "pg_catalog.pg_current_snapshot()";
+
+/// The snapshot a page's recompute or probe of `plan`'s groups stores as
+/// their basis. It counts the page's own transaction exactly when the page
+/// has already settled the source, so exactly when the read saw the page's
+/// change to it: the page's seam row for that change is weighed against the
+/// basis later. Each side of a `JOIN` is a plan of its own, with its own
+/// source. Outside a page no source is settled and none is written.
+fn page_basis_sql(plan: &GroupTargetPlan, mutations: &TargetMutations) -> &'static str {
+    if mutations.settled(&plan.source) {
+        super::ledger::SNAPSHOT_WITH_OWN_XACT_SQL
+    } else {
+        super::ledger::SNAPSHOT_WITHOUT_OWN_XACT_SQL
+    }
 }
 
 /// `sql`, which holds [`super::seal::STAMP_SQL`] once, or with that stamp's
@@ -6218,7 +6263,10 @@ pub async fn explain_whole_source_reads(
     ))
     .await?;
     let statements = [
-        (plan.recompute_sql(None, Some(plan.source_row())), ""),
+        (
+            plan.recompute_sql(None, Some(plan.source_row()), BUILD_BASIS_SQL),
+            "",
+        ),
         (
             plan.rebuild_sql(None, &RebuildRead::Source),
             REBUILD_PLAN_SETTINGS,
@@ -6282,7 +6330,10 @@ pub async fn explain_probe(pool: &crate::pool::Pool, target: &str) -> Result<Str
     ))
     .await?;
     let rows = txn
-        .query(&format!("explain {}", plan.probe_sql(None)), &[])
+        .query(
+            &format!("explain {}", plan.probe_sql(None, BUILD_BASIS_SQL)),
+            &[],
+        )
         .await?;
     txn.rollback().await?;
     Ok(rows

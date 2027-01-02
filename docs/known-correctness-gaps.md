@@ -61,8 +61,6 @@ self-check` runs it from the CLI.
 | [A source key equal to the truncate marker across the 0.5.0 upgrade](#a-source-key-equal-to-the-truncate-marker-across-the-050-upgrade) | `self_check` | closed from 0.5.0 on |
 | [A `char(n)` copy trimmed by 0.4.x, after the upgrade](#a-charn-copy-trimmed-by-04x-after-the-upgrade) | `self_check` | repaired by `request_backfill` |
 | [An aggregate's `REGEXP_COUNT` from before 0.6.0, after the upgrade](#an-aggregates-regexp_count-from-before-060-after-the-upgrade) | `self_check` | repaired by `request_backfill` |
-| **Apply order inside a page** | | |
-| [A chained aggregate recomputed before its upstream in the same page](#a-chained-aggregate-recomputed-before-its-upstream-in-the-same-page) | `self_check` | [#2544](https://github.com/salesforce-misc/trellis/issues/2544) |
 
 Some gaps need a change made, or made and undone, "within one pass" or
 "between two passes". The staging worker runs a reconcile pass every 5 seconds
@@ -816,31 +814,6 @@ A field that counts in a `GROUP BY` column itself was wrong from the build on.
 **Repair:** `request_backfill` the definition's source.
 
 **Ends with:** repaired by that backfill; no new damage from 0.6.0 on.
-
-## Apply order inside a page
-
-<a id="chained-aggregate-recomputed-before-upstream"></a>
-
-### A chained aggregate recomputed before its upstream in the same page
-
-**When:** an aggregate reads another definition's target, one drain page
-writes both, the page applies the aggregate first, and that page recomputes
-one of the aggregate's groups instead of applying a delta (for example, the
-group's current `MIN` or `MAX` row goes away). A page applies 1-1 targets,
-then aggregates, then `JOIN` targets, by target name within each kind, so an
-aggregate over a `JOIN` target always applies first, and an aggregate over
-another aggregate does when its name sorts first.
-
-**What goes wrong:** the recompute reads the upstream group without the
-page's change to it, but records a basis that counts the page's own
-transaction. The page's change for that group is then refused as already
-counted. The group stays wrong until its next recompute.
-
-**Detected by:** `self_check`.
-
-**Repair:** `PAUSE TRANSFORM` then `RESUME TRANSFORM` the aggregate.
-
-**Ends with:** [#2544](https://github.com/salesforce-misc/trellis/issues/2544).
 
 ## Repairing a gap
 

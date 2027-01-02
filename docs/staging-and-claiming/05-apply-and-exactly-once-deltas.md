@@ -226,13 +226,14 @@ image; Phase 3 settles each 1-1 target's records in one pass:
 2. **The Re-derive read (I1).** The Re-derived keys' source rows, each a
    jsonb object of its columns' text as an image is, and
    `pg_current_snapshot()`, in one statement, after the lock. A key with no
-   row is a delete. Inside the page that snapshot counts the page's own
-   transaction as committed once a later one has, but the read saw only the
-   page's writes before it. So unless the source is a target the page has
-   already settled (a truncate's clear doesn't count), the snapshot lists the
-   page's own transaction as in progress: the page's seam row for the key
-   then applies, re-applying the same image at worst. A 1-1 `JOIN`'s `R` and
-   `M` reads follow the same rule.
+   row is a delete. That snapshot counts the page's own transaction as
+   committed once a later one has completed, whatever the read saw. The read
+   saw the page's change to the source only if the page has already settled
+   the source, a target, its truncate clear included. If it hasn't, the
+   snapshot lists the page's own transaction as in progress, so the page's
+   seam row for the key applies. If it has, that row re-applies the same image
+   at worst. A 1-1 `JOIN`'s `R` and `M` reads follow the same rule; a group's
+   basis is [stricter](group-basis.md#absolute-writes).
 3. **The entries (I2).** A Re-derive sets the entry's `__basis` to the read's
    snapshot and leaves `__applied_lsn` alone. An Apply applies only
    if the I2 test above passes; it
@@ -533,9 +534,8 @@ rest (or an upsert that does both).
 | Fuse gate (`transform_fuse_gate`) | upsert | id | An eviction |
 | Definition rows (`transform_definitions`) | `FOR KEY SHARE`, `FOR SHARE`, `FOR NO KEY UPDATE` or `FOR UPDATE` | id | `KEY SHARE`: a fan-out chunk, a plan job before it enqueues chunks, a GC batch (`NOWAIT`). `SHARE`: a define, the definitions whose targets it reads, so a build's start or a pause waits for it. `NO KEY UPDATE`: an eviction, a release, a re-type. `UPDATE`: a pause (every row a transaction pauses, first), a resume, a drop, an edit, a build's or a rebuild's start, a chunk's failure, the capture pass's drift check (every reader of its table, first) |
 | Build chunks (`backfill_chunks`) | `FOR KEY SHARE` or `FOR UPDATE` | id | `KEY SHARE`: a chunk's claim fence. `UPDATE`: a resume, a drop (its cascade), a chunk's failure; a claim and a reclaim `SKIP LOCKED`, which never wait |
-| Truncate clears, 1-1 targets' then aggregate targets' | `ACCESS EXCLUSIVE` on the ledger or hidden table, then its `TRUNCATE`, or a `DELETE` where rows stay; the truncate floor upserted, the target's rows deleted | target | A page that carries a `TRUNCATE` |
-| 1-1 targets, in target order: entries, then rows | entries insert-then-lock `FOR UPDATE`; rows `FOR UPDATE` | entry key; target key | A page; a build chunk and a sweep batch (entries, then one statement writes the rows) |
-| Aggregate targets, in target order: hidden groups, then visible rows | insert-then-lock; upsert | group columns | A page, a build |
+| 1-1 targets, in target order: a truncate's clear, entries, then rows | clear: `ACCESS EXCLUSIVE` on the ledger, then its `TRUNCATE`, or a `DELETE` where rows stay; the truncate floor upserted, the target's rows deleted. Entries insert-then-lock `FOR UPDATE`; rows `FOR UPDATE` | entry key; target key | A page; a build chunk and a sweep batch (entries, then one statement writes the rows) |
+| Aggregate targets, in target order: a truncate's clear, hidden groups, then visible rows | clear: as for a 1-1 target, on the hidden table. Groups insert-then-lock; rows upserted | group columns | A page, a build |
 | `JOIN` targets, in target order: lock row, `J`, `P` and `M` cells, `T` | lock row `FOR SHARE`, `FOR UPDATE` with a `TRUNCATE`; `J` insert-then-lock `FOR UPDATE`; cells and `T` insert-then-lock | join columns; group columns | A page, a build |
 | A page's definition rows, then its parked rows (`poison_held`) | definition rows as above; parked rows upserted | id; `(transform_id, src_table, key)` | A page: `KEY SHARE` for each definition it parks a quarantined key's change for and each 1-1 `JOIN` target that may hold a row, `UPDATE` for each 1-1 `JOIN` whose `b` it truncates, then its parks. A group-basis build's last transaction: its target's readers `UPDATE`, after its groups. Exception: a page takes its definition rows in one id order but one statement per run of ids that share a mode, since Postgres can't mix lock modes in one statement and taking them all `FOR UPDATE` would serialize pages |
 | 1-1 `JOIN` targets, in target order: lock row, `J`, `R`, `M`, target rows | lock row as for `JOIN`; `J`, `R` and `M` insert-then-lock `FOR UPDATE`; fan-out markers and target rows `FOR UPDATE` | `J` `(position, key)`; `R` entry key; `M` `(position, id)`; markers and target rows none, since every writer of a marker holds its key's `J` row and every writer of a target row its `R` entry | A page (its markers after `M`), a build step, a fan-out chunk (one key's `J`, its marker, then `R`) |
