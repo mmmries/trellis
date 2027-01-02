@@ -340,6 +340,19 @@ STATEMENT:  lock table "public"."mm" in access exclusive mode"#,
 CONTEXT:  while deleting tuple (0,1) in relation "capture_baselines"
 STATEMENT:  delete from capture_baselines where table_name = $1"#,
     },
+    Allowed {
+        why: Expected(
+            "an operator's pause of a column reaches the columns that read it; a column that \
+             pauses by itself says so on a line of its own",
+        ),
+        rule: Engine {
+            target: "trellis::staging::quarantine",
+            message: "column paused via cascade from an upstream pause",
+            fields: "column=* transform=* upstream_column=* upstream_transform=*",
+        },
+        sample: "WARN trellis::staging::quarantine: column paused via cascade from an upstream \
+                 pause {column=total transform=t3_r0 upstream_column=C4 upstream_transform=t3_r0}",
+    },
     partition_read(
         "55P03",
         "canceling statement due to lock timeout",
