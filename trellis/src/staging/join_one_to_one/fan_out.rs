@@ -13,7 +13,8 @@
 //!   marker's cursor and advances it, or deletes the marker after the key's
 //!   last entry.
 //! - **A `TRUNCATE`** of any of the definition's tables deletes its markers
-//!   at every position ([`clear_all`]).
+//!   at every position ([`clear_all`]), except one of `a` alone that keeps
+//!   rows.
 //!
 //! A chunk's lock order is the page's: the version fences of every table,
 //! the definition's row `FOR KEY SHARE` (a chunk may hold a row in
