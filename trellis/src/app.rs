@@ -2538,11 +2538,11 @@ const CAPTURE_REASONS_COLUMNS: &str = "\
           where r.transform_id = cf.transform_id order by r.position desc) as capture_reasons, \
     cf.resume_outcome as capture_resume_outcome";
 
-/// How long a wait for a table's lock lasts before [`Trellis::status`]
-/// reports it on a definition that isn't itself waiting for capture. Beside
-/// write transactions of a few seconds, a pass routinely waits tens of
-/// seconds and then succeeds. Zero would report every wait, and
-/// [`Duration::MAX`] none.
+/// How long passes have to find a table's lock taken before
+/// [`Trellis::status`] reports the wait on a definition that isn't itself
+/// waiting for capture. Beside write transactions of a few seconds, a pass
+/// routinely waits tens of seconds and then succeeds. Zero would report every
+/// wait, and [`Duration::MAX`] none.
 const LONG_CAPTURE_WAIT: Duration = Duration::from_secs(60);
 
 /// The columns [`capture_wait`] and [`capture_holdup_failure`] read, joined
@@ -2550,7 +2550,7 @@ const LONG_CAPTURE_WAIT: Duration = Duration::from_secs(60);
 const CAPTURE_HOLDUP_COLUMNS: &str = "\
     hw.table_name as wait_table, hw.operation as wait_operation, hw.lock_mode as wait_lock_mode, \
     hw.since as wait_since, hw.observed_at as wait_observed_at, hw.blockers as wait_blockers, \
-    pg_catalog.date_part('epoch', pg_catalog.now() - hw.since) as wait_seconds, \
+    pg_catalog.date_part('epoch', hw.observed_at - hw.since) as wait_seconds, \
     hf.table_name as holdup_table, hf.since as holdup_since, hf.error as holdup_error, \
     hf.columns as holdup_columns";
 
@@ -2571,7 +2571,9 @@ fn capture_holdup_join() -> String {
 
 /// The lock wait in a row of [`Trellis::status`]'s query
 /// ([`CAPTURE_HOLDUP_COLUMNS`]), or `None` where the definition isn't
-/// `stuck` on capture and the wait is shorter than [`LONG_CAPTURE_WAIT`].
+/// `stuck` on capture and the wait is shorter than [`LONG_CAPTURE_WAIT`]. It
+/// lasts up to the latest pass that saw it, not up to now: with no staging
+/// worker running, one its last pass had just met isn't long.
 fn capture_wait(row: &tokio_postgres::Row, stuck: bool) -> Option<CaptureWait> {
     let table = row.get::<_, Option<String>>("wait_table")?;
     let lasted: f64 = row.get("wait_seconds");

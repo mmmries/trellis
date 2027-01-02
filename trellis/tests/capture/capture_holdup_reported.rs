@@ -3,7 +3,7 @@
 //! picks up no new partition either, so a `live` target can be wrong until one
 //! succeeds: `status()` says so on every reader that isn't frozen.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use testkit::{TestCluster, TestDatabase};
 use tokio_postgres::Client;
@@ -144,6 +144,18 @@ impl Lab {
             .iter()
             .map(|row| row.get(0))
             .collect()
+    }
+
+    /// When the trouble recorded for `table` began.
+    async fn held_up_since(&self, table: &str) -> SystemTime {
+        self.raw
+            .query_one(
+                "select since from capture_holdups where table_name = $1",
+                &[&table],
+            )
+            .await
+            .expect("a recorded holdup")
+            .get(0)
     }
 
     /// Makes the wait recorded for `table` one that began `seconds` ago.
@@ -375,6 +387,85 @@ async fn a_wait_for_a_lock_shows_on_a_live_reader_once_it_has_lasted() {
             "{target}"
         );
     }
+}
+
+/// Passes that wait for one writer and then fail on another role's leaf, by
+/// turns, never leave the table captured: the wait is as long as all of it.
+#[tokio::test]
+async fn a_wait_that_alternates_with_a_failure_lasts_from_the_first_of_them() {
+    let mut lab = Lab::live(Source::Partitioned, &[sum("s", "b")]).await;
+    run(
+        &lab.admin,
+        "create table public.t_2 partition of public.t for values in (2); \
+         insert into public.t_2 values (50, 2, 50, 50)",
+    )
+    .await;
+    let write = "begin; insert into public.t_0 values (40, 0, 40, 40)";
+    run(&lab.admin, write).await;
+    lab.passes(1).await;
+    lab.waiting_for("public.t", 61.0).await;
+    let began = lab.held_up_since("public.t").await;
+
+    run(&lab.admin, "rollback").await;
+    lab.passes(1).await;
+    let failure = lab.status("s").await.capture_failure;
+    assert_eq!(failure.map(|f| f.detected_at), Some(began));
+
+    run(&lab.admin, write).await;
+    lab.passes(1).await;
+    let status = lab.status("s").await;
+    assert_eq!(status.capture_failure, None);
+    let wait = status.capture_wait.expect("a minute without capture");
+    assert_eq!(wait.waiting_since, began);
+}
+
+/// A wait to uninstall capture nothing read isn't trouble of the reader that
+/// comes next, whose own wait is counted from its first attempt.
+#[tokio::test]
+async fn a_new_reader_s_wait_doesn_t_count_the_uninstall_s() {
+    let mut lab = Lab::live(Source::Plain, &[sum("s", "b")]).await;
+    lab.apply("PAUSE TRANSFORM s").await;
+    run(
+        &lab.admin,
+        "begin; insert into public.t values (60, 1, 60, 60)",
+    )
+    .await;
+    lab.passes(1).await;
+    lab.waiting_for("public.t", 300.0).await;
+    let uninstall = lab.held_up_since("public.t").await;
+
+    lab.apply(&sum("later", "c")).await;
+    lab.passes(1).await;
+    let wait = lab.status("later").await.capture_wait.expect("a wait");
+    assert_eq!(wait.operation, "widen");
+    assert!(wait.waiting_since > uninstall + Duration::from_secs(200));
+}
+
+/// Nothing retries a lock while no staging worker runs, so a wait its last
+/// pass had just met doesn't grow into a long one.
+#[tokio::test]
+async fn a_wait_is_as_long_as_passes_saw_it() {
+    let mut lab = Lab::live(Source::Partitioned, &[sum("s", "b")]).await;
+    run(
+        &lab.raw,
+        "create table public.t_2 partition of public.t for values in (2)",
+    )
+    .await;
+    run(
+        &lab.admin,
+        "begin; insert into public.t_2 values (50, 2, 50, 50)",
+    )
+    .await;
+    lab.passes(1).await;
+    run(
+        &lab.raw,
+        "update capture_holdups set since = since - interval '1 hour', \
+             observed_at = observed_at - interval '1 hour'",
+    )
+    .await;
+    assert_eq!(lab.status("s").await.capture_wait, None);
+    lab.passes(1).await;
+    assert!(lab.status("s").await.capture_wait.is_some());
 }
 
 /// A `JOIN` reads two tables. Its status has the longest wait on either, so

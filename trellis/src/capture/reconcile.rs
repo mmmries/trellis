@@ -1003,9 +1003,12 @@ pub async fn installed_tables(
 // What holds each table's capture back: `capture_holdups`
 // ---------------------------------------------------------------------
 
-/// Records `wait` in `capture_holdups`, replacing any failure, and keeping
-/// the first pass's `waiting_since` while the same operation keeps waiting.
-/// Returns what it recorded. The blockers are stored as the lines
+// `since` is when a pass first found the table held up, whatever held it up
+// then: a table that waits and fails by turns is captured at neither. Only an
+// uninstall's wait doesn't count towards what a later reader needs.
+
+/// Records `wait` in `capture_holdups`, replacing any failure. Returns what
+/// it recorded, with the `since` kept. The blockers are stored as the lines
 /// [`crate::CaptureWait::blockers`] reports.
 async fn remember_wait(
     client: &impl GenericClient,
@@ -1022,9 +1025,10 @@ async fn remember_wait(
                  (table_name, since, operation, lock_mode, observed_at, blockers) \
              values ($1, $2, $3, $4, $5, $6) \
              on conflict (table_name) do update set \
-                 since = case when h.operation = excluded.operation \
-                              then least(h.since, excluded.since) \
-                              else excluded.since end, \
+                 since = case when h.operation = 'uninstall' \
+                                   and excluded.operation <> 'uninstall' \
+                              then excluded.since \
+                              else least(h.since, excluded.since) end, \
                  operation = excluded.operation, lock_mode = excluded.lock_mode, \
                  observed_at = excluded.observed_at, blockers = excluded.blockers, \
                  error = null, columns = null \
@@ -1043,9 +1047,7 @@ async fn remember_wait(
     Ok(wait)
 }
 
-/// Records `table`'s failure in `capture_holdups`, replacing any wait, and
-/// keeping the first pass's `since` while it keeps failing with the same
-/// error.
+/// Records `table`'s failure in `capture_holdups`, replacing any wait.
 async fn remember_failure(
     client: &impl GenericClient,
     table: &str,
@@ -1061,8 +1063,8 @@ async fn remember_failure(
             "insert into capture_holdups as h (table_name, since, error, columns) \
              values ($1, pg_catalog.clock_timestamp(), $2, $3) \
              on conflict (table_name) do update set \
-                 since = case when h.error = excluded.error then h.since \
-                              else excluded.since end, \
+                 since = case when h.operation = 'uninstall' then excluded.since \
+                              else h.since end, \
                  error = excluded.error, columns = excluded.columns, \
                  operation = null, lock_mode = null, observed_at = null, blockers = null",
             &[&table, &error, &columns],
