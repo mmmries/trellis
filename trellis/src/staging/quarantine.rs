@@ -1564,11 +1564,12 @@ async fn isolate_and_evict_probing(
                     // column fuse that trips mid-isolation pauses the column
                     // for the probes after it.
                     let canonical = canonical_srcs.get(pool, &change.src_table).await?;
-                    attribute_column_failure(pool, &canonical, change, &err).await?;
+                    let by_column =
+                        attribute_column_failure(pool, &canonical, change, &err).await?;
                     let readers = catalog::transforms_for_source(pool, &canonical)
                         .await?
                         .len();
-                    bisector.reserve(attribution_probes(readers, pinned == 0));
+                    bisector.reserve(attribution_probes(readers, pinned, by_column));
                     pinned += 1;
                 }
                 ProbeVerdict::Failed(err)
@@ -2018,17 +2019,25 @@ async fn probe_shares(
     })
 }
 
-/// How many probes the search leaves [`attribute`] for a record it pinned,
-/// whose table `readers` definitions read: one per reader, which finds the
-/// ones it fails in alone. The `first` record gets the most `attribute` can
-/// take, a failure only several readers reproduce together, so that one record
-/// at least is attributed in full.
-fn attribution_probes(readers: usize, first: bool) -> usize {
-    match (readers, first) {
+/// How many probes the search leaves [`attribute`] for a record it pinned
+/// after `pinned` others, whose table `readers` definitions read: one per
+/// reader, which finds the ones it fails in alone. The first record gets the
+/// most `attribute` can take, a failure only several readers reproduce
+/// together, so that one record at least is attributed in full.
+///
+/// A record a column's fuse counted (`by_column`) fails in that column's
+/// definition alone, so the first needs no more than one per reader. The ones
+/// after it get none until that fuse could have tripped: stopping the search
+/// short of it would hold whole keys for a field that should pause by itself.
+fn attribution_probes(readers: usize, pinned: usize, by_column: bool) -> usize {
+    const COLUMN_FUSE: usize = DEFAULT_COLUMN_DEATH_THRESHOLD as usize;
+    match (readers, pinned) {
         (0 | 1, _) => 0,
-        (2, true) => 3,
-        (_, true) => 2 * readers + 1,
-        (_, false) => readers,
+        (_, 0) if by_column => readers,
+        (_, 1..COLUMN_FUSE) if by_column => 0,
+        (2, 0) => 3,
+        (_, 0) => 2 * readers + 1,
+        _ => readers,
     }
 }
 
@@ -2579,7 +2588,7 @@ async fn quarantine_if_crossed(
 /// in and charges each toward that pair's fuse, if `err` is a data exception
 /// (SQLSTATE class 22, `one_to_one_render::is_data_exception`). Anything
 /// else (a DDL/key-shape failure, a constraint on the target) is left to the
-/// row-level fuse.
+/// row-level fuse. Returns whether it named any.
 ///
 /// The per-field probe names the pairs: each
 /// [`crate::defs::ast::KeySpace::OneToOne`] definition reading `src_table`
@@ -2593,9 +2602,9 @@ async fn attribute_column_failure(
     src_table: &str,
     change: &FoldedChange,
     err: &ApplyError,
-) -> Result<(), ApplyError> {
+) -> Result<bool, ApplyError> {
     if !super::one_to_one_render::is_data_exception(err) {
-        return Ok(());
+        return Ok(false);
     }
     // Qualify first: `transforms_for_source` finds nothing for a bare
     // `src_table` (`qualified_src_table`).
@@ -2606,10 +2615,10 @@ async fn attribute_column_failure(
         .filter(|def| matches!(def.def.key_space, KeySpace::OneToOne))
         .collect();
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let Some(image) = super::apply::record_row_image(pool, change).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let columns = {
         let client = pool.get().await?;
@@ -2629,6 +2638,7 @@ async fn attribute_column_failure(
             super::one_to_one_render::failing_fields(&**client, &render, &target_columns, &image)
                 .await?
         };
+    let mut named = false;
         let readers = AliasReaders::of(&def.def);
         let mut explained: HashSet<String> = HashSet::new();
         for (field, _) in &failing {
@@ -2655,7 +2665,7 @@ async fn attribute_column_failure(
             .await?;
         }
     }
-    Ok(())
+    Ok(named)
 }
 
 /// Every column [`super::apply::compute`] must currently exclude from
@@ -2671,6 +2681,7 @@ async fn attribute_column_failure(
 /// committed yet ([`pause_column`] writes the paused field's row before its
 /// cascade runs).
 ///
+            named = true;
 /// The Re-derive build's chunks need the same exclusion: a (re-)executed
 /// chunk must not overwrite a column paused since.
 pub(crate) async fn paused_columns_for(
@@ -7126,20 +7137,23 @@ mod unit_tests {
     /// it pinned: the records attributed afterwards, out of the same limit,
     /// are never none, for any page size and any number of readers one
     /// record's search leaves room for, whether each fails in one reader or
-    /// only in several together.
+    /// only in several together. Records a column's fuse counts also leave the
+    /// search room to pin enough of them to trip it.
     #[test]
     fn bisect_leaves_probes_to_attribute_what_it_pins() {
         for n in [300, 4096, 100_000] {
             let most_readers = MAX_ISOLATION_PROBES - 2 * halvings(n);
             for every in [1, 2, 9, n / 12] {
-                let poisoned: Vec<usize> = (0..n).step_by(every).collect();
-                for (readers, cost) in [
-                    (2, 2),
-                    (2, 3),
-                    (20, 20),
-                    (20, 41),
-                    (most_readers, most_readers),
-                    (most_readers / 2 - 1, most_readers - 1),
+                let failing = (0..n).step_by(every).count();
+                for (readers, cost, by_column) in [
+                    (2, 2, false),
+                    (2, 3, false),
+                    (20, 20, false),
+                    (20, 41, false),
+                    (most_readers, most_readers, false),
+                    (most_readers / 2 - 1, most_readers - 1, false),
+                    (2, 2, true),
+                    (100, 100, true),
                 ] {
                     let mut bisector = Bisector::new(n, MAX_ISOLATION_PROBES, 0);
                     let mut pinned = 0;
@@ -7148,7 +7162,7 @@ mod unit_tests {
                             ProbeVerdict::Clean
                         } else {
                             if run.len() == 1 {
-                                bisector.reserve(attribution_probes(readers, pinned == 0));
+                                bisector.reserve(attribution_probes(readers, pinned, by_column));
                                 pinned += 1;
                             }
                             ProbeVerdict::Failed(())
@@ -7158,14 +7172,17 @@ mod unit_tests {
                     let found = bisector.finish();
                     let attributed = (MAX_ISOLATION_PROBES - found.probes) / cost;
                     let case = format!(
-                        "{n} records, {} fail, {readers} readers, {cost} probes each",
-                        poisoned.len()
+                        "{n} records, {failing} fail, {readers} readers, {cost} probes each, \
+                         by column: {by_column}"
                     );
                     assert!(attributed > 0, "{case}: {} probes searching", found.probes);
                     assert!(
-                        found.exhausted || found.failing.len() == poisoned.len(),
-                        "{case}: {} pinned",
-                        found.failing.len()
+                        found.exhausted || pinned == failing,
+                        "{case}: {pinned} pinned"
+                    );
+                    assert!(
+                        !by_column || pinned >= DEFAULT_COLUMN_DEATH_THRESHOLD as usize,
+                        "{case}: {pinned} pinned"
                     );
                 }
             }

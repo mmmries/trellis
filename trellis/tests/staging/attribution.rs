@@ -406,6 +406,45 @@ fn capture_isolation_finished() -> (tracing::subscriber::DefaultGuard, Finished)
     static KEEP_INTEREST_GLOBAL: LazyLock<tracing::Dispatch> =
         LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     LazyLock::force(&KEEP_INTEREST_GLOBAL);
+/// Many readers, one of them with a field that divides by zero on every row of
+/// the page. The field's own fuse pauses it at its fifth row, so no key is at
+/// fault: what the search leaves for attribution must not stop it before then,
+/// or the rows it did reach would be held for `ratio` whole.
+#[tokio::test]
+async fn a_field_failing_on_many_rows_pauses_alone_however_many_readers_the_table_has() {
+    let copies: Vec<String> = (1..55)
+        .map(|i| format!("TRANSFORM copy_{i} FROM public.t SELECT b AS b"))
+        .collect();
+    let mut definitions = vec!["TRANSFORM ratio FROM public.t SELECT a / b AS r, a AS a"];
+    definitions.extend(copies.iter().map(String::as_str));
+    let mut d = Driver::start(
+        "create table public.t (id integer primary key, a numeric, b numeric); \
+         insert into public.t select i, i, 1 from generate_series(1, 300) i;",
+        &[
+            ("id", ValueType::Numeric),
+            ("a", ValueType::Numeric),
+            ("b", ValueType::Numeric),
+        ],
+        &definitions,
+        &["public.t"],
+    )
+    .await;
+    d.ctl
+        .batch_execute("update public.t set b = 0")
+        .await
+        .expect("make every row divide by zero");
+
+    let (seg, folded) = claimed_page(&mut d).await;
+    isolate_page(&d, seg, &folded, DEFAULT_DEATH_THRESHOLD).await;
+    assert_eq!(
+        d.rows("select transform_table, column_name from column_status")
+            .await,
+        vec!["(ratio,r)"],
+        "the field's fuse pauses it"
+    );
+    assert_eq!(deaths_for(&d).await, Vec::<String>::new(), "no key charged");
+}
+
     let finished = Finished::default();
     let subscriber = tracing_subscriber::registry().with(FinishedLayer(finished.clone()));
     (tracing::subscriber::set_default(subscriber), finished)
