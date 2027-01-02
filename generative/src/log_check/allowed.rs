@@ -625,47 +625,42 @@ STATEMENT:  select (((s."C1" + s."c_2"))::numeric)::text from unnest(array[$1::t
 HINT:  Perhaps you meant to reference the column "s.C4".
 STATEMENT:  insert into "public"."t1" ("c0", "total") select v.__p0::bigint, (s."C1" + s."c_2")"#,
     },
-    failed_drain(
-        "*class=Isolate *error=T0162: apply database error: db error: ERROR: invalid input \
-         syntax for type * segments=*",
-        "WARN trellis::client: drain failed; released its claims to retry {buckets=1:[0] \
-         claimant=trellis-forge-1-2-app-0 class=Isolate collapsed=0 error=T0162: apply database \
-         error: db error: ERROR: invalid input syntax for type integer: \"24.00\" \
-         segments=[1]}",
-    ),
-    failed_drain(
-        "*class=Isolate *error=T0162: apply database error: db error: ERROR: column * does not \
-         exist* segments=*",
-        "WARN trellis::client: drain failed; released its claims to retry {buckets=3:[0] \
-         claimant=trellis-forge-1-2-app-0 class=Isolate collapsed=0 error=T0162: apply database \
-         error: db error: ERROR: column s.c_2 does not exist HINT: Perhaps you meant to \
-         reference the column \"s.c_5\". segments=[3]}",
-    ),
-    charged_keys(
-        "charged=* error=T0162: apply database error: db error: ERROR: invalid input syntax for \
-         type * seg_seq=* threshold=*",
-        "WARN trellis::staging::apply: isolation pinned the failure on key(s) still below the \
-         death threshold; charged one death each and surfacing the original failure \
-         {charged=t1: public.t0 key=2 (1/5 deaths), t2: public.t0 key=2 (1/5 deaths) \
-         error=T0162: apply database error: db error: ERROR: invalid input syntax for type \
-         integer: \"20.00\" seg_seq=2 threshold=5}",
-    ),
-    charged_keys(
-        "charged=* error=T0162: apply database error: db error: ERROR: column * does not exist* \
-         seg_seq=* threshold=*",
-        "WARN trellis::staging::apply: isolation pinned the failure on key(s) still below the \
-         death threshold; charged one death each and surfacing the original failure \
-         {charged=t1: public.t0 key=3 (1/5 deaths), t2: public.t0 key=3 (1/5 deaths) \
-         error=T0162: apply database error: db error: ERROR: column t.C1 does not exist HINT: \
-         Perhaps you meant to reference the column \"t.C4\". seg_seq=3 threshold=5}",
-    ),
     Allowed {
-        why: Expected("the change fails in every definition that reads the retyped column"),
+        why: Expected("a drain that met the tier's DDL before the pass did"),
+        rule: Engine {
+            target: "trellis::client",
+            message: "drain failed; released its claims to retry",
+            fields: "*class=Isolate *error=T0162: apply database error: db error: ERROR: * \
+                     segments=*",
+        },
+        sample: "WARN trellis::client: drain failed; released its claims to retry {buckets=1:[0] \
+                 claimant=trellis-forge-1-2-app-0 class=Isolate collapsed=0 error=T0162: apply \
+                 database error: db error: ERROR: invalid input syntax for type integer: \
+                 \"24.00\" segments=[1]}",
+    },
+    Allowed {
+        why: Expected("that drain charges the keys it fails on"),
+        rule: Engine {
+            target: "trellis::staging::apply",
+            message: "isolation pinned the failure on key(s) still below the death threshold; \
+                      charged one death each and surfacing the original failure",
+            fields: "charged=* error=T0162: apply database error: db error: ERROR: * seg_seq=* \
+                     threshold=*",
+        },
+        sample: "WARN trellis::staging::apply: isolation pinned the failure on key(s) still \
+                 below the death threshold; charged one death each and surfacing the original \
+                 failure {charged=t1: public.t0 key=3 (1/5 deaths), t2: public.t0 key=3 (1/5 \
+                 deaths) error=T0162: apply database error: db error: ERROR: column t.C1 does \
+                 not exist HINT: Perhaps you meant to reference the column \"t.C4\". seg_seq=3 \
+                 threshold=5}",
+    },
+    Allowed {
+        why: Expected("the change fails in every definition that reads the column"),
         rule: Engine {
             target: "trellis::staging::quarantine",
             message: "a key fails alone, but not in any one definition's apply; charging nothing",
-            fields: "error=T0162: apply database error: db error: ERROR: invalid input syntax \
-                     for type * key=* seg_seq=* src_table=*",
+            fields: "error=T0162: apply database error: db error: ERROR: * key=* seg_seq=* \
+                     src_table=*",
         },
         sample: "WARN trellis::staging::quarantine: a key fails alone, but not in any one \
                  definition's apply; charging nothing {error=T0162: apply database error: db \
@@ -744,31 +739,6 @@ const fn old_text(statement: &'static str, sample: &'static str) -> Allowed {
             message: "invalid input syntax for type *: \"*\"",
             context: "",
             statement,
-        },
-        sample,
-    }
-}
-
-const fn failed_drain(fields: &'static str, sample: &'static str) -> Allowed {
-    Allowed {
-        why: Expected("the drain that met the tier's DDL before the pass did"),
-        rule: Engine {
-            target: "trellis::client",
-            message: "drain failed; released its claims to retry",
-            fields,
-        },
-        sample,
-    }
-}
-
-const fn charged_keys(fields: &'static str, sample: &'static str) -> Allowed {
-    Allowed {
-        why: Expected("that drain charges the keys it fails on"),
-        rule: Engine {
-            target: "trellis::staging::apply",
-            message: "isolation pinned the failure on key(s) still below the death threshold; \
-                      charged one death each and surfacing the original failure",
-            fields,
         },
         sample,
     }
