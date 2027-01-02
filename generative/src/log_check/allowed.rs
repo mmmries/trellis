@@ -722,10 +722,10 @@ STATEMENT:  select distinct __trellis_ring::text from (select s."c6_"::numeric a
     },
 ];
 
-/// An aggregate's rebuild casts the images the ring still holds from before a
-/// retype to the new type.
-const OLD_IMAGES_FAIL_A_REBUILD: &str = "each failure is charged, so a ring that holds the images past the fifth attempt pauses a \
-     definition the pass rebuilds because it is still valid";
+/// An aggregate's rebuild, or the build its `RESUME` starts, casts the images
+/// the ring holds from before a retype to the new type.
+const OLD_IMAGES_FAIL_A_REBUILD: &str = "each failure is charged, so an open transaction that keeps those images in the ring for \
+     some 12 seconds pauses a definition that is still valid";
 
 /// A drain that reads a change captured before the tier retyped a column: the
 /// image holds the old type's text, until the pass pauses or rebuilds what
