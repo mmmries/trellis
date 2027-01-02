@@ -676,6 +676,36 @@ STATEMENT:  with sg as (select 1) select 1"#,
                  paused=[\"t1\"] seg_seq=4}",
     },
     Allowed {
+        why: Expected(
+            "a target's trigger is refused a table no definition names, so there is nothing to \
+             pause; the page is held up until the trigger goes",
+        ),
+        rule: Engine {
+            target: "trellis::client",
+            message: "drain failed; released its claims to retry",
+            fields: "*class=Halting * error=T0162: apply database error: db error: ERROR: \
+                     permission denied for * segments=*",
+        },
+        sample: "WARN trellis::client: drain failed; released its claims to retry {buckets=4:[0] \
+                 claimant=trellis-forge-185227-cddba548f36e05c1-app-0 class=Halting collapsed=0 \
+                 error=T0162: apply database error: db error: ERROR: permission denied for table \
+                 gen_refused segments=[4]}",
+    },
+    Allowed {
+        why: Expected("the tier revokes a schema's `USAGE`"),
+        rule: Engine {
+            target: "trellis::staging::halt",
+            message: "the staging pass halted every definition reading or writing a table in a \
+                      schema its role lacks USAGE on; paused them until resumed, and leaving \
+                      those tables out",
+            fields: "paused=* refused=*",
+        },
+        sample: "ERROR trellis::staging::halt: the staging pass halted every definition reading \
+                 or writing a table in a schema its role lacks USAGE on; paused them until \
+                 resumed, and leaving those tables out {paused=[\"t1\", \"t2\"] \
+                 refused={\"public.t0\", \"public.t1\", \"public.t2\"}}",
+    },
+    Allowed {
         why: Expected("so does a refused read of a source"),
         rule: Engine {
             target: "trellis::staging::schema_change",
@@ -808,6 +838,18 @@ STATEMENT:  insert into "public"."iso_d" ("id", "n") select 1, 7"#,
                  error: ERROR: division by zero src_table=public.t0 transform=t0}",
     },
     Allowed {
+        why: Expected("a 1-1 `JOIN` holds the row by itself, in a page or in a fan-out"),
+        rule: Engine {
+            target: "trellis::staging::join_one_to_one::held",
+            message: "holding a row of a 1-1 JOIN's FROM table in quarantine: a field fails on *",
+            fields: "*last_error=T0162: apply database error: db error: ERROR: division by zero*",
+        },
+        sample: "WARN trellis::staging::join_one_to_one::held: holding a row of a 1-1 JOIN's FROM \
+                 table in quarantine: a field fails on the row its change writes; the page \
+                 applies every other change {key=3 last_error=T0162: apply database error: db \
+                 error: ERROR: division by zero src_table=public.ja transform=public.j0}",
+    },
+    Allowed {
         why: Expected("the page that holds it is applied again without it"),
         rule: Engine {
             target: "trellis::staging::apply",
@@ -839,6 +881,17 @@ STATEMENT:  insert into "public"."iso_d" ("id", "n") select 1, 7"#,
         },
         sample: "WARN trellis::staging::quarantine: whole-transform fuse tripped; quarantining \
                  {poisoned_count=5 transform=t1}",
+    },
+    Allowed {
+        why: Expected("so do enough held rows of a `JOIN`'s field, for that field"),
+        rule: Engine {
+            target: "trellis::staging::quarantine",
+            message: "column fuse tripped; pausing it and cascading the pause to its dependents",
+            fields: "column=* last_error=division by zero transform=*",
+        },
+        sample: "WARN trellis::staging::quarantine: column fuse tripped; pausing it and cascading \
+                 the pause to its dependents {column=raised last_error=division by zero \
+                 transform=j0}",
     },
     Allowed {
         why: Expected("a build meets the same row"),
