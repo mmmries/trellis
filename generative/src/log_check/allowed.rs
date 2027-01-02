@@ -784,6 +784,22 @@ STATEMENT:  select ("c_8") from "public"."t1""#,
          exists at that name {table=public.t0 transform_id=1}",
     ),
     Allowed {
+        why: Expected(
+            "a `RESUME` that waits for its upstream is refused once the upstream is live, and \
+             the judge checks with which code",
+        ),
+        rule: Engine {
+            target: "trellis::staging::quarantine",
+            message: "a requested resume ended: the resume was refused: define would refuse the \
+                      definition as the schema stands now: T0*",
+            fields: "transform_id=*",
+        },
+        sample: "WARN trellis::staging::quarantine: a requested resume ended: the resume was \
+                 refused: define would refuse the definition as the schema stands now: T0062: \
+                 definition failed validation: ON joins on ja.t (numeric(16,2)). Fix that and \
+                 resume it again, or drop the definition and define it again {transform_id=2}",
+    },
+    Allowed {
         why: Expected("the tier rewrites a column's values with DDL, which fires no trigger"),
         rule: Engine {
             target: "trellis::capture::baseline",

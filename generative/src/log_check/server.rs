@@ -35,8 +35,7 @@ pub enum SessionKind {
     App,
     /// The harness: its reads, the oracle, an operator's SQL.
     Harness,
-    /// A server process with no client: autovacuum, a parallel worker, the
-    /// postmaster.
+    /// A server process with no client: autovacuum, the postmaster.
     Background,
 }
 
@@ -168,9 +167,17 @@ const SEVERITIES: [&str; 3] = ["ERROR", "FATAL", "PANIC"];
 /// `deadlock_detected`.
 pub const DEADLOCK: &str = "40P01";
 
+/// `%b` of a parallel worker, and the `CONTEXT` of the error its leader raises
+/// for it.
+const PARALLEL_WORKER: &str = "parallel worker";
+
 /// Every error in `log`, in order. One without [`testkit::LOG_LINE_PREFIX`]
 /// (a run that sets another) is an error of no session, which no case can
 /// disown.
+///
+/// A parallel worker's are left out. The session it works for raises each one
+/// again, or has ended the query with an error of its own, and then the worker
+/// only says that it was cut short.
 pub fn parse(log: &str) -> Vec<ServerError> {
     let mut errors: Vec<ServerError> = Vec::new();
     // Who connected on each pid, and where the log says so: pids come round.
@@ -230,7 +237,7 @@ pub fn parse(log: &str) -> Vec<ServerError> {
                 .or_default()
                 .push((start, session));
         }
-        let error = severity.is_some() || is_crash(value);
+        let error = severity.is_some_and(|s| !is_workers(&session, s, value)) || is_crash(value);
         field = error.then_some("");
         if error {
             errors.push(ServerError {
@@ -243,6 +250,11 @@ pub fn parse(log: &str) -> Vec<ServerError> {
                 text: line.to_string(),
                 offset: start,
             });
+        }
+    }
+    for error in &mut errors {
+        if let Some(own) = error.context.strip_suffix(PARALLEL_WORKER) {
+            error.context = own.trim_end().to_string();
         }
     }
     for error in errors.iter_mut().filter(|e| e.sqlstate == DEADLOCK) {
@@ -267,6 +279,15 @@ impl ServerError {
             _ => {}
         }
     }
+}
+
+/// Whether an error is a parallel worker's. One ended while it takes over its
+/// leader's settings logs with the default `log_line_prefix`.
+fn is_workers(session: &Session, severity: &str, message: &str) -> bool {
+    severity != "PANIC"
+        && (session.backend == PARALLEL_WORKER
+            || session.backend.is_empty()
+                && message.starts_with("terminating background worker \"parallel worker\" "))
 }
 
 /// The postmaster's line on a server process a signal killed. It is a `LOG`,
@@ -308,6 +329,37 @@ mod tests {
             "00000",
             &format!("LOG:  connection authorized: user=u database=d-1 application_name={app}"),
         )
+    }
+
+    /// As PostgreSQL 17 logs them.
+    #[test]
+    fn a_parallel_workers_error_is_its_leaders() {
+        let worker = "2027-01-02 01:01:21.187 PST [7] backend=parallel worker db= user= app=";
+        let leader = "2027-01-02 01:01:21.221 PST [8] backend=client backend db=d-1 user=u \
+                      app=trellis state=22012";
+        let log = format!(
+            "2027-01-02 09:01:21.186 GMT [6] FATAL:  terminating background worker \"parallel \
+             worker\" due to administrator command\n\
+             {worker} state=57P01 FATAL:  terminating background worker \"parallel worker\" due \
+             to administrator command\n\
+             {worker} state=55000 ERROR:  could not map dynamic shared memory segment\n\
+             {worker} state=22012 ERROR:  division by zero\n\
+             {worker} state=22012 STATEMENT:  select 1/0\n\
+             {leader} ERROR:  division by zero\n\
+             {leader} CONTEXT:  parallel worker\n\
+             {leader} STATEMENT:  select 1/0\n\
+             {worker} state=XX000 PANIC:  a worker that takes the server down\n"
+        );
+        let errors = parse(&log);
+        let [zero, panic] = &errors[..] else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(zero.session.kind(), SessionKind::Engine);
+        assert_eq!(
+            (zero.context.as_str(), zero.statement.as_str()),
+            ("", "select 1/0")
+        );
+        assert_eq!(panic.session.kind(), SessionKind::Background);
     }
 
     /// Two reports whose lines Postgres wrote whole, one after the other,
