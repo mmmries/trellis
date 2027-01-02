@@ -327,6 +327,19 @@ STATEMENT:  lock table "public"."mm" in share row exclusive mode"#,
         sample: r#"2027-01-02 00:26:57.800 PST [1159759] backend=client backend db=d-1 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
 STATEMENT:  lock table "public"."mm" in access exclusive mode"#,
     },
+    Allowed {
+        why: Expected("and once an attempt holds the table, it waits for nothing else longer"),
+        rule: Server {
+            sqlstate: "55P03",
+            sessions: ENGINE,
+            message: "canceling statement due to lock timeout",
+            context: "while deleting tuple * in relation \"capture_baselines\"",
+            statement: "delete from capture_baselines where table_name = $1",
+        },
+        sample: r#"2027-01-02 07:19:01.661 PST [1150117] backend=client backend db=trellis_test_1144958-3 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
+CONTEXT:  while deleting tuple (0,1) in relation "capture_baselines"
+STATEMENT:  delete from capture_baselines where table_name = $1"#,
+    },
     partition_read(
         "55P03",
         "canceling statement due to lock timeout",
@@ -543,6 +556,17 @@ CONTEXT:  while scanning block 3 of relation "public.t"
         },
         sample: r#"2027-01-01 11:10:52.168 PST [817407] backend=autovacuum worker db= user= app= state=57P01 FATAL:  terminating autovacuum process due to administrator command
 CONTEXT:  while vacuuming block 76 of relation "pg_catalog.pg_attribute""#,
+    },
+    Allowed {
+        why: Expected("and it may have been sent to one that is gone by the time it starts"),
+        rule: Server {
+            sqlstate: "3D000",
+            sessions: BACKGROUND,
+            message: "database * does not exist",
+            context: "",
+            statement: "",
+        },
+        sample: r#"2027-01-02 08:40:30.832 PST [3397198] backend=autovacuum worker db= user= app= state=3D000 FATAL:  database 43060 does not exist"#,
     },
 ];
 
@@ -766,6 +790,18 @@ pub const SOURCE_DDL: &[Allowed] = &[
         },
         sample: r#"2027-01-01 11:09:47.933 PST [812936] backend=client backend db=trellis_test_809365-17 user=trellis_runner app=[unknown] state=42703 ERROR:  column ja.x does not exist at character 9
 STATEMENT:  select ("ja"."x") from "public"."ja" join "public"."jb" on "ja"."k" = "jb"."k""#,
+    },
+    Allowed {
+        why: Expected("a page or a build that met the tier's rename or drop before the pass did"),
+        rule: Server {
+            sqlstate: "42P01",
+            sessions: ENGINE,
+            message: "relation {name} does not exist*",
+            context: "",
+            statement: "*",
+        },
+        sample: r#"2027-01-02 08:29:00.464 PST [2262302] backend=client backend db=trellis_test_2123808-225 user=trellis_runner app=trellis state=42P01 ERROR:  relation "public.t0" does not exist
+STATEMENT:  select a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod) from pg_catalog.pg_attribute a where a.attrelid = $1::text::regclass"#,
     },
     Allowed {
         why: Expected("the oracle reads a table that the tier dropped"),
@@ -1114,6 +1150,32 @@ STATEMENT:  with sg as (select 1) select 1"#,
                  reaches until resumed, and retrying the page without them {error=T0162: apply \
                  database error: db error: ERROR: permission denied for table t1 \
                  paused=[\"t1\"] seg_seq=4}",
+    },
+    Allowed {
+        why: Expected("so does one refused the schema while it reads the target's columns"),
+        rule: Engine {
+            target: "trellis::staging::apply",
+            message: HALTED,
+            fields: "error=T0123: target-table DDL database error: db error: ERROR: permission \
+                     denied for schema public paused=* seg_seq=*",
+        },
+        sample: "ERROR trellis::staging::apply: halting failure; paused every definition it \
+                 reaches until resumed, and retrying the page without them {error=T0123: \
+                 target-table DDL database error: db error: ERROR: permission denied for schema \
+                 public paused=[\"t1\", \"t2\"] seg_seq=4}",
+    },
+    Allowed {
+        why: Expected("a build is refused its source, and retries until it is paused"),
+        rule: Engine {
+            target: "trellis::defs::chunk_queue",
+            message: "backfill chunk failed; retrying it after a backoff",
+            fields: "attempt=* error=*: db error: ERROR: permission denied for * failure=*",
+        },
+        sample: "WARN trellis::defs::chunk_queue: backfill chunk failed; retrying it after a \
+                 backoff {attempt=1 charged=true chunk=the re-derive build's plan chunk_id=2 \
+                 definition_id=2 error=re-derive build step failed: T0159: calculated-field alias \
+                 substitution error: direct backfill database error: db error: ERROR: permission \
+                 denied for table t0 failure=unnarrowable max_charged=5 next_attempt_in_secs=1.0}",
     },
     Allowed {
         why: Expected(
