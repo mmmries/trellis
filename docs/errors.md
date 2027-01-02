@@ -1077,6 +1077,19 @@ the table from the publication and `ALTER SUBSCRIPTION … REFRESH PUBLICATION`,
 or drop the subscription; then `RESUME`. After define:
 [Shape](transforms.md#shape).
 
+### T0261 MissingColumn
+
+Capture needs a column its table no longer has: a transform reads one that
+was renamed or dropped a moment ago. The next pass pauses the transform, and
+its [`capture_failure`](status-reference.md#capture_failure) says what to do.
+After define: [Retype](transforms.md#retype).
+
+### T0262 UnreadableRecord
+
+A newer Trellis release recorded the source's partitions in a form this one
+can't read. The source's readers pause. Roll forward to that release, then
+`RESUME`.
+
 ## Statements on a transform
 
 `PAUSE`, `RESUME`, `ALTER TRANSFORM`, `DROP TRANSFORM` and the other calls that
@@ -1632,9 +1645,11 @@ transform.
 
 [Database error](#database-errors) in a `self_check`.
 
-### T0198 Db
+### T0198 CaptureDb
 
-[Database error](#database-errors) in capture.
+[Database error](#database-errors) in capture. On a
+[`capture_failure`](status-reference.md#capture_failure) of a definition that
+isn't paused, every pass retries it.
 
 ### T0206 Db
 

@@ -240,7 +240,8 @@ async fn a_leaf_trellis_may_not_touch_shows_on_every_reader_that_isn_t_frozen() 
     assert_eq!(failure.kind, CaptureFailureKind::Capture);
     assert_eq!(failure.source_table, "public.t");
     assert!(
-        failure.error.contains("permission denied for table t_2"),
+        failure.error.starts_with("T0198: ")
+            && failure.error.contains("permission denied for table t_2"),
         "{}",
         failure.error
     );
@@ -285,7 +286,7 @@ async fn a_dropped_primary_key_shows_on_a_live_reader() {
         .capture_failure
         .expect("the live reader reports the failure");
     assert!(
-        failure.error.contains("no primary key"),
+        failure.error.starts_with("T0113: ") && failure.error.contains("no primary key"),
         "{}",
         failure.error
     );

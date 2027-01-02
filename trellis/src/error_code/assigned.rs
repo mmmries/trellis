@@ -119,7 +119,7 @@ const ASSIGNED: &[&str] = &[
     "T0110 ValidationError::QualifiedSourceTableNotFound",
     "T0111 ValidationError::QualifiedTargetTableNotFound",
     "T0112 ValidationError::StringAggSeparatorNotLiteral",
-    "T0113 DdlError::NoPrimaryKey",
+    "T0113 SharedCondition::NoPrimaryKey",
     "T0114 DdlError::DeferrablePrimaryKey",
     "T0115 DdlError::KeyOnTrellisTarget",
     "T0116 DdlError::KeyNotBacked",
@@ -204,8 +204,8 @@ const ASSIGNED: &[&str] = &[
     "T0195 SelfCheckError::PageTimedOut",
     "T0196 SelfCheckError::UnreadableJob",
     "T0197 SelfCheckError::Db",
-    "T0198 IntakeError::Db",
-    "T0199 IntakeError::InvalidTableName",
+    "T0198 SharedCondition::CaptureDb",
+    "T0199 SharedCondition::InvalidTableName",
     "T0200 IntakeError::DottedIdentifierComponent",
     "T0201 IntakeError::NoIdentityKey",
     "T0202 ClientError::HeartbeatNotUnderReclaimTtl",
@@ -267,6 +267,8 @@ const ASSIGNED: &[&str] = &[
     "T0258 StagingError::MissingFence",
     "T0259 ApplyError::ReleaseHeldAgain",
     "T0260 Error::DottedInstanceSchema",
+    "T0261 CaptureError::MissingColumn",
+    "T0262 CaptureError::UnreadableRecord",
 ];
 
 /// Every `.rs` file under `src/` but this one, as (path, text): read at test

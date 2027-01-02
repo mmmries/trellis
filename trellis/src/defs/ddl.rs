@@ -315,7 +315,7 @@ impl DdlError {
     /// error's code.
     pub fn error_id(&self) -> ErrorId {
         match self {
-            DdlError::NoPrimaryKey { .. } => ErrorId(113),
+            DdlError::NoPrimaryKey { .. } => SharedCondition::NoPrimaryKey.error_id(),
             DdlError::DeferrablePrimaryKey { .. } => ErrorId(114),
             DdlError::KeyOnTrellisTarget { .. } => ErrorId(115),
             DdlError::KeyNotBacked { .. } => ErrorId(116),

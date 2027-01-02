@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use crate::error_code::{self, ErrorCode, ErrorId};
+use crate::error_code::{self, ErrorCode, ErrorId, SharedCondition};
 use crate::staging::StagingError;
 
 /// Failure modes of the intake helpers.
@@ -70,8 +70,8 @@ impl IntakeError {
     pub fn error_id(&self) -> ErrorId {
         match self {
             IntakeError::Staging(err) => err.error_id(),
-            IntakeError::Db(..) => ErrorId(198),
-            IntakeError::InvalidTableName(..) => ErrorId(199),
+            IntakeError::Db(..) => SharedCondition::CaptureDb.error_id(),
+            IntakeError::InvalidTableName(..) => SharedCondition::InvalidTableName.error_id(),
             IntakeError::DottedIdentifierComponent { .. } => ErrorId(200),
             IntakeError::NoIdentityKey { .. } => ErrorId(201),
             IntakeError::Catalog(err) => err.error_id(),
