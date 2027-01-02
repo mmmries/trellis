@@ -8,7 +8,7 @@
 use super::engine::EngineEvent;
 use super::server::{DEADLOCK, ServerError, SessionKind};
 use Rule::{Deadlock, Engine, Server};
-use Why::Expected;
+use Why::{Expected, Pending};
 
 /// One expected error.
 #[derive(Debug)]
@@ -597,7 +597,182 @@ STATEMENT:  select ("c_8") from "public"."t1""#,
          until resumed, and retrying the page without them {error=T0121: source table \
          'public.jb' has primary key id (numeric) paused=[\"j0\"] seg_seq=2}",
     ),
+    old_text(
+        "with raw as (select x::jsonb as r from unnest($1::text[]) as u(x))*",
+        r#"2027-01-01 23:17:04.896 PST [599998] backend=client backend db=trellis_test_596884-16 user=trellis_runner app=trellis state=22P02 ERROR:  invalid input syntax for type integer: "24.00"
+STATEMENT:  with raw as (select x::jsonb as r from unnest($1::text[]) as u(x))"#,
+    ),
+    old_text(
+        "insert into * from unnest($1::text[], $2::text[]::jsonb[]) as v(__p0, *",
+        r#"2027-01-01 23:18:37.071 PST [676653] backend=client backend db=trellis_test_596884-238 user=trellis_runner app=trellis state=22P02 ERROR:  invalid input syntax for type integer: "20.00"
+STATEMENT:  insert into "public"."t1" ("c0", "total") select v.__p0::bigint, (s."C1" + s."c_2") from unnest($1::text[], $2::text[]::jsonb[]) as v(__p0, __img)"#,
+    ),
+    old_text(
+        "select * from unnest(array[$1::text]::text[]::jsonb[]) as v(*",
+        r#"2027-01-01 23:18:37.089 PST [676653] backend=client backend db=trellis_test_596884-238 user=trellis_runner app=trellis state=22P02 ERROR:  invalid input syntax for type integer: "20.00"
+STATEMENT:  select (((s."C1" + s."c_2"))::numeric)::text from unnest(array[$1::text]::text[]::jsonb[]) as v(__img)"#,
+    ),
+    Allowed {
+        why: Expected("the tier takes a read column's name away until a later pass or event"),
+        rule: Server {
+            sqlstate: "42703",
+            sessions: ENGINE,
+            message: "column * does not exist at character *",
+            context: "",
+            statement: "*",
+        },
+        sample: r#"2027-01-01 23:18:39.015 PST [675425] backend=client backend db=trellis_test_596884-234 user=trellis_runner app=trellis state=42703 ERROR:  column s.C1 does not exist at character 87
+HINT:  Perhaps you meant to reference the column "s.C4".
+STATEMENT:  insert into "public"."t1" ("c0", "total") select v.__p0::bigint, (s."C1" + s."c_2")"#,
+    },
+    failed_drain(
+        "*class=Isolate *error=T0162: apply database error: db error: ERROR: invalid input \
+         syntax for type * segments=*",
+        "WARN trellis::client: drain failed; released its claims to retry {buckets=1:[0] \
+         claimant=trellis-forge-1-2-app-0 class=Isolate collapsed=0 error=T0162: apply database \
+         error: db error: ERROR: invalid input syntax for type integer: \"24.00\" \
+         segments=[1]}",
+    ),
+    failed_drain(
+        "*class=Isolate *error=T0162: apply database error: db error: ERROR: column * does not \
+         exist* segments=*",
+        "WARN trellis::client: drain failed; released its claims to retry {buckets=3:[0] \
+         claimant=trellis-forge-1-2-app-0 class=Isolate collapsed=0 error=T0162: apply database \
+         error: db error: ERROR: column s.c_2 does not exist HINT: Perhaps you meant to \
+         reference the column \"s.c_5\". segments=[3]}",
+    ),
+    charged_keys(
+        "charged=* error=T0162: apply database error: db error: ERROR: invalid input syntax for \
+         type * seg_seq=* threshold=*",
+        "WARN trellis::staging::apply: isolation pinned the failure on key(s) still below the \
+         death threshold; charged one death each and surfacing the original failure \
+         {charged=t1: public.t0 key=2 (1/5 deaths), t2: public.t0 key=2 (1/5 deaths) \
+         error=T0162: apply database error: db error: ERROR: invalid input syntax for type \
+         integer: \"20.00\" seg_seq=2 threshold=5}",
+    ),
+    charged_keys(
+        "charged=* error=T0162: apply database error: db error: ERROR: column * does not exist* \
+         seg_seq=* threshold=*",
+        "WARN trellis::staging::apply: isolation pinned the failure on key(s) still below the \
+         death threshold; charged one death each and surfacing the original failure \
+         {charged=t1: public.t0 key=3 (1/5 deaths), t2: public.t0 key=3 (1/5 deaths) \
+         error=T0162: apply database error: db error: ERROR: column t.C1 does not exist HINT: \
+         Perhaps you meant to reference the column \"t.C4\". seg_seq=3 threshold=5}",
+    ),
+    Allowed {
+        why: Expected("the change fails in every definition that reads the retyped column"),
+        rule: Engine {
+            target: "trellis::staging::quarantine",
+            message: "a key fails alone, but not in any one definition's apply; charging nothing",
+            fields: "error=T0162: apply database error: db error: ERROR: invalid input syntax \
+                     for type * key=* seg_seq=* src_table=*",
+        },
+        sample: "WARN trellis::staging::quarantine: a key fails alone, but not in any one \
+                 definition's apply; charging nothing {error=T0162: apply database error: db \
+                 error: ERROR: invalid input syntax for type integer: \"20.00\" key=2 \
+                 seg_seq=2 src_table=public.t0}",
+    },
+    Allowed {
+        why: Expected("the isolation of that drain leaves the keys it found out"),
+        rule: Engine {
+            target: "trellis::staging::apply",
+            message: "batch leaves already-poisoned keys out of the definitions they're poisoned \
+                      for, parking this batch's own contribution for each",
+            fields: "parked=*",
+        },
+        sample: "WARN trellis::staging::apply: batch leaves already-poisoned keys out of the \
+                 definitions they're poisoned for, parking this batch's own contribution for each \
+                 {parked=1}",
+    },
+    Allowed {
+        why: Expected("a build started while the column's name was away"),
+        rule: Engine {
+            target: "trellis::defs::chunk_queue",
+            message: "backfill chunk failed; retrying it after a backoff",
+            fields: "*error=re-derive build step failed: T0162: apply database error: db error: \
+                     ERROR: column * does not exist*failure=unnarrowable *",
+        },
+        sample: "WARN trellis::defs::chunk_queue: backfill chunk failed; retrying it after a \
+                 backoff {attempt=1 charged=true chunk=the re-derive build's plan chunk_id=7 \
+                 definition_id=1 error=re-derive build step failed: T0162: apply database error: \
+                 db error: ERROR: column t.t does not exist failure=unnarrowable max_charged=5 \
+                 next_attempt_in_secs=1.0}",
+    },
+    Allowed {
+        why: Pending(OLD_IMAGES_FAIL_A_REBUILD),
+        rule: Server {
+            sqlstate: "22P02",
+            sessions: ENGINE,
+            message: "invalid input syntax for type *: \"*\"",
+            context: "",
+            statement: "select distinct __trellis_ring::text from *",
+        },
+        sample: r#"2027-01-01 23:17:05.991 PST [600153] backend=client backend db=trellis_test_596884-16 user=trellis_runner app=trellis build chunk state=22P02 ERROR:  invalid input syntax for type integer: "24.00"
+STATEMENT:  select distinct __trellis_ring::text from (select s."c6_"::numeric as "c6_" from (select i.img as __i from "trellis".seg_0 r"#,
+    },
+    Allowed {
+        why: Pending(OLD_IMAGES_FAIL_A_REBUILD),
+        rule: Engine {
+            target: "trellis::defs::chunk_queue",
+            message: "backfill chunk failed; retrying it after a backoff",
+            fields: "*chunk=the re-derive build's plan *error=re-derive build step failed: \
+                     T0162: apply database error: db error: ERROR: invalid input syntax for type \
+                     *failure=data *",
+        },
+        sample: "WARN trellis::defs::chunk_queue: backfill chunk failed; retrying it after a \
+                 backoff {attempt=1 charged=true chunk=the re-derive build's plan chunk_id=3 \
+                 definition_id=2 error=re-derive build step failed: T0162: apply database error: \
+                 db error: ERROR: invalid input syntax for type bigint: \"0.00\" failure=data \
+                 max_charged=5 next_attempt_in_secs=1.0}",
+    },
 ];
+
+/// An aggregate's rebuild casts the images the ring still holds from before a
+/// retype to the new type.
+const OLD_IMAGES_FAIL_A_REBUILD: &str = "each failure is charged, so a ring that holds the images past the fifth attempt pauses a \
+     definition the pass rebuilds because it is still valid";
+
+/// A drain that reads a change captured before the tier retyped a column: the
+/// image holds the old type's text, until the pass pauses or rebuilds what
+/// reads it.
+const fn old_text(statement: &'static str, sample: &'static str) -> Allowed {
+    Allowed {
+        why: Expected("a change captured before a retype holds the old type's text"),
+        rule: Server {
+            sqlstate: "22P02",
+            sessions: ENGINE,
+            message: "invalid input syntax for type *: \"*\"",
+            context: "",
+            statement,
+        },
+        sample,
+    }
+}
+
+const fn failed_drain(fields: &'static str, sample: &'static str) -> Allowed {
+    Allowed {
+        why: Expected("the drain that met the tier's DDL before the pass did"),
+        rule: Engine {
+            target: "trellis::client",
+            message: "drain failed; released its claims to retry",
+            fields,
+        },
+        sample,
+    }
+}
+
+const fn charged_keys(fields: &'static str, sample: &'static str) -> Allowed {
+    Allowed {
+        why: Expected("that drain charges the keys it fails on"),
+        rule: Engine {
+            target: "trellis::staging::apply",
+            message: "isolation pinned the failure on key(s) still below the death threshold; \
+                      charged one death each and surfacing the original failure",
+            fields,
+        },
+        sample,
+    }
+}
 
 /// A drain pausing what reads a table whose key the tier changed, when it
 /// gets there before the capture pass does.

@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use testkit::{CreatedDatabase, TestCluster};
@@ -109,10 +110,20 @@ impl From<LogFailure> for proptest::test_runner::TestCaseError {
 ///
 /// When another case is open on `cluster`: neither could tell its own lines
 /// of a background process.
-pub async fn case<T, E: From<LogFailure>>(
+pub fn case<T, E: From<LogFailure>>(
     cluster: &TestCluster,
     tier: &[&[Allowed]],
     body: impl Future<Output = Result<T, E>>,
+) -> impl Future<Output = Result<T, E>> {
+    // On the heap: a whole run's future is large, and a wrapper that holds it
+    // by value overflows a test thread's stack in a debug build.
+    checked(cluster, tier, Box::pin(body))
+}
+
+async fn checked<T, E: From<LogFailure>>(
+    cluster: &TestCluster,
+    tier: &[&[Allowed]],
+    body: Pin<Box<impl Future<Output = Result<T, E>>>>,
 ) -> Result<T, E> {
     if trellis::dev::plant::armed().is_some() {
         return body.await;
