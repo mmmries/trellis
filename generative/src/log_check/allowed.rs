@@ -1022,16 +1022,16 @@ mod tests {
             assert!(!covers(entry, &sample), "{survivor}");
         }
         assert!(!covers(entry, &lines[1..].concat()), "an unknown session");
-        for (_, entries) in LISTS {
-            for entry in entries {
-                if let Rule::Deadlock { between, report } = entry.rule
-                    && between.contains(&SessionKind::Engine)
-                {
-                    assert!(
-                        report.to_lowercase().contains("lock table"),
-                        "{entry:?} needs the statement that deadlocks with Trellis"
-                    );
-                }
+    }
+
+    /// A tier whose own DDL can deadlock with Trellis says which statement.
+    #[test]
+    fn a_deadlock_with_trellis_is_allowed_only_over_a_named_statement() {
+        for entry in LISTS.iter().flat_map(|(_, entries)| *entries) {
+            if let Rule::Deadlock { between, report } = entry.rule
+                && between.contains(&SessionKind::Engine)
+            {
+                assert!(report.contains("Process "), "{entry:?}");
             }
         }
     }

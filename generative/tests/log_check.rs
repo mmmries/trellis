@@ -1,7 +1,7 @@
-//! The log check fails a case on an error planted in either log
-//! (`docs/generative-test-suite.md`, "The log check"). Each test runs real
-//! sessions against a real server; the tiers' own cases show that what they
-//! expect is allowed.
+//! The log check fails a case on an error planted in either log:
+//! `docs/generative-test-suite.md#the-log-check`. Each test runs real sessions
+//! against a real server; the tiers' own cases show that what they expect is
+//! allowed.
 
 use std::time::{Duration, Instant};
 

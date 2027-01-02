@@ -1,5 +1,5 @@
 //! Fails a case whose Postgres server log or engine log holds an error that
-//! isn't on the allowlist (`docs/generative-test-suite.md`, "The log check").
+//! isn't on the allowlist: `docs/generative-test-suite.md#the-log-check`.
 //!
 //! The oracle judges where a target ends, so an error the engine retried past
 //! passes it. This reads what the case logged on the way there.
