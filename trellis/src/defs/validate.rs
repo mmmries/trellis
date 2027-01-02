@@ -472,11 +472,11 @@ pub enum ValidationError {
     /// time for the same reason (reject, never reinterpret).
     NondeterministicKeyCollation(Box<NondeterministicKeyCollation>),
     /// A calculated field passes a column with a nondeterministic collation
-    /// to `STRPOS` or `REGEXP_COUNT`. Postgres
-    /// refuses both under such a collation (`0A000`: no substring search, no
-    /// regular expressions), while the engine would compute a value from the
-    /// exact text, so the engine and Postgres would disagree. Refused at
-    /// define time, as for join and key columns.
+    /// to `STRPOS` or `REGEXP_COUNT`, or compares it as text. Postgres
+    /// refuses a regular expression under such a collation, and before
+    /// version 18 a substring search (`0A000`); from 18 on a search matches
+    /// text that differs, as `=` does. Refused at define time, as for join
+    /// and key columns.
     NondeterministicCollationTextFunction(Box<NondeterministicCollationTextFunction>),
     /// A comparison, `NULLIF`, `STRPOS` or `REGEXP_COUNT` whose text operands
     /// carry different collations, none the database default, with none to
@@ -564,7 +564,7 @@ pub struct NondeterministicKeyCollation {
 pub struct NondeterministicCollationTextFunction {
     /// The calculated field whose own expression makes the call.
     pub field: String,
-    /// `STRPOS` or `REGEXP_COUNT`.
+    /// `STRPOS`, `REGEXP_COUNT`, or the comparison (`=`, `NULLIF`).
     pub function: String,
     /// The column's table as the check resolved it (`schema.table`).
     pub table: String,
@@ -587,12 +587,12 @@ pub struct ConflictingCollations {
     pub second_collation: String,
 }
 
-/// The registry functions whose Postgres implementation refuses a
-/// nondeterministic collation with `0A000`, so the engine can't compute them
-/// the way Postgres would on such a column: `strpos` ("not supported for
-/// substring searches") and `regexp_count` ("not supported for regular
-/// expressions"). The registry's other text functions, `char_length` and
-/// `octet_length`, don't depend on collation.
+/// The registry functions a column with a nondeterministic collation is
+/// refused in: `strpos`, which Postgres fails with `0A000` before version 18
+/// ("not supported for substring searches"), and `regexp_count`, which it
+/// fails in every version ("not supported for regular expressions"). The
+/// registry's other text functions, `char_length` and `octet_length`, don't
+/// depend on collation.
 pub(crate) const NONDETERMINISTIC_COLLATION_REFUSING_FUNCTIONS: &[&str] =
     &["STRPOS", "REGEXP_COUNT"];
 
@@ -707,8 +707,7 @@ fn collect_refusing_calls(
 
 /// The reads of a text comparison (`construct`: its operator, or `NULLIF`)
 /// of `operands`: the columns whose text values reach it. Under a
-/// nondeterministic collation `=` calls two different texts equal, which
-/// Trellis's own exact-text comparisons do not.
+/// nondeterministic collation `=` calls two different texts equal.
 fn collect_text_comparison(
     construct: &str,
     operands: &[&Expr],
@@ -830,14 +829,14 @@ fn collect_text_columns<'a>(
 }
 
 /// Refuses a definition whose field reads, in a `STRPOS`/`REGEXP_COUNT`
-/// call, a column with a nondeterministic collation
-/// ([`collation_refusing_function_reads`]). Postgres raises `0A000` for both
-/// under such a collation, while the engine computes them from the exact
-/// text, so the two would disagree. `resolve` gives a read's table, as the
-/// refusal names it, and live column; a read it can't resolve passes, since
-/// the validators own that error. `only_fields`, if given, limits the check
-/// to those fields (`ALTER TRANSFORM`'s added and altered ones). Checked at
-/// define and on every resume.
+/// call or a text comparison, a column with a nondeterministic collation
+/// ([`collation_refusing_function_reads`];
+/// [`ValidationError::NondeterministicCollationTextFunction`] says why).
+/// `resolve` gives a read's table, as the refusal names it, and live column;
+/// a read it can't resolve passes, since the validators own that error.
+/// `only_fields`, if given, limits the check to those fields (`ALTER
+/// TRANSFORM`'s added and altered ones). Checked at define and on every
+/// resume.
 pub(crate) fn check_collation_reads<'a>(
     def: &TransformDef,
     only_fields: Option<&[FieldDef]>,
@@ -1862,19 +1861,18 @@ impl std::fmt::Display for FieldMessage<'_> {
                     column,
                     collation,
                 } = refused.as_ref();
-                let reason = if NONDETERMINISTIC_COLLATION_REFUSING_FUNCTIONS
-                    .contains(&function.as_str())
-                {
-                    format!(
-                        "Postgres refuses {function} under a nondeterministic collation, while \
-                         Trellis would compute it from the exact text"
-                    )
-                } else {
-                    format!(
+                let reason = match function.as_str() {
+                    "REGEXP_COUNT" => "Postgres refuses REGEXP_COUNT under a nondeterministic \
+                                       collation"
+                        .to_string(),
+                    "STRPOS" => "under a nondeterministic collation Postgres refuses STRPOS \
+                                 before version 18, and from 18 on finds text that differs (a \
+                                 case-insensitive one finds 'A' in 'a')"
+                        .to_string(),
+                    _ => format!(
                         "such a collation can call two different texts equal (a case-insensitive \
-                         one equates 'a' and 'A'), which {function} would then also do while \
-                         Trellis compares the exact text"
-                    )
+                         one equates 'a' and 'A'), which {function} would then also do"
+                    ),
                 };
                 write!(
                     f,

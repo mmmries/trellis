@@ -206,17 +206,25 @@ fn assert_text_function_refused(
         }
         other => panic!("expected NondeterministicCollationTextFunction, got {other:?}"),
     }
+    let reason = match function {
+        "REGEXP_COUNT" => "Postgres refuses REGEXP_COUNT under a nondeterministic collation",
+        "STRPOS" => {
+            "Postgres refuses STRPOS before version 18, and from 18 on finds text that differs"
+        }
+        _ => "such a collation can call two different texts equal",
+    };
     assert!(
         message.contains(&format!("{function} reads {table}.{column}"))
-            && message.contains(r#"collation "case_insensitive" is nondeterministic"#),
+            && message.contains(r#"collation "case_insensitive" is nondeterministic"#)
+            && message.contains(reason),
         "{message}"
     );
 }
 
-/// Postgres refuses `strpos` and `regexp_count` under
-/// a nondeterministic collation (`0A000`), while the engine would compute
-/// them from the exact text, so a field that calls either on such a column
-/// is refused: directly, and through `COALESCE` and another field.
+/// Under a nondeterministic collation Postgres refuses `regexp_count`, and
+/// `strpos` before version 18 (`0A000`; from 18 on it finds text that
+/// differs), so a field that calls either on such a column is refused:
+/// directly, and through `COALESCE` and another field.
 /// `char_length`/`octet_length` don't depend on collation and install.
 #[tokio::test]
 async fn substring_and_regex_functions_on_a_nondeterministic_column_are_refused() {

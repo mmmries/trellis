@@ -132,6 +132,15 @@ until the key's next change
 After the upgrade, run `trellis self-check <target>` on each; where it reports
 a divergence, run `trellis backfill <source>`.
 
+### From a release before 0.6.0
+
+An aggregate that calls `REGEXP_COUNT` on a column whose collation isn't the
+database's default may hold groups that 0.5.x and earlier miscounted, and
+0.6.0 leaves them wrong
+([gap](known-correctness-gaps.md#an-aggregates-regexp_count-from-before-060-after-the-upgrade)).
+After the upgrade, run `trellis self-check <target>` on each; where it reports
+a divergence, run `trellis backfill <source>`.
+
 ## Rolling back
 
 At or above the [catalog floor](#the-catalog-floor), roll back with the older

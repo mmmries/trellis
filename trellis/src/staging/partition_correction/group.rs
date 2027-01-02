@@ -243,30 +243,24 @@ async fn routed_groups(
     recorded: Option<&partitions::Recorded>,
 ) -> Result<Vec<String>, CorrectionError> {
     let schema = quote_ident(pool.schema());
-    // The group (or cell) columns, each with its hidden column's type; the
-    // hidden table; and the source whose rows and ring images they group.
-    let (names, types, hidden, source_row): (Vec<String>, Vec<String>, String, String) = match cells
-    {
+    // The group (or cell) columns; their hidden table, in Trellis's schema;
+    // and the source whose rows and ring images they group.
+    let (names, bare, source_row): (Vec<String>, String, String) = match cells {
         Cells::Groups(shape) => (
             shape.group_columns().to_vec(),
-            shape.group_types().to_vec(),
-            group_basis::hidden_table_ident(pool.schema(), definition.id),
+            group_basis::hidden_table_name(definition.id),
             ddl::qualified_source_table(&definition.source_table),
         ),
-        Cells::Join(side) => {
-            let names = join_spec::side_key_columns(&definition.def, side);
-            let bare = HiddenTable::partials(side).name(definition.id);
-            let types = {
-                let client = pool.get().await?;
-                hidden_column_types(&**client, pool.schema(), &bare, &names).await?
-            };
-            (
-                names,
-                types,
-                format!("{schema}.{}", quote_ident(&bare)),
-                ddl::qualified_source_table(&correction.table),
-            )
-        }
+        Cells::Join(side) => (
+            join_spec::side_key_columns(&definition.def, side),
+            HiddenTable::partials(side).name(definition.id),
+            ddl::qualified_source_table(&correction.table),
+        ),
+    };
+    let hidden = format!("{schema}.{}", quote_ident(&bare));
+    let types = {
+        let client = pool.get().await?;
+        hidden_column_types(&**client, pool.schema(), &bare, &names).await?
     };
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     // A ring image read as the source's group (or cell) columns alone
@@ -365,9 +359,9 @@ async fn routed_groups(
 /// The exact type (`format_type`) of each of `columns` of the hidden table
 /// `bare` in `schema`, in `columns`' order, each followed by ` collate <name>`
 /// when the column has a collation. Read after `::`, it makes a value of the
-/// hidden column's type and collation: a source column re-collated after
-/// define (a change between deterministic collations pauses nothing) then
-/// unions and deduplicates with the hidden table's own cells.
+/// hidden column's type and collation, so a source column re-collated after
+/// define unions and deduplicates with the hidden table's own groups, and
+/// one made nondeterministic merges no two of them.
 async fn hidden_column_types(
     client: &impl tokio_postgres::GenericClient,
     schema: &str,

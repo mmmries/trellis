@@ -695,8 +695,8 @@ version 18), or compared as text (`=`, `<>`, `!=`, `IS [NOT] DISTINCT FROM`,
 `NULLIF`), where its `=` would treat distinct strings as equal; directly or
 through `COALESCE`, a `CASE` result or a field. Use a deterministic collation,
 or a column with one. After define: [Per row](transforms.md#per-row) in a
-one-table 1-1 transform that calls a function Postgres refuses under the
-collation; otherwise nothing detects it ([known correctness
+one-table 1-1 transform or an aggregate that calls a function Postgres refuses
+under the collation; otherwise nothing detects it ([known correctness
 gaps](known-correctness-gaps.md#a-read-column-given-a-nondeterministic-collation)).
 
 ### T0110 QualifiedSourceTableNotFound

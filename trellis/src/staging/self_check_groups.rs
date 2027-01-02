@@ -60,7 +60,7 @@ use super::page::PendingFence;
 use super::self_check::{
     AuditRender, ComparePass, Divergence, SelfCheckError, SelfCheckScope, render_audit, render_leaf,
 };
-use super::self_check_keyset::{BYTE_ORDER, Keyset};
+use super::self_check_keyset::{BYTE_ORDER, Keyset, recollated_pairs};
 use super::self_check_ring::{Basis, Lands, Ring, WEIGHT};
 
 /// The partials' columns in the order every side lists them: the row count,
@@ -382,6 +382,7 @@ fn page_sql(
     keyset: &Keyset,
     ring: &Ring<'_>,
     hidden: &str,
+    collations: &[Option<String>],
     target: &str,
     floor_key: &str,
     bounded: bool,
@@ -435,15 +436,21 @@ fn page_sql(
             hidden,
             column: "__basis",
             columns: &shape.group_cols,
-            // An aggregate's hidden copy of a `GROUP BY` column has the
-            // database's default collation, which pairs with any.
-            collations: &[],
+            collations,
         }),
         filter: String::new(),
         late_probe: true,
     };
     let weighted = ring.weighted_sql(&lands);
-    let ext = extremes_side(shape, keyset, ring, hidden, floor_key, &within_hid);
+    let ext = extremes_side(
+        shape,
+        keyset,
+        ring,
+        hidden,
+        collations,
+        floor_key,
+        &within_hid,
+    );
     let src = keyset.side(&refs, |cond| {
         format!(
             "select {key} as __k{carried}, array[{}]::text[] as __v from {weighted} as __s \
@@ -559,9 +566,11 @@ fn page_sql(
     Ok(keyset.ranked_by_value(&ctes, &sides, &bounds, &extra))
 }
 
-/// A field over the hidden row's partials and keys, each key read as the
-/// type the field reads it as (`GroupShape::key_reads`): a `char(n)` key,
-/// kept as `text`, compares as a `char(n)`.
+/// A field over the hidden row's partials and keys, each key read at its
+/// source column's type and collation (`GroupShape::key_reads`): a `char(n)`
+/// key, kept as `text`, compares as a `char(n)`. A collation is applied in a
+/// sub-select, whose value carries it as a column does: an explicit `collate`
+/// beside another key's would be refused even where neither matters.
 fn render_field(shape: &GroupShape, expr: &Expr) -> String {
     struct Field<'s>(&'s GroupShape);
     impl AuditRender<'_> for Field<'_> {
@@ -575,10 +584,18 @@ fn render_field(shape: &GroupShape, expr: &Expr) -> String {
                 .group_cols
                 .iter()
                 .position(|key| key == name)
-                .and_then(|i| shape.key_reads.as_ref()?.get(i).copied().flatten());
-            Ok(match read {
-                Some(read) => format!("cast({} as {read})", quote_ident(name)),
-                None => quote_ident(name),
+                .and_then(|i| shape.key_reads.as_ref()?.get(i)?.as_ref());
+            let column = quote_ident(name);
+            let Some(read) = read else {
+                return Ok(column);
+            };
+            let value = match read.pg_type {
+                Some(pg_type) => format!("cast({column} as {pg_type})"),
+                None => column,
+            };
+            Ok(match &read.collation {
+                Some(collation) => format!("(select {value} collate {collation})"),
+                None => value,
             })
         }
     }
@@ -624,6 +641,7 @@ fn extremes_side(
     keyset: &Keyset,
     ring: &Ring<'_>,
     hidden: &str,
+    collations: &[Option<String>],
     floor_key: &str,
     within_hid: &str,
 ) -> Option<String> {
@@ -675,7 +693,7 @@ fn extremes_side(
             hidden,
             column,
             columns: &shape.group_cols,
-            collations: &[],
+            collations,
         }),
         filter: String::new(),
         late_probe: true,
@@ -768,6 +786,14 @@ async fn statement(
         Ring::image_names(&shape.reads, &source_pk),
     )
     .await?;
+    // The hidden copy of a `GROUP BY` column has the database's default
+    // collation, and so has its index, whatever the source column's is.
+    let collations = recollated_pairs(
+        client,
+        (&source_row, &shape.group_cols),
+        (&hidden, &shape.group_cols),
+    )
+    .await?;
     let ring = Ring {
         src_table: &def.source_table,
         source_row,
@@ -785,6 +811,7 @@ async fn statement(
         &keyset,
         &ring,
         &hidden,
+        &collations,
         &ddl::qualified_target_table_ident(&def.target_table),
         &def.target_table,
         !steer,
