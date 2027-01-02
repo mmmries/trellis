@@ -18,6 +18,7 @@ mod capture_enum_relabel;
 mod capture_enum_retype;
 mod capture_gone_source;
 mod capture_hierarchy;
+mod capture_holdup_reported;
 mod capture_install;
 mod capture_join;
 mod capture_key_retype;
