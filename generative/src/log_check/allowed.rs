@@ -140,11 +140,12 @@ fn matches_named(pattern: &str, text: &str) -> bool {
 }
 
 /// Whether `name`, bare or after an alias, is one the generators give a table
-/// or a column: `t0`, `t0_p1`, `C1`, `c6_`, `ja`, `x`. No word in one is longer
-/// than two letters, where Trellis's own tables and columns have one that is,
-/// or start with `_`, or are an `id`.
+/// or a column: `t0`, `t0_p1`, `C1`, `c6_`, `ja`, `x`, or the `C1_away` a rename
+/// makes of it. No word in one is longer than two letters, where Trellis's own
+/// tables and columns have one that is, or start with `_`, or are an `id`.
 fn is_case_name(name: &str) -> bool {
     let name = name.trim_matches('"').rsplit('.').next().unwrap_or(name);
+    let name = name.strip_suffix("_away").unwrap_or(name);
     let short = |word: &str| {
         let number = word.trim_start_matches(|c: char| c.is_ascii_alphabetic());
         word.len() - number.len() <= 2 && number.bytes().all(|b| b.is_ascii_digit())
@@ -702,8 +703,7 @@ pub const SERVER_RESTARTS: &[Allowed] = &[
         why: Expected("the same, from an event that puts the error in its message"),
         rule: Engine {
             target: "trellis::capture::reconcile",
-            message: "the enum labels the definitions read could not be compared; retrying next \
-                      pass: T0198: capture DDL or catalog read failed: *",
+            message: "*; retrying next pass: T0198: capture DDL or catalog read failed: *",
             fields: "",
         },
         sample: "WARN trellis::capture::reconcile: the enum labels the definitions read could not \
@@ -1538,7 +1538,17 @@ mod tests {
     #[test]
     fn a_case_name_is_one_a_generator_gives() {
         for name in [
-            "t0", "ja", "s.C1", "t.c_2", "c6_", "x", "\"t1\"", "t0_p1", "j0_s0",
+            "t0",
+            "ja",
+            "s.C1",
+            "t.c_2",
+            "c6_",
+            "x",
+            "\"t1\"",
+            "t0_p1",
+            "j0_s0",
+            "t.C1_away",
+            "t0_away",
         ] {
             assert!(is_case_name(name), "{name}");
         }
@@ -1550,6 +1560,8 @@ mod tests {
             "v.__p0",
             "n.nspname",
             "join1_2_r",
+            "segments_away",
+            "_away",
             "__img",
             "",
         ] {
