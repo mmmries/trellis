@@ -25,10 +25,11 @@ pub struct Session {
 pub enum SessionKind {
     /// Trellis's own code: the engine client, a build chunk, a facade.
     Engine,
-    /// The application's writes, and the source DDL it runs.
+    /// The application's writes, and the source DDL it runs. In a case with
+    /// one role for everything, also the reads the harness makes on the
+    /// session of those writes.
     App,
-    /// The harness: its reads, the oracle, an operator's SQL. In a case with
-    /// one role for everything, the application's sequential writes too.
+    /// The harness: its reads, the oracle, an operator's SQL.
     Harness,
     /// A server process with no client: autovacuum, a parallel worker, the
     /// postmaster.
@@ -65,7 +66,6 @@ impl Session {
 #[derive(Debug, Clone)]
 pub struct ServerError {
     pub session: Session,
-    pub severity: String,
     pub sqlstate: String,
     pub message: String,
     pub context: String,
@@ -96,14 +96,19 @@ impl fmt::Display for ServerError {
     }
 }
 
-/// The log at `path` from byte `start`; empty when it can't be read.
+/// The log at `path` from byte `start`.
+///
+/// # Panics
+///
+/// When it can't be read: an empty log would pass the case.
 pub fn read_from(path: &Path, start: u64) -> String {
     let mut bytes = Vec::new();
-    if let Ok(mut file) = std::fs::File::open(path)
-        && file.seek(SeekFrom::Start(start)).is_ok()
-    {
-        let _ = file.read_to_end(&mut bytes);
-    }
+    std::fs::File::open(path)
+        .and_then(|mut file| {
+            file.seek(SeekFrom::Start(start))?;
+            file.read_to_end(&mut bytes)
+        })
+        .unwrap_or_else(|err| panic!("the server log {}: {err}", path.display()));
     // A strict length-preserving read: offsets are compared with the file's.
     String::from_utf8(bytes)
         .unwrap_or_else(|e| e.into_bytes().iter().map(|b| ascii_or_mark(*b)).collect())
@@ -119,6 +124,12 @@ fn split_prefix(line: &str) -> Option<(Session, String, &str)> {
     let pid = head.rsplit_once('[')?.1.parse().ok()?;
     let (backend, rest) = rest.split_once(" db=")?;
     let (database, rest) = rest.split_once(" user=")?;
+    // Before a session has said who it is.
+    let database = if database == "[unknown]" {
+        ""
+    } else {
+        database
+    };
     let (user, rest) = rest.split_once(" app=")?;
     let (app, rest) = rest.split_once(" state=")?;
     let (sqlstate, rest) = rest.split_once(' ')?;
@@ -144,10 +155,15 @@ const FIELDS: [&str; 7] = [
     "BACKTRACE",
 ];
 
+/// The severities of an error.
+const SEVERITIES: [&str; 3] = ["ERROR", "FATAL", "PANIC"];
+
 /// `deadlock_detected`.
 pub const DEADLOCK: &str = "40P01";
 
-/// Every error in `log`, in order.
+/// Every error in `log`, in order. One without [`testkit::LOG_LINE_PREFIX`]
+/// (a run that sets another) is an error of no session, which no case can
+/// disown.
 pub fn parse(log: &str) -> Vec<ServerError> {
     let mut errors: Vec<ServerError> = Vec::new();
     // Who connected on each pid, and where the log says so: pids come round.
@@ -174,7 +190,13 @@ pub fn parse(log: &str) -> Vec<ServerError> {
             }
             continue;
         }
-        let Some((session, sqlstate, _)) = prefixed else {
+        let severity = SEVERITIES.iter().find(|s| label.ends_with(**s));
+        let session = match prefixed {
+            Some((session, sqlstate, _)) => Some((session, sqlstate)),
+            None if severity.is_some() && !body.starts_with('\t') => Some(Default::default()),
+            None => None,
+        };
+        let Some((session, sqlstate)) = session else {
             // A continuation starts with a tab. Anything else isn't a
             // report's: `postgres` writes here before its logging is up, too.
             if let (Some(field), Some(more), Some(error)) =
@@ -201,12 +223,11 @@ pub fn parse(log: &str) -> Vec<ServerError> {
                 .or_default()
                 .push((start, session));
         }
-        let error = matches!(label, "ERROR" | "FATAL" | "PANIC") || is_crash(value);
+        let error = severity.is_some() || is_crash(value);
         field = error.then_some("");
         if error {
             errors.push(ServerError {
                 session,
-                severity: label.to_string(),
                 sqlstate,
                 message: value.to_string(),
                 context: String::new(),
@@ -374,6 +395,20 @@ mod tests {
                 vec![app, None]
             ]
         );
+    }
+
+    /// Under another `log_line_prefix` nothing says whose an error is, or
+    /// which: no case disowns it, and no entry covers it.
+    #[test]
+    fn an_error_without_the_prefix_is_an_error_of_no_session() {
+        let log = "2027-01-01 11:00:00.000 PST [1] ERROR:  division by zero\n\
+                   2027-01-01 11:00:00.000 PST [1] STATEMENT:  select 1,\n\
+                   \t'ERROR:  quoted'\n\
+                   2027-01-01 11:00:00.000 PST [1] LOG:  checkpoint starting: time\n";
+        let errors = parse(log);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].session.kind(), SessionKind::Background);
+        assert_eq!(errors[0].sqlstate, "");
     }
 
     /// The postmaster says which process crashed in a `LOG` line.

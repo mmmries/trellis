@@ -215,6 +215,13 @@ pub mod clock {
     pub use crate::clock::{EngineClock, Entered};
 }
 
+/// The instance a thread logs under, for a harness that collects the engine's
+/// log: to name the instance of a panic, and to give its own calls of engine
+/// functions one. See `crate::instance_log`'s module doc.
+pub mod instance_log {
+    pub use crate::instance_log::{current, scoped};
+}
+
 /// Planted ordering bugs. A harness reads which plant
 /// this process runs with, how often it fired and how often each site was
 /// reached; it never arms one, since

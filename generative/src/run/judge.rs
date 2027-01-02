@@ -438,14 +438,16 @@ impl PassStepper {
             let client = Arc::clone(&self.client);
             let pool = self.pool.clone();
             let schema = self.schema.clone();
-            tokio::spawn(async move {
+            let instance = format!("{}/{}", self.database, self.schema);
+            let passes = async move {
                 while !stop.load(Ordering::Relaxed) {
                     tokio::time::sleep(SETTLE_PASS_EVERY).await;
                     let mut client = client.lock().await;
                     trellis::dev::staging::reconcile_pass(&mut client, &pool, &schema).await?;
                 }
                 Ok::<(), String>(())
-            })
+            };
+            tokio::spawn(trellis::dev::instance_log::scoped(instance.into(), passes))
         };
         let quiesced = backend.quiesce().await.map_err(|e| format!("{e:?}"));
         stop.store(true, Ordering::Relaxed);

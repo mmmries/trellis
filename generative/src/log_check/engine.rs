@@ -1,5 +1,5 @@
-//! The engine's `WARN` and `ERROR` events of this process, by the database
-//! its instance runs on.
+//! The engine's `WARN` and `ERROR` events of this process, and its panics, by
+//! the database its instance runs on.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -67,6 +67,7 @@ pub fn install() {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
         set_subscriber(Collector(Sink::Memory));
+        log_panics();
     });
 }
 
@@ -78,7 +79,26 @@ pub fn install_to(path: &Path) -> std::io::Result<()> {
         .append(true)
         .open(path)?;
     set_subscriber(Collector(Sink::File(Mutex::new(file))));
+    log_panics();
     Ok(())
+}
+
+/// The target of a panic's event. No entry of `super::allowed` covers it.
+const PANIC: &str = "panic";
+
+/// Logs a panic under the instance of its thread. The engine's tasks are
+/// joined without a look at how they ended, so a drain worker that panicked
+/// leaves the others to finish its case.
+fn log_panics() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let instance = trellis::dev::instance_log::current();
+        // A harness thread has no instance, and its panic fails the test.
+        if instance.contains('/') {
+            tracing::error!(target: PANIC, trellis_instance = %instance, "{panic}");
+        }
+        report(panic);
+    }));
 }
 
 fn set_subscriber(collector: Collector) {
@@ -102,7 +122,10 @@ pub fn absorb(path: &Path) {
 }
 
 /// Where an event of no instance goes: under the thread it was logged on. The
-/// harness calls some engine functions itself, on the thread of its case.
+/// harness calls some engine functions itself, on the thread of its case. A
+/// task it spawns to call one names the instance
+/// ([`trellis::dev::instance_log::scoped`]): no case reads another thread's
+/// events.
 pub fn this_thread() -> String {
     format!("{:?}", std::thread::current().id())
 }
