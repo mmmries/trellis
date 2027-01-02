@@ -2634,8 +2634,9 @@ pub struct DefinitionStatus {
     pub backfill_failure: Option<BackfillFailure>,
     /// Set while the staging worker can't take the lock it needs to install
     /// or widen the capture triggers on the definition's source or a `JOIN`'s
-    /// joined table; the longest such wait. It clears on its own once the
-    /// lock holder lets go.
+    /// joined table, or to read its partitions after one was added or
+    /// removed; the longest such wait. It clears on its own once the lock
+    /// holder lets go.
     ///
     /// Set at once on a definition that waits for it: one that is
     /// `waiting_to_backfill`, or whose `ALTER TRANSFORM` field is paused

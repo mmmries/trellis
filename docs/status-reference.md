@@ -194,9 +194,9 @@ has the retry rules.
 
 Set while the staging worker can't take the brief lock it needs to install or
 widen the capture triggers on a table the definition reads (its source or a
-`JOIN`'s joined table). It names the table, the operation, the lock mode and
-the sessions holding it (an autovacuum worker, say), for the longest such
-wait. The worker retries every reconcile pass, and it clears on its own once
+`JOIN`'s joined table), or to read its partitions after one was added or
+removed. It names the table, the operation, the lock mode and the sessions
+holding it (an autovacuum worker, say), for the longest such wait. The worker retries every reconcile pass, and it clears on its own once
 the lock holder lets go. When it shows depends on the definition:
 
 * **Waiting for capture itself: at once.** It is `waiting_to_backfill`, or

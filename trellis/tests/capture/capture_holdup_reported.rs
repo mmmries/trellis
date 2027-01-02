@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use testkit::{TestCluster, TestDatabase};
 use tokio_postgres::Client;
+use trellis::config::DEFAULT_SCHEMA;
 use trellis::staging::build::settle_builds;
 use trellis::{CaptureFailureKind, DefinitionStatus, TransformStatus, Trellis};
 
@@ -34,7 +35,7 @@ struct Lab {
     raw: Client,
     pool: trellis::pool::Pool,
     trellis: Trellis,
-    _db: TestDatabase,
+    db: TestDatabase,
     _cluster: TestCluster,
 }
 
@@ -78,7 +79,7 @@ impl Lab {
             raw: connect(&dsn).await,
             pool,
             trellis: pipeline::definer(&dsn).await,
-            _db: db,
+            db,
             _cluster: cluster,
         };
         for definition in definitions {
@@ -130,6 +131,22 @@ impl Lab {
             .expect("compare")
             .get(0);
         (self.status(target).await.status, wrong)
+    }
+
+    /// The groups `target` holds.
+    async fn groups(&self, target: &str) -> Vec<i32> {
+        self.raw
+            .query(&format!("select g from public.{target} order by g"), &[])
+            .await
+            .expect("read the target")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// Makes the next pass read the partition trees, as a worker's first does.
+    fn forget_checks(&self) {
+        trellis::capture::partitions::forget_checked(self.db.name(), DEFAULT_SCHEMA);
     }
 
     /// The tables some pass found held up.
@@ -466,6 +483,40 @@ async fn a_wait_is_as_long_as_passes_saw_it() {
     assert_eq!(lab.status("s").await.capture_wait, None);
     lab.passes(1).await;
     assert!(lab.status("s").await.capture_wait.is_some());
+}
+
+/// A leaf locked for long by a rewrite or a `VACUUM FULL` keeps a pass from
+/// reading the tree, so a partition detached meanwhile leaves its rows in the
+/// target. The same lock with nothing changed is nobody's trouble.
+#[tokio::test]
+async fn a_locked_leaf_that_hides_a_detach_shows_on_a_live_reader() {
+    let mut lab = Lab::live(Source::Partitioned, &[sum("s", "b")]).await;
+    let lock = "begin; lock table public.t_0 in access exclusive mode";
+    run(&lab.admin, lock).await;
+    lab.forget_checks();
+    lab.passes(1).await;
+    assert_eq!(lab.held_up().await, Vec::<String>::new());
+
+    let detach = "alter table public.t detach partition public.t_1";
+    run(&lab.raw, detach).await;
+    lab.passes(1).await;
+    lab.waiting_for("public.t", 61.0).await;
+    lab.passes(1).await;
+    let status = lab.status("s").await;
+    assert_eq!(status.status, TransformStatus::Live);
+    let wait = status.capture_wait.expect("the live reader reports it");
+    assert_eq!(wait.table, "public.t");
+    assert!(
+        wait.blockers.len() == 1 && wait.blockers[0].contains("AccessExclusiveLock"),
+        "{:?}",
+        wait.blockers
+    );
+    assert_eq!(lab.groups("s").await, [0, 1]);
+
+    run(&lab.admin, "commit").await;
+    lab.passes(2).await;
+    assert_eq!(lab.status("s").await.capture_wait, None);
+    assert_eq!(lab.groups("s").await, [0]);
 }
 
 /// A `JOIN` reads two tables. Its status has the longest wait on either, so

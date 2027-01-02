@@ -1993,6 +1993,33 @@ async fn lock_wait(
     })
 }
 
+/// The [`LockWait`] of a pass that began at `started` and couldn't read
+/// `table`'s changed partition tree ([`super::partitions::Proceed::unread`]).
+/// It is an install's: reading the tree is that one's first step. Only
+/// `ACCESS EXCLUSIVE` on a node holds the read up.
+pub(crate) async fn tree_read_wait(
+    client: &impl GenericClient,
+    table: &str,
+    started: Instant,
+) -> Result<LockWait, CaptureError> {
+    let observed_at: SystemTime = client
+        .query_one("select pg_catalog.clock_timestamp()", &[])
+        .await?
+        .get(0);
+    let root = crate::defs::ddl::regclass_arg(table);
+    Ok(LockWait {
+        table: table.to_string(),
+        operation: LockingOperation::Install,
+        lock_mode: "AccessShareLock".to_string(),
+        waiting_since: observed_at
+            .checked_sub(crate::clock::elapsed(started))
+            .unwrap_or(observed_at),
+        attempts: super::partitions::FETCH_ATTEMPTS as u32,
+        observed_at,
+        blockers: blockers_of(client, &root, true, &["AccessExclusiveLock"]).await?,
+    })
+}
+
 /// Logs what keeps a capture operation from its table lock, at most once
 /// per [`BLOCKER_LOG_INTERVAL`] of one call. (A caller that runs passes with
 /// short deadlines gets `debug` lines only at its deadlines; the reconcile

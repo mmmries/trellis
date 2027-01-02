@@ -63,7 +63,9 @@ pub struct PassOutcome {
     /// The `waiting_to_backfill` definitions whose build may start
     /// (`ready_definitions`), in id order.
     pub ready: Vec<i64>,
-    /// Each table an install, widen or uninstall is still waiting on.
+    /// Each table an install, widen or uninstall is still waiting on. One
+    /// whose capture is current but whose changed partition tree couldn't be
+    /// read is in [`Self::captured`] too.
     pub waiting: Vec<LockWait>,
     /// Each table whose capture couldn't be brought current for another
     /// reason (no primary key, a missing column, a failed statement), with
@@ -237,6 +239,7 @@ pub(crate) async fn reconcile_with_floors(
         // its tree instead, pauses the readers it stopped complying for, and
         // records what it found once capture covers every node.
         let mut partitioned = None;
+        let began = crate::clock::now();
         match partitions::begin(client, instance, &snapshot.catalog, table).await {
             Ok(partitions::Begin::Held { deep }) => {
                 if deep {
@@ -334,6 +337,7 @@ pub(crate) async fn reconcile_with_floors(
                 }
                 // Every node carries capture now, so a new leaf's rows are
                 // corrected from here on: record the tree and queue them.
+                let unread = partitioned.as_ref().is_some_and(|p| p.unread);
                 if let Some(proceed) = partitioned {
                     match partitions::commit(client, instance, proceed).await {
                         Ok(queued) if queued > 0 => {
@@ -360,18 +364,21 @@ pub(crate) async fn reconcile_with_floors(
                         }
                     }
                 }
-                forget_report(instance, table);
+                if unread {
+                    match install::tree_read_wait(&*client, table, began).await {
+                        Ok(wait) => leave_waiting(client, instance, wait, &mut outcome).await?,
+                        Err(err) => {
+                            outcome.failed.push((table.clone(), err));
+                            continue;
+                        }
+                    }
+                } else {
+                    forget_report(instance, table);
+                }
                 outcome.captured.insert(table.clone());
             }
             Ok(Progress::Waiting(wait)) => {
-                let wait = crate::fence::in_transaction(client, async |txn| {
-                    remember_wait(txn, *wait).await
-                })
-                .await?;
-                report(instance, table, wait.operation.as_str(), || {
-                    crate::instance_log::info!(table = %table, "{wait}; retrying next pass");
-                });
-                outcome.waiting.push(wait);
+                leave_waiting(client, instance, *wait, &mut outcome).await?;
             }
             // Checked again at once, so the readers pause now and don't stay
             // live and wrong until the next pass. A check that finds nothing
@@ -483,14 +490,7 @@ pub(crate) async fn reconcile_with_floors(
                 forget_report(instance, table);
             }
             Ok(Progress::Waiting(wait)) => {
-                let wait = crate::fence::in_transaction(client, async |txn| {
-                    remember_wait(txn, *wait).await
-                })
-                .await?;
-                report(instance, table, wait.operation.as_str(), || {
-                    crate::instance_log::info!(table = %table, "{wait}; retrying next pass");
-                });
-                outcome.waiting.push(wait);
+                leave_waiting(client, instance, *wait, &mut outcome).await?;
             }
             // Only for what installs or replaces capture.
             Ok(Progress::Changed) => {}
@@ -1006,6 +1006,23 @@ pub async fn installed_tables(
 // `since` is when a pass first found the table held up, whatever held it up
 // then: a table that waits and fails by turns is captured at neither. Only an
 // uninstall's wait doesn't count towards what a later reader needs.
+
+/// Records, logs and lists in `outcome` that this pass leaves a table
+/// waiting for a lock.
+async fn leave_waiting(
+    client: &mut Client,
+    instance: &str,
+    wait: LockWait,
+    outcome: &mut PassOutcome,
+) -> Result<(), CaptureError> {
+    let wait =
+        crate::fence::in_transaction(client, async |txn| remember_wait(txn, wait).await).await?;
+    report(instance, &wait.table, wait.operation.as_str(), || {
+        crate::instance_log::info!(table = %wait.table, "{wait}; retrying next pass");
+    });
+    outcome.waiting.push(wait);
+    Ok(())
+}
 
 /// Records `wait` in `capture_holdups`, replacing any failure. Returns what
 /// it recorded, with the `since` kept. The blockers are stored as the lines

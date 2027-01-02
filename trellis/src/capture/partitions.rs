@@ -60,7 +60,7 @@ use crate::defs::partition_tree::{
 const FETCH_BATCH: usize = 100;
 
 /// Attempts at one batch of texts before the check is left for the next pass.
-const FETCH_ATTEMPTS: usize = 3;
+pub(super) const FETCH_ATTEMPTS: usize = 3;
 
 /// The `lock_timeout` of a batch of texts.
 const FETCH_LOCK_TIMEOUT: &str = "250ms";
@@ -772,6 +772,9 @@ pub(crate) enum Begin {
 pub(crate) struct Proceed {
     /// Whether a deep check ran.
     pub deep: bool,
+    /// The tree isn't the one recorded, and a lock on a node kept the check
+    /// from reading it: nothing is corrected for the change until a pass can.
+    pub unread: bool,
     table: String,
     record: Option<Record>,
 }
@@ -828,7 +831,7 @@ pub(crate) async fn begin(
         super::triggers::pause_readers_of_replaced_root(client, catalog, table).await?;
         return Ok(Begin::Held { deep: false });
     }
-    let unchanged = stored.as_ref().is_some_and(|s| {
+    let as_recorded = stored.as_ref().is_some_and(|s| {
         s.lifecycle == fingerprints.lifecycle
             && s.compliance == fingerprints.compliance
             && s.root_oid == fingerprints.root_oid
@@ -836,10 +839,11 @@ pub(crate) async fn begin(
             && s.catalog_oid.0 == s.catalog_oid.1
             && !s.stale
             && !s.noncompliant
-    }) && was_checked(instance, table);
-    if unchanged {
+    });
+    if as_recorded && was_checked(instance, table) {
         return Ok(Begin::Proceed(Proceed {
             deep: false,
+            unread: false,
             table: table.to_string(),
             record: None,
         }));
@@ -848,6 +852,7 @@ pub(crate) async fn begin(
     let deferred = || {
         Begin::Proceed(Proceed {
             deep: true,
+            unread: !as_recorded,
             table: table.to_string(),
             record: None,
         })
@@ -962,6 +967,7 @@ pub(crate) async fn begin(
     }
     Ok(Begin::Proceed(Proceed {
         deep: true,
+        unread: false,
         table: table.to_string(),
         record: Some(Record {
             fingerprints,
