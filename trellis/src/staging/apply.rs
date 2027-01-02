@@ -1013,6 +1013,76 @@ struct AggregateClearPlan {
     truncate: TruncatePoint,
 }
 
+impl ClearPlan {
+    /// The clear: the target's ledger first, which says which rows stay,
+    /// then its rows. Returns how many rows it deleted.
+    async fn run(
+        &self,
+        txn: &Transaction<'_>,
+        mutations: &mut TargetMutations,
+    ) -> Result<usize, ApplyError> {
+        let ledger = one_to_one_ledger::LedgerRef::of_target(&self.qualified_target);
+        let keep = one_to_one_ledger::truncate(txn, &ledger, &self.pk, &self.truncate).await?;
+        clear_target(
+            txn,
+            &self.qualified_target,
+            &self.pk,
+            self.hop_gen,
+            self.src_changed,
+            self.origin_lsn,
+            keep.as_deref(),
+            mutations,
+        )
+        .await
+    }
+}
+
+impl AggregateClearPlan {
+    /// As [`ClearPlan::run`], over the hidden table and the groups.
+    async fn run(
+        &self,
+        txn: &Transaction<'_>,
+        mutations: &mut TargetMutations,
+    ) -> Result<usize, ApplyError> {
+        let keep = match &self.state {
+            AggregateState::GroupBasis { hidden } => {
+                super::group_basis::truncate_groups(
+                    txn,
+                    hidden,
+                    &self.qualified_target,
+                    &self.pk,
+                    &self.truncate,
+                )
+                .await?
+            }
+            AggregateState::Neither => None,
+        };
+        clear_target(
+            txn,
+            &self.qualified_target,
+            &self.pk,
+            self.hop_gen,
+            self.src_changed,
+            self.origin_lsn,
+            keep.as_deref(),
+            mutations,
+        )
+        .await
+    }
+}
+
+/// Every target of `clears` or `changes` in target order, with its clear and
+/// its changes: the steps of one kind of target in [`apply_page`].
+fn clears_and_changes<'a, C, T>(
+    clears: &'a BTreeMap<String, C>,
+    changes: &'a BTreeMap<String, T>,
+) -> impl Iterator<Item = (&'a String, Option<&'a C>, Option<&'a T>)> {
+    let targets: BTreeSet<&String> = clears.keys().chain(changes.keys()).collect();
+    targets
+        .into_iter()
+        .map(|target| (target, clears.get(target), changes.get(target)))
+}
+
 /// Where an aggregate target keeps its ordering state ([`AggregateClearPlan`]).
 #[derive(Debug, Clone)]
 enum AggregateState {
@@ -4347,13 +4417,13 @@ pub(super) async fn clear_target(
 ///    this returns [`ApplyError::VersionFenceMiss`] without writing
 ///    anything, for the drain to retry against the reloaded catalog.
 /// 2. **Truncate clears** ([`clear_target`]), one per
-///    [`ApplyPlan::clears`] entry, run *before* that target's own ordered
-///    pre-lock + upsert/delete below: a truncate-bearing batch always seals
-///    with `bucket_count = 1` (`seal::seal`) and is drained under
-///    [`claimable_segments`]' per-table barrier (no segment holding the
-///    truncated table drains beside it; a `JOIN`'s other table is held off
-///    by its lock row), so "clear, then write" is what makes a same-batch
-///    post-truncate insert survive.
+///    [`ApplyPlan::clears`] entry, each at the start of its own target's
+///    step below, before its ordered pre-lock + upsert/delete: a
+///    truncate-bearing batch always seals with `bucket_count = 1`
+///    (`seal::seal`) and is drained under [`claimable_segments`]' per-table
+///    barrier (no segment holding the truncated table drains beside it; a
+///    `JOIN`'s other table is held off by its lock row), so "clear, then
+///    write" is what makes a same-batch post-truncate insert survive.
 /// 3. **The 1-1 targets on their ledgers** ([`settle_one_to_one_target`]):
 ///    the sorted entry lock, the Re-derive read, the entries' ADR-0002 I2
 ///    test, then the ordered pre-lock + upsert/delete of only the keys it
@@ -4567,83 +4637,53 @@ pub(crate) async fn apply_page(
     #[cfg(any(test, feature = "test-util"))]
     mutations.plant_early_token(txn).await?;
 
-    // 2. Truncate clears, before this target's own upsert/delete below
-    // (safe because the batch is single-bucket and barrier-drained: see
-    // `apply_and_mark_drained`).
-    for clear in plan.clears.values() {
-        let ledger = one_to_one_ledger::LedgerRef::of_target(&clear.qualified_target);
-        let keep = one_to_one_ledger::truncate(txn, &ledger, &clear.pk, &clear.truncate).await?;
-        keys_deleted += clear_target(
-            txn,
-            &clear.qualified_target,
-            &clear.pk,
-            clear.hop_gen,
-            clear.src_changed,
-            clear.origin_lsn,
-            keep.as_deref(),
-            &mut mutations,
-        )
-        .await?;
-    }
-
-    // 2b. Aggregate truncate clears: the groups of an aggregate target
-    // whose source was truncated, the same `clear_target` as step 2 over the
-    // target's `GROUP BY` key (each cleared group reaches the
-    // seam, so it propagates).
-    for clear in plan.aggregate_clears.values() {
-        let keep = match &clear.state {
-            AggregateState::GroupBasis { hidden } => {
-                super::group_basis::truncate_groups(
-                    txn,
-                    hidden,
-                    &clear.qualified_target,
-                    &clear.pk,
-                    &clear.truncate,
-                )
-                .await?
-            }
-            AggregateState::Neither => None,
-        };
-        keys_deleted += clear_target(
-            txn,
-            &clear.qualified_target,
-            &clear.pk,
-            clear.hop_gen,
-            clear.src_changed,
-            clear.origin_lsn,
-            keep.as_deref(),
-            &mut mutations,
-        )
-        .await?;
-    }
-
-    // 3. The 1-1 targets on their ledgers, one at a time in
+    // 2 and 3. The 1-1 targets on their ledgers, one at a time in
     // target order, so every page and every direct writer takes their
-    // entry locks in one order: see `settle_one_to_one_target`.
+    // entry locks in one order: see `settle_one_to_one_target`. A target's
+    // truncate clear opens its own step: a page's read of a target then sees
+    // all of the page's change to it or none, which is all a basis can say
+    // (`TargetMutations::settled`).
     let page_seg = steps.iter().map(|step| step.seg_seq).max().unwrap_or(0);
     let page_first_seg = steps.iter().map(|step| step.seg_seq).min().unwrap_or(0);
-    for (target, target_plan) in &plan.targets {
-        let (written, deleted) = settle_one_to_one_target(
-            txn,
-            target,
-            target_plan,
-            page_first_seg,
-            page_seg,
-            &mut mutations,
-        )
-        .await?;
-        mutations.mark_settled(&target_plan.qualified_target);
-        keys_written += written;
-        keys_deleted += deleted;
+    for (target, clear, target_plan) in clears_and_changes(&plan.clears, &plan.targets) {
+        if let Some(clear) = clear {
+            keys_deleted += clear.run(txn, &mut mutations).await?;
+        }
+        if let Some(target_plan) = target_plan {
+            let (written, deleted) = settle_one_to_one_target(
+                txn,
+                target,
+                target_plan,
+                page_first_seg,
+                page_seg,
+                &mut mutations,
+            )
+            .await?;
+            keys_written += written;
+            keys_deleted += deleted;
+        }
+        let cleared = clear.map(|clear| &clear.qualified_target);
+        if let Some(target) = cleared.or(target_plan.map(|plan| &plan.qualified_target)) {
+            mutations.mark_settled(target);
+        }
     }
 
-    // 3b. Aggregate targets on the group basis, in target order.
-    for group_plan in plan.group_targets.values() {
-        let (written, deleted) =
-            super::group_basis::apply_group_target(txn, group_plan, &mut mutations).await?;
-        mutations.mark_settled(&group_plan.target);
-        keys_written += written;
-        keys_deleted += deleted;
+    // 3b. Aggregate targets on the group basis, in target order, each from
+    // its truncate clear.
+    for (_, clear, group_plan) in clears_and_changes(&plan.aggregate_clears, &plan.group_targets) {
+        if let Some(clear) = clear {
+            keys_deleted += clear.run(txn, &mut mutations).await?;
+        }
+        if let Some(group_plan) = group_plan {
+            let (written, deleted) =
+                super::group_basis::apply_group_target(txn, group_plan, &mut mutations).await?;
+            keys_written += written;
+            keys_deleted += deleted;
+        }
+        let cleared = clear.map(|clear| &clear.qualified_target);
+        if let Some(target) = cleared.or(group_plan.map(|plan| &plan.target)) {
+            mutations.mark_settled(target);
+        }
     }
 
     // 3c. `JOIN` targets, in target order.
