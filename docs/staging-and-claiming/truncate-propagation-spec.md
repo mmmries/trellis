@@ -6,8 +6,11 @@ tables it feeds. The machinery lives in `staging::apply`, `staging::fold`, and
 
 ## Semantics
 
-- A source `TRUNCATE` clears **all derived/target rows produced from each named
-  source relation**; post-truncate inserts then re-populate normally.
+- A source `TRUNCATE` removes every row and group **read from a named source
+  relation before it**; post-truncate inserts then re-populate normally. A row
+  or group read after it stays: a rebuild, a repair or a partition correction
+  made before the truncate drained
+  ([I2](../decisions/0002-async-data-flow.md#invariants)).
 - Every captured table carries its own `AFTER TRUNCATE` capture trigger, and
   Postgres fires it for every table a `TRUNCATE` empties, `CASCADE` children
   included. So each truncated table that is captured stages its own truncate
@@ -22,16 +25,16 @@ the batches that hold its table:
 
 - **Predecessors must drain first** — else an earlier insert applies *after* the
   truncate clears the target and wrongly survives.
-- **Successors must not drain first** — else a later post-truncate insert is
-  wiped when the truncate clears the whole target.
+- **Successors must not drain first** — else the clear removes a later
+  post-truncate insert: applying a change doesn't move a row's basis.
 
 Enforcement:
 
 1. **Single bucket.** A batch whose fenced window holds any `op='truncate'`
-   row seals with `bucket_count = 1`, so one worker drains the whole-keyspace
-   `DELETE` + any same-batch post-truncate writes. A batch over the drain cap
-   pages, but the sentinel sorts first and the bucket's cursor orders the pages,
-   so the clear still lands first.
+   row seals with `bucket_count = 1`, so one worker drains the clear and any
+   same-batch post-truncate writes. A batch over the drain cap pages, but the
+   sentinel sorts first and the bucket's cursor orders the pages, so the clear
+   still lands first.
 2. **Per-table barrier in `claimable_segments`.** The seal records each
    batch's `src_tables` and `truncated_tables` on the `segments` registry. A
    batch is claimable unless an undrained truncate-bearing batch below it

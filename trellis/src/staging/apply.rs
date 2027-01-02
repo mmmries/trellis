@@ -45,6 +45,7 @@ use super::claim::{HeldShare, held_share};
 use super::error::StagingError;
 use super::fold::{self, FoldedChange, earliest_origin};
 use super::keyset::{Arm, ArmSql, Keyset};
+use super::ledger::TruncatePoint;
 use super::liveness::FenceMissBackoff;
 use super::one_to_one_ledger;
 use super::quarantine;
@@ -974,9 +975,9 @@ struct TargetPlan {
     row_columns: Vec<String>,
 }
 
-/// One target table this batch must clear in full before its own keyed
-/// writes/deletes apply (a truncate on `src_table` clears every row a 1-1
-/// transform ever derived from it). `pk` is the target's primary key shape,
+/// One target table this batch must clear before its own keyed
+/// writes/deletes apply (a truncate of `src_table` removes every row a 1-1
+/// transform derived from what it held). `pk` is the target's primary key shape,
 /// taken from the truncated source's (a 1-1 target's key mirrors its
 /// source's). `hop_gen` is the truncate sentinel's, so keys the clear
 /// removes propagate downstream at `hop_gen + 1`. `src_changed` is the
@@ -989,10 +990,8 @@ struct ClearPlan {
     qualified_target: String,
     src_changed: Option<std::time::SystemTime>,
     origin_lsn: Option<PgLsn>,
-    /// The latest truncating commit's ring `lsn` this batch
-    /// carries, which the clear raises the target's truncate floor to as it
-    /// empties the ledger.
-    truncate_lsn: PgLsn,
+    /// The latest truncate of the source this batch carries.
+    truncate: TruncatePoint,
 }
 
 /// The aggregate-target counterpart to [`ClearPlan`] — see
@@ -1008,11 +1007,10 @@ struct AggregateClearPlan {
     pk: Vec<PrimaryKeyColumn>,
     src_changed: Option<std::time::SystemTime>,
     origin_lsn: Option<PgLsn>,
-    /// Where the target keeps its ordering state, whose clear also empties
-    /// it and raises the truncate floor to `truncate_lsn`.
+    /// Where the target keeps its ordering state, which the clear clears too.
     state: AggregateState,
-    /// The latest truncating commit's ring `lsn` this batch carries.
-    truncate_lsn: PgLsn,
+    /// The latest truncate of the source this batch carries.
+    truncate: TruncatePoint,
 }
 
 /// Where an aggregate target keeps its ordering state ([`AggregateClearPlan`]).
@@ -2639,11 +2637,11 @@ pub struct ApplyPlan {
     /// The 1-1 `JOIN` targets (`super::join_one_to_one`), keyed by the
     /// definition's bare target name, in target order.
     join1_targets: BTreeMap<String, super::join_one_to_one::JoinOneToOnePlan>,
-    /// Targets to clear in full at Phase 3, keyed by target table name, in
+    /// Targets to clear at Phase 3, keyed by target table name, in
     /// target order — the truncate propagation. See [`ClearPlan`].
     clears: BTreeMap<String, ClearPlan>,
     /// The aggregate-target counterpart to [`ApplyPlan::clears`]: a
-    /// truncate on an aggregate definition's source clears every group, in
+    /// truncate on an aggregate definition's source clears its groups, in
     /// target order. Applied by the same `clear_target` as a 1-1 clear,
     /// keyed by the target's `GROUP BY` columns, so each cleared group
     /// reaches the seam and a transform chained off the aggregate target
@@ -3345,7 +3343,7 @@ pub(super) async fn compute_page(
     }
 
     // Truncate clears: for each truncated src_table, resolve its targets
-    // via the catalog and record a full clear for each.
+    // via the catalog and record a clear for each.
     let mut clears: BTreeMap<String, ClearPlan> = BTreeMap::new();
     let mut aggregate_clears: BTreeMap<String, AggregateClearPlan> = BTreeMap::new();
     for change in &truncated {
@@ -3373,10 +3371,18 @@ pub(super) async fn compute_page(
             qualified_targets
                 .entry(def.def.target.clone())
                 .or_insert_with(|| def.target_table.clone());
-            // The floor the clear raises (see the error's doc).
-            let truncate_lsn = change.lsn.ok_or_else(|| ApplyError::TruncateWithoutLsn {
-                src_table: change.src_table.clone(),
-            })?;
+            // What the clear removes, and the floor it raises (see the
+            // error's doc).
+            let truncate = change
+                .last_change
+                .as_ref()
+                .map(|last| TruncatePoint {
+                    lsn: last.lsn,
+                    txid: last.row_txid.clone(),
+                })
+                .ok_or_else(|| ApplyError::TruncateWithoutLsn {
+                    src_table: change.src_table.clone(),
+                })?;
             match &def.def.key_space {
                 // A `JOIN` page clears what the truncate of its side
                 // empties, under its lock row (`super::join`).
@@ -3395,7 +3401,7 @@ pub(super) async fn compute_page(
                                 .insert(super::join::plan_for(&**client, pool.schema(), def).await?)
                         }
                     };
-                    target_plan.truncate(side, truncate_lsn, change);
+                    target_plan.truncate(side, truncate, change);
                 }
                 // A TRUNCATE of either side of a 1-1 JOIN is settled by the
                 // JOIN's page, under its lock row (`super::join_one_to_one`).
@@ -3411,7 +3417,7 @@ pub(super) async fn compute_page(
                             super::join_one_to_one::plan_for(pool, def, side, pk.clone()).await?,
                         ),
                     };
-                    target_plan.truncate(side, truncate_lsn, change);
+                    target_plan.truncate(side, truncate, change);
                 }
                 KeySpace::Aggregate { .. } => {
                     if let Some(existing) = aggregate_clears.get_mut(&def.def.target) {
@@ -3420,7 +3426,7 @@ pub(super) async fn compute_page(
                             earliest_src_changed(existing.src_changed, change.src_changed);
                         existing.origin_lsn =
                             earliest_origin(existing.origin_lsn, change.origin_lsn);
-                        existing.truncate_lsn = existing.truncate_lsn.max(truncate_lsn);
+                        existing.truncate = existing.truncate.clone().max(truncate);
                     } else {
                         // The ungated `identity_key_columns`, not
                         // `source_primary_key`. The clear only renders this
@@ -3463,7 +3469,7 @@ pub(super) async fn compute_page(
                                 src_changed: change.src_changed,
                                 origin_lsn: change.origin_lsn,
                                 state,
-                                truncate_lsn,
+                                truncate,
                             },
                         );
                     }
@@ -3479,7 +3485,7 @@ pub(super) async fn compute_page(
                                 earliest_src_changed(existing.src_changed, change.src_changed);
                             existing.origin_lsn =
                                 earliest_origin(existing.origin_lsn, change.origin_lsn);
-                            existing.truncate_lsn = existing.truncate_lsn.max(truncate_lsn);
+                            existing.truncate = existing.truncate.clone().max(truncate.clone());
                         })
                         .or_insert(ClearPlan {
                             pk: target_pk,
@@ -3487,7 +3493,7 @@ pub(super) async fn compute_page(
                             qualified_target: def.target_table.clone(),
                             src_changed: change.src_changed,
                             origin_lsn: change.origin_lsn,
-                            truncate_lsn,
+                            truncate,
                         });
                 }
             }
@@ -4283,11 +4289,12 @@ async fn apply_target(
     Ok((written.len(), deleted.len()))
 }
 
-/// A source `TRUNCATE`'s clear of one target (every row of a 1-1 target,
-/// every group of an aggregate one): a plain `DELETE FROM <target>`, each
+/// A source `TRUNCATE`'s clear of one target: deletes every row, or every
+/// one for which `keep` (SQL over the target row `t`) doesn't hold. Each
 /// removed row's key (`ddl::pk_key_sql_expr` over `pk`) and, when something
-/// reads the target, its image reported to `mutations` as the key's prior
+/// reads the target, its image are reported to `mutations` as the key's prior
 /// image. Returns how many rows it deleted.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn clear_target(
     txn: &Transaction<'_>,
     qualified_target: &str,
@@ -4295,8 +4302,10 @@ pub(super) async fn clear_target(
     hop_gen: i32,
     src_changed: Option<std::time::SystemTime>,
     origin_lsn: Option<PgLsn>,
+    keep: Option<&str>,
     mutations: &mut TargetMutations,
 ) -> Result<usize, ApplyError> {
+    let filter = keep.map_or(String::new(), |keep| format!(" where not {keep}"));
     let pk_key_expr = ddl::pk_key_sql_expr(pk, Some("t"));
     let target_ident = ddl::qualified_target_table_ident(qualified_target);
     let image_expr = mutations.image_sql(txn, qualified_target, "t").await?;
@@ -4306,7 +4315,9 @@ pub(super) async fn clear_target(
     };
     let rows = txn
         .query(
-            &format!("delete from {target_ident} as t returning {pk_key_expr}{image_select}"),
+            &format!(
+                "delete from {target_ident} as t{filter} returning {pk_key_expr}{image_select}"
+            ),
             &[],
         )
         .await?;
@@ -4335,7 +4346,7 @@ pub(super) async fn clear_target(
 ///    at compute time. A mismatch means a definition changed mid-drain;
 ///    this returns [`ApplyError::VersionFenceMiss`] without writing
 ///    anything, for the drain to retry against the reloaded catalog.
-/// 2. **Truncate clears**, one plain `DELETE FROM <target>` per
+/// 2. **Truncate clears** ([`clear_target`]), one per
 ///    [`ApplyPlan::clears`] entry, run *before* that target's own ordered
 ///    pre-lock + upsert/delete below: a truncate-bearing batch always seals
 ///    with `bucket_count = 1` (`seal::seal`) and is drained under
@@ -4560,12 +4571,8 @@ pub(crate) async fn apply_page(
     // (safe because the batch is single-bucket and barrier-drained: see
     // `apply_and_mark_drained`).
     for clear in plan.clears.values() {
-        one_to_one_ledger::truncate(
-            txn,
-            &one_to_one_ledger::LedgerRef::of_target(&clear.qualified_target),
-            clear.truncate_lsn,
-        )
-        .await?;
+        let ledger = one_to_one_ledger::LedgerRef::of_target(&clear.qualified_target);
+        let keep = one_to_one_ledger::truncate(txn, &ledger, &clear.pk, &clear.truncate).await?;
         keys_deleted += clear_target(
             txn,
             &clear.qualified_target,
@@ -4573,31 +4580,30 @@ pub(crate) async fn apply_page(
             clear.hop_gen,
             clear.src_changed,
             clear.origin_lsn,
+            keep.as_deref(),
             &mut mutations,
         )
         .await?;
     }
 
-    // 2b. Aggregate truncate clears: every group of an aggregate target
+    // 2b. Aggregate truncate clears: the groups of an aggregate target
     // whose source was truncated, the same `clear_target` as step 2 over the
     // target's `GROUP BY` key (each cleared group reaches the
     // seam, so it propagates).
     for clear in plan.aggregate_clears.values() {
-        // A group-basis target's truncate empties its hidden table and
-        // raises its truncate floor to the truncate's ring `lsn`, then
-        // clears its groups.
-        match &clear.state {
+        let keep = match &clear.state {
             AggregateState::GroupBasis { hidden } => {
                 super::group_basis::truncate_groups(
                     txn,
                     hidden,
                     &clear.qualified_target,
-                    clear.truncate_lsn,
+                    &clear.pk,
+                    &clear.truncate,
                 )
-                .await?;
+                .await?
             }
-            AggregateState::Neither => {}
-        }
+            AggregateState::Neither => None,
+        };
         keys_deleted += clear_target(
             txn,
             &clear.qualified_target,
@@ -4605,6 +4611,7 @@ pub(crate) async fn apply_page(
             clear.hop_gen,
             clear.src_changed,
             clear.origin_lsn,
+            keep.as_deref(),
             &mut mutations,
         )
         .await?;

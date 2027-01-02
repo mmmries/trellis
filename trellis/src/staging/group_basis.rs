@@ -642,6 +642,37 @@ pub(crate) fn hidden_table_ident(schema: &str, id: i64) -> String {
     )
 }
 
+/// The type (`defs::copy_type`) of each of `columns` of the hidden table
+/// `hidden` (quoted and qualified), in `columns`' order, each followed by
+/// ` collate <name>` when the column has a collation; a column the table lacks
+/// is left out. Read after `::`, it makes a value of the hidden column's type
+/// and collation, which array equality ([`GroupTargetPlan::group_match`]) and
+/// a union that deduplicates both need.
+pub(crate) async fn hidden_column_types(
+    client: &impl tokio_postgres::GenericClient,
+    hidden: &str,
+    columns: &[String],
+) -> Result<Vec<String>, tokio_postgres::Error> {
+    let rows = client
+        .query(
+            &format!(
+                "select {} || coalesce(' collate ' || (select pg_catalog.format('%I.%I', n.nspname, co.collname) \
+                                    from pg_catalog.pg_collation co \
+                                    join pg_catalog.pg_namespace n on n.oid = co.collnamespace \
+                                    where co.oid = a.attcollation), '') \
+                 from unnest($2::text[]) with ordinality as c(name, ord) \
+                 join pg_catalog.pg_attribute a \
+                   on a.attrelid = pg_catalog.to_regclass($1) \
+                  and a.attname = c.name and not a.attisdropped \
+                 order by c.ord",
+                crate::defs::copy_type::type_sql("a.atttypid")
+            ),
+            &[&hidden, &columns],
+        )
+        .await?;
+    Ok(rows.into_iter().map(|row| row.get(0)).collect())
+}
+
 /// One partial a summed argument keeps beside its non-null count (see
 /// "Numeric sums" in the module doc). An integer argument keeps its sum
 /// alone ([`INTEGER_PARTS`]); a `numeric` one keeps both
@@ -6067,25 +6098,48 @@ pub(crate) async fn apply_group_target(
 }
 
 /// A source `TRUNCATE`'s clear of a group-basis target's hidden table
-/// `hidden` ([`hidden_table_ident`]; ADR-0002 "Truncate, DDL, drop"):
-/// empties every group's partials, basis
-/// and stamp, zero groups included, and raises the target's truncate floor
-/// to `lsn`, so a change from before the truncate that still reaches a page
-/// is refused. The caller clears the visible target. It runs on the
-/// truncate's own page, which the drain barrier orders after every page of
-/// the source in earlier segments and before every one in later segments
-/// (`super::apply::claimable_segments`), so no page of the source holds a
-/// group meanwhile, and which passes the same claim check as any page. The
-/// floor is this target's alone: the barrier is per table.
+/// `hidden` ([`hidden_table_ident`]): removes every group whose basis doesn't
+/// see the truncate `at`, its partials, extremes and stamp with it
+/// ([`super::ledger::clear_read_before`]), and raises the target's truncate
+/// floor, so a change from before the truncate that still reaches a page is
+/// refused. The floor is this target's alone: the barrier is per table.
+///
+/// Returns `None` when no group stays, else the condition under which the
+/// target's row `t` is a group that stays, for the caller's clear of the
+/// visible target. `key` is the target's identity, its group columns.
 pub(crate) async fn truncate_groups(
     txn: &Transaction<'_>,
     hidden: &str,
     target: &str,
-    lsn: PgLsn,
-) -> Result<(), ApplyError> {
-    txn.batch_execute(&format!("truncate {hidden}")).await?;
-    super::ledger::raise_truncate_floor(txn, target, lsn).await?;
-    Ok(())
+    key: &[ddl::PrimaryKeyColumn],
+    at: &super::ledger::TruncatePoint,
+) -> Result<Option<String>, ApplyError> {
+    use super::ledger::{ClearLock, clear_read_before, raise_truncate_floor};
+    let stay = clear_read_before(txn, hidden, at, ClearLock::Table).await?;
+    raise_truncate_floor(txn, target, at.lsn).await?;
+    if !stay {
+        return Ok(None);
+    }
+    let columns: Vec<String> = key.iter().map(|c| c.name.clone()).collect();
+    let types = hidden_column_types(txn, hidden, &columns).await?;
+    if types.len() != columns.len() {
+        return Err(ApplyError::GroupBasisUnsupported {
+            target: target.to_string(),
+            what: "a TRUNCATE over a hidden table that lacks a group column",
+        });
+    }
+    // By value, as `GroupTargetPlan::group_match`, never by the key's text:
+    // the target keeps the first spelling of a key it saw (`1.0`), and the
+    // group that stays may be spelled another way (`1.00`).
+    let same: Vec<String> = quoted(&columns)
+        .iter()
+        .zip(&types)
+        .map(|(c, ty)| format!("array[h.{c}] = array[t.{c}::{ty}]"))
+        .collect();
+    Ok(Some(format!(
+        "exists (select from {hidden} h where {})",
+        same.join(" and ")
+    )))
 }
 
 /// The plan of [`apply_locked_groups`]' statement on the group-basis target

@@ -1,8 +1,8 @@
 //! Statements shared by the 1-1 side ledger (`super::one_to_one_ledger`) and
 //! the writers around it: the plan settings every entry-keyed statement runs
 //! under, the entry lock, ADR-0002 I2's apply predicate, the build-start
-//! check a page makes, and the raise of a truncate floor, which the
-//! group-basis writers share.
+//! check a page makes, and a truncate's clear and the raise of its floor,
+//! which the group-basis writers share.
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::PgLsn;
@@ -38,6 +38,71 @@ pub(super) fn apply_predicate_without(no_visibility: bool, no_position: bool) ->
         "{visibility} and {position} \
          and not exists (select 1 from fl where v.__lsn <= fl.floor)"
     )
+}
+
+/// A source `TRUNCATE` as its page applies it: its ring `lsn`, which the
+/// target's floor rises to, and its transaction, which decides what the clear
+/// removes ([`clear_read_before`]). Ordered by `lsn`. Of two truncates of one
+/// table the later stands for both: it waited for the earlier's lock, so a
+/// snapshot that sees it sees the earlier too.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TruncatePoint {
+    pub(crate) lsn: PgLsn,
+    pub(crate) txid: String,
+}
+
+/// Whether other writers may hold rows of the table a truncate's clear works
+/// on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClearLock {
+    /// They may: the clear takes the table's `ACCESS EXCLUSIVE` first, so a
+    /// build still open commits, and is read, before anything is removed.
+    Table,
+    /// They can't: the caller holds a `JOIN`'s lock row `FOR UPDATE`. A
+    /// reader that waits for that row may hold the table's `ACCESS SHARE`,
+    /// so a table lock here would close a cycle with it.
+    LockRow,
+}
+
+/// ADR-0002 I2 for a truncate: removes from `table` (a ledger or a hidden
+/// table, quoted and qualified) every row whose basis doesn't see `at`'s
+/// transaction, a row with no basis included. Returns whether any row stays.
+///
+/// A row whose basis sees the truncate comes from a read of the source after
+/// it. `TRUNCATE` holds the source exclusively to its commit, so that read
+/// also saw every change before it: the row holds nothing the truncate
+/// removed, and may hold what the ring doesn't carry.
+pub(crate) async fn clear_read_before(
+    txn: &Transaction<'_>,
+    table: &str,
+    at: &TruncatePoint,
+    lock: ClearLock,
+) -> Result<bool, tokio_postgres::Error> {
+    if lock == ClearLock::Table {
+        txn.batch_execute(&format!("lock table {table} in access exclusive mode"))
+            .await?;
+    }
+    let sees = format!(
+        "pg_catalog.pg_visible_in_snapshot($1::text::xid8, {})",
+        quote_ident(schema::BASIS_COLUMN)
+    );
+    let stays: bool = txn
+        .query_one(
+            &format!("select exists (select from {table} where {sees})"),
+            &[&at.txid],
+        )
+        .await?
+        .get(0);
+    if !stays && lock == ClearLock::Table {
+        txn.batch_execute(&format!("truncate {table}")).await?;
+    } else {
+        txn.execute(
+            &format!("delete from {table} where {sees} is not true"),
+            &[&at.txid],
+        )
+        .await?;
+    }
+    Ok(stays)
 }
 
 /// The plan settings of a statement that reads or writes a ledger by its
@@ -240,6 +305,59 @@ mod tests {
             apply_predicate(),
             r#"(l."__basis" is null or not pg_visible_in_snapshot(v.__txid, l."__basis")) and (l."__applied_lsn" is null or v.__lsn > l."__applied_lsn") and not exists (select 1 from fl where v.__lsn <= fl.floor)"#
         );
+    }
+
+    /// A truncate's clear keeps the rows whose basis sees the truncate, and
+    /// only those: one with no basis, or whose basis was taken while the
+    /// truncate was open or before it, goes.
+    #[tokio::test]
+    async fn a_truncates_clear_keeps_what_was_read_after_it() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(connection);
+        let at = TruncatePoint {
+            lsn: PgLsn::from(0x200),
+            txid: "102".to_string(),
+        };
+        for lock in [ClearLock::Table, ClearLock::LockRow] {
+            let txn = crate::fence::begin(&mut client).await.expect("begin");
+            txn.batch_execute(
+                "create temp table entries (k text, \"__basis\" pg_snapshot) on commit drop; \
+                 insert into entries values \
+                     ('no basis', null), ('before', '100:100:'), ('open', '100:105:102'), \
+                     ('after', '103:103:'), ('after, others open', '100:105:101')",
+            )
+            .await
+            .expect("entries");
+            let left = async || -> Vec<String> {
+                txn.query("select k from entries order by k", &[])
+                    .await
+                    .expect("read the entries")
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect()
+            };
+            assert!(
+                clear_read_before(&txn, "entries", &at, lock)
+                    .await
+                    .expect("clear")
+            );
+            assert_eq!(left().await, ["after", "after, others open"], "{lock:?}");
+            let later = TruncatePoint {
+                txid: "110".to_string(),
+                ..at.clone()
+            };
+            assert!(
+                !clear_read_before(&txn, "entries", &later, lock)
+                    .await
+                    .expect("clear")
+            );
+            assert!(left().await.is_empty(), "{lock:?}");
+            txn.rollback().await.expect("rollback");
+        }
     }
 
     /// #2193 rule 29: a page predates a build iff its start is not visible in

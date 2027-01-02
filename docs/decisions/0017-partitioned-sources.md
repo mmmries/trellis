@@ -370,7 +370,7 @@ truncate floor, losing every other leaf's rows until a rebuild. The row queues
 that node's correction under the same rule as any other operation (an
 unstarted entry of the node absorbs it), with no floor and no barrier, so the other nodes' entries
 and groups are untouched. A root `TRUNCATE` is unchanged: it clears the whole
-target, once.
+target, once, keeping what [ADR-0002](0002-async-data-flow.md)'s I2 keeps.
 
 ### `pg_upgrade` re-baselines the recorded state; a restore pauses for a rebuild
 

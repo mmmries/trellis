@@ -162,7 +162,8 @@ pub struct FoldedChange {
     pub ends_in_delete: bool,
     /// The identity of the change that won the `new_image`
     /// arg-extreme above (the latest image-bearing row or delete, by `(lsn,
-    /// change_id)`), which is the change a ledger target applies. `None` when
+    /// change_id)`), which is the change a ledger target applies. On a
+    /// truncate's record ([`Self::is_truncate`]), the latest truncate. `None` when
     /// the record has no such row (only `recompute` rows), or that row has no
     /// `lsn`. A ledger target re-derives such a record instead of applying
     /// it (`super::one_to_one_ledger`).
@@ -549,7 +550,8 @@ fn fold_sql(
     // the key's final state within the window, whatever precedes it. So the
     // post-image arg-extreme (`last`) ranks image-bearing rows *and* every
     // `delete`, and an image-less delete that is latest wins it with a NULL
-    // post-image instead of being skipped for an earlier write's. The
+    // post-image instead of being skipped for an earlier write's. It also
+    // ranks a `truncate`, alone in its group, for its `last_change`. The
     // old-image arg-extreme doesn't rank it: a delete carries no pre-state
     // it could contribute there. `last` aggregates `[new_image, op, lsn,
     // row_txid]` as one 2-D array so `new_image`, `ends_in_delete` and
@@ -558,7 +560,7 @@ fn fold_sql(
     let last = "(array_agg(array[new_image, op, lsn::text, row_txid::text] \
                                 order by lsn desc, change_id desc) \
                      filter (where (old_image is not null or new_image is not null \
-                                    or op = 'delete') \
+                                    or op in ('delete', 'truncate')) \
                                and op <> 'recompute'))";
     // A group-basis aggregate's unfolded rows (`FoldedChange::group_sides`).
     let group_sides = {
@@ -707,8 +709,9 @@ fn merge_pair(earlier: FoldedChange, later: FoldedChange) -> FoldedChange {
     } else {
         earlier.ends_in_delete
     };
-    // The change that supplied the post-image, by the same rule.
-    let last_change = if later_speaks {
+    // The change that supplied the post-image, by the same rule, or the
+    // latest truncate.
+    let last_change = if later_speaks || later.is_truncate {
         later.last_change.clone()
     } else {
         earlier.last_change.clone()
@@ -907,6 +910,25 @@ mod merge_tests {
             "the later segment's delete must win, not be papered over by the earlier write"
         );
         assert_eq!(merged[0].old_image, Some(r#"{"v":1}"#.to_string()));
+    }
+
+    /// Two truncates merge to the later one, which every clear goes by.
+    #[test]
+    fn two_truncates_merge_to_the_later_one() {
+        let truncate = |lsn: u64, txid: &str| FoldedChange {
+            is_truncate: true,
+            lsn: Some(PgLsn::from(lsn)),
+            last_change: Some(LastChange {
+                lsn: PgLsn::from(lsn),
+                row_txid: txid.to_string(),
+            }),
+            ..base("1")
+        };
+        let later = truncate(20, "701");
+        let merged = merge_folded_changes(vec![vec![truncate(10, "700")], vec![later.clone()]]);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].is_truncate);
+        assert_eq!(merged[0].last_change, later.last_change);
     }
 
     /// `hop_gen` resets to 0 once any contributing segment carries a real

@@ -22,7 +22,8 @@
 //! - a second `b` change on the key resets the cursor, also when its page
 //!   queues behind a chunk;
 //! - a `TRUNCATE` of either side and a `RESUME` drop the markers, and the
-//!   rebuild is exact; a paused transform's markers wait;
+//!   rebuild is exact, but a `TRUNCATE` of `a` that keeps rows keeps them; a
+//!   paused transform's markers wait;
 //! - a row a chunk fails on is held in quarantine with the marker's origin;
 //! - `self_check` doesn't vouch for a target with a pending fan-out, and
 //!   waits for it;
@@ -541,6 +542,67 @@ async fn a_truncate_of_either_side_drops_the_pending_fan_outs() {
             "{kind:?}: the truncate of a dropped the marker"
         );
         assert_exact(&mut d, kind, "a truncate of a").await;
+    }
+}
+
+/// A `TRUNCATE` of `a` whose page keeps rows, because a rebuild read them
+/// after it, keeps the pending fan-outs: here they owe a change of `b` to
+/// every kept row. One that also truncates `b` drops them, since the rebuild
+/// it starts recomputes every row.
+#[tokio::test]
+async fn a_truncate_of_a_that_keeps_rows_keeps_the_pending_fan_outs() {
+    for kind in KINDS {
+        let mut d = start(kind).await;
+        let trellis = trellis(&d).await;
+        write(
+            &d,
+            &format!("begin; truncate public.a; insert into public.a values {A_ROWS}; commit"),
+        )
+        .await;
+        let truncate = d.seal().await;
+        trellis
+            .request_backfill("public.a")
+            .await
+            .expect("backfill");
+        trellis::staging::build::settle_builds_with(d.pool(), 3).await;
+        // A batch of `b` alone passes the undrained truncate of `a`.
+        step(&mut d, "update public.b set w = 900 where id = 1").await;
+        assert_eq!(markers(&d, kind).await, ["({10},1,)"], "{kind:?}");
+        d.drain(truncate, "truncate").await;
+        assert_eq!(
+            key_rows(&d, kind).await.len(),
+            7,
+            "{kind:?}: the truncate's page kept the rebuilt rows"
+        );
+        assert_eq!(
+            markers(&d, kind).await,
+            ["({10},1,)"],
+            "{kind:?}: the truncate's page kept the marker"
+        );
+        assert_exact(&mut d, kind, "a truncate of a that keeps rows").await;
+
+        step(&mut d, "update public.b set w = 800 where id = 1").await;
+        write(
+            &d,
+            &format!(
+                "begin; truncate public.a, public.b; insert into public.b values {B_ROWS}; \
+                 insert into public.a values {A_ROWS}; commit"
+            ),
+        )
+        .await;
+        let truncate = d.seal().await;
+        trellis
+            .request_backfill("public.a")
+            .await
+            .expect("backfill");
+        trellis::staging::build::settle_builds_with(d.pool(), 3).await;
+        assert_eq!(markers(&d, kind).await, ["({10},1,)"], "{kind:?}");
+        d.drain(truncate, "truncate").await;
+        assert!(
+            markers(&d, kind).await.is_empty(),
+            "{kind:?}: the truncate of b dropped the marker"
+        );
+        assert_exact(&mut d, kind, "a truncate of both").await;
     }
 }
 

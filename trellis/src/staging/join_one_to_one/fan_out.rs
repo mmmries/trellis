@@ -13,7 +13,8 @@
 //!   marker's cursor and advances it, or deletes the marker after the key's
 //!   last entry.
 //! - **A `TRUNCATE`** of any of the definition's tables deletes its markers
-//!   at every position ([`clear_all`]).
+//!   at every position ([`clear_all`]), except one of `a` alone that keeps
+//!   rows.
 //!
 //! A chunk's lock order is the page's: the version fences of every table,
 //! the definition's row `FOR KEY SHARE` (a chunk may hold a row in
@@ -351,11 +352,11 @@ async fn mark(
 }
 
 /// Deletes every marker of `shape`'s definition, at every position: a
-/// `TRUNCATE` of any of its tables, in its page, under the lock row held
-/// `FOR UPDATE`. `truncated` names the joined positions the page truncates
-/// (none for a `TRUNCATE` of the root alone); a truncate of one position
-/// drops the markers of every other one too, since its rebuild recomputes
-/// every row whatever position a marker named.
+/// `TRUNCATE` after which no fan-out is owed (the caller decides), in its
+/// page, under the lock row held `FOR UPDATE`. `truncated` names the joined
+/// positions the page truncates (none for a `TRUNCATE` of the root alone); a
+/// truncate of one position drops the markers of every other one too, since
+/// its rebuild recomputes every row whatever position a marker named.
 pub(super) async fn clear_all(
     txn: &Transaction<'_>,
     shape: &JoinShape,

@@ -664,18 +664,39 @@ pub(crate) fn stale_entries_statement(ledger: &str, after: bool) -> String {
     )
 }
 
-/// Empties `ledger` for a source `TRUNCATE` and raises its
-/// truncate floor to `lsn`, the truncate's ring `lsn`. The caller
-/// clears the target rows. `lsn` is required: a truncate that raised no
-/// floor would let a change from before it apply over it.
+/// A source `TRUNCATE`'s clear of a 1-1 target's `ledger`: removes every
+/// entry whose basis doesn't see the truncate `at`
+/// ([`super::ledger::clear_read_before`]) and raises the ledger's truncate
+/// floor, without which a change from before the truncate would apply over it.
+///
+/// Returns `None` when no entry stays, else the condition under which the
+/// target's row `t`, keyed by `pk`, stays ([`has_live_entry_sql`]), for the
+/// caller's clear of the target.
 pub(crate) async fn truncate(
     txn: &Transaction<'_>,
     ledger: &LedgerRef,
-    lsn: PgLsn,
-) -> Result<(), ApplyError> {
-    txn.batch_execute(&format!("truncate {}", ledger.ident))
-        .await?;
-    raise_floor(txn, ledger, lsn).await
+    pk: &[PrimaryKeyColumn],
+    at: &super::ledger::TruncatePoint,
+) -> Result<Option<String>, ApplyError> {
+    use super::ledger::{ClearLock, clear_read_before};
+    let stay = clear_read_before(txn, &ledger.ident, at, ClearLock::Table).await?;
+    raise_floor(txn, ledger, at.lsn).await?;
+    Ok(stay.then(|| has_live_entry_sql(ledger, pk)))
+}
+
+/// SQL for whether the target row `t`, keyed by `pk`, has a live entry in
+/// `ledger`. By key text, which identifies a source row: every admitted key
+/// type has one text per value (`defs::join_key_types`). Under the ledger
+/// key's collation, `"C"`: a target key column with a collation of its own
+/// would leave the comparison with none, which Postgres refuses.
+pub(crate) fn has_live_entry_sql(ledger: &LedgerRef, pk: &[PrimaryKeyColumn]) -> String {
+    format!(
+        "exists (select from {} l where l.{} = ({}) collate \"C\" and not l.{})",
+        ledger.ident,
+        quote_ident(schema::KEY_COLUMN),
+        ddl::pk_key_sql_expr(pk, Some("t")),
+        quote_ident(schema::TOMBSTONE_COLUMN),
+    )
 }
 
 /// Raises `ledger`'s truncate floor to `lsn`, if it is below it.

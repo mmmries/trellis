@@ -146,7 +146,7 @@ lock and write, which also holds the rules for a build's bulk writes.
 |---|---|---|
 | **I0** | **One database.** Sources, the ring, every ledger, every group's state and every target live in one Postgres database, so one snapshot orders every commit Trellis will see. | Design premise, made exact by trigger capture: a ring row's transaction is the source commit's. |
 | **I1** | **Read after lock.** Every live read that feeds an absolute write happens after the writer holds the lock on the state it will write, and the snapshot it stores is taken in the same statement as the read; [ADR-0028](0028-locking-and-writing.md#i1-a-writer-reads-after-its-lock-under-read-committed) defines it. | In ADR-0028. |
-| **I2** | **Visibility-checked application.** A change is applied to a 1-1 row iff its transaction is not visible in the row's basis snapshot and its ring position is above the row's `applied_lsn`; a *side* (a group, a transaction) is applied to a group iff its transaction is not visible in the group's basis (a group with no basis sees nothing); a group keeps no `applied_lsn`, because its sides commute and the page's claim and cursor, committed in the page's own transaction, apply each once. Both refuse a change at or below the target's truncate floor ([Truncate](#truncate-ddl-drop)). Skipping is exact, never "maybe counted, re-derive". Ordering state belongs to this cluster, so a logical restore pauses every definition and its `RESUME` resets that state ([cleanup](../staging-and-claiming/06-cleanup-and-reclaim.md)). | In the interleaving experiment, skip-iff-visible alone fails three scenarios and stamping Apply's own snapshot two more, while visible-or-`applied_lsn` passes all seventeen; the group basis passes every one that applies to an aggregate on visibility alone, because its writes to a group commute. |
+| **I2** | **Visibility-checked application.** A change is applied to a 1-1 row iff its transaction is not visible in the row's basis snapshot and its ring position is above the row's `applied_lsn`; a *side* (a group, a transaction) is applied to a group iff its transaction is not visible in the group's basis (a group with no basis sees nothing); a group keeps no `applied_lsn`, because its sides commute and the page's claim and cursor, committed in the page's own transaction, apply each once. Both refuse a change at or below the target's truncate floor ([Truncate](#truncate-ddl-drop)). A truncate follows the same rule: it removes only the rows and groups whose basis doesn't already see it. Skipping is exact, never "maybe counted, re-derive". Ordering state belongs to this cluster, so a logical restore pauses every definition and its `RESUME` resets that state ([cleanup](../staging-and-claiming/06-cleanup-and-reclaim.md)). | In the interleaving experiment, skip-iff-visible alone fails three scenarios and stamping Apply's own snapshot two more, while visible-or-`applied_lsn` passes all seventeen; the group basis passes every one that applies to an aggregate on visibility alone, because its writes to a group commute. |
 | **I3** | **Ordering state at the target's grain; group values are functions of sums.** A 1-1 row's ordering state is its ledger entry; a group's is its basis and stamp, and its partials are the sum of the sides applied since its last absolute write, which chain per row (R3). | In the interleaving experiment, eight workers creating the same groups at once, and a row passing through a group within one folded batch while that group rebuilds, both hold with groups as sums and no pre-lock or probe. |
 | **I4** | **Tombstones live until the batch watermark passes.** A deleted row's entry, and a zero group that has a basis, stay until the contiguous drained prefix passes their segment stamp ([Convergence and status](#convergence-and-status)). | In the interleaving experiment an older update resurrects a deleted row unless the tombstone is kept; in my group-basis model a GC that ignored the drained prefix was wrong in every soak run. |
 | **I5** | **One lock order, taken as one sorted batch (R7).** Every writer takes its locks in one order, each class in key order in one statement, never in a per-row loop. [ADR-0028](0028-locking-and-writing.md#i5-every-writer-takes-its-locks-in-one-order-each-class-in-one-sorted-statement) defines the order. | In ADR-0028. |
@@ -511,8 +511,8 @@ extremes matched a fresh `GROUP BY` in all 680 soak runs.
 - **Must (Rx7, the GC):** R4 holds for both stamps: a zero group is
   collected only once the drained prefix passes its stamp and its `xstamp`.
   A probe's snapshot can have seen an insertion whose page hasn't drained.
-- **Must (Rx8, truncate):** a truncate's wipe of the group state removes the
-  extremes with the partials.
+- **Must (Rx8, truncate):** a truncate that removes a group removes its
+  extremes with its partials.
 - **Must:** a `MIN` or `MAX` on a JOIN stays refused
   ([ADR-0019](0019-join-transforms.md)).
 
@@ -827,8 +827,8 @@ with pages applying from the build's first moment
   each of its changes once. Pages apply from the build's first moment and
   wait only on the groups the build holds.
 - **Must:** a source truncate has no build state to reset. A truncate's page
-  wipes a build that committed before it, and the barrier (R9) re-applies
-  what follows.
+  removes only what was read before the truncate. What a build read after it
+  stays, and the barrier (R9) orders the changes that follow.
 - **Must:** a rebuild over a target that already has groups recomputes
   every group in place, without pausing the definition: it locks the groups
   in key order in a statement of its own (R6), then **replaces**, not adds
@@ -997,10 +997,11 @@ combination of values a reader sees
   predecessor lost rows across a truncate in 7 of 220 runs with the race
   widened, and 0 of 280 once it planned in order.
 - **A source truncate resets the target and raises a floor**, an O(1)
-  write rather than a tombstone per entry or group. Its page empties the
-  target's ordering state, clears the target and raises the target's
-  truncate floor to the truncate's ring position; I2 then refuses any change
-  at or below the floor, a second line of defence behind the barrier
+  write rather than a tombstone per entry or group. Its page removes every
+  row and group whose basis doesn't see the truncate, with its ordering
+  state, and raises the target's truncate floor to the truncate's ring
+  position; I2 then refuses any change at or below the floor, a second line
+  of defence behind the barrier
   ([stage 05](../staging-and-claiming/05-apply-and-exactly-once-deltas.md#aggregate-groups-the-group-basis)).
   A truncate of a leaf or middle of a partitioned source resets nothing: it
   queues that node's correction

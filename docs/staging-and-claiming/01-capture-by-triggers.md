@@ -90,8 +90,8 @@ segment with one `INSERT … SELECT`:
   included.
 - **Truncate** stages one image-less `truncate` row keyed by the sentinel
   `\x1ftrellis-truncate-sentinel`. The seal records it
-  (`segments.has_truncate`), and the drain empties the table's 1-1 ledgers,
-  hidden tables and targets and raises their truncate floor.
+  (`segments.has_truncate`), and the drain removes what the table's targets
+  read before it ([truncate propagation](truncate-propagation-spec.md)).
 
 ### A partitioned source's truncate
 
@@ -204,7 +204,8 @@ put one in front of it, and the pass rules out both:
    position read while it holds the table lock. A definition's build doesn't
    start while any change to the table at or below the gate is pending
    (`capture::gate`); a gate no change holds any more is deleted. A pending
-   `TRUNCATE` holds it too: its page would clear the build.
+   `TRUNCATE` holds it too: after a rollback, a release before 0.6.0 would
+   clear the build with the truncate's page.
 2. **A `JOIN`'s joined table.** A `JOIN` sourced from `U` that reads a column
    of its joined table `T` would not be held by `U`'s gate, which `T`'s doesn't
    cover. So a definition starts only once every table it reads is captured

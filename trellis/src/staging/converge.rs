@@ -481,9 +481,9 @@ fn pending_rows_sql(columns: &str, filter: &str, fence: &PendingFence) -> String
 ///
 /// - one with an image, which the replaced capture function may have staged
 ///   without a column the definition reads;
-/// - a `truncate`: its page clears every applying target with its basis, and
-///   so a build that already read what follows the truncate. Changes staged
-///   since are then applied again, but a row capture never staged is lost.
+/// - a `truncate`, for a rollback only: a release before 0.6.0 would clear
+///   the build with the truncate's page, and lose any row capture never
+///   staged. This release's clear keeps the build.
 ///
 /// `recompute`, `node_truncate` and `schema_changed` rows carry no image and
 /// clear nothing.

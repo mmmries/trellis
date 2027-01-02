@@ -355,9 +355,12 @@ A page moves each locked group by the sums of its changes' sides the group's
 basis hasn't counted; an absolute write rewrites groups from the source:
 [the group basis](group-basis.md).
 
-**Truncate.** A source `TRUNCATE` empties a 1-1 target's ledger, or an
-aggregate's hidden table, clears the target's rows, and raises the target's
-truncate floor (`ledger_truncate_floor`) to the truncate's `lsn`. `TRUNCATE` takes
+**Truncate.** A source `TRUNCATE` removes each entry of a 1-1 target's
+ledger, or group of an aggregate's hidden table, whose basis doesn't see it
+(I2, `ledger::clear_read_before`), and every target row left without one. A
+group is matched by value, since the target may spell its key another way
+(`1.0`, `1.00`). The clear raises the target's truncate floor
+(`ledger_truncate_floor`) to the truncate's `lsn`. `TRUNCATE` takes
 `ACCESS EXCLUSIVE`, so every earlier writer's trigger ran below that `lsn` and
 every later writer's above it; a write later in the truncating transaction
 itself is above it too, since the truncate's own ring row moves the WAL insert
@@ -371,6 +374,11 @@ truncated ledger's, or the truncated side's hidden table's. Segments are
 fenced in order (a seal completes an unfenced predecessor before it seals
 past it), so no segment past a truncate's is claimable before its tables are
 decided.
+
+A `JOIN`'s `T` has no basis, so it is emptied whichever table was truncated,
+and the cells that stay are joined into it again. A 1-1 `JOIN`'s pending
+fan-out markers go unless only `a` is truncated and some of its rows stay,
+since a marker may still owe those a recompute.
 
 **Release.** Releasing a quarantined key
 (`staging::release_key`) stages one `Recompute` of it and discards the parked
@@ -525,7 +533,7 @@ rest (or an upsert that does both).
 | Fuse gate (`transform_fuse_gate`) | upsert | id | An eviction |
 | Definition rows (`transform_definitions`) | `FOR KEY SHARE`, `FOR SHARE`, `FOR NO KEY UPDATE` or `FOR UPDATE` | id | `KEY SHARE`: a fan-out chunk, a plan job before it enqueues chunks, a GC batch (`NOWAIT`). `SHARE`: a define, the definitions whose targets it reads, so a build's start or a pause waits for it. `NO KEY UPDATE`: an eviction, a release, a re-type. `UPDATE`: a pause (every row a transaction pauses, first), a resume, a drop, an edit, a build's or a rebuild's start, a chunk's failure, the capture pass's drift check (every reader of its table, first) |
 | Build chunks (`backfill_chunks`) | `FOR KEY SHARE` or `FOR UPDATE` | id | `KEY SHARE`: a chunk's claim fence. `UPDATE`: a resume, a drop (its cascade), a chunk's failure; a claim and a reclaim `SKIP LOCKED`, which never wait |
-| Truncate clears, 1-1 targets' then aggregate targets' | `TRUNCATE` of the ledger or hidden table (`ACCESS EXCLUSIVE`), the truncate floor upserted, the target's rows deleted | target | A page that carries a `TRUNCATE` |
+| Truncate clears, 1-1 targets' then aggregate targets' | `ACCESS EXCLUSIVE` on the ledger or hidden table, then its `TRUNCATE`, or a `DELETE` where rows stay; the truncate floor upserted, the target's rows deleted | target | A page that carries a `TRUNCATE` |
 | 1-1 targets, in target order: entries, then rows | entries insert-then-lock `FOR UPDATE`; rows `FOR UPDATE` | entry key; target key | A page; a build chunk and a sweep batch (entries, then one statement writes the rows) |
 | Aggregate targets, in target order: hidden groups, then visible rows | insert-then-lock; upsert | group columns | A page, a build |
 | `JOIN` targets, in target order: lock row, `J`, `P` and `M` cells, `T` | lock row `FOR SHARE`, `FOR UPDATE` with a `TRUNCATE`; `J` insert-then-lock `FOR UPDATE`; cells and `T` insert-then-lock | join columns; group columns | A page, a build |

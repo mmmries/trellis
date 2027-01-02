@@ -269,8 +269,9 @@ lock row `FOR SHARE`, and a truncate page takes it `FOR UPDATE`, because a
 truncate of either table rewrites structures the other side's writers use.
 `TRUNCATE a` empties `P` and `T`. `TRUNCATE b` empties `M`, sets every
 `J.matches` to 0, and rebuilds `T` from `P`: `P ⊗ U` for `LEFT`, nothing for
-`INNER`. Each table keeps its own truncate floor, as ADR-0002's truncate rule
-gives a single source.
+`INNER`. Both keep what [ADR-0002](0002-async-data-flow.md)'s I2 keeps. Each
+table keeps its own truncate floor, as ADR-0002's truncate rule gives a single
+source.
 
 The barrier is two-sided and per table: a page waits for every earlier truncate
 page that shares a table with it, and a truncate page waits for every earlier

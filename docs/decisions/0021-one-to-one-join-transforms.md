@@ -306,7 +306,8 @@ A page settles its truncate before its changes, so a change after the truncate
 in the same batch applies to the emptied table:
 
 - **`TRUNCATE a`** empties `R` and raises its floor, and deletes every target
-  row in the page. Every `M` and `J` is untouched.
+  row in the page, keeping what [ADR-0002](0002-async-data-flow.md)'s I2 keeps.
+  Every `M` and `J` is untouched.
 - **`TRUNCATE b`**, at any position, empties that position's `M` and raises
   its floor. It changes every target
   row, so it starts a target rebuild rather than recomputing in the page. A
@@ -377,11 +378,11 @@ than one chunk of 10k `R` entries:
   parked row does, so a read after `await_converged` sees the fan-out done,
   and `self_check` re-checks a divergence of the target while one is pending.
   A row a chunk fails to write is held as a page's fan-out holds it, parked
-  with the marker's origin and segment. A `TRUNCATE` of any table deletes
-  the definition's markers at every position (a `TRUNCATE b` starts a
-  rebuild, which recomputes every row whatever position its marker named,
-  and a `TRUNCATE a` leaves no row to recompute), and so does `RESUME`, whose build
-  recomputes every row.
+  with the marker's origin and segment. A `TRUNCATE b` deletes the
+  definition's markers at every position, because its rebuild recomputes every
+  row whatever position its marker named, and so does `RESUME`, whose build
+  recomputes every row. A `TRUNCATE a` that keeps rows keeps the pending
+  markers; one that leaves no row to recompute deletes them.
 - The index the chunks walk holds a position's `ON` columns and the entry
   key, so each `ON` of a 1-1 JOIN has at most 31 columns.
 - **The fan-out never halts.** However many rows a key reaches, the page
