@@ -25,7 +25,7 @@ pub enum Why {
     /// Correct behaviour, or the harness's own doing.
     Expected(&'static str),
     /// Looks like a product bug, listed only so that the suite stays usable
-    /// until it is fixed. Names the issue once there is one.
+    /// until it is fixed. Starts with the issue's number.
     Pending(&'static str),
 }
 
@@ -39,6 +39,8 @@ pub enum Rule {
         sqlstate: &'static str,
         /// The sessions that may log it.
         sessions: &'static [SessionKind],
+        /// `{name}` in it stands for a table or column of the case's own
+        /// ([`is_case_name`]).
         message: &'static str,
         /// The report's `CONTEXT`, when that is what tells it apart.
         context: &'static str,
@@ -47,11 +49,7 @@ pub enum Rule {
     },
     /// A deadlock: the victim alone logs it, so the rule is on every session
     /// of the cycle, and one the log doesn't identify is never covered.
-    Deadlock {
-        between: &'static [SessionKind],
-        /// The report's text, which quotes each session's statement.
-        report: &'static str,
-    },
+    Deadlock { between: &'static [SessionKind] },
     /// An engine event of `WARN` or `ERROR`.
     Engine {
         /// The module that logs it.
@@ -75,18 +73,17 @@ impl Allowed {
                 error.sqlstate == *sqlstate
                     && error.sqlstate != DEADLOCK
                     && sessions.contains(&error.session.kind())
-                    && matches(message, &error.message)
+                    && matches_named(message, &error.message)
                     && matches(context, &error.context)
                     && matches(statement, &error.statement)
             }
-            Rule::Deadlock { between, report } => {
+            Rule::Deadlock { between } => {
                 error.sqlstate == DEADLOCK
                     && !error.deadlocked.is_empty()
                     && error
                         .deadlocked
                         .iter()
                         .all(|s| s.as_ref().is_some_and(|s| between.contains(&s.kind())))
-                    && matches(report, &error.text)
             }
             Rule::Engine { .. } => false,
         }
@@ -129,6 +126,32 @@ fn matches(pattern: &str, text: &str) -> bool {
         rest = &rest[at + part.len()..];
     }
     true
+}
+
+/// [`matches`], with the word at `{name}` a name of the case's own.
+fn matches_named(pattern: &str, text: &str) -> bool {
+    let Some((before, after)) = pattern.split_once("{name}") else {
+        return matches(pattern, text);
+    };
+    text.strip_prefix(before).is_some_and(|rest| {
+        let (name, rest) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
+        is_case_name(name) && matches(after, rest)
+    })
+}
+
+/// Whether `name`, bare or after an alias, is one the generators give a table
+/// or a column: `t0`, `t0_p1`, `C1`, `c6_`, `ja`, `x`. No word in one is longer
+/// than two letters, where Trellis's own tables and columns have one that is,
+/// or start with `_`, or are an `id`.
+fn is_case_name(name: &str) -> bool {
+    let name = name.trim_matches('"').rsplit('.').next().unwrap_or(name);
+    let short = |word: &str| {
+        let number = word.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        word.len() - number.len() <= 2 && number.bytes().all(|b| b.is_ascii_digit())
+    };
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name != "id"
+        && name.split('_').all(short)
 }
 
 const ENGINE: &[SessionKind] = &[SessionKind::Engine];
@@ -202,10 +225,7 @@ STATEMENT:  delete from "mm" where "id"=$1::text::bigint"#,
             "two of the application's own transactions, which the harness runs again. No \
              session of Trellis may be in the cycle",
         ),
-        rule: Deadlock {
-            between: APP,
-            report: "*",
-        },
+        rule: Deadlock { between: APP },
         sample: r#"2027-01-01 11:19:48.602 PST [1103923] backend=client backend db=trellis_test_1103810-2 user=app_owner app=[unknown] state=00000 LOG:  connection authorized: user=app_owner database=trellis_test_1103810-2 application_name=app
 2027-01-01 11:19:48.604 PST [1103925] backend=client backend db=trellis_test_1103810-2 user=app_owner app=[unknown] state=00000 LOG:  connection authorized: user=app_owner database=trellis_test_1103810-2 application_name=app
 2027-01-01 11:19:49.689 PST [1103925] backend=client backend db=trellis_test_1103810-2 user=app_owner app=app state=40P01 ERROR:  deadlock detected
@@ -249,6 +269,19 @@ STATEMENT:  lock table seg_1 in access exclusive mode nowait"#,
 STATEMENT:  lock table trellis.join1_2_m in row exclusive mode nowait; set local enable_seqscan = off; set local enable_bitmapscan = off"#,
     },
     Allowed {
+        why: Expected("and one whose definition was dropped since it listed them"),
+        rule: Server {
+            sqlstate: "42P01",
+            sessions: ENGINE,
+            message: "relation \"*\" does not exist",
+            context: "",
+            statement: "lock table * in row exclusive mode nowait; set local enable_seqscan = off; \
+                        set local enable_bitmapscan = off",
+        },
+        sample: r#"2027-01-02 00:23:44.614 PST [933657] backend=client backend db=trellis_test_895435-4 user=postgres app=trellis state=42P01 ERROR:  relation "trellis.agg_10" does not exist
+STATEMENT:  lock table trellis.agg_10 in row exclusive mode nowait; set local enable_seqscan = off; set local enable_bitmapscan = off"#,
+    },
+    Allowed {
         why: Expected("and it skips a definition an edit has locked"),
         rule: Server {
             sqlstate: "55P03",
@@ -274,6 +307,56 @@ STATEMENT:  select 1 from transform_definitions where id = $1 and status <> 'bac
         },
         sample: r#"2027-01-01 11:27:56.302 PST [1581962] backend=client backend db=trellis_test_1420364-31 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
 STATEMENT:  lock table "public"."mm" in share row exclusive mode"#,
+    },
+    Allowed {
+        why: Expected("removing capture waits the same way, and for readers too"),
+        rule: Server {
+            sqlstate: "55P03",
+            sessions: ENGINE,
+            message: "canceling statement due to lock timeout",
+            context: "",
+            statement: "lock table * in access exclusive mode",
+        },
+        sample: r#"2027-01-02 00:26:57.800 PST [1159759] backend=client backend db=d-1 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
+STATEMENT:  lock table "public"."mm" in access exclusive mode"#,
+    },
+    partition_read(
+        "55P03",
+        "canceling statement due to lock timeout",
+        PARTITION_TREE,
+        r#"2027-01-02 00:23:24.885 PST [914739] backend=client backend db=trellis_test_895436-7 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
+STATEMENT:  with recursive t(oid, parent) as ( select 1) select t.oid::bigint, t.parent::bigint, pg_catalog.pg_get_expr(c.relpartbound, c.oid), p.partstrat::text from t"#,
+    ),
+    partition_read(
+        "55P03",
+        "canceling statement due to lock timeout",
+        PARTITION_CONSTRAINTS,
+        r#"2027-01-02 00:26:22.351 PST [1111129] backend=client backend db=d-1 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
+STATEMENT:  select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::bigint[]::oid[]) as o"#,
+    ),
+    partition_read(
+        "XX000",
+        "could not find tuple for parent of relation *",
+        PARTITION_CONSTRAINTS,
+        r#"2027-01-02 00:26:22.810 PST [1111128] backend=client backend db=d-1 user=trellis_runner app=trellis state=XX000 ERROR:  could not find tuple for parent of relation 16387
+STATEMENT:  select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::bigint[]::oid[]) as o"#,
+    ),
+    partition_read(
+        "XX000",
+        "could not open relation with OID *",
+        PARTITION_CONSTRAINTS,
+        r#"2027-01-02 00:26:24.635 PST [1111937] backend=client backend db=d-1 user=trellis_runner app=trellis state=XX000 ERROR:  could not open relation with OID 16390
+STATEMENT:  select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::bigint[]::oid[]) as o"#,
+    ),
+    Allowed {
+        why: Expected("what the engine says of such a read that ran out of time"),
+        rule: Engine {
+            target: "trellis::capture::complement",
+            message: "the partition sweep is blocked behind a lock on the tree; retrying next pass",
+            fields: "table=*",
+        },
+        sample: "WARN trellis::capture::complement: the partition sweep is blocked behind a lock \
+                 on the tree; retrying next pass {table=public.t0}",
     },
     Allowed {
         why: Expected(
@@ -321,6 +404,19 @@ STATEMENT:  create temp table "trellis_join_gm_3_9f031f40dbffb235" on commit dro
 STATEMENT:  select set_config('statement_timeout', case when kept between 1 and 643 then kept::text else '643' end, true) from (select 1) as in_force; select exists (select 1 from seg_0)"#,
     },
     Allowed {
+        why: Expected(
+            "and it can end between two messages of that read, which has no statement yet",
+        ),
+        rule: Server {
+            sqlstate: "57014",
+            sessions: HARNESS,
+            message: "canceling statement due to statement timeout",
+            context: "",
+            statement: "",
+        },
+        sample: r#"2027-01-02 00:28:41.232 PST [1300130] backend=client backend db=trellis_test_1207111-13 user=trellis_runner app=[unknown] state=57014 ERROR:  canceling statement due to statement timeout"#,
+    },
+    Allowed {
         why: Expected("autovacuum gives way to a statement that wants its table's lock"),
         rule: Server {
             sqlstate: "57014",
@@ -346,6 +442,33 @@ CONTEXT:  while scanning block 3 of relation "public.t"
 CONTEXT:  while vacuuming block 76 of relation "pg_catalog.pg_attribute""#,
     },
 ];
+
+/// A pass's read of a partition tree's bounds, which `ALTER` and `DROP` of a
+/// leaf block or change under it: it waits 250 ms, and the next pass reads
+/// again.
+const fn partition_read(
+    sqlstate: &'static str,
+    message: &'static str,
+    statement: &'static str,
+    sample: &'static str,
+) -> Allowed {
+    Allowed {
+        why: Expected("the application's DDL on a partition has it locked, or has just dropped it"),
+        rule: Server {
+            sqlstate,
+            sessions: ENGINE,
+            message,
+            context: "",
+            statement,
+        },
+        sample,
+    }
+}
+
+const PARTITION_TREE: &str =
+    "with recursive t(oid, parent*pg_catalog.pg_get_expr(c.relpartbound, c.oid)*";
+const PARTITION_CONSTRAINTS: &str =
+    "select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::bigint[]::oid[]) as o";
 
 /// A statement the program draws for Postgres to refuse. The refusal has no
 /// `CONTEXT`: one raised inside capture isn't the statement's own.
@@ -486,6 +609,20 @@ const fn lost_connection(fields: &'static str, sample: &'static str) -> Allowed 
     }
 }
 
+/// The operator tier's hold on every target.
+pub const LOCK_TARGETS: &[Allowed] = &[Allowed {
+    why: Expected("the operator's `LOCK` tries again while a drain holds one of the targets"),
+    rule: Server {
+        sqlstate: "55P03",
+        sessions: HARNESS,
+        message: "could not obtain lock on relation \"*\"",
+        context: "",
+        statement: "begin; lock table * in access exclusive mode nowait",
+    },
+    sample: r#"2027-01-02 00:26:22.400 PST [1111440] backend=client backend db=d-1 user=postgres app=[unknown] state=55P03 ERROR:  could not obtain lock on relation "trellis_targets.t1"
+STATEMENT:  begin; lock table "trellis_targets"."t1", "trellis_targets"."t2" in access exclusive mode nowait"#,
+}];
+
 /// The `SIGKILL` of a real engine process.
 pub const CRASH: &[Allowed] = &[Allowed {
     why: Expected("the test's own hook parks the drain for the kill"),
@@ -507,7 +644,7 @@ pub const SOURCE_DDL: &[Allowed] = &[
         rule: Server {
             sqlstate: "42703",
             sessions: HARNESS,
-            message: "column * does not exist at character *",
+            message: "column {name} does not exist at character *",
             context: "",
             statement: "select *",
         },
@@ -617,7 +754,7 @@ STATEMENT:  select (((s."C1" + s."c_2"))::numeric)::text from unnest(array[$1::t
         rule: Server {
             sqlstate: "42703",
             sessions: ENGINE,
-            message: "column * does not exist at character *",
+            message: "column {name} does not exist at character *",
             context: "",
             statement: "*",
         },
@@ -724,7 +861,7 @@ STATEMENT:  select distinct __trellis_ring::text from (select s."c6_"::numeric a
 
 /// An aggregate's rebuild, or the build its `RESUME` starts, casts the images
 /// the ring holds from before a retype to the new type.
-const OLD_IMAGES_FAIL_A_REBUILD: &str = "each failure is charged, so an open transaction that keeps those images in the ring for \
+const OLD_IMAGES_FAIL_A_REBUILD: &str = "#2588: each failure is charged, so an open transaction that keeps those images in the ring for \
      some 12 seconds pauses a definition that is still valid";
 
 /// A drain that reads a change captured before the tier retyped a column: the
@@ -784,20 +921,46 @@ pub const PRIVILEGES: &[Allowed] = &[
         rule: Server {
             sqlstate: "42501",
             sessions: ENGINE,
-            message: "permission denied for *",
-            context: "*",
+            message: "permission denied for table {name}",
+            context: "",
             statement: "*",
         },
         sample: r#"2027-01-01 11:08:53.604 PST [808513] backend=client backend db=trellis_test_807756-4 user=trellis_runner app=trellis state=42501 ERROR:  permission denied for table t1
 STATEMENT:  delete from "trellis_targets"."t1" as t returning t."c0"::text"#,
     },
     Allowed {
+        why: Expected("the tier revokes `USAGE` on the schema of the sources"),
+        rule: Server {
+            sqlstate: "42501",
+            sessions: ENGINE,
+            message: "permission denied for schema public*",
+            context: "",
+            statement: "*",
+        },
+        sample: r#"2027-01-02 00:31:07.433 PST [1404100] backend=client backend db=d-1 user=trellis_runner app=trellis state=42501 ERROR:  permission denied for schema public at character 20
+STATEMENT:  select s.ctid from "public"."t0" as s"#,
+    },
+    Allowed {
+        why: Expected("the tier's own trigger on a target writes a table Trellis may not"),
+        rule: Server {
+            sqlstate: "42501",
+            sessions: ENGINE,
+            message: "permission denied for table gen_refused",
+            context: "*PL/pgSQL function public.gen_refused_write() *",
+            statement: "*",
+        },
+        sample: r#"2027-01-02 00:28:12.101 PST [1290110] backend=client backend db=trellis_test_1207111-2 user=trellis_runner app=trellis state=42501 ERROR:  permission denied for table gen_refused
+CONTEXT:  SQL statement "INSERT INTO public.gen_refused VALUES (1)"
+	PL/pgSQL function public.gen_refused_write() line 1 at SQL statement
+STATEMENT:  insert into "public"."t1" ("c0", "total") select 1, 2"#,
+    },
+    Allowed {
         why: Expected("the tier turns on row-level security"),
         rule: Server {
             sqlstate: "42501",
             sessions: ENGINE,
-            message: "query would be affected by row-level security policy for table \"*\"",
-            context: "*",
+            message: "query would be affected by row-level security policy for table {name}",
+            context: "",
             statement: "*",
         },
         sample: r#"2027-01-01 11:08:58.951 PST [808812] backend=client backend db=trellis_test_807756-6 user=trellis_runner app=trellis state=42501 ERROR:  query would be affected by row-level security policy for table "t1"
@@ -886,8 +1049,9 @@ pub const HELD_KEYS: &[Allowed] = &[
             sqlstate: "22012",
             sessions: &[SessionKind::Engine, SessionKind::Harness],
             message: "division by zero",
-            context: "*",
-            statement: "*",
+            context: "",
+            // `held_keys::raising_shape`.
+            statement: "*/ (* - *)*",
         },
         sample: r#"2027-01-01 10:57:01.501 PST [779021] backend=client backend db=trellis_test_778633-2 user=trellis_runner app=trellis state=22012 ERROR:  division by zero
 STATEMENT:  select (((s."C1" / (s."c_2" - 1::integer)))::numeric)::text from unnest(array[$1::text]::text[]::jsonb[]) as v(__img)"#,
@@ -898,8 +1062,8 @@ STATEMENT:  select (((s."C1" / (s."c_2" - 1::integer)))::numeric)::text from unn
             sqlstate: "22003",
             sessions: ENGINE,
             message: "\"*\" is out of range for type double precision",
-            context: "*",
-            statement: "*",
+            context: "",
+            statement: "*\"iso_g\"*",
         },
         sample: r#"2027-01-01 10:57:01.501 PST [779021] backend=client backend db=trellis_test_778633-2 user=trellis_runner app=trellis state=22003 ERROR:  "200000000.0" is out of range for type double precision
 STATEMENT:  insert into "public"."iso_d" ("iso_g", "s") select 1, 2"#,
@@ -910,8 +1074,8 @@ STATEMENT:  insert into "public"."iso_d" ("iso_g", "s") select 1, 2"#,
             sqlstate: "22008",
             sessions: ENGINE,
             message: "interval out of range",
-            context: "*",
-            statement: "*",
+            context: "",
+            statement: "*\"iso_g\"*",
         },
         sample: r#"2027-01-01 10:57:01.501 PST [779021] backend=client backend db=trellis_test_778633-2 user=trellis_runner app=trellis state=22008 ERROR:  interval out of range
 STATEMENT:  insert into "public"."iso_d" ("iso_g", "s") select 1, 2"#,
@@ -1126,10 +1290,11 @@ mod tests {
     use super::*;
     use crate::log_check::server::parse;
 
-    const LISTS: [(&str, &[Allowed]); 8] = [
+    const LISTS: [(&str, &[Allowed]); 9] = [
         ("COMMON", COMMON),
         ("NOISE", NOISE),
         ("SERVER_RESTARTS", SERVER_RESTARTS),
+        ("LOCK_TARGETS", LOCK_TARGETS),
         ("CRASH", CRASH),
         ("SOURCE_DDL", SOURCE_DDL),
         ("PRIVILEGES", PRIVILEGES),
@@ -1167,11 +1332,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_entry_says_what_it_waits_for() {
+    fn an_entry_says_why_and_a_pending_one_names_its_issue() {
         for (_, entries) in LISTS {
             for entry in entries {
-                let (Why::Expected(reason) | Why::Pending(reason)) = entry.why;
-                assert!(!reason.is_empty(), "{entry:?}");
+                match entry.why {
+                    Why::Expected(reason) => assert!(!reason.is_empty(), "{entry:?}"),
+                    Why::Pending(issue) => assert!(issue.starts_with('#'), "{entry:?}"),
+                }
             }
         }
     }
@@ -1222,15 +1389,37 @@ mod tests {
         assert!(!covers(entry, &lines[1..].concat()), "an unknown session");
     }
 
-    /// A tier whose own DDL can deadlock with Trellis says which statement.
+    /// No tier may allow one with Trellis in it: a harness statement that
+    /// could close a cycle with a drain must not wait for its locks instead.
     #[test]
-    fn a_deadlock_with_trellis_is_allowed_only_over_a_named_statement() {
+    fn no_entry_allows_a_deadlock_with_trellis() {
         for entry in LISTS.iter().flat_map(|(_, entries)| *entries) {
-            if let Rule::Deadlock { between, report } = entry.rule
-                && between.contains(&SessionKind::Engine)
-            {
-                assert!(report.contains("Process "), "{entry:?}");
+            if let Rule::Deadlock { between } = entry.rule {
+                assert_eq!(between, APP, "{entry:?}");
             }
+        }
+    }
+
+    /// Trellis's own tables and columns aren't a case's.
+    #[test]
+    fn a_case_name_is_one_a_generator_gives() {
+        for name in [
+            "t0", "ja", "s.C1", "t.c_2", "c6_", "x", "\"t1\"", "t0_p1", "j0_s0",
+        ] {
+            assert!(is_case_name(name), "{name}");
+        }
+        for name in [
+            "seg_0",
+            "agg_10",
+            "d.id",
+            "r.seg_seq",
+            "v.__p0",
+            "n.nspname",
+            "join1_2_r",
+            "__img",
+            "",
+        ] {
+            assert!(!is_case_name(name), "{name}");
         }
     }
 

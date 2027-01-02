@@ -71,33 +71,37 @@ async fn run_counting(
     program: &Program,
     plan: &DbAdminPlan,
 ) -> Result<(i64, Vec<i64>), String> {
-    log_check::case(cluster, &[allowed::SERVER_RESTARTS], async {
-        let db = CaseDatabase::provision(cluster).await;
-        let mut backend = ManualBackend::connect_as(db.roles())
-            .await
-            .expect("connect manual backend");
-        let pool =
-            Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
+    log_check::case(
+        cluster,
+        &[allowed::SERVER_RESTARTS, allowed::LOCK_TARGETS],
+        async {
+            let db = CaseDatabase::provision(cluster).await;
+            let mut backend = ManualBackend::connect_as(db.roles())
+                .await
+                .expect("connect manual backend");
+            let pool =
+                Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
 
-        match run_convergence_with_db_admin(&mut backend, &pool, program, plan, cluster).await {
-            Ok(outcome) if outcome.as_pass() => Ok((
-                backend
-                    .counter_high_water()
-                    .await
-                    .expect("read the counters"),
-                backend
-                    .definition_ids()
-                    .await
-                    .expect("read the definitions"),
-            )),
-            Ok(outcome) => Err(format!("run did not pass: {outcome}")),
-            Err(RunError::Diverged(d)) => Err(format!(
-                "convergence diverged after op {} (target {}) with db-admin plan {plan:?}:\n{}",
-                d.op_index, d.def_target, d.report
-            )),
-            Err(other) => Err(format!("run error with db-admin plan {plan:?}: {other:?}")),
-        }
-    })
+            match run_convergence_with_db_admin(&mut backend, &pool, program, plan, cluster).await {
+                Ok(outcome) if outcome.as_pass() => Ok((
+                    backend
+                        .counter_high_water()
+                        .await
+                        .expect("read the counters"),
+                    backend
+                        .definition_ids()
+                        .await
+                        .expect("read the definitions"),
+                )),
+                Ok(outcome) => Err(format!("run did not pass: {outcome}")),
+                Err(RunError::Diverged(d)) => Err(format!(
+                    "convergence diverged after op {} (target {}) with db-admin plan {plan:?}:\n{}",
+                    d.op_index, d.def_target, d.report
+                )),
+                Err(other) => Err(format!("run error with db-admin plan {plan:?}: {other:?}")),
+            }
+        },
+    )
     .await
 }
 
