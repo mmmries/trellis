@@ -21,6 +21,7 @@ mod capture_hierarchy;
 mod capture_install;
 mod capture_join;
 mod capture_key_retype;
+mod capture_large_tree;
 mod capture_parity;
 mod capture_partition_pass;
 mod capture_partitioned;

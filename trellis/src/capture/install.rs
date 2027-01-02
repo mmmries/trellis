@@ -401,8 +401,7 @@ pub async fn installed(
                             "the {what} function {schema}.{function} was replaced"
                         ));
                     }
-                    current &= source == sql::function_source(schema, &spec, event)
-                        && sql::normalized_config(&config) == sql::function_config(event);
+                    current &= is_current(schema, &spec, event, &source, &config);
                     specs.push(spec);
                 }
                 None => faults.push(format!(
@@ -454,6 +453,19 @@ pub async fn installed(
         (true, Some(spec)) => Ok(Installed::Complete { spec, current }),
         _ => Ok(Installed::Partial { faults }),
     }
+}
+
+/// Whether `event`'s function, with body `source` and settings `config`, is
+/// the one this build generates for `spec`.
+fn is_current(
+    schema: &str,
+    spec: &CaptureSpec,
+    event: CaptureEvent,
+    source: &str,
+    config: &[String],
+) -> bool {
+    source == sql::function_source(schema, spec, event)
+        && sql::normalized_config(config) == sql::function_config(event)
 }
 
 /// The partitioned root `$root` (a SQL regclass expression)'s tree below it as
@@ -673,6 +685,33 @@ async fn adds_only_new_nodes(
     Ok(root_captured && !bare.is_empty() && bare.iter().all(|oid| !known.contains(oid)))
 }
 
+/// Whether installing `spec`'s capture changes a function that is there
+/// already. Any node with its triggers calls it, so a transaction still open
+/// there may have staged rows that lack a column `spec` adds.
+async fn changes_functions_in_use(
+    client: &impl GenericClient,
+    schema: &str,
+    spec: &CaptureSpec,
+) -> Result<bool, CaptureError> {
+    for event in CaptureEvent::ALL {
+        let function = client
+            .query_opt(
+                "select p.prosrc, coalesce(p.proconfig, '{}')::text[] \
+                 from pg_catalog.pg_proc p \
+                 where p.proname = $2 and p.pronargs = 0 and p.pronamespace = ( \
+                     select oid from pg_catalog.pg_namespace where nspname = $1)",
+                &[&schema, &sql::function_name(spec.table(), event)?],
+            )
+            .await?;
+        if let Some(row) = function
+            && !is_current(schema, spec, event, row.get(0), &row.get::<_, Vec<_>>(1))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The spec a function's comment records, if it records one for `table`'s
 /// `event` that [`CaptureSpec::new`] accepts.
 fn recorded_spec(
@@ -816,6 +855,13 @@ pub const SINGLE_TRANSACTION_TABLES: usize = 100;
 /// node's triggers as [`Installed::Partial`], so an interrupted install runs
 /// again and adds only the missing nodes: `ATTACH PARTITION` clones only row
 /// triggers, so a table attached later is such a node too.
+///
+/// When a node-by-node install also changes functions its nodes already call
+/// ([`changes_functions_in_use`]), the root's transaction is a widen too. It
+/// locks the whole tree, because the root's lock alone doesn't wait for a
+/// transaction that wrote straight to a node. It records the gate itself,
+/// because the pass may stop right after it, and the next one then only adds
+/// nodes, which records none.
 async fn install_tree(
     client: &mut Client,
     schema: &str,
@@ -831,6 +877,7 @@ async fn install_tree(
             scope: Scope::All,
             last: true,
             new_nodes,
+            widens: false,
             floors,
         };
         return run(client, schema, op, deadline).await;
@@ -852,6 +899,7 @@ async fn install_tree(
         scope: Scope::Root,
         last: missing.is_empty(),
         new_nodes,
+        widens: changes_functions_in_use(&*client, schema, spec).await?,
         floors,
     };
     match run(client, schema, root, deadline).await? {
@@ -868,6 +916,7 @@ async fn install_tree(
             }),
             last: i + 1 == missing.len(),
             new_nodes,
+            widens: false,
             floors,
         };
         match run(client, schema, op, deadline).await? {
@@ -896,6 +945,7 @@ pub async fn install_in_one_transaction(
         scope: Scope::All,
         last: true,
         new_nodes: false,
+        widens: false,
         floors: &floors,
     };
     run(client, schema, op, deadline).await
@@ -1078,11 +1128,14 @@ enum Op<'a> {
     /// `last` is whether this attempt completes the install, and so records
     /// the gate. `new_nodes` is whether the install only adds nodes new to
     /// the recorded tree to a captured root ([`adds_only_new_nodes`]).
+    /// `widens` is whether the root's attempt of a larger tree takes a
+    /// widen's lock and records its gate ([`install_tree`]).
     Install {
         spec: &'a CaptureSpec,
         scope: Scope<'a>,
         last: bool,
         new_nodes: bool,
+        widens: bool,
         /// What the catch-up's reads of the definitions it rebuilds skip.
         floors: &'a Floors,
     },
@@ -1117,13 +1170,14 @@ impl Op<'_> {
         }
     }
 
+    /// Whether the attempt locks the table's whole partition tree.
+    fn locks_tree(&self) -> bool {
+        matches!(self.scope(), Scope::All) || matches!(self, Op::Install { widens: true, .. })
+    }
+
     /// The `LOCK TABLE` statement for the attempt.
     fn lock_statement(&self) -> String {
-        let only = if matches!(self.scope(), Scope::All) {
-            ""
-        } else {
-            "only "
-        };
+        let only = if self.locks_tree() { "" } else { "only " };
         format!(
             "lock table {only}{} in {} mode",
             self.locked(),
@@ -1264,7 +1318,8 @@ async fn attempt(
             last: true,
             new_nodes: false,
             ..
-        } | Op::Widen(_)
+        } | Op::Install { widens: true, .. }
+            | Op::Widen(_)
     );
     match op {
         Op::Install {
@@ -1898,7 +1953,7 @@ async fn lock_wait(
         .query_one("select pg_catalog.clock_timestamp()", &[])
         .await?
         .get(0);
-    let tree = matches!(op.scope(), Scope::All);
+    let tree = op.locks_tree();
     let mut blockers = blockers_of(client, &op.locked(), tree, conflicts).await?;
     // An uninstall of a table gone from its name waits on the tables that
     // carry its triggers under their new names (`attempt`).
