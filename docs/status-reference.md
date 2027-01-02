@@ -127,6 +127,10 @@ build staged into the ring for keys with a `NULL` part, which no chunk's range
 reaches, may still be draining when it flips, but they gate every token, so the
 await covers them.
 
+That exception lasts while a [`capture_failure`](#capture_failure) or a
+[`capture_wait`](#capture_wait) shows on a `live` transform: the worker hasn't
+been able to pick up what changed on a table it reads.
+
 A paused column of the definition's own 1-1 target (its fuse tripped, or
 `PAUSE TRANSFORM t.col`) leaves the status `live`: the column stops updating
 and the rest of the target keeps applying. `status` doesn't show it;
