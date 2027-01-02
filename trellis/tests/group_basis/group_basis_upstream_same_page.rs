@@ -34,9 +34,12 @@ const CAPTURED: [&str; 3] = ["public.a", "public.b", "public.c"];
 struct Shape {
     /// The definitions over captured tables.
     upstreams: &'static [&'static str],
-    /// The definition over the upstreams' targets, and its target.
-    reader: (&'static str, &'static str),
-    /// Each column the reader reads that is a `bigint`, not an `integer`.
+    /// The definitions over the upstreams' targets, in the order they are
+    /// defined: one, or a chain.
+    readers: &'static [&'static str],
+    /// The reader that settles first, where the page is held.
+    held: &'static str,
+    /// Each column the readers read that is a `bigint`, not an `integer`.
     bigints: &'static [&'static str],
     seed: &'static str,
     /// The upstream targets whose key 1 the page re-reads (a `Recompute`).
@@ -52,10 +55,11 @@ struct Shape {
 /// Defines `definition` and runs its build. What the build staged is still to
 /// drain.
 async fn define(d: &Driver, definition: &str, bigints: &[&str]) {
-    let mut columns: HashMap<String, ValueType> = ["id", "g", "tot"]
+    let mut columns: HashMap<String, ValueType> = ["id", "g", "v", "tot"]
         .into_iter()
         .map(|name| (name.to_string(), int4()))
         .collect();
+    columns.insert("s".to_string(), ValueType::Numeric);
     for name in bigints {
         columns.insert(name.to_string(), ValueType::Integer(IntWidth::Int8));
     }
@@ -65,13 +69,15 @@ async fn define(d: &Driver, definition: &str, bigints: &[&str]) {
     trellis::intake::harness::settle_builds(d.pool()).await;
 }
 
-/// The captured tables, empty, with `upstreams` live over them and `reader`
+/// The captured tables, empty, with `upstreams` live over them and `readers`
 /// live over those.
-async fn start(upstreams: &[&str], reader: &str, bigints: &[&str]) -> Driver {
+async fn start(upstreams: &[&str], readers: &[&str], bigints: &[&str]) -> Driver {
     let sources = ["id", "g", "k", "v", "w", "y"].map(|name| (name, int4()));
     let mut d = Driver::start(DDL, &sources, upstreams, &CAPTURED).await;
-    define(&d, reader, bigints).await;
-    d.settle().await;
+    for reader in readers {
+        define(&d, reader, bigints).await;
+        d.settle().await;
+    }
     d
 }
 
@@ -86,10 +92,9 @@ async fn assert_right(d: &mut Driver, shape: &Shape, when: &str) {
     );
 }
 
-/// Runs `shape`'s page, held between its reader's group lock and read.
+/// Runs `shape`'s page, held between its first reader's group lock and read.
 async fn check(shape: &Shape, later_xid: bool) {
-    let (reader, target) = shape.reader;
-    let mut d = start(shape.upstreams, reader, shape.bigints).await;
+    let mut d = start(shape.upstreams, shape.readers, shape.bigints).await;
     d.write(shape.seed).await;
     assert_right(&mut d, shape, "before the page").await;
 
@@ -100,7 +105,7 @@ async fn check(shape: &Shape, later_xid: bool) {
     d.write(shape.write).await;
     let batch = d.seal().await;
     let mut page = d
-        .drain_frozen(batch, "page", &[(PausePoint::AfterEntryLock, target)])
+        .drain_frozen(batch, "page", &[(PausePoint::AfterEntryLock, shape.held)])
         .await;
     let pid = page.reached(PausePoint::AfterEntryLock).await.backend_pid;
     if later_xid {
@@ -182,7 +187,8 @@ macro_rules! roll {
     ($def:expr, $upstream:literal, $bigints:expr, $rows:literal, $prior:expr, $write:expr) => {
         Shape {
             upstreams: &[$def],
-            reader: (roll_over!($upstream), "public.roll"),
+            readers: &[roll_over!($upstream)],
+            held: "public.roll",
             bigints: $bigints,
             seed: SEED,
             recomputes: &[concat!("public.", $upstream)],
@@ -207,12 +213,12 @@ macro_rules! join_between {
                 JOIN,
                 "TRANSFORM agg FROM public.c GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(y) AS ys",
             ],
-            reader: (
+            readers: &[
                 "TRANSFORM jb FROM public.zjt LEFT JOIN public.agg ON zjt.g = agg.g \
                  GROUP BY zjt.g WITHOUT SOURCE INDEX \
                  SELECT zjt.g AS g, SUM(zjt.tot) AS st, SUM(agg.ys) AS sy",
-                "public.jb",
-            ),
+            ],
+            held: "public.jb",
             bigints: &["tot", "ys"],
             seed: "insert into public.a values (1, 1, 7, 5); \
                    insert into public.c values (1, 1, 50)",
@@ -222,6 +228,36 @@ macro_rules! join_between {
             actual: "select g, st, sy from public.jb order by g",
             oracle: "select g, sum(v), (select sum(y) from public.c where c.g = a.g) \
                      from public.a group by g order by g",
+        }
+    };
+}
+
+/// `roll` over the aggregate `$def` of target `$upstream`, and `$top` over
+/// `roll`, each recomputed from its upstream's row 1. `$held` settles first.
+macro_rules! chain {
+    ($def:expr, $upstream:literal, $top:literal, $held:literal) => {
+        Shape {
+            upstreams: &[$def],
+            readers: &[
+                roll_over!($upstream),
+                concat!(
+                    "TRANSFORM ",
+                    $top,
+                    " FROM public.roll GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(s) AS s2"
+                ),
+            ],
+            held: $held,
+            bigints: &["tot", "n"],
+            seed: SEED,
+            recomputes: &[concat!("public.", $upstream), "public.roll"],
+            prior: None,
+            write: INSERT,
+            actual: concat!(
+                "select g, s, s2 from public.roll full join public.",
+                $top,
+                " using (g) order by g"
+            ),
+            oracle: "select g, sum(v), sum(v) from public.a group by g order by g",
         }
     };
 }
@@ -239,6 +275,30 @@ shapes! {
     a_join_with_an_upstream_on_each_side_of_its_step: join_between!(
         "insert into public.a values (2, 1, 7, 100); insert into public.c values (2, 1, 1000)"
     );
+
+    /// The page writes one side's table through the other's aggregate, and the
+    /// group's own rows through the `FROM` side.
+    a_join_of_a_table_with_its_own_aggregate: Shape {
+        upstreams: &[AGG],
+        readers: &[
+            "TRANSFORM jb FROM public.a LEFT JOIN public.agg ON a.g = agg.g \
+             GROUP BY a.g WITHOUT SOURCE INDEX \
+             SELECT a.g AS g, SUM(a.v) AS st, SUM(agg.tot) AS sy",
+        ],
+        held: "public.jb",
+        bigints: &["tot", "n"],
+        seed: SEED,
+        recomputes: &["public.agg", "public.a"],
+        prior: None,
+        write: INSERT,
+        actual: "select g, st, sy from public.jb order by g",
+        oracle: "select g, sum(v), sum(v) * count(*) from public.a group by g order by g",
+    };
+
+    a_chain_settled_from_its_source_up: chain!(AGG, "agg", "top", "public.roll");
+    a_chain_settled_from_its_end_down: chain!(ZAGG, "zagg", "peak", "public.peak");
+    a_chain_whose_middle_settles_first: chain!(ZAGG, "zagg", "top", "public.roll");
+    a_chain_whose_middle_settles_last: chain!(AGG, "agg", "peak", "public.peak");
 
     over_a_refilled_one_to_one: roll!(
         ONE, "one", &[], "count(*)", Some(r#"{"id": "1", "g": "1", "tot": "5"}"#), REFILL
@@ -279,7 +339,7 @@ shapes! {
 /// takes both.
 #[tokio::test]
 async fn a_held_key_released_beside_a_change_of_its_upstream() {
-    let mut d = start(&[AGG], roll_over!("agg"), &["tot", "n"]).await;
+    let mut d = start(&[AGG], &[roll_over!("agg")], &["tot", "n"]).await;
     d.step_settle(SEED).await;
     d.ctl
         .execute(
@@ -311,7 +371,7 @@ async fn a_held_key_released_beside_a_change_of_its_upstream() {
 /// readers recompute too, beside a change of that group.
 #[tokio::test]
 async fn a_one_to_one_defined_over_an_upstream_with_a_null_group() {
-    let mut d = start(&[AGG], roll_over!("agg"), &["tot", "n"]).await;
+    let mut d = start(&[AGG], &[roll_over!("agg")], &["tot", "n"]).await;
     d.step_settle("insert into public.a values (1, null, 7, 5)")
         .await;
     define(
@@ -336,11 +396,14 @@ async fn a_one_to_one_defined_over_an_upstream_with_a_null_group() {
 /// which only its basis refuses, has drained.
 #[tokio::test]
 async fn a_zero_group_outlives_the_pages_own_seam_row() {
-    let mut d = start(&[AGG], roll_over!("agg"), &["tot", "n"]).await;
+    let mut d = start(&[AGG], &[roll_over!("agg")], &["tot", "n"]).await;
     d.step_settle(SEED).await;
     d.stage_recomputes_with_prior(
         "public.agg",
-        &[("1", Some(r#"{"g": "1", "tot": "14", "n": "2"}"#.to_string()))],
+        &[(
+            "1",
+            Some(r#"{"g": "1", "tot": "14", "n": "2"}"#.to_string()),
+        )],
     )
     .await;
     d.write("delete from public.a").await;
@@ -355,7 +418,11 @@ async fn a_zero_group_outlives_the_pages_own_seam_row() {
     for batch in beside {
         d.drain(batch, "a").await;
     }
-    assert_eq!(d.collect_tombstones().await, 1, "the upstream's own zero group");
+    assert_eq!(
+        d.collect_tombstones().await,
+        1,
+        "the upstream's own zero group"
+    );
     d.settle().await;
     assert_eq!(d.rows("select g, s, rows from public.roll").await, [""; 0]);
     d.step_settle("insert into public.a values (9, 1, 7, 1000)")

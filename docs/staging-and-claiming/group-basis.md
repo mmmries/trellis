@@ -150,7 +150,9 @@ boundary, or for an `interval` has the server divide it (`interval / float8`).
 
 An all-zero group has no visible row, but its hidden row stays until the
 contiguous drained prefix reaches its stamp and `__xstamp`: a change its basis
-or a probe saw may not have drained. The maintenance loop's tombstone pass
+or a probe saw may not have drained. The prefix's fence must also see every
+transaction they count, since [the page's own](#absolute-writes) can land in a
+batch past the stamp. The maintenance loop's tombstone pass
 (`staging::retire::collect_tombstones`) collects such rows `for update skip
 locked`, so it never waits on a page; a page that meets one being deleted waits
 and inserts it afresh. It skips an aggregate under a fresh build or a resume,
