@@ -134,8 +134,8 @@ so an assumption only a superuser satisfies fails the run.
   grants and owner changes (§7).
 
 Each session also names what runs on it, for the log check (§6): an
-`application_name` of `trellis` is the engine's, `app` the application's, and
-the harness's own have none.
+`application_name` of `trellis` is the engine's, `trellis build chunk` a build
+chunk's, `app` the application's, and the harness's own have none.
 
 Targets go in `public` or in `trellis_targets`, which `trellis_runner` owns,
 drawn from the program's digest at the first install.
@@ -1031,10 +1031,10 @@ generator refactors. Three artifact kinds:
 
 The oracle judges where a target ends, so an error the engine retries past
 passes it. `log_check::case` wraps every end-to-end case, and fails it on any
-error in the Postgres server log, or any engine event of `WARN` or above, that
-`log_check::allowed` doesn't list. The failure quotes the line and its
-statement. It is a case failure like any other, so it shrinks and prints its
-seed. `tests/meta.rs` holds every tier to the wrapper.
+error in the Postgres server log, any engine event of `WARN` or above, or any
+panic of an engine task, that `log_check::allowed` doesn't list. The failure
+quotes the line and its statement. It is a case failure like any other, so it
+shrinks and prints its seed. `tests/meta.rs` holds every tier to the wrapper.
 
 - **Whose lines.** Both logs name the database on each line, and every case has
   its own, so cases can share a server, one after another. Lines after the case
@@ -1044,9 +1044,9 @@ seed. `tests/meta.rs` holds every tier to the wrapper.
   sessions it covers. `COMMON` holds for every tier. A tier that restarts the
   server, runs hostile DDL or fails rows on purpose passes its own short list
   as well.
-- **Deadlocks** are judged on every session in the cycle. Between two of the
-  application's own transactions one is allowed. With a session of Trellis in
-  it, it fails the case, whichever was the victim.
+- **Deadlocks** are judged on every session in the cycle. One between the
+  application's own transactions is allowed. Any other fails the case,
+  whichever session was the victim.
 - **An error that looks like a product bug** is listed as `Why::Pending` with
   its issue, never as expected, and the entry goes with the fix.
 - **Widen an entry only with a sample that needs it.** To survey a new tier, run
