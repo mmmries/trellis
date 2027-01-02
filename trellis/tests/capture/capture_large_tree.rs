@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use testkit::{TestCluster, TestDatabase};
+use tokio::task::JoinHandle;
 use tokio_postgres::Client;
 use trellis::Trellis;
 use trellis::capture::install::SINGLE_TRANSACTION_TABLES;
@@ -21,6 +22,8 @@ use pipeline::{bring_live_all, capture_pass_within, connect, definer, reconcile_
 
 const LOCK: i64 = 1_202_576;
 const LARGE: usize = SINGLE_TRANSACTION_TABLES;
+/// A new leaf that a large tree's install reaches last: it goes by name.
+const LAST_LEAF: usize = 999;
 const SUM_B: &str = "TRANSFORM s FROM public.t GROUP BY g WITHOUT SOURCE INDEX \
      SELECT g AS g, SUM(b) AS total";
 /// Reads a column `SUM_B` doesn't, so it changes the capture functions.
@@ -85,9 +88,9 @@ impl Lab {
         outcome
     }
 
-    /// A capture pass that dies between the transaction before `node`'s and
-    /// `node`'s own.
-    async fn pass_killed_before(&self, node: &str) {
+    /// A capture pass frozen between the transaction before `node`'s and
+    /// `node`'s own, and the session whose lock holds it there.
+    async fn pass_frozen_before(&self, node: &str) -> (Client, JoinHandle<PassOutcome>) {
         let gate = connect(self.db.dsn()).await;
         gate.execute("select pg_advisory_lock($1)", &[&LOCK])
             .await
@@ -102,6 +105,13 @@ impl Lab {
         reached
             .await
             .unwrap_or_else(|_| panic!("the pass never reached {node}"));
+        (gate, pass)
+    }
+
+    /// A capture pass that dies between the transaction before `node`'s and
+    /// `node`'s own.
+    async fn pass_killed_before(&self, node: &str) {
+        let (_gate, pass) = self.pass_frozen_before(node).await;
         pass.abort();
         assert!(pass.await.expect_err("killed").is_cancelled());
     }
@@ -260,7 +270,6 @@ async fn a_half_installed_tree_waits_for_an_open_leaf_write() {
     // By name, so after the root, `t_l0`, `t_l1` and `t_l10` to `t_l19`.
     lab.pass_killed_before("public.t_l2").await;
     assert_eq!(lab.captured().await, 13);
-    assert!(!lab.gated().await);
 
     let writer = connect(lab.db.dsn()).await;
     run(&writer, &format!("begin; {WRITE_LEAF}")).await;
@@ -268,31 +277,42 @@ async fn a_half_installed_tree_waits_for_an_open_leaf_write() {
     lab.later_waits_for(&writer, "half installed").await;
 }
 
-/// A pass that stops after the root's transaction has recorded the gate. The
+/// A pass that stops with only a new leaf left has recorded the gate. The
 /// next one only adds the leaf, which records none, and the new reader's
-/// build still waits for the rows the old functions staged.
+/// build still waits for the rows the old functions staged: whether the first
+/// pass replaced those or installed capture afresh after an uninstall.
 #[tokio::test]
-async fn a_pass_that_stops_after_the_root_has_recorded_the_gate() {
+async fn a_pass_that_stops_before_a_new_leaf_has_recorded_the_gate() {
     let cluster = TestCluster::start();
-    let mut lab = Lab::live(&cluster, LARGE).await;
-    run(&lab.app, &new_leaf(LARGE)).await;
-    run(&lab.app, WRITE_LEAF).await;
-    lab.apply(SUM_C).await;
-    lab.pass_killed_before(&format!("public.t_l{LARGE}")).await;
-    assert!(lab.gated().await);
-    assert_eq!(lab.captured().await, LARGE as i64 + 1);
+    for reinstalls in [false, true] {
+        let what = format!("reinstalls {reinstalls}");
+        let mut lab = Lab::live(&cluster, LARGE).await;
+        run(&lab.app, WRITE_LEAF).await;
+        if reinstalls {
+            lab.apply("PAUSE TRANSFORM s").await;
+            lab.short_pass().await;
+            assert_eq!(lab.captured().await, 0);
+            lab.apply("RESUME TRANSFORM s").await;
+        }
+        run(&lab.app, &new_leaf(LAST_LEAF)).await;
+        lab.apply(SUM_C).await;
+        lab.pass_killed_before(&format!("public.t_l{LAST_LEAF}"))
+            .await;
+        assert_eq!(lab.captured().await, LARGE as i64 + 1, "{what}");
+        assert!(lab.gated().await, "{what}");
 
-    let pass = lab.short_pass().await;
-    assert!(pass.captured.contains("public.t"), "{pass:?}");
-    assert_eq!(lab.captured().await, LARGE as i64 + 2);
-    // Capture is complete, and the gate holds the build: the write hasn't
-    // drained.
-    reconcile_pass(&mut lab.raw, &lab.db.pool).await;
-    lab.assert_later_waits("stopped after the root").await;
+        let pass = lab.short_pass().await;
+        assert!(pass.captured.contains("public.t"), "{what}: {pass:?}");
+        assert_eq!(lab.captured().await, LARGE as i64 + 2, "{what}");
+        // Capture is complete, and the gate holds the build: the write
+        // hasn't drained.
+        reconcile_pass(&mut lab.raw, &lab.db.pool).await;
+        lab.assert_later_waits(&what).await;
 
-    settle(&lab.db.pool, &mut lab.raw).await;
-    lab.passes(3).await;
-    lab.assert_exact("stopped after the root").await;
+        settle(&lab.db.pool, &mut lab.raw).await;
+        lab.passes(3).await;
+        lab.assert_exact(&what).await;
+    }
 }
 
 /// An install that changes no function locks the root alone and then each

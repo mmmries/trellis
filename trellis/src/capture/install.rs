@@ -693,23 +693,20 @@ async fn changes_functions_in_use(
     schema: &str,
     spec: &CaptureSpec,
 ) -> Result<bool, CaptureError> {
-    for event in CaptureEvent::ALL {
-        let function = client
-            .query_opt(
-                "select p.prosrc, coalesce(p.proconfig, '{}')::text[] \
-                 from pg_catalog.pg_proc p \
-                 where p.proname = $2 and p.pronargs = 0 and p.pronamespace = ( \
-                     select oid from pg_catalog.pg_namespace where nspname = $1)",
-                &[&schema, &sql::function_name(spec.table(), event)?],
-            )
-            .await?;
-        if let Some(row) = function
-            && !is_current(schema, spec, event, row.get(0), &row.get::<_, Vec<_>>(1))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let rows = client
+        .query(
+            "select e.ord, p.prosrc, coalesce(p.proconfig, '{}')::text[] \
+             from unnest($2::text[]) with ordinality as e(function, ord) \
+             join pg_catalog.pg_proc p on p.proname = e.function and p.pronargs = 0 \
+              and p.pronamespace = ( \
+                  select oid from pg_catalog.pg_namespace where nspname = $1)",
+            &[&schema, &function_names(spec.table())?],
+        )
+        .await?;
+    Ok(rows.iter().any(|row| {
+        let event = CaptureEvent::ALL[row.get::<_, i64>(0) as usize - 1];
+        !is_current(schema, spec, event, row.get(1), &row.get::<_, Vec<_>>(2))
+    }))
 }
 
 /// The spec a function's comment records, if it records one for `table`'s
@@ -848,20 +845,20 @@ pub async fn install(
 pub const SINGLE_TRANSACTION_TABLES: usize = 100;
 
 /// Installs `spec`'s capture on its table and, for a partitioned root, on
-/// every table under it (ADR-0017). A tree of [`SINGLE_TRANSACTION_TABLES`]
-/// tables or more installs the root first and then one table per
-/// transaction; the gate and the rebuilds are recorded in the transaction
-/// that completes the install. [`installed`] reports a tree missing any
-/// node's triggers as [`Installed::Partial`], so an interrupted install runs
-/// again and adds only the missing nodes: `ATTACH PARTITION` clones only row
-/// triggers, so a table attached later is such a node too.
+/// every table under it (ADR-0017). A tree of more than
+/// [`SINGLE_TRANSACTION_TABLES`] tables installs the root first and then one
+/// table per transaction. The gate is recorded with the functions, in the
+/// root's transaction: the pass may stop before a new node, which the next
+/// one then only adds, and that records none. The rebuilds are recorded in
+/// the transaction that completes the install. [`installed`] reports a tree
+/// missing any node's triggers as [`Installed::Partial`], so an interrupted
+/// install runs again and adds only the missing nodes: `ATTACH PARTITION`
+/// clones only row triggers, so a table attached later is such a node too.
 ///
 /// When a node-by-node install also changes functions its nodes already call
-/// ([`changes_functions_in_use`]), the root's transaction is a widen too. It
-/// locks the whole tree, because the root's lock alone doesn't wait for a
-/// transaction that wrote straight to a node. It records the gate itself,
-/// because the pass may stop right after it, and the next one then only adds
-/// nodes, which records none.
+/// ([`changes_functions_in_use`]), the root's transaction locks the whole
+/// tree, as a widen does: the root's lock alone doesn't wait for a
+/// transaction that wrote straight to a node.
 async fn install_tree(
     client: &mut Client,
     schema: &str,
@@ -928,7 +925,7 @@ async fn install_tree(
 }
 
 /// Installs `spec`'s capture on its whole tree in one transaction, whatever
-/// the tree's size: the shape [`install`] gives a tree of fewer than
+/// the tree's size: the shape [`install`] gives a tree of up to
 /// [`SINGLE_TRANSACTION_TABLES`] tables. For measuring what that shape would
 /// stall writers for on a larger tree (ADR-0017, "Up to 100 nodes install in
 /// one transaction; a larger tree installs node by node").
@@ -1126,10 +1123,10 @@ struct Node<'a> {
 #[derive(Clone, Copy)]
 enum Op<'a> {
     /// `last` is whether this attempt completes the install, and so records
-    /// the gate. `new_nodes` is whether the install only adds nodes new to
+    /// the rebuilds. `new_nodes` is whether the install only adds nodes new to
     /// the recorded tree to a captured root ([`adds_only_new_nodes`]).
-    /// `widens` is whether the root's attempt of a larger tree takes a
-    /// widen's lock and records its gate ([`install_tree`]).
+    /// `widens` is whether the root's attempt of a larger tree changes
+    /// functions in use, and so locks the whole tree ([`install_tree`]).
     Install {
         spec: &'a CaptureSpec,
         scope: Scope<'a>,
@@ -1311,16 +1308,14 @@ async fn attempt(
     // functions as they are, so no row staged by an older body is in flight.
     // Every other install sets the gate, as a widen does: it can follow an
     // uninstall whose last rows haven't drained, imaged for a column set that
-    // may not cover the new reader.
-    let records_gate = matches!(
-        op,
+    // may not cover the new reader. A node's own attempt writes no function.
+    let records_gate = match op {
         Op::Install {
-            last: true,
-            new_nodes: false,
-            ..
-        } | Op::Install { widens: true, .. }
-            | Op::Widen(_)
-    );
+            scope, new_nodes, ..
+        } => !new_nodes && !matches!(scope, Scope::Node(_)),
+        Op::Widen(_) => true,
+        Op::Uninstall { .. } => false,
+    };
     match op {
         Op::Install {
             last: true,
