@@ -153,6 +153,9 @@ pub(crate) enum SharedCondition {
     SourceTableNotFound,
     /// A type a literal can't be spelled as.
     UnsupportedLiteralType,
+    /// A definition, or its source's recorded partition tree, that only a
+    /// newer release can read.
+    CannotRun,
     /// A source table with no primary key, and no `KEY (...)` for it.
     NoPrimaryKey,
     /// A table name that isn't `schema.table`.
@@ -180,6 +183,7 @@ impl SharedCondition {
             SharedCondition::SourceTableNotFound => ErrorId(126),
             SharedCondition::TransformNotFound => ErrorId(148),
             SharedCondition::UnsupportedLiteralType => ErrorId(28),
+            SharedCondition::CannotRun => ErrorId(152),
             SharedCondition::NoPrimaryKey => ErrorId(113),
             SharedCondition::InvalidTableName => ErrorId(199),
             SharedCondition::CaptureDb => ErrorId(198),

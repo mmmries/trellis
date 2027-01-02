@@ -2901,7 +2901,9 @@ pub struct CaptureFailure {
     /// progress, which reports itself. `RESUME` re-validates everything
     /// itself and acts on what it finds then, not on this text.
     pub resume_outcome: Option<String>,
-    /// When the drain or the staging worker first found it.
+    /// When the drain or the staging worker first found it. For one that
+    /// pauses nothing, when a pass first found the table's capture held up,
+    /// by this failure or by a lock.
     pub detected_at: SystemTime,
 }
 

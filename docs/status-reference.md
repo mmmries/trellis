@@ -276,7 +276,8 @@ fields:
   is gone.
 * **`resume_outcome`**: the outcome alone. Unset just after a pause, until the
   next pass, and while a `RESUME` is in progress.
-* **`detected_at`**: when it was recorded.
+* **`detected_at`**: when it was recorded; for a failure that pauses nothing,
+  when a pass first found the table's capture held up, by this or a lock.
 
 **The message stays current.** The staging worker's pass reads the
 fingerprints of the tables a paused definition reads in its one fingerprint

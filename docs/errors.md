@@ -1084,12 +1084,6 @@ was renamed or dropped a moment ago. The next pass pauses the transform, and
 its [`capture_failure`](status-reference.md#capture_failure) says what to do.
 After define: [Retype](transforms.md#retype).
 
-### T0262 UnreadableRecord
-
-A newer Trellis release recorded the source's partitions in a form this one
-can't read. The source's readers pause. Roll forward to that release, then
-`RESUME`.
-
 ## Statements on a transform
 
 `PAUSE`, `RESUME`, `ALTER TRANSFORM`, `DROP TRANSFORM` and the other calls that
@@ -1118,8 +1112,8 @@ floor ([floors](transforms.md#floors)).
 ### T0152 CannotRun
 
 A statement on a definition this release can't run: its floor or grammar is
-newer. Run it from a release at or above the definition's floor
-([upgrading](upgrading.md)).
+newer, or a newer release recorded its source's partitions. Run it from a
+release at or above the definition's floor ([upgrading](upgrading.md)).
 
 ### T0153 DependentsBlockDrop
 

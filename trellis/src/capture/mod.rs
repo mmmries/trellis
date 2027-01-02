@@ -91,7 +91,7 @@ impl CaptureError {
             CaptureError::InvalidTableName(_) => SharedCondition::InvalidTableName.error_id(),
             CaptureError::Catalog(e) => e.error_id(),
             CaptureError::Intake(e) => e.error_id(),
-            CaptureError::UnreadableRecord { .. } => ErrorId(262),
+            CaptureError::UnreadableRecord { .. } => SharedCondition::CannotRun.error_id(),
             CaptureError::Db(_) => SharedCondition::CaptureDb.error_id(),
         }
     }

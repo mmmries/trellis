@@ -158,7 +158,7 @@ const ASSIGNED: &[&str] = &[
     "T0149 CatalogError::NameCaseMismatch",
     "T0150 CatalogError::TransformNotPaused",
     "T0151 CatalogError::AboveRunningRelease",
-    "T0152 CatalogError::CannotRun",
+    "T0152 SharedCondition::CannotRun",
     "T0153 CatalogError::DependentsBlockDrop",
     "T0154 CatalogError::TransformNotLive",
     "T0155 CatalogError::AlterFieldNotFound",
@@ -268,7 +268,6 @@ const ASSIGNED: &[&str] = &[
     "T0259 ApplyError::ReleaseHeldAgain",
     "T0260 Error::DottedInstanceSchema",
     "T0261 CaptureError::MissingColumn",
-    "T0262 CaptureError::UnreadableRecord",
 ];
 
 /// Every `.rs` file under `src/` but this one, as (path, text): read at test

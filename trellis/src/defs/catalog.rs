@@ -594,7 +594,7 @@ impl CatalogError {
             CatalogError::NameCaseMismatch { .. } => ErrorId(149),
             CatalogError::TransformNotPaused { .. } => ErrorId(150),
             CatalogError::AboveRunningRelease { .. } => ErrorId(151),
-            CatalogError::CannotRun { .. } => ErrorId(152),
+            CatalogError::CannotRun { .. } => SharedCondition::CannotRun.error_id(),
             CatalogError::DependentsBlockDrop { .. } => ErrorId(153),
             CatalogError::OutsideDependentsBlock { .. } => ErrorId(242),
             CatalogError::TransformNotLive { .. } => ErrorId(154),
