@@ -507,7 +507,7 @@ STATEMENT:  select set_config('statement_timeout', case when kept between 1 and 
     },
     Allowed {
         why: Expected(
-            "and it can end between two messages of that read, which has no statement yet",
+            "a slice that ends just as its read does is reported after it, with no statement",
         ),
         rule: Server {
             sqlstate: "57014",
