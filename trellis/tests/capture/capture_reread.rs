@@ -47,7 +47,7 @@ pub(crate) async fn install_spec(client: &mut Client, spec: &CaptureSpec) {
         .expect("install")
     {
         Progress::Done(_) => {}
-        Progress::Waiting(wait) => panic!("an install without a deadline landed: {wait}"),
+        stopped => panic!("an install without a deadline landed: {stopped:?}"),
     }
 }
 

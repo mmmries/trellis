@@ -88,8 +88,8 @@ async fn define_join(d: &mut Driver, definition: &str, tables: &[&str]) {
             .expect("capture the table")
         {
             trellis::capture::install::Progress::Done(_) => {}
-            trellis::capture::install::Progress::Waiting(wait) => {
-                panic!("capture waited: {wait}")
+            stopped => {
+                panic!("capture waited: {stopped:?}")
             }
         }
     }

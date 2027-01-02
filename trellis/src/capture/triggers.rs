@@ -15,13 +15,14 @@
 //!   narrow ([`Mode::IfAbsent`]) changes no trigger, so it keeps the rows it
 //!   finds and never absorbs a disruption it didn't see.
 //! - [`check`]: the pass compares the live triggers and functions with the
-//!   record ([`findings`], and `tree_findings` per node of a partitioned
-//!   source) and pauses the readers on a difference. A table captured with
-//!   no rows (restored from a dump, which leaves the rows out) gets them
-//!   from the next pass.
+//!   record ([`compare`]: [`findings`], and `tree_findings` per node of a
+//!   partitioned source) and pauses the readers on a difference. A table
+//!   captured with no rows (restored from a dump) gets them from it.
+//! - [`changed`], [`functions_changed`]: the same comparison, asked again by
+//!   an install, widen or narrow before it changes anything.
 //! - [`pause_readers_of_gone_table`]: the table is gone from its name, or a
 //!   partitioned root isn't the recorded one.
-//! - [`forget`], [`forget_node`], [`forget_as_nodes`]: an uninstall's side.
+//! - [`forget`] and its variants: an uninstall's side.
 //!
 //! A capture function whose source differs from the hash its own comment
 //! records (`sql::comment_text`) was replaced by hand: that pauses. One that
@@ -34,10 +35,6 @@
 //! the pass forgets the rows. New trigger oids under the same values are a
 //! recreation in this cluster: that pauses. A stored `catalog_oid` that
 //! differs is a logical restore, which [`super::restore`] answers first.
-//!
-//! A name held by the other kind of table than the rows were recorded for
-//! (plain, or a partitioned root) is a table dropped and created again,
-//! since no `ALTER` turns one into the other: it pauses.
 
 use std::collections::BTreeMap;
 
@@ -58,7 +55,8 @@ pub(crate) enum Mode {
     IfAbsent,
 }
 
-/// Which of a table's capture triggers [`record`] covers.
+/// Which of a table's capture triggers [`record`] writes and [`compare`]
+/// reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Covers<'a> {
     /// The plain table's, or a partitioned root's and every node's.
@@ -343,9 +341,7 @@ pub(crate) fn findings(
         }
     }
     for function in functions {
-        if let Some(hash) = &function.recorded_hash
-            && *hash != sql::body_hash(&function.source)
-        {
+        if sql::replaced_by_hand(&function.source, function.recorded_hash.as_deref()) {
             found.push(Finding::FunctionReplaced(function.name.clone()));
         }
     }
@@ -566,24 +562,6 @@ fn kind_replaced(table: &str, partitioned: bool) -> String {
     format!("{table} was {was} and is now {now} (it was dropped and created again)")
 }
 
-/// Whether the rows of `capture_triggers` for `table` came from another
-/// cluster: a stored `system_identifier` that isn't the live one
-/// (`pg_upgrade`). A stored `catalog_oid` that differs is a logical restore,
-/// which [`super::restore`] answers before any table is checked.
-async fn restored(client: &impl GenericClient, table: &str) -> Result<bool, CaptureError> {
-    Ok(client
-        .query_typed(
-            "select exists (select 1 from capture_triggers \
-                 where table_name = $1 \
-                   and system_identifier is distinct from \
-                            (select system_identifier::text from pg_catalog.pg_control_system()))",
-            &[(&table, Type::TEXT)],
-        )
-        .await?
-        .first()
-        .is_some_and(|row| row.get(0)))
-}
-
 /// The `relkind` of the relation at `table`'s name: `r` plain, `p`
 /// partitioned, `None` for nothing there.
 async fn relkind(client: &impl GenericClient, table: &str) -> Result<Option<String>, CaptureError> {
@@ -598,28 +576,53 @@ async fn relkind(client: &impl GenericClient, table: &str) -> Result<Option<Stri
         .map(|row| row.get(0)))
 }
 
-/// The recorded triggers of `table`, by node (0 for a plain table).
+/// The rows of `capture_triggers` for a table ([`recorded_triggers`]).
+#[derive(PartialEq, Eq)]
+struct Recorded {
+    /// By node, 0 for a plain table.
+    triggers: BTreeMap<u32, Vec<Trigger>>,
+    /// Whether any came from another cluster: a stored `system_identifier`
+    /// that isn't the live one (`pg_upgrade`). A stored `catalog_oid` that
+    /// differs is a logical restore, which [`super::restore`] answers before
+    /// any table is checked.
+    restored: bool,
+}
+
+/// The recorded triggers of `table`, or of its `node` alone.
 async fn recorded_triggers(
     client: &impl GenericClient,
     table: &str,
-) -> Result<BTreeMap<u32, Vec<Trigger>>, CaptureError> {
-    let mut by_node: BTreeMap<u32, Vec<Trigger>> = BTreeMap::new();
+    node: Option<u32>,
+) -> Result<Recorded, CaptureError> {
+    let mut recorded = Recorded {
+        triggers: BTreeMap::new(),
+        restored: false,
+    };
     for row in client
         .query_typed(
-            "select node_oid, trigger_name, trigger_oid, trigger_xmin, enabled::text \
-             from capture_triggers where table_name = $1 order by node_oid, trigger_name",
-            &[(&table, Type::TEXT)],
+            "select node_oid, trigger_name, trigger_oid, trigger_xmin, enabled::text, \
+                    system_identifier is distinct from \
+                        (select system_identifier::text from pg_catalog.pg_control_system()) \
+             from capture_triggers \
+             where table_name = $1 and ($2::oid is null or node_oid = $2) \
+             order by node_oid, trigger_name",
+            &[(&table, Type::TEXT), (&node, Type::OID)],
         )
         .await?
     {
-        by_node.entry(row.get(0)).or_default().push(Trigger {
-            name: row.get(1),
-            oid: row.get(2),
-            xmin: row.get(3),
-            enabled: row.get(4),
-        });
+        recorded.restored |= row.get::<_, bool>(5);
+        recorded
+            .triggers
+            .entry(row.get(0))
+            .or_default()
+            .push(Trigger {
+                name: row.get(1),
+                oid: row.get(2),
+                xmin: row.get(3),
+                enabled: row.get(4),
+            });
     }
-    Ok(by_node)
+    Ok(recorded)
 }
 
 /// The live capture triggers on each of the tables `nodes`, by table.
@@ -687,6 +690,132 @@ async fn live_functions(
         .collect())
 }
 
+/// How a table's live capture compares with its record ([`compare`]).
+enum Comparison {
+    /// No record applies, so nothing can be told: the table has none, or
+    /// (`stale`) it came from another cluster or names something that isn't a
+    /// table any more.
+    NoRecord { stale: bool },
+    /// What differs, if anything does.
+    Report(TreeReport),
+}
+
+/// Compares the live triggers and functions of the tables `covers` names with
+/// what Trellis recorded. [`check`] and [`changed`] both judge by this, so
+/// what an install is refused for under its lock is always something the
+/// pass's check pauses for, and never something every pass trips over.
+async fn compare(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+    covers: Covers<'_>,
+) -> Result<Comparison, CaptureError> {
+    // One table of a tree: its oid, and its rows alone.
+    let one = match covers {
+        Covers::Whole => None,
+        Covers::Root => Some(table),
+        Covers::Node(node) => Some(node),
+    };
+    let one = match one {
+        Some(name) => Some((oid_of(client, name).await?.unwrap_or(0), name.to_string())),
+        None => None,
+    };
+    let node = one.as_ref().map(|(oid, _)| *oid);
+    loop {
+        let recorded = recorded_triggers(client, table, node).await?;
+        let compared = compare_with(client, schema, table, covers, one.as_ref(), &recorded).await?;
+        // Trellis changes the triggers and their record in one transaction.
+        // One that landed between the two reads (the worker's, beside
+        // `Trellis::detect_capture_disruptions`) reads as a finding, so a
+        // finding stands only if the record hasn't changed since.
+        if !matches!(&compared, Comparison::Report(report) if !report.found.is_empty())
+            || recorded_triggers(client, table, node).await? == recorded
+        {
+            return Ok(compared);
+        }
+    }
+}
+
+/// [`compare`] with `recorded`, its rows; `one` is the only table of a tree
+/// `covers` names.
+async fn compare_with(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+    covers: Covers<'_>,
+    one: Option<&(u32, String)>,
+    recorded: &Recorded,
+) -> Result<Comparison, CaptureError> {
+    let Recorded {
+        triggers: recorded,
+        restored,
+    } = recorded;
+    if recorded.is_empty() {
+        return Ok(Comparison::NoRecord { stale: false });
+    }
+    let kind = relkind(client, table).await?;
+    if *restored || !matches!(kind.as_deref(), Some("r" | "p")) {
+        return Ok(Comparison::NoRecord { stale: true });
+    }
+    let partitioned = kind.as_deref() == Some("p");
+    // Rows recorded for the other kind of table than the one at the name now
+    // (a plain table's, a partitioned root holds the name; or the reverse):
+    // no `ALTER` turns one into the other, so the table was dropped and
+    // created again.
+    if recorded.keys().any(|node| (*node == 0) == partitioned) {
+        return Ok(Comparison::Report(TreeReport {
+            found: vec![kind_replaced(table, partitioned)],
+            ..TreeReport::default()
+        }));
+    }
+    // An install of one node leaves the functions alone.
+    let functions = match covers {
+        Covers::Node(_) => Vec::new(),
+        Covers::Whole | Covers::Root => live_functions(client, schema, table).await?,
+    };
+    if !partitioned {
+        let live =
+            live_triggers(client, schema, &[oid_of(client, table).await?.unwrap_or(0)]).await?;
+        let now: Vec<Trigger> = live.into_values().next().unwrap_or_default();
+        let was = recorded.get(&0).map_or(&[][..], Vec::as_slice);
+        return Ok(Comparison::Report(TreeReport {
+            found: findings(was, &now, &functions)
+                .iter()
+                .map(Finding::describe)
+                .collect(),
+            ..TreeReport::default()
+        }));
+    }
+    let mut tree = match one {
+        Some(node) => vec![node.clone()],
+        None => super::install::tree_nodes(client, table).await?,
+    };
+    let oids: Vec<u32> = tree.iter().map(|(oid, _)| *oid).collect();
+    #[cfg(any(test, feature = "test-util"))]
+    crate::staging::interleave::pause_between_transactions(
+        client,
+        crate::staging::interleave::PausePoint::BeforeLiveTriggerRead,
+        table,
+    )
+    .await?;
+    let live = live_triggers(client, schema, &oids).await?;
+    let mut report = tree_findings(&tree, recorded, &live, &functions);
+    // A node dropped after the tree was read reads as a recorded node
+    // whose triggers are gone. The tree read again after the triggers
+    // tells them apart: a node still in it existed, without its
+    // triggers, when they were read (oids aren't reused), and one that
+    // left departed.
+    if !report.found.is_empty() {
+        let after = super::install::tree_nodes(client, table).await?;
+        let before = tree.len();
+        tree.retain(|(oid, _)| after.iter().any(|(n, _)| n == oid));
+        if tree.len() < before {
+            report = tree_findings(&tree, recorded, &live, &functions);
+        }
+    }
+    Ok(Comparison::Report(report))
+}
+
 /// The capture pass's check of `table`'s capture against what Trellis
 /// recorded. Returns whether it found a disruption, in
 /// which case it has paused the table's readers and the caller installs
@@ -700,114 +829,85 @@ pub(crate) async fn check(
     catalog: &CaptureCatalog,
     table: &str,
 ) -> Result<bool, CaptureError> {
-    let mut recorded = recorded_triggers(&*client, table).await?;
-    let kind = relkind(&*client, table).await?;
-    let partitioned = kind.as_deref() == Some("p");
-    // Rows recorded for nothing at the name now: nothing recorded applies.
-    if !recorded.is_empty() && !matches!(kind.as_deref(), Some("r" | "p")) {
-        let txn = fenced_transaction(client).await?;
-        forget(&*txn, table).await?;
-        txn.commit().await?;
-        return Ok(false);
-    }
-    // Rows recorded for the other kind of table than the one at the name now
-    // (a plain table's, a partitioned root holds the name; or the reverse):
-    // no `ALTER` turns one into the other, so the table was dropped and
-    // created again, unless the rows came from another cluster.
-    if recorded.keys().any(|node| (*node == 0) == partitioned) {
-        if restored(&*client, table).await? {
-            let txn = fenced_transaction(client).await?;
-            forget(&*txn, table).await?;
-            txn.commit().await?;
+    let report = match compare(&*client, schema, table, Covers::Whole).await? {
+        Comparison::NoRecord { stale } => {
+            if stale {
+                let txn = fenced_transaction(client).await?;
+                forget(&*txn, table).await?;
+                txn.commit().await?;
+            }
+            if matches!(
+                super::install::installed(&*client, schema, table).await?,
+                super::install::Installed::Complete { .. }
+            ) {
+                let txn = fenced_transaction(client).await?;
+                record(&*txn, schema, table, Mode::Overwrite, Covers::Whole).await?;
+                txn.commit().await?;
+            }
             return Ok(false);
         }
-        pause_readers(
-            client,
-            catalog,
-            table,
-            &disrupted_error(table, &[kind_replaced(table, partitioned)]),
-        )
-        .await?;
-        return Ok(true);
-    }
-    if !recorded.is_empty() && restored(&*client, table).await? {
+        Comparison::Report(report) => report,
+    };
+    let records = report.found.is_empty() && !report.unrecorded.is_empty();
+    if !report.departed.is_empty() || records {
         let txn = fenced_transaction(client).await?;
-        forget(&*txn, table).await?;
-        txn.commit().await?;
-        recorded.clear();
-    }
-    if recorded.is_empty() {
-        if matches!(
-            super::install::installed(&*client, schema, table).await?,
-            super::install::Installed::Complete { .. }
-        ) {
-            let txn = fenced_transaction(client).await?;
-            record(&*txn, schema, table, Mode::Overwrite, Covers::Whole).await?;
-            txn.commit().await?;
+        if !report.departed.is_empty() {
+            forget_nodes(&*txn, table, &report.departed).await?;
         }
-        return Ok(false);
+        if records {
+            for (_, name) in &report.unrecorded {
+                record(&*txn, schema, table, Mode::Overwrite, Covers::Node(name)).await?;
+            }
+        }
+        txn.commit().await?;
     }
-    let functions = live_functions(&*client, schema, table).await?;
-    let found = if partitioned {
-        let mut tree = super::install::tree_nodes(&*client, table).await?;
-        let oids: Vec<u32> = tree.iter().map(|(oid, _)| *oid).collect();
+    if report.found.is_empty() {
         #[cfg(any(test, feature = "test-util"))]
         crate::staging::interleave::pause_between_transactions(
             &*client,
-            crate::staging::interleave::PausePoint::BeforeLiveTriggerRead,
+            crate::staging::interleave::PausePoint::AfterTriggerCheck,
             table,
         )
         .await?;
-        let live = live_triggers(&*client, schema, &oids).await?;
-        let mut report = tree_findings(&tree, &recorded, &live, &functions);
-        // A node dropped after the tree was read reads as a recorded node
-        // whose triggers are gone. The tree read again after the triggers
-        // tells them apart: a node still in it existed, without its
-        // triggers, when they were read (oids aren't reused), and one that
-        // left departed. Reading both in one snapshot instead would hide a
-        // trigger dropped after the snapshot from this pass, whose install
-        // then puts it back.
-        if !report.found.is_empty() {
-            let after = super::install::tree_nodes(&*client, table).await?;
-            let before = tree.len();
-            tree.retain(|(oid, _)| after.iter().any(|(n, _)| n == oid));
-            if tree.len() < before {
-                report = tree_findings(&tree, &recorded, &live, &functions);
-            }
-        }
-        let records = report.found.is_empty() && !report.unrecorded.is_empty();
-        if !report.departed.is_empty() || records {
-            let txn = fenced_transaction(client).await?;
-            if !report.departed.is_empty() {
-                forget_nodes(&*txn, table, &report.departed).await?;
-            }
-            if records {
-                for (_, name) in &report.unrecorded {
-                    record(&*txn, schema, table, Mode::Overwrite, Covers::Node(name)).await?;
-                }
-            }
-            txn.commit().await?;
-        }
-        report.found
-    } else {
-        let live = live_triggers(
-            &*client,
-            schema,
-            &[oid_of(&*client, table).await?.unwrap_or(0)],
-        )
-        .await?;
-        let now: Vec<Trigger> = live.into_values().next().unwrap_or_default();
-        let was = recorded.remove(&0).unwrap_or_default();
-        findings(&was, &now, &functions)
-            .iter()
-            .map(Finding::describe)
-            .collect()
-    };
-    if found.is_empty() {
         return Ok(false);
     }
-    pause_readers(client, catalog, table, &disrupted_error(table, &found)).await?;
+    pause_readers(
+        client,
+        catalog,
+        table,
+        &disrupted_error(table, &report.found),
+    )
+    .await?;
     Ok(true)
+}
+
+/// Whether [`check`] would find the capture on the tables `covers` names
+/// changed, asked by an install in its own transaction and under its lock.
+/// The pass checked before it waited for that lock, so an application
+/// transaction that changed the capture may have committed since, and the
+/// install would record its own triggers over the evidence.
+pub(crate) async fn changed(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+    covers: Covers<'_>,
+) -> Result<bool, CaptureError> {
+    Ok(matches!(
+        compare(client, schema, table, covers).await?,
+        Comparison::Report(report) if !report.found.is_empty()
+    ))
+}
+
+/// [`changed`] for an operation that replaces `table`'s functions and no
+/// trigger: it keeps the triggers' record, so a change of those stays the
+/// next pass's to find.
+pub(crate) async fn functions_changed(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+) -> Result<bool, CaptureError> {
+    let functions = live_functions(client, schema, table).await?;
+    Ok(!findings(&[], &[], &functions).is_empty())
 }
 
 #[cfg(test)]
@@ -828,6 +928,93 @@ mod tests {
             trigger("t_a", 10, "100", "A"),
             trigger("t_b", 11, "100", "A"),
         ]
+    }
+
+    /// What an install is refused for under its lock, the pass's check finds
+    /// too: one that only the install saw would refuse it on every pass, and
+    /// nobody would pause.
+    #[tokio::test]
+    async fn an_install_is_refused_only_for_what_the_check_finds() {
+        use crate::capture::install;
+        let tree = "create table public.t (id int, g int, primary key (g, id)) \
+                 partition by list (g); \
+             create table public.t_l0 partition of public.t for values in (0); \
+             create table public.t_l1 partition of public.t for values in (1);";
+        let plain = "create table public.t (id int, g int, primary key (g, id));";
+        let drop_l1 = "do $$ declare r record; begin \
+             for r in select tgname from pg_trigger where tgrelid = 'public.t_l1'::regclass \
+                 loop execute format('drop trigger %I on public.t_l1', r.tgname); end loop; end $$;";
+        let unhashed = "do $$ declare f record; begin \
+             for f in select p.oid::regprocedure::text as name, \
+                             obj_description(p.oid, 'pg_proc') as comment \
+                      from pg_proc p where p.proname ~ '^cap_[a-z_]+_t_[0-9a-f]+$' loop \
+               execute format('comment on function %s is %L', f.name, \
+                   regexp_replace(f.comment, ',\"body\":\"[^\"]*\"', '')); \
+             end loop; end $$;";
+        let other_cluster = "update capture_triggers set system_identifier = '1';";
+        let detach = "alter table public.t detach partition public.t_l1;";
+        let drop_function = "do $$ begin execute (select 'drop function ' \
+                 || p.oid::regprocedure::text || ' cascade' from pg_proc p \
+                 where p.proname like 'cap\\_insert\\_t\\_%'); end $$;";
+        let cluster = testkit::TestCluster::start();
+        for (ddl, change, found) in [
+            (
+                tree,
+                "alter table public.t_l1 disable trigger all;".into(),
+                true,
+            ),
+            (tree, drop_function.to_string(), true),
+            (plain, drop_function.to_string(), true),
+            (plain, format!("drop table public.t; {tree}"), true),
+            (tree, format!("drop table public.t; {plain}"), true),
+            (plain, unhashed.to_string(), false),
+            (tree, unhashed.to_string(), false),
+            (tree, format!("{detach} {drop_l1}"), false),
+            (tree, "drop table public.t_l1;".into(), false),
+            (tree, format!("drop table public.t; {tree}"), false),
+            (tree, format!("{drop_l1} {other_cluster}"), false),
+            (
+                plain,
+                "alter table public.t rename to t_away; \
+                 create view public.t as select * from public.t_away;"
+                    .into(),
+                false,
+            ),
+        ] {
+            let db = cluster.create_isolated_database().await;
+            let config = crate::config::Config::from_dsn(db.dsn().to_string()).expect("dsn");
+            crate::migrate::migrate(&config).await.expect("migrate");
+            let mut client = crate::pool::Pool::new(&config)
+                .expect("pool")
+                .connect_unpooled()
+                .await
+                .expect("connect");
+            client.batch_execute(ddl).await.expect("source");
+            let schema = config.schema();
+            let spec = sql::CaptureSpec::new("public.t", vec!["g".into(), "id".into()], vec![])
+                .expect("spec");
+            let installed = install::install(&mut client, schema, &spec, None);
+            assert_eq!(installed.await.expect("install").done(), Some(true));
+            client.batch_execute(&change).await.expect("change");
+
+            let mut refused = functions_changed(&client, schema, "public.t")
+                .await
+                .expect("compare the functions");
+            for covers in [
+                Covers::Whole,
+                Covers::Root,
+                Covers::Node("public.t_l1"),
+                Covers::Node("public.t_l0"),
+            ] {
+                refused |= changed(&client, schema, "public.t", covers)
+                    .await
+                    .expect("compare");
+            }
+            let paused = check(&mut client, schema, &CaptureCatalog::default(), "public.t")
+                .await
+                .expect("check");
+            assert_eq!((refused, paused), (found, found), "{ddl} {change}");
+        }
     }
 
     fn function(source: &str, hash_of: &str) -> Function {

@@ -42,7 +42,8 @@
 //! rows an install records beside it (`capture_triggers`,
 //! [`super::triggers`]; `capture_baselines`, [`super::baseline`]) never
 //! decide what is installed: one that disagrees with the catalog is a
-//! disruption the pass pauses for.
+//! disruption the pass pauses for, and an operation that meets one changes
+//! nothing ([`Progress::Changed`]).
 
 use crate::defs::floor::Floors;
 use std::time::{Duration, Instant, SystemTime};
@@ -65,8 +66,10 @@ pub enum Installed {
     /// generates for `spec`.
     Complete { spec: CaptureSpec, current: bool },
     /// Some of the pieces exist and some don't, or don't agree: an install
-    /// that a crash or a hand edit left incomplete. Each fault is one line
-    /// for a log.
+    /// that a crash or a hand edit left incomplete, or a function replaced by
+    /// hand, whose captured writes may be lost, so that only an install,
+    /// which rebuilds the readers, puts it back. Each fault is one line for a
+    /// log.
     Partial { faults: Vec<String> },
 }
 
@@ -331,7 +334,7 @@ pub async fn installed(
                     then array({NODES_MISSING_CAPTURE}) end, \
                     exists (select 1 from pg_catalog.pg_class r \
                         where r.oid = pg_catalog.to_regclass($3) and r.relkind = 'p'), \
-                    coalesce(p.proconfig, '{{}}')::text[] \
+                    coalesce(p.proconfig, '{{}}')::text[], c.j ->> 'body' \
              from unnest($2::text[], $4::text[]) with ordinality as e(function, trigger, ord) \
              left join pg_catalog.pg_proc p \
                on p.proname = e.function and p.pronargs = 0 \
@@ -393,6 +396,11 @@ pub async fn installed(
                 Some(spec) => {
                     let source: String = row.get(1);
                     let config: Vec<String> = row.get(13);
+                    if sql::replaced_by_hand(&source, row.get(14)) {
+                        faults.push(format!(
+                            "the {what} function {schema}.{function} was replaced"
+                        ));
+                    }
                     current &= source == sql::function_source(schema, &spec, event)
                         && sql::normalized_config(&config) == sql::function_config(event);
                     specs.push(spec);
@@ -681,8 +689,9 @@ fn recorded_spec(
     CaptureSpec::new(table, key?, columns?).ok()
 }
 
-/// How far one pass of a locking operation got: it landed, or it ran out of
-/// its deadline waiting for the table lock and changed nothing.
+/// How far one pass of an operation got: it landed, or it changed nothing,
+/// out of its deadline waiting for the table lock or over a change made
+/// outside Trellis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum Progress<T> {
@@ -691,6 +700,9 @@ pub enum Progress<T> {
     /// The deadline passed while the table lock was held against it. Nothing
     /// changed. The report says who holds it.
     Waiting(Box<LockWait>),
+    /// The capture was changed outside Trellis after the operation was
+    /// planned. Nothing changed: the pass's check pauses the readers.
+    Changed,
 }
 
 impl<T> Progress<T> {
@@ -699,7 +711,7 @@ impl<T> Progress<T> {
     pub fn done(self) -> Option<T> {
         match self {
             Progress::Done(value) => Some(value),
-            Progress::Waiting(_) => None,
+            Progress::Waiting(_) | Progress::Changed => None,
         }
     }
 
@@ -708,6 +720,7 @@ impl<T> Progress<T> {
         match self {
             Progress::Done(value) => Progress::Done(f(value)),
             Progress::Waiting(wait) => Progress::Waiting(wait),
+            Progress::Changed => Progress::Changed,
         }
     }
 }
@@ -755,7 +768,7 @@ pub(crate) async fn reconcile_for(
             crate::plant::reach(crate::plant::Marker::CaptureWiden);
             run(client, schema, Op::Widen(desired), deadline).await?
         }
-        CaptureAction::Narrow => Progress::Done(narrow(client, schema, desired).await?),
+        CaptureAction::Narrow => narrow(client, schema, desired).await?,
     };
     Ok(progress.map(|()| action))
 }
@@ -822,6 +835,13 @@ async fn install_tree(
         };
         return run(client, schema, op, deadline).await;
     }
+    #[cfg(any(test, feature = "test-util"))]
+    crate::staging::interleave::pause_between_transactions(
+        &*client,
+        crate::staging::interleave::PausePoint::BeforeMissingNodesRead,
+        spec.table(),
+    )
+    .await?;
     // A resumed install skips the tables that already have their triggers.
     let functions = function_names(spec.table())?;
     let triggers = trigger_names(schema);
@@ -834,8 +854,9 @@ async fn install_tree(
         new_nodes,
         floors,
     };
-    if let waiting @ Progress::Waiting(_) = run(client, schema, root, deadline).await? {
-        return Ok(waiting);
+    match run(client, schema, root, deadline).await? {
+        Progress::Done(()) => {}
+        stopped => return Ok(stopped),
     }
     for (i, name) in missing.iter().enumerate() {
         let quoted = sql::quoted_table(name)?;
@@ -849,8 +870,9 @@ async fn install_tree(
             new_nodes,
             floors,
         };
-        if let waiting @ Progress::Waiting(_) = run(client, schema, op, deadline).await? {
-            return Ok(waiting);
+        match run(client, schema, op, deadline).await? {
+            Progress::Done(()) => {}
+            stopped => return Ok(stopped),
         }
     }
     Ok(Progress::Done(()))
@@ -929,17 +951,28 @@ pub async fn widen(
 /// Replaces an installed table's capture functions with `spec`'s, which
 /// image a subset of the installed columns, in one transaction with no table
 /// lock and no gate: a writer still running the old body stages rows with
-/// more columns than anyone reads, which harms nothing.
+/// more columns than anyone reads, which harms nothing. Functions replaced by
+/// hand are left as they are ([`Progress::Changed`]).
 pub async fn narrow(
     client: &mut Client,
     schema: &str,
     spec: &CaptureSpec,
-) -> Result<(), CaptureError> {
+) -> Result<Progress<()>, CaptureError> {
+    #[cfg(any(test, feature = "test-util"))]
+    crate::staging::interleave::pause_between_transactions(
+        &*client,
+        crate::staging::interleave::PausePoint::BeforeInstallLock,
+        spec.table(),
+    )
+    .await?;
     let owner = foreign_ring_owner(&*client, schema).await?;
     let txn = crate::fence::begin(client).await?;
+    if super::triggers::functions_changed(&*txn, schema, spec.table()).await? {
+        return Ok(Progress::Changed);
+    }
     replace_functions(&txn, schema, spec, owner.as_deref()).await?;
     txn.commit().await?;
-    Ok(())
+    Ok(Progress::Done(()))
 }
 
 /// Drops `table`'s capture triggers and functions, in one transaction under
@@ -1001,7 +1034,7 @@ pub async fn uninstall(
         Progress::Done(()) => Ok(Progress::Done(
             installed(&*client, schema, table).await? == Installed::Absent,
         )),
-        waiting @ Progress::Waiting(_) => Ok(waiting.map(|()| true)),
+        stopped => Ok(stopped.map(|()| true)),
     }
 }
 
@@ -1015,6 +1048,19 @@ enum Scope<'a> {
     Root,
     /// One table under the root: its triggers only.
     Node(Node<'a>),
+}
+
+impl<'a> Scope<'a> {
+    /// The tables whose trigger record an install over the scope compares,
+    /// then writes.
+    fn covers(self) -> super::triggers::Covers<'a> {
+        use super::triggers::Covers;
+        match self {
+            Scope::All => Covers::Whole,
+            Scope::Root => Covers::Root,
+            Scope::Node(node) => Covers::Node(node.name),
+        }
+    }
 }
 
 /// A table of a partition tree, as its `schema.table` text and as the
@@ -1141,6 +1187,16 @@ async fn run(
     op: Op<'_>,
     deadline: Option<Instant>,
 ) -> Result<Progress<()>, CaptureError> {
+    #[cfg(any(test, feature = "test-util"))]
+    crate::staging::interleave::pause_between_transactions(
+        &*client,
+        crate::staging::interleave::PausePoint::BeforeInstallLock,
+        match op.scope() {
+            Scope::Node(node) => node.name,
+            Scope::All | Scope::Root => op.table(),
+        },
+    )
+    .await?;
     let operation = op.operation();
     let started = crate::clock::now();
     let mut retry = DdlRetry::new(operation.what(), USER_TABLE_DDL_LOCK_TIMEOUT, deadline);
@@ -1160,7 +1216,8 @@ async fn run(
                 return Ok(Progress::Waiting(Box::new(wait)));
             }
             Err(err) => return Err(err),
-            Ok(()) => return Ok(Progress::Done(())),
+            Ok(true) => return Ok(Progress::Done(())),
+            Ok(false) => return Ok(Progress::Changed),
         }
     }
 }
@@ -1169,13 +1226,14 @@ async fn run(
 /// `lock_timeout`, then the table lock under `lock_timeout` and the DDL.
 /// The definitions are locked first: waiting for a row lock of Trellis's own
 /// while holding the table lock would queue the application's writers behind
-/// a Trellis transaction.
+/// a Trellis transaction. `false`, having changed nothing, when the capture
+/// isn't what `op` was planned from ([`planned_on_a_change`]).
 async fn attempt(
     client: &mut Client,
     schema: &str,
     op: Op<'_>,
     lock_timeout: Duration,
-) -> Result<(), CaptureError> {
+) -> Result<bool, CaptureError> {
     let table = op.table();
     let owner = match op {
         Op::Install {
@@ -1275,7 +1333,11 @@ async fn attempt(
             .contains(table)
     {
         txn.rollback().await?;
-        return Ok(());
+        return Ok(true);
+    }
+    if planned_on_a_change(&*txn, schema, op).await? {
+        txn.rollback().await?;
+        return Ok(false);
     }
     // The gate must be read after `LOCK TABLE`: read earlier, a writer
     // already holding the table could stage and commit an old-body row above
@@ -1365,17 +1427,12 @@ async fn attempt(
             }
             // The triggers of the tables this install made them
             // on, as it made them, whether or not it is the last of several.
-            let covers = match scope {
-                Scope::All => super::triggers::Covers::Whole,
-                Scope::Root => super::triggers::Covers::Root,
-                Scope::Node(node) => super::triggers::Covers::Node(node.name),
-            };
             super::triggers::record(
                 &*txn,
                 schema,
                 table,
                 super::triggers::Mode::Overwrite,
-                covers,
+                scope.covers(),
             )
             .await?;
         }
@@ -1409,7 +1466,38 @@ async fn attempt(
     // for the table lock's wait.
     rebuilt.stamp(&*txn).await?;
     txn.commit().await?;
-    Ok(())
+    Ok(true)
+}
+
+/// Whether capture was changed outside Trellis between the plan of `op` and
+/// its lock, which the caller holds. Installing anyway would record the new
+/// capture over the evidence, and an install that only adds new nodes, a
+/// widen or a narrow rebuilds no reader, so the writes the change lost would
+/// stay lost.
+async fn planned_on_a_change(
+    client: &impl GenericClient,
+    schema: &str,
+    op: Op<'_>,
+) -> Result<bool, CaptureError> {
+    use super::triggers::{changed, functions_changed};
+    let (spec, scope, new_nodes) = match op {
+        Op::Install {
+            spec,
+            scope,
+            new_nodes,
+            ..
+        } => (spec, scope, new_nodes),
+        Op::Widen(spec) => return functions_changed(client, schema, spec.table()).await,
+        Op::Uninstall { .. } => return Ok(false),
+    };
+    if changed(client, schema, spec.table(), scope.covers()).await? {
+        return Ok(true);
+    }
+    // A node of a large tree is installed under its own lock alone, after the
+    // root's transaction asked this for the tree.
+    Ok(new_nodes
+        && !matches!(scope, Scope::Node(_))
+        && !adds_only_new_nodes(client, schema, spec).await?)
 }
 
 /// The tables under `root` whose capture triggers an uninstall of `root`
@@ -2122,9 +2210,9 @@ mod tests {
 
     /// `migrate`'s refresh re-creates out-of-date functions with the spec
     /// they record, and only when, under the lock, they still record the
-    /// spec read before it and are still out of date: one the staging
-    /// leader changed meanwhile (a different spec, or current again) is
-    /// [`Refreshed::NotARefresh`], with nothing changed.
+    /// spec read before it and are still out of date: one changed meanwhile
+    /// (by the staging leader, to a different spec or current again, or by
+    /// hand) is [`Refreshed::NotARefresh`], with nothing changed.
     #[tokio::test]
     async fn a_refresh_leaves_functions_changed_since_its_read() {
         let cluster = testkit::TestCluster::start();
@@ -2206,6 +2294,28 @@ mod tests {
                 .expect("read"),
             complete(wide.clone())
         );
+
+        // Replaced by hand since the read: left for the pass to pause on.
+        client.batch_execute(&age).await.expect("age");
+        let insert = sql::function_name("public.orders", CaptureEvent::Insert).expect("name");
+        client
+            .batch_execute(&format!(
+                "create or replace function {schema}.{insert}() returns trigger \
+                 language plpgsql as $$ begin return null; end $$"
+            ))
+            .await
+            .expect("replace a function by hand");
+        let replaced = versions(&client, schema).await;
+        assert_eq!(
+            refresh(&mut client, schema, &wide, deadline())
+                .await
+                .expect("refresh"),
+            Refreshed::NotARefresh
+        );
+        assert_eq!(versions(&client, schema).await, replaced);
+        for statement in sql::function_statements(schema, &wide).expect("statements") {
+            client.batch_execute(&statement).await.expect("put back");
+        }
 
         // Current again (the leader refreshed it first): nothing changes.
         let current = versions(&client, schema).await;

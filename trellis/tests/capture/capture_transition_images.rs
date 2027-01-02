@@ -41,7 +41,7 @@ async fn capture(client: &mut Client, table: &str, columns: &[&str]) {
         .expect("install")
     {
         Progress::Done(_) => {}
-        Progress::Waiting(wait) => panic!("an install without a deadline landed: {wait}"),
+        stopped => panic!("an install without a deadline landed: {stopped:?}"),
     }
 }
 
@@ -800,7 +800,7 @@ async fn a_composite_key_cascade_sums_once() {
         .expect("install")
     {
         Progress::Done(_) => {}
-        Progress::Waiting(wait) => panic!("an install without a deadline landed: {wait}"),
+        stopped => panic!("an install without a deadline landed: {stopped:?}"),
     }
 
     // `table_images` adds `id`; `a` is the key's other column.

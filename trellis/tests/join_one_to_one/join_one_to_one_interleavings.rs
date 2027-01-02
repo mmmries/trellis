@@ -100,7 +100,7 @@ async fn a_chained_b_side_applies_the_seams_images() {
     .expect("capture a")
     {
         trellis::capture::install::Progress::Done(_) => {}
-        trellis::capture::install::Progress::Waiting(wait) => panic!("capture waited: {wait}"),
+        stopped => panic!("capture waited: {stopped:?}"),
     }
     trellis::intake::harness::settle_builds(d.pool()).await;
     d.settle().await;

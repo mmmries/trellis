@@ -1480,7 +1480,7 @@ async fn start_pin(kind: Kind) -> Driver {
     .expect("capture b")
     {
         trellis::capture::install::Progress::Done(_) => {}
-        trellis::capture::install::Progress::Waiting(wait) => panic!("capture waited: {wait}"),
+        stopped => panic!("capture waited: {stopped:?}"),
     }
     settle_all(&mut d).await;
     assert_pin(&mut d, kind).await;

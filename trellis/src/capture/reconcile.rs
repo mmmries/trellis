@@ -373,6 +373,19 @@ pub(crate) async fn reconcile_with_floors(
                 });
                 outcome.waiting.push(wait);
             }
+            // Checked again at once, so the readers pause now and don't stay
+            // live and wrong until the next pass. A check that finds nothing
+            // (the plan was overtaken by partition maintenance or a
+            // `migrate`) leaves the table to that pass.
+            Ok(Progress::Changed) => {
+                match pause_disrupted(client, schema, &snapshot.catalog, table).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        crate::instance_log::info!(table = %table, "capture changed while it was being brought current; retrying next pass");
+                    }
+                    Err(err) => outcome.failed.push((table.clone(), err)),
+                }
+            }
             Err(err) => {
                 outcome.failed.push((table.clone(), err));
             }
@@ -479,6 +492,8 @@ pub(crate) async fn reconcile_with_floors(
                 });
                 outcome.waiting.push(wait);
             }
+            // Only for what installs or replaces capture.
+            Ok(Progress::Changed) => {}
             Err(err) => {
                 outcome.failed.push((table.clone(), err));
             }
@@ -779,13 +794,25 @@ pub async fn detect_disruptions(
         return Ok(found);
     }
     for table in desired {
-        if super::triggers::pause_readers_of_gone_table(client, &snapshot.catalog, table).await?
-            || super::triggers::check(client, schema, &snapshot.catalog, table).await?
-        {
+        if pause_disrupted(client, schema, &snapshot.catalog, table).await? {
             found.push(table.clone());
         }
     }
     Ok(found)
+}
+
+/// Pauses `table`'s readers if it is gone from its name or its capture was
+/// changed outside Trellis, and returns whether either is so.
+async fn pause_disrupted(
+    client: &mut Client,
+    schema: &str,
+    catalog: &CaptureCatalog,
+    table: &str,
+) -> Result<bool, CaptureError> {
+    Ok(
+        super::triggers::pause_readers_of_gone_table(client, catalog, table).await?
+            || super::triggers::check(client, schema, catalog, table).await?,
+    )
 }
 
 async fn read_snapshot(

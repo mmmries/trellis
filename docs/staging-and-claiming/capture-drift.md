@@ -421,6 +421,18 @@ on any of:
 - a capture function's source differs from the hash its own comment
   records: it was replaced by hand.
 
+A pass checks a table before it installs anything there, and the install may
+then wait for the table's lock. So an install compares again under that lock,
+and decides again whether it only adds new partitions, which would rebuild no
+reader. A widen, a narrow and `migrate`'s refresh keep the triggers' record, so
+they compare only the functions. On a difference none of them changes anything,
+and the pass runs its check again at once to pause the readers; after a
+`migrate`, the next pass does.
+
+A function that doesn't match its own hash makes the install partial, not out
+of date. Where no record applies any more (after a `RESUME` or a `pg_upgrade`)
+it is installed again and the readers rebuilt, as missing triggers are.
+
 A table's records live only while some definition reads it. The transaction
 that drops the last reader (`DROP TRANSFORM`) deletes the table's trigger, column and partition-tree
 records, so a definition made afterwards, on a table dropped and created again
@@ -447,14 +459,16 @@ restores are told apart by the rows themselves: they carry the cluster's
 `system_identifier` and the oid of `capture_triggers`, and a stored value
 that isn't the live one means the rows came from another database (a restore
 or `pg_upgrade`, which recreates every trigger under a new oid). The pass
-forgets them and records the live triggers. New trigger oids under the same
-values are a recreation in this database: that pauses.
+forgets them and records the live triggers, so it can't tell triggers put back
+by name before then
+([known correctness gaps](../known-correctness-gaps.md#capture-disrupted-and-restored-between-two-passes)).
+New trigger oids under the same values are a recreation in this database: that
+pauses.
 
 The pause is recorded in `capture_failures` with `kind` `disruption`, so a
 tool can tell it from an operator's `PAUSE` and from every other failure. A
 definition already paused by the operator gets the same record with `kind`
-`capture`: it stays the operator's to resume, and the record is what makes
-that `RESUME` forget the table's recorded capture. `Trellis::detect_capture_disruptions` runs this check
+`capture`: it stays the operator's to resume. `Trellis::detect_capture_disruptions` runs this check
 (`capture::reconcile::detect_disruptions`) on the caller's connection and
 pauses the same readers, installing and repairing nothing, so a caller that
 has just loaded data needn't wait for the next pass.
@@ -462,10 +476,12 @@ has just loaded data needn't wait for the next pass.
 The pause is immediate (one pass, no threshold) and holds until `RESUME`,
 which refuses while the table is missing, re-validates the definition against
 the table now at that name (it may be a different table), forgets the record,
-and lets the next pass reinstall capture, record it and rebuild. The pass
-installs nothing on the table while its readers are paused. A table swap, a
-bulk load with triggers disabled or a fixture load therefore needs a
-`RESUME` afterwards ([embedding](../embedding.md)).
+and lets the next pass reinstall capture, record it and rebuild. While another
+reader applies the table's changes, `RESUME` keeps the record: a disruption
+would have paused that reader too, and one made before the next pass still
+has to. The pass installs nothing on the table while its readers are paused. A
+table swap, a bulk load with triggers disabled or a fixture load therefore
+needs a `RESUME` afterwards ([embedding](../embedding.md)).
 
 A partitioned source's pass checks each recorded node that is still in the
 tree, and the root's functions once; the finding names the node. Partition
