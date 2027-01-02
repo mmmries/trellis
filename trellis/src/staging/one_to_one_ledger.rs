@@ -686,10 +686,12 @@ pub(crate) async fn truncate(
 
 /// SQL for whether the target row `t`, keyed by `pk`, has a live entry in
 /// `ledger`. By key text, which identifies a source row: every admitted key
-/// type has one text per value (`defs::join_key_types`).
+/// type has one text per value (`defs::join_key_types`). Under the ledger
+/// key's collation, `"C"`: a target key column with a collation of its own
+/// would leave the comparison with none, which Postgres refuses.
 pub(crate) fn has_live_entry_sql(ledger: &LedgerRef, pk: &[PrimaryKeyColumn]) -> String {
     format!(
-        "exists (select from {} l where l.{} = {} and not l.{})",
+        "exists (select from {} l where l.{} = ({}) collate \"C\" and not l.{})",
         ledger.ident,
         quote_ident(schema::KEY_COLUMN),
         ddl::pk_key_sql_expr(pk, Some("t")),

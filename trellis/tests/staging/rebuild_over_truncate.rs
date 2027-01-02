@@ -12,8 +12,8 @@
 //! - [`partitions`]: partition maintenance after a `TRUNCATE` of the root,
 //!   where the ring still carries rows of a partition that is gone.
 //! - `both_tables_truncated_in_one_page`,
-//!   `a_kept_cells_numeric_sums_stay_whole`, `equal_group_keys_stay`: what
-//!   the clear itself has to get right.
+//!   `a_kept_cells_numeric_sums_stay_whole`, `equal_group_keys_stay`,
+//!   `rows_of_a_collated_key_stay`: what the clear itself has to get right.
 //! - [`random_schedules`]: truncates, missed writes, repairs and half-done
 //!   builds in any order, a few pages at a time.
 //!
@@ -635,6 +635,8 @@ async fn equal_group_keys_stay() {
         ("g char(4)", "g", "'a'", "'a '"),
         ("g varchar(4)", "g", "'a'", "'a'"),
         ("g text collate \"C\"", "g", "'a'", "'a'"),
+        ("g text collate \"und-x-icu\"", "g", "'a'", "'a'"),
+        ("g numeric", "g", "'NaN'", "'NaN'"),
         ("g numeric", "g", "null", "null"),
         ("g numeric, h text", "g, h", "1.0, null", "1.00, null"),
         ("g numeric, h text", "g, h", "1.0, 'x'", "1.00, 'x'"),
@@ -674,6 +676,66 @@ async fn equal_group_keys_stay() {
         settle(&lab.db.pool, &mut lab.raw).await;
         let sums = pipeline::rows(&lab.raw, &format!("select s from {p}agg")).await;
         assert_eq!(sums, ["(7)"], "{ddl}: {old} reloaded as {new}");
+    }
+}
+
+/// The target rows a 1-1 target or a 1-1 `JOIN` keeps are found by their key's
+/// text, whatever the key column's collation: the ledger's key has its own.
+#[tokio::test]
+async fn rows_of_a_collated_key_stay() {
+    let mut lab = Lab::new().await;
+    for (columns, key) in [
+        ("id text collate \"POSIX\"", "id"),
+        ("id text collate \"und-x-icu\"", "id"),
+        ("id varchar(9) collate \"C\"", "id"),
+        (
+            "id text collate \"und-x-icu\", n text collate \"POSIX\"",
+            "id, n",
+        ),
+    ] {
+        let values = if key == "id" {
+            "'k' || i"
+        } else {
+            "'k' || i, 'n'"
+        };
+        let insert = format!(
+            "insert into {{p}}a ({key}, g, k, v) \
+             select {values}, i % 3, i % 5, i from generate_series(1, 9) i"
+        );
+        let kind = Kind {
+            ddl: format!(
+                "create table {{p}}a ({columns}, g int, k int, v int, primary key ({key})); \
+                 {insert}; \
+                 create table {{p}}b (id int primary key, h int, k int unique, v int); \
+                 insert into {{p}}b select i, i % 2, i, 100 * i from generate_series(0, 5) i;"
+            )
+            .leak(),
+            defs: vec![
+                (
+                    "one",
+                    "FROM {p}a SELECT v AS v",
+                    &*format!("select {key}, v from {{p}}a").leak(),
+                ),
+                (
+                    "j1",
+                    JOIN_ONE_TO_ONE.defs[0].1,
+                    &*format!(
+                        "select {key}, a.v, b.v from {{p}}a a left join {{p}}b b on a.k = b.k"
+                    )
+                    .replace("select id", "select a.id")
+                    .leak(),
+                ),
+            ]
+            .leak(),
+        };
+        lab.case(
+            columns,
+            &kind,
+            &["truncate {p}a".to_string(), unstaged(&insert)],
+            Rebuild::RequestBackfill,
+            "update {p}a set v = v + 1 where k = 1",
+        )
+        .await;
     }
 }
 
