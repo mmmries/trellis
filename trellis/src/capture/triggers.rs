@@ -577,6 +577,7 @@ async fn relkind(client: &impl GenericClient, table: &str) -> Result<Option<Stri
 }
 
 /// The rows of `capture_triggers` for a table ([`recorded_triggers`]).
+#[derive(PartialEq, Eq)]
 struct Recorded {
     /// By node, 0 for a plain table.
     triggers: BTreeMap<u32, Vec<Trigger>>,
@@ -720,15 +721,40 @@ async fn compare(
         None => None,
     };
     let node = one.as_ref().map(|(oid, _)| *oid);
+    loop {
+        let recorded = recorded_triggers(client, table, node).await?;
+        let compared = compare_with(client, schema, table, covers, one.as_ref(), &recorded).await?;
+        // Trellis changes the triggers and their record in one transaction.
+        // One that landed between the two reads (the worker's, beside
+        // `Trellis::detect_capture_disruptions`) reads as a finding, so a
+        // finding stands only if the record hasn't changed since.
+        if !matches!(&compared, Comparison::Report(report) if !report.found.is_empty())
+            || recorded_triggers(client, table, node).await? == recorded
+        {
+            return Ok(compared);
+        }
+    }
+}
+
+/// [`compare`] with `recorded`, its rows; `one` is the only table of a tree
+/// `covers` names.
+async fn compare_with(
+    client: &impl GenericClient,
+    schema: &str,
+    table: &str,
+    covers: Covers<'_>,
+    one: Option<&(u32, String)>,
+    recorded: &Recorded,
+) -> Result<Comparison, CaptureError> {
     let Recorded {
-        triggers: mut recorded,
+        triggers: recorded,
         restored,
-    } = recorded_triggers(client, table, node).await?;
+    } = recorded;
     if recorded.is_empty() {
         return Ok(Comparison::NoRecord { stale: false });
     }
     let kind = relkind(client, table).await?;
-    if restored || !matches!(kind.as_deref(), Some("r" | "p")) {
+    if *restored || !matches!(kind.as_deref(), Some("r" | "p")) {
         return Ok(Comparison::NoRecord { stale: true });
     }
     let partitioned = kind.as_deref() == Some("p");
@@ -751,9 +777,9 @@ async fn compare(
         let live =
             live_triggers(client, schema, &[oid_of(client, table).await?.unwrap_or(0)]).await?;
         let now: Vec<Trigger> = live.into_values().next().unwrap_or_default();
-        let was = recorded.remove(&0).unwrap_or_default();
+        let was = recorded.get(&0).map_or(&[][..], Vec::as_slice);
         return Ok(Comparison::Report(TreeReport {
-            found: findings(&was, &now, &functions)
+            found: findings(was, &now, &functions)
                 .iter()
                 .map(Finding::describe)
                 .collect(),
@@ -761,7 +787,7 @@ async fn compare(
         }));
     }
     let mut tree = match one {
-        Some(node) => vec![node],
+        Some(node) => vec![node.clone()],
         None => super::install::tree_nodes(client, table).await?,
     };
     let oids: Vec<u32> = tree.iter().map(|(oid, _)| *oid).collect();
@@ -773,7 +799,7 @@ async fn compare(
     )
     .await?;
     let live = live_triggers(client, schema, &oids).await?;
-    let mut report = tree_findings(&tree, &recorded, &live, &functions);
+    let mut report = tree_findings(&tree, recorded, &live, &functions);
     // A node dropped after the tree was read reads as a recorded node
     // whose triggers are gone. The tree read again after the triggers
     // tells them apart: a node still in it existed, without its
@@ -784,7 +810,7 @@ async fn compare(
         let before = tree.len();
         tree.retain(|(oid, _)| after.iter().any(|(n, _)| n == oid));
         if tree.len() < before {
-            report = tree_findings(&tree, &recorded, &live, &functions);
+            report = tree_findings(&tree, recorded, &live, &functions);
         }
     }
     Ok(Comparison::Report(report))

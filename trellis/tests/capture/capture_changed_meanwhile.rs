@@ -817,6 +817,32 @@ async fn routine_work_before_a_widen_or_a_narrow_pauses_nobody() {
     }
 }
 
+/// An install re-creates the triggers and records them in one transaction.
+/// `detect_capture_disruptions` runs beside the worker, so one can land after
+/// it read the record and before it reads the triggers.
+#[tokio::test]
+async fn detecting_disruptions_beside_an_install_pauses_nobody() {
+    let cluster = TestCluster::start();
+    let mut lab = Lab::new(&cluster, Source::Tree(3), Work::NewLeaf).await;
+    lab.give(Work::NewLeaf).await;
+    let gate = connect(lab.db.dsn()).await;
+    gate.execute("select pg_advisory_lock($1)", &[&LOCK])
+        .await
+        .expect("hold the pause");
+    let scope = PauseScope::new();
+    let reached = scope.arm(PausePoint::BeforeLiveTriggerRead, "public.t", LOCK);
+    let trellis = definer(lab.db.dsn()).await;
+    let detecting = tokio::spawn(with_scope(scope, async move {
+        trellis.detect_capture_disruptions().await
+    }));
+    reached.await.expect("it reads the record, then waits");
+    capture_pass(&mut lab.raw, &lab.db.pool).await;
+    thaw(&gate).await;
+    let found = detecting.await.expect("detecting").expect("detect");
+    assert_eq!(found, Vec::<String>::new(), "{}", lab.statuses().await);
+    assert_eq!(lab.live_and_exact().await, Ok(()));
+}
+
 /// Functions an older release left are its own, beside any work and whether
 /// or not a `migrate` refreshes them under the frozen pass.
 #[tokio::test]
