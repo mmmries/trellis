@@ -238,8 +238,8 @@ the `xmin` of its `pg_attribute` row, a hash of the rest of that row with
 its default expression, whether it is a stored generated column, a hash of
 its default or generation expression alone, and the node's file node. An
 install, widen or
-narrow records it in the transaction that installs the functions, for the
-columns and leaves it newly covers. Each capture pass compares the live
+narrow records it in its transaction (a large tree's install in its last), for
+the columns and leaves it newly covers. Each capture pass compares the live
 catalog with it before it regenerates the table's functions, and writes what
 it read back in the transaction of its response, so a change seen once is
 acted on once (`capture::baseline`). A read column that is gone (a key
@@ -495,10 +495,10 @@ transaction), and records a node that comes back carrying all five triggers
 root's triggers until the pass uninstalls them, which forgets any row that
 still names it as a node; the uninstall reads the list of tables to uninstall
 again under its lock, which an `ATTACH` waits for, and leaves a table that has
-been attached to a captured root since the pass started as it is. A tree of 100 tables or more installs root
-first and then one table per transaction, each recording its own tables, so a
-pass that stops between two of them leaves a record for exactly the tables
-that carry triggers. A node that is still in the tree and lost, disabled or
+been attached to a captured root since the pass started as it is. A tree of
+more than 100 tables installs root first and then one table per transaction,
+each recording its own tables, so a pass that stops between two of them leaves
+a record for exactly the tables that carry triggers. A node that is still in the tree and lost, disabled or
 recreated its triggers is a disruption like a plain table's. So is the root
 itself dropped, renamed away, moved to another schema, swapped in by renames or
 dropped and recreated (empty, or with leaves attached): that is table

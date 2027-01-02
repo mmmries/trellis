@@ -170,7 +170,9 @@ An operation that finds capture was
 meanwhile changes nothing, and the table's readers pause.
 
 Every locking attempt waits at most 50 ms for the table, so an application
-writer never queues behind one for longer (ADR-0002 I6), and is retried. A
+writer queues behind it no longer than that (ADR-0002 I6), and is retried. A
+partitioned source's tables are locked one after another, each waited for up
+to 50 ms while the ones before it stay locked, so a writer's wait can add up. A
 pass spends at most one second on locked tables in all; the first attempt on
 each table always runs, so one blocked table doesn't delay another's install.
 Nothing cancels a lock holder, an autovacuum included: a table
@@ -197,9 +199,9 @@ it must not meet a row whose image lacks a column it reads. Two things could
 put one in front of it, and the pass rules out both:
 
 1. **Rows the replaced function staged.** An install or widen records a
-   capture gate for the table (`capture_gates`), the insert position read
-   while it holds the table lock. A definition's build doesn't start while any
-   change to the table at or below the gate is pending
+   capture gate for the table (`capture_gates`) with the functions: the insert
+   position read while it holds the table lock. A definition's build doesn't
+   start while any change to the table at or below the gate is pending
    (`capture::gate`); a gate no change holds any more is deleted. A pending
    `TRUNCATE` holds it too: its page would clear the build.
 2. **A `JOIN`'s joined table.** A `JOIN` sourced from `U` that reads a column

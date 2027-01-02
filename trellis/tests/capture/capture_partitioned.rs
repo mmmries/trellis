@@ -421,7 +421,7 @@ async fn a_tree_of_one_hundred_and_one_leaves_installs_root_first_then_node_by_n
             .expect("installed"),
         Installed::Partial { .. }
     ));
-    // No gate until the install completes.
+    // The gate is there with the functions.
     let gates: i64 = client
         .query_one(
             "select count(*) from capture_gates where table_name = 'public.r'",
@@ -430,7 +430,7 @@ async fn a_tree_of_one_hundred_and_one_leaves_installs_root_first_then_node_by_n
         .await
         .expect("gates")
         .get(0);
-    assert_eq!(gates, 0);
+    assert_eq!(gates, 1);
 
     // Released, the next call resumes with the missing nodes only.
     writer.batch_execute("rollback").await.expect("release");
@@ -448,7 +448,7 @@ async fn a_tree_of_one_hundred_and_one_leaves_installs_root_first_then_node_by_n
         .await
         .expect("gates")
         .get(0);
-    assert_eq!(gates, 1, "one gate, recorded by the last transaction");
+    assert_eq!(gates, 1);
 
     // Uninstalling removes the triggers from every node.
     assert!(landed(
