@@ -55,8 +55,6 @@ pub enum Gap {
     TruncateMarkerKeyAcrossUpgrade,
     /// `docs/known-correctness-gaps.md#trimmed-char-copy-across-upgrade`
     TrimmedCharCopyAcrossUpgrade,
-    /// `docs/known-correctness-gaps.md#chained-aggregate-recomputed-before-upstream`
-    ChainedAggregateRecomputedBeforeUpstream,
 }
 
 /// The repair an entry documents, as the harness runs it: through library
@@ -81,7 +79,7 @@ pub enum Repair {
 
 impl Gap {
     /// Every entry, in the register's order.
-    pub const ALL: [Gap; 22] = [
+    pub const ALL: [Gap; 21] = [
         Gap::AlterTypeRewrite,
         Gap::EnumLabelReadded,
         Gap::ColumnNameSwap,
@@ -103,7 +101,6 @@ impl Gap {
         Gap::PreClaimBuildChunk,
         Gap::TruncateMarkerKeyAcrossUpgrade,
         Gap::TrimmedCharCopyAcrossUpgrade,
-        Gap::ChainedAggregateRecomputedBeforeUpstream,
     ];
 
     /// The entry's stable anchor in `docs/known-correctness-gaps.md`.
@@ -130,9 +127,6 @@ impl Gap {
             Gap::PreClaimBuildChunk => "pre-claim-build-chunk",
             Gap::TruncateMarkerKeyAcrossUpgrade => "truncate-marker-key-across-upgrade",
             Gap::TrimmedCharCopyAcrossUpgrade => "trimmed-char-copy-across-upgrade",
-            Gap::ChainedAggregateRecomputedBeforeUpstream => {
-                "chained-aggregate-recomputed-before-upstream"
-            }
         }
     }
 
@@ -145,8 +139,7 @@ impl Gap {
             Gap::MergeMovesPartition
             | Gap::SourceRenameRoundtrip
             | Gap::DefaultPartitionShortLeaf
-            | Gap::LeafReattachAroundUpgrade
-            | Gap::ChainedAggregateRecomputedBeforeUpstream => Repair::PauseResume,
+            | Gap::LeafReattachAroundUpgrade => Repair::PauseResume,
             Gap::NondeterministicCollation => Repair::UndoThenBackfill,
             Gap::DeferrableKeyReplicaDuplicate
             | Gap::OwnedTablesWritten
