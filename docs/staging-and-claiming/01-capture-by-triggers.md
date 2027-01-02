@@ -149,10 +149,19 @@ catalog needs, on every reconcile pass, before it starts builds
 | Change | Operation | Table lock |
 |---|---|---|
 | A definition that isn't paused (a new one, or one resumed) reads a table nothing captures | install | `SHARE ROW EXCLUSIVE` |
+| A partition lacks its triggers: it is new, or an install stopped partway | install on it | `SHARE ROW EXCLUSIVE` |
 | A new reader needs a column the functions don't image | widen: replace the functions | `SHARE ROW EXCLUSIVE` |
 | The last reader of a column is dropped | narrow: replace the functions | none |
 | The last reader of the table is dropped, or every reader is paused or quarantined and the table is no partition (whose triggers may be its root's) | uninstall: drop the triggers and functions | `ACCESS EXCLUSIVE` |
 | The table is gone from its name and its readers are paused | uninstall, from the tables that carry the triggers now | `ACCESS EXCLUSIVE` on those tables |
+
+On a partitioned source the lock covers the root and every partition. A
+[tree of more than 100 tables](../decisions/0017-partitioned-sources.md#up-to-100-nodes-install-in-one-transaction-a-larger-tree-installs-node-by-node)
+is installed and uninstalled one table at a time, each under its own lock. But
+an install there that also changes functions already in use (a new partition
+and a new reader's column in one pass, say) locks the whole tree for its first
+step, as a widen does. A transaction that wrote straight to a partition doesn't
+hold the root's lock, and the rows it staged lack the new column.
 
 `migrate` re-creates out-of-date functions that already image what their
 readers need, under the widen's lock. It installs, widens and drops nothing.
