@@ -114,7 +114,7 @@ pub async fn case<T, E: From<LogFailure>>(
     tier: &[&[Allowed]],
     body: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    if std::env::var_os(trellis::dev::plant::PLANT_ENV).is_some() {
+    if trellis::dev::plant::armed().is_some() {
         return body.await;
     }
     engine::install();
