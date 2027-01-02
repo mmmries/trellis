@@ -10,11 +10,11 @@ use std::time::Duration;
 use testkit::{TestCluster, TestDatabase};
 use tokio::task::JoinHandle;
 use tokio_postgres::Client;
-use trellis::Trellis;
 use trellis::capture::install::SINGLE_TRANSACTION_TABLES;
 use trellis::capture::reconcile::PassOutcome;
 use trellis::staging::build::settle_builds;
 use trellis::staging::interleave::{PausePoint, PauseScope, with_scope};
+use trellis::{CaptureWait, TransformStatus, Trellis};
 
 use crate::support::pipeline;
 
@@ -141,6 +141,14 @@ impl Lab {
         .await
     }
 
+    /// The lock wait the status of `s`, which is live, reports.
+    async fn live_wait(&self) -> Option<CaptureWait> {
+        let status = self.trellis.status("s").await.expect("status");
+        let status = status.expect("s is registered");
+        assert_eq!(status.status, TransformStatus::Live);
+        status.capture_wait
+    }
+
     async fn assert_later_waits(&self, what: &str) {
         let statuses = self.statuses().await;
         assert!(
@@ -244,7 +252,9 @@ async fn run(client: &Client, sql: &str) {
 }
 
 /// A pass that adds a leaf and a new reader's column waits for a transaction
-/// that wrote straight to another leaf, in a tree of any size.
+/// that wrote straight to another leaf, in a tree of any size. The live
+/// reader lacks the rows written straight to the new leaf until then, and its
+/// status names the transaction once the wait has lasted.
 #[tokio::test]
 async fn a_new_leaf_and_column_wait_for_an_open_leaf_write() {
     let cluster = TestCluster::start();
@@ -256,8 +266,30 @@ async fn a_new_leaf_and_column_wait_for_an_open_leaf_write() {
         let writer = connect(lab.db.dsn()).await;
         run(&writer, &format!("begin; {WRITE_LEAF}")).await;
         lab.apply(SUM_C).await;
-        lab.later_waits_for(&writer, &format!("{leaves} leaves"))
+        let what = format!("{leaves} leaves");
+        run(
+            &lab.app,
+            &format!("insert into public.t_l{leaves} values (900, {leaves}, 7, 7)"),
+        )
+        .await;
+        lab.passes(1).await;
+        assert_eq!(lab.live_wait().await, None, "{what}");
+        run(
+            &lab.raw,
+            "update capture_holdups set since = since - interval '61 seconds'",
+        )
+        .await;
+        lab.passes(1).await;
+        let wait = lab.live_wait().await.expect("the live reader reports it");
+        assert!(wait.blockers[0].contains(WRITE_LEAF), "{what}: {wait:?}");
+        let missed = lab
+            .text(&format!(
+                "select count(*)::text from public.s where g = {leaves}"
+            ))
             .await;
+        assert_eq!(missed, "0", "{what}");
+        lab.later_waits_for(&writer, &what).await;
+        assert_eq!(lab.live_wait().await, None, "{what}");
     }
 }
 
