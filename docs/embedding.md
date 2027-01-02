@@ -291,7 +291,9 @@ So:
   `waiting_to_backfill` (or `backfilling`, after an `ALTER TRANSFORM` that reads
   a new source column), and `status()` reports what it waits on
   (`capture_wait`), or `capture_failure` when the install fails for another
-  reason, such as a source that lost the key it is read by. Every process's
+  reason, such as a source that lost the key it is read by. A `live` transform
+  on the table stays `live` and reports them too, except for
+  [a short wait](status-reference.md#capture_wait). Every process's
   `status()` reports both, wherever the worker runs.
 
 ```rust
@@ -642,6 +644,9 @@ an example:
   ([finding halted definitions](status-reference.md#capture_failure));
 * a drain page that keeps failing, which leaves the status word as it was:
   [`drain_failure`](status-reference.md#drain_failure);
+* a table whose capture keeps failing or waits for a lock, which does too:
+  [`capture_failure`](status-reference.md#capture_failure) and
+  [`capture_wait`](status-reference.md#capture_wait);
 * a source index a `GROUP BY` or `JOIN` definition needs and lacks:
   [`source_index_gaps`](status-reference.md#source_index_gaps);
 * a paused upstream column a `live` definition reads, which reports
@@ -1031,6 +1036,9 @@ Things a poll needs to handle:
 * **A schema change pauses, it never fails your writes.** Renaming or dropping a
   source column pauses every transform that reads it, with the table and column
   on `capture_failure`; the others on the table keep running.
+  `capture_failure` on a transform that isn't `paused` needs its cause fixed
+  and no `RESUME`
+  ([`capture_failure`](status-reference.md#capture_failure)).
 * **`quarantined` can come before `live`.** The fuse can trip during the
   build, so a transform can reach `quarantined` without ever reporting `live`.
   `quarantined` and `sample_quarantined` show which rows failed and why. A

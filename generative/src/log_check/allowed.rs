@@ -688,8 +688,8 @@ pub const SERVER_RESTARTS: &[Allowed] = &[
     ),
     lost_connection(
         "*: db error: FATAL: terminating connection due to administrator command*",
-        "WARN trellis::client: maintenance step failed; retrying {error=capture DDL or catalog \
-         read failed: db error: FATAL: terminating connection due to administrator command \
+        "WARN trellis::client: maintenance step failed; retrying {error=T0198: capture DDL or \
+         catalog read failed: db error: FATAL: terminating connection due to administrator command \
          failures=1 step=reconcile_source_tables}",
     ),
     lost_connection(
@@ -703,12 +703,12 @@ pub const SERVER_RESTARTS: &[Allowed] = &[
         rule: Engine {
             target: "trellis::capture::reconcile",
             message: "the enum labels the definitions read could not be compared; retrying next \
-                      pass: capture DDL or catalog read failed: *",
+                      pass: T0198: capture DDL or catalog read failed: *",
             fields: "",
         },
         sample: "WARN trellis::capture::reconcile: the enum labels the definitions read could not \
-                 be compared; retrying next pass: capture DDL or catalog read failed: db error: \
-                 FATAL: terminating connection due to administrator command {}",
+                 be compared; retrying next pass: T0198: capture DDL or catalog read failed: db \
+                 error: FATAL: terminating connection due to administrator command {}",
     },
 ];
 
@@ -827,11 +827,11 @@ STATEMENT:  select ("c_8") from "public"."t1""#,
         rule: Engine {
             target: "trellis::capture::reconcile",
             message: "capture of a source table failed; retrying next pass",
-            fields: "error=table * has no primary key, so it can't be captured table=*",
+            fields: "error=T0113: table * has no primary key, so it can't be captured table=*",
         },
         sample: "WARN trellis::capture::reconcile: capture of a source table failed; retrying \
-                 next pass {error=table public.t0 has no primary key, so it can't be captured \
-                 table=public.t0}",
+                 next pass {error=T0113: table public.t0 has no primary key, so it can't be \
+                 captured table=public.t0}",
     },
     Allowed {
         why: Expected("everything that reads a table without a usable key is paused already"),

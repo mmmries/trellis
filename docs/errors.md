@@ -1077,6 +1077,13 @@ the table from the publication and `ALTER SUBSCRIPTION … REFRESH PUBLICATION`,
 or drop the subscription; then `RESUME`. After define:
 [Shape](transforms.md#shape).
 
+### T0261 MissingColumn
+
+Capture needs a column its table no longer has: a transform reads one that
+was renamed or dropped a moment ago. The next pass pauses the transform, and
+its [`capture_failure`](status-reference.md#capture_failure) says what to do.
+After define: [Retype](transforms.md#retype).
+
 ## Statements on a transform
 
 `PAUSE`, `RESUME`, `ALTER TRANSFORM`, `DROP TRANSFORM` and the other calls that
@@ -1105,8 +1112,8 @@ floor ([floors](transforms.md#floors)).
 ### T0152 CannotRun
 
 A statement on a definition this release can't run: its floor or grammar is
-newer. Run it from a release at or above the definition's floor
-([upgrading](upgrading.md)).
+newer, or a newer release recorded its source's partitions. Run it from a
+release at or above the definition's floor ([upgrading](upgrading.md)).
 
 ### T0153 DependentsBlockDrop
 
@@ -1632,9 +1639,11 @@ transform.
 
 [Database error](#database-errors) in a `self_check`.
 
-### T0198 Db
+### T0198 CaptureDb
 
-[Database error](#database-errors) in capture.
+[Database error](#database-errors) in capture. On a
+[`capture_failure`](status-reference.md#capture_failure) of a definition that
+isn't paused, every pass retries it.
 
 ### T0206 Db
 

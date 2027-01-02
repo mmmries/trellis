@@ -232,7 +232,12 @@ below, and the histograms above, also carries the `trellis_instance` label
     one per failing segment. `capture_holdups{kind}` is the tables whose
     capture install is held up: `wait` for a lock another session holds
     ([`capture_wait`](status-reference.md#capture_wait)), `failure` when the
-    install or widen fails for another reason. Neither changes a status word.
+    install or widen fails for another reason
+    ([`capture_failure`](status-reference.md#capture_failure)). Neither changes
+    a status word. `wait` counts a table from its first failed attempt, before
+    a `live` definition on it shows a `capture_wait`, and both count a table
+    nothing reads any more while its uninstall is held up, which no status
+    shows.
   * `staging_leader` is 1 in the process that holds the staging-worker lock and
     0 in one that stands by for it. `drain_workers` is the live drain workers in
     the worker registry, the count `has_live_drain_workers` tests.
@@ -255,6 +260,7 @@ the new leader's series side by side for up to 60 s.
 | A definition stopped | `max by (trellis_instance) (trellis_paused_definitions{cause!="operator"}) > 0 or max by (trellis_instance) (trellis_definitions{status="quarantined"}) > 0` |
 | Keys are held | `max by (trellis_instance) (trellis_held_keys) > 0` |
 | A column's fuse tripped | `max by (trellis_instance) (trellis_quarantined_columns) > 0` |
+| Capture of a table keeps failing | `max by (trellis_instance) (trellis_capture_holdups{kind="failure"}) > 0` |
 | A definition reads a paused column | `max by (trellis_instance) (trellis_definitions_reading_paused_columns) > 0` |
 | The pipeline is behind | `max by (trellis_instance) (trellis_ring_oldest_undrained_age_seconds) > 60` |
 | The ring is large | `max by (trellis_instance) (trellis_ring_bytes) > 1073741824` |

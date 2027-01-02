@@ -1332,7 +1332,7 @@ pub(crate) fn capture_pass_error(err: CaptureError) -> ClientError {
         CaptureError::Db(err) => ClientError::Db(err),
         CaptureError::Intake(err) => ClientError::Intake(err),
         // Not raised by a pass as a whole.
-        other => ClientError::Config(crate::error::Error::Config(other.to_string())),
+        other => ClientError::Config(crate::error::Error::Config(other.message().to_string())),
     }
 }
 

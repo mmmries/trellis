@@ -43,7 +43,9 @@ pub(crate) mod triggers;
 
 use std::fmt;
 
-/// Why a table's capture spec couldn't be built.
+use crate::error_code::{ErrorId, SharedCondition};
+
+/// Why a table's capture couldn't be brought current.
 #[derive(Debug)]
 pub enum CaptureError {
     /// The table has no primary key. Trigger capture keys every ring row by
@@ -77,8 +79,28 @@ pub enum CaptureError {
     Db(tokio_postgres::Error),
 }
 
-impl fmt::Display for CaptureError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl CaptureError {
+    /// This error's stable per-error code, the one its message starts with
+    /// ([`ErrorId`]). A variant that wraps another error reports that
+    /// error's code.
+    pub(crate) fn error_id(&self) -> ErrorId {
+        match self {
+            CaptureError::NoPrimaryKey { .. } => SharedCondition::NoPrimaryKey.error_id(),
+            CaptureError::UnknownTable { .. } => SharedCondition::SourceTableNotFound.error_id(),
+            CaptureError::MissingColumn { .. } => ErrorId(261),
+            CaptureError::InvalidTableName(_) => SharedCondition::InvalidTableName.error_id(),
+            CaptureError::Catalog(e) => e.error_id(),
+            CaptureError::Intake(e) => e.error_id(),
+            CaptureError::UnreadableRecord { .. } => SharedCondition::CannotRun.error_id(),
+            CaptureError::Db(_) => SharedCondition::CaptureDb.error_id(),
+        }
+    }
+}
+
+crate::error_code::coded_display!(CaptureError);
+
+impl crate::error_code::Message for CaptureError {
+    fn fmt_message(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CaptureError::NoPrimaryKey { table } => {
                 write!(
@@ -99,9 +121,15 @@ impl fmt::Display for CaptureError {
                 "the recorded partition tree of {table} (partition_sources.nodes) has a shape \
                  this release can't read, which a newer Trellis release wrote: {error}"
             ),
-            CaptureError::Catalog(e) => write!(f, "reading the catalog for capture: {e}"),
+            CaptureError::Catalog(e) => {
+                write!(f, "reading the catalog for capture: {}", e.message())
+            }
             CaptureError::Intake(e) => {
-                write!(f, "rebuilding or gating the readers of a capture: {e}")
+                write!(
+                    f,
+                    "rebuilding or gating the readers of a capture: {}",
+                    e.message()
+                )
             }
             CaptureError::Db(e) => {
                 write!(f, "capture DDL or catalog read failed: ")?;

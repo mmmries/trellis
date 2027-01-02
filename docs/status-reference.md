@@ -127,6 +127,10 @@ build staged into the ring for keys with a `NULL` part, which no chunk's range
 reaches, may still be draining when it flips, but they gate every token, so the
 await covers them.
 
+That exception lasts while a [`capture_failure`](#capture_failure) or a
+[`capture_wait`](#capture_wait) shows on a `live` transform: the worker hasn't
+been able to pick up what changed on a table it reads.
+
 A paused column of the definition's own 1-1 target (its fuse tripped, or
 `PAUSE TRANSFORM t.col`) leaves the status `live`: the column stops updating
 and the rest of the target keeps applying. `status` doesn't show it;
@@ -188,28 +192,44 @@ has the retry rules.
 
 ### `capture_wait`
 
-Set while the staging worker can't yet take the brief lock it needs to install
-or widen the capture triggers on a table the definition reads (its source or
-a `JOIN`'s joined table): it names the table, the operation, the lock mode and
-the sessions holding it (an autovacuum worker, say). The worker retries every
-reconcile pass, and it clears on its own once the lock holder lets go. A
-definition waits on capture while it is `waiting_to_backfill`, or while an
-`ALTER TRANSFORM` field it gained waits for capture to image the column it
-reads (it is `backfilling` then, its field build waiting to start). One a
-schema change paused doesn't: it waits for the resume its `capture_failure`
-asks for. The worker records it in the catalog, so every process's `status()`
-reports it, wherever the worker runs.
+Set while the staging worker can't take the brief lock it needs to install or
+widen the capture triggers on a table the definition reads (its source or a
+`JOIN`'s joined table), or to read its partitions after one was added or
+removed. It names the table, the operation, the lock mode and the sessions
+holding it (an autovacuum worker, say), for the longest such wait. The worker
+retries every reconcile pass, and it clears on its own once the lock holder
+lets go. When it shows depends on the definition:
+
+* **Waiting for capture itself: at once.** It is `waiting_to_backfill`, or
+  `backfilling` while an `ALTER TRANSFORM` field waits for capture to image
+  the column it reads.
+* **Any other, `live` included: once the wait has lasted 60 seconds.** Shorter
+  waits are routine beside write transactions. Until the wait ends, partitions
+  added to the table or removed from it aren't picked up; Trellis corrects the
+  target for them then.
+* **`paused` or `quarantined`: never.** It waits for a resume.
+
+The worker records it in the catalog, so every process's `status()` reports
+it, wherever the worker runs.
 
 ### `capture_failure`
 
 Set while capture of a table the definition reads is broken and only fixing
-the cause gets it going again: Trellis paused it (every reason is in
-[operations — Paused definitions](operations.md#paused-definitions)), or,
-while it waits on capture as for `capture_wait`, the install or widen failed
-for a reason other than a lock (no primary key, a statement that fails), which
-every pass retries and which clears once one succeeds. The staging worker
-records it in the catalog, so every process reports it. A definition an
-operator paused has none until one of these is seen.
+the cause gets it going again. The status word says what else it needs:
+
+* **`paused`: a resume.** Trellis paused it; every reason is in
+  [operations — Paused definitions](operations.md#paused-definitions). One an
+  operator paused has no `capture_failure` until one of those is seen.
+* **Any other, `live` included: nothing more.** The staging worker can't
+  install or widen capture on the table for a reason other than a lock: no
+  primary key, a partition Trellis's role doesn't own, a statement that fails.
+  Every definition that reads the table shows it, even one whose target is
+  right. It goes on applying what capture sees, but partitions added to the
+  table or removed from it aren't picked up, so its target can be wrong. Every
+  pass retries, and the one that succeeds clears it and corrects the target.
+
+The staging worker records it in the catalog, so every process reports it. Its
+fields:
 
 * **`kind`**: `halt` when the drain or the staging pass halted on it, or its build couldn't start
   ([observability — A halting failure](observability.md#a-halting-failure));
@@ -256,7 +276,8 @@ operator paused has none until one of these is seen.
   is gone.
 * **`resume_outcome`**: the outcome alone. Unset just after a pause, until the
   next pass, and while a `RESUME` is in progress.
-* **`detected_at`**: when it was recorded.
+* **`detected_at`**: when it was recorded; for a failure that pauses nothing,
+  when a pass first found the table's capture held up, by this or a lock.
 
 **The message stays current.** The staging worker's pass reads the
 fingerprints of the tables a paused definition reads in its one fingerprint

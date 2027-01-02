@@ -176,9 +176,8 @@ to 50 ms while the ones before it stay locked, so a writer's wait can add up. A
 pass spends at most one second on locked tables in all; the first attempt on
 each table always runs, so one blocked table doesn't delay another's install.
 Nothing cancels a lock holder, an autovacuum included: a table
-whose lock stays held is left for the next pass. While a definition waits on
-such a table, its status carries `capture_wait`, naming the sessions holding
-the lock.
+whose lock stays held is left for the next pass, and `status()` names the
+sessions holding it ([`capture_wait`](../status-reference.md#capture_wait)).
 
 Defining a transform never waits for any of this. `apply` validates and
 records the definition; the install happens in the background.

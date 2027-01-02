@@ -13,19 +13,23 @@ defmodule Trellis.Status do
     * `backfill_failure` is set while its build keeps failing (one of its
       build chunks), and names the cause.
     * `capture_wait` is set while installing or widening capture on a table
-      it reads waits for a lock another session holds. It clears once that
-      session lets go.
+      it reads waits for a lock another session holds: at once on a
+      transform waiting for that, and on any other, `:live` included, once
+      the wait has lasted 60 seconds. It clears once that session lets go.
+      A paused or quarantined transform has none.
     * `capture_failure` is set while capture of a table it reads is broken,
-      or the drain halted on it: a schema change paused it (resume it once
-      fixed), installing capture keeps failing (it clears once the cause is
-      fixed), with `kind` `:halt` a failure no retry gets past reached it, so
-      the drain (or its build's merge) paused it and what depends on it
-      (resume it once fixed), or, with `kind` `:disruption`, Trellis's
-      capture of a table it reads was changed outside Trellis (a trigger
-      disabled by a fixture or bulk load, a table swapped) or the table is
-      gone, so changes may be missing: resume it to reinstall capture and
-      rebuild (`Trellis.TestSupport` does this for a test suite). A
-      transform an operator paused has none.
+      or the drain halted on it. On a transform that isn't paused, `:live`
+      included, installing or widening capture on the table keeps failing,
+      so its target may be missing rows of a partition added since; fix the
+      cause and it clears, with nothing to resume. On a paused one, a schema
+      change paused it (resume it once fixed), with `kind` `:halt` a failure
+      no retry gets past reached it, so the drain (or its build's merge)
+      paused it and what depends on it (resume it once fixed), or, with
+      `kind` `:disruption`, Trellis's capture of a table it reads was changed
+      outside Trellis (a trigger disabled by a fixture or bulk load, a table
+      swapped) or the table is gone, so changes may be missing: resume it to
+      reinstall capture and rebuild (`Trellis.TestSupport` does this for a
+      test suite). A transform an operator paused has none.
     * `held_keys` is set while it holds keys in quarantine: source keys
       whose changes kept failing in its apply, so it leaves them out and
       their target rows stay as they were, whatever its status, `:live`

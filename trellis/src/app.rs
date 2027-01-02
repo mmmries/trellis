@@ -1334,6 +1334,7 @@ impl Trellis {
                             cf.source_table as capture_table, cf.columns as capture_columns, \
                             cf.error as capture_error, cf.detected_at as capture_detected_at, \
                             cf.kind as capture_kind, {CAPTURE_REASONS_COLUMNS}, \
+                            {CAPTURE_HOLDUP_COLUMNS}, \
                             exists (select 1 from column_status cs \
                                     where cs.transform_table = split_part(d.target_table, '.', 2) \
                                     and cs.awaiting_capture) \
@@ -1354,8 +1355,10 @@ impl Trellis {
                      from transform_definitions d \
                      {CHUNK_FAILURE_JOIN} \
                      left join capture_failures cf on cf.transform_id = d.id \
+                     {holdup_join} \
                      where {matches}",
                         due = quarantine::retry_due_sql(2, 3),
+                        holdup_join = capture_holdup_join(),
                         matches = defs::catalog::target_match_sql("d.target_table", 1),
                         joined = defs::catalog::joined_tables_array_sql("d"),
                         fence_settled = crate::staging::build::seam_writers_finished_sql("bc.fence_xid"),
@@ -1386,16 +1389,15 @@ impl Trellis {
                 paused_upstream_columns = causes;
                 correcting =
                     crate::staging::partition_correction::correcting(&*txn, row.get(1)).await?;
-                // An edit whose new field awaits a widen is stuck on
-                // capture as much as a registration is. Not one a schema change
-                // paused: capture stops widening for it, and its field
-                // waits for the resume its `capture_failure` asks for, not on
-                // the table's lock or install failure.
-                let capture_failed = row.get::<_, Option<String>>("capture_table").is_some();
-                if !capture_failed
-                    && (stored == StoredStatus::WaitingToBackfill || row.get("awaiting_capture"))
-                {
-                    holdup = self.capture_holdup(&*txn, row.get(1), row.get(2)).await?;
+                // Not on a frozen definition: it waits for a resume,
+                // whatever its tables' capture does, and reports its own
+                // reason.
+                if !stored.is_frozen() && row.get::<_, Option<String>>("capture_table").is_none() {
+                    // An edit whose new field awaits a widen is stuck on
+                    // capture as much as a registration is.
+                    let stuck =
+                        stored == StoredStatus::WaitingToBackfill || row.get("awaiting_capture");
+                    holdup = (capture_wait(row, stuck), capture_holdup_failure(row));
                 }
                 // A page the drain keeps failing on, charged to no one,
                 // holds back every definition still applying what it reads.
@@ -1544,60 +1546,6 @@ impl Trellis {
             .map_err(|err| TrellisError::Client(crate::client::capture_pass_error(err)))
         }))
         .await
-    }
-
-    /// What holds up the capture a definition sourced from `source_table`
-    /// waits on: the lock wait, then the other
-    /// failure, that the staging worker's latest pass recorded in
-    /// `capture_holdups` for the source, or for a `JOIN`'s joined table.
-    /// The staging worker may run in any process.
-    async fn capture_holdup(
-        &self,
-        client: &impl tokio_postgres::GenericClient,
-        definition_id: i64,
-        source_table: &str,
-    ) -> Result<(Option<CaptureWait>, Option<CaptureFailure>), TrellisError> {
-        let rows = client
-            .query(
-                &format!(
-                    "select h.table_name, h.since, h.operation, h.lock_mode, h.observed_at, \
-                        h.blockers, h.error, h.columns \
-                 from capture_holdups h \
-                 join (select $1::text as t, 0::bigint as ord \
-                       union all \
-                       select j.table_name, 0 from {} j \
-                       where j.transform_id = $2) read \
-                   on read.t = h.table_name \
-                 order by read.ord, read.t",
-                    crate::defs::catalog::JOINED_TABLES_SQL
-                ),
-                &[&source_table, &definition_id],
-            )
-            .await?;
-        let wait = rows.iter().find_map(|row| {
-            let operation: Option<String> = row.get(2);
-            operation.map(|operation| CaptureWait {
-                table: row.get(0),
-                operation,
-                lock_mode: row.get(3),
-                waiting_since: row.get(1),
-                observed_at: row.get(4),
-                blockers: row.get(5),
-            })
-        });
-        let failure = rows.iter().find_map(|row| {
-            let error: Option<String> = row.get(6);
-            error.map(|error| CaptureFailure {
-                kind: CaptureFailureKind::Capture,
-                source_table: row.get(0),
-                columns: row.get(7),
-                reasons: vec![error.clone()],
-                error,
-                resume_outcome: None,
-                detected_at: row.get(1),
-            })
-        });
-        Ok((wait, failure))
     }
 
     /// Rebuilds every applying definition that reads `source_table`: this call's own
@@ -2590,6 +2538,72 @@ const CAPTURE_REASONS_COLUMNS: &str = "\
           where r.transform_id = cf.transform_id order by r.position desc) as capture_reasons, \
     cf.resume_outcome as capture_resume_outcome";
 
+/// How long passes have to find a table's lock taken before
+/// [`Trellis::status`] reports the wait on a definition that isn't itself
+/// waiting for capture. Beside write transactions of a few seconds, a pass
+/// routinely waits tens of seconds and then succeeds. Zero would report every
+/// wait, and [`Duration::MAX`] none.
+const LONG_CAPTURE_WAIT: Duration = Duration::from_secs(60);
+
+/// The columns [`capture_wait`] and [`capture_holdup_failure`] read, joined
+/// by [`capture_holdup_join`].
+const CAPTURE_HOLDUP_COLUMNS: &str = "\
+    hw.table_name as wait_table, hw.operation as wait_operation, hw.lock_mode as wait_lock_mode, \
+    hw.since as wait_since, hw.observed_at as wait_observed_at, hw.blockers as wait_blockers, \
+    pg_catalog.date_part('epoch', hw.observed_at - hw.since) as wait_seconds, \
+    hf.table_name as holdup_table, hf.since as holdup_since, hf.error as holdup_error, \
+    hf.columns as holdup_columns";
+
+/// What the staging worker's latest pass recorded in `capture_holdups`
+/// against the tables definition `d` reads: the longest lock wait, as `hw`,
+/// and the oldest other failure, as `hf`. The table is empty, or nearly so.
+fn capture_holdup_join() -> String {
+    let oldest = |alias: &str, kind: &str| {
+        format!(
+            "left join lateral (select h.* from capture_holdups h \
+                 where h.{kind} is not null and {reads} \
+                 order by h.since, h.table_name limit 1) {alias} on true",
+            reads = defs::catalog::reads_table_sql("d", "h.table_name"),
+        )
+    };
+    format!("{} {}", oldest("hw", "operation"), oldest("hf", "error"))
+}
+
+/// The lock wait in a row of [`Trellis::status`]'s query
+/// ([`CAPTURE_HOLDUP_COLUMNS`]), or `None` where the definition isn't
+/// `stuck` on capture and the wait is shorter than [`LONG_CAPTURE_WAIT`]. It
+/// lasts up to the latest pass that saw it, not up to now: with no staging
+/// worker running, one its last pass had just met isn't long.
+fn capture_wait(row: &tokio_postgres::Row, stuck: bool) -> Option<CaptureWait> {
+    let table = row.get::<_, Option<String>>("wait_table")?;
+    let lasted: f64 = row.get("wait_seconds");
+    (stuck || lasted >= LONG_CAPTURE_WAIT.as_secs_f64()).then(|| CaptureWait {
+        table,
+        operation: row.get("wait_operation"),
+        lock_mode: row.get("wait_lock_mode"),
+        waiting_since: row.get("wait_since"),
+        observed_at: row.get("wait_observed_at"),
+        blockers: row.get("wait_blockers"),
+    })
+}
+
+/// The failure of a table's capture in a row of [`Trellis::status`]'s query
+/// ([`CAPTURE_HOLDUP_COLUMNS`]): every pass retries it, and it pauses
+/// nothing.
+fn capture_holdup_failure(row: &tokio_postgres::Row) -> Option<CaptureFailure> {
+    let source_table = row.get::<_, Option<String>>("holdup_table")?;
+    let error: String = row.get("holdup_error");
+    Some(CaptureFailure {
+        kind: CaptureFailureKind::Capture,
+        source_table,
+        columns: row.get("holdup_columns"),
+        reasons: vec![error.clone()],
+        error,
+        resume_outcome: None,
+        detected_at: row.get("holdup_since"),
+    })
+}
+
 /// Why this binary isn't the instance's owner (ADR-0023), with `grace` the
 /// grace period its background processes claim after, or `None` when it is.
 async fn version_handover_on(
@@ -2618,20 +2632,27 @@ pub struct DefinitionStatus {
     /// narrowing gets past (a missing table or column, say). Fix the cause
     /// and resume it, which rebuilds it and clears this.
     pub backfill_failure: Option<BackfillFailure>,
-    /// Set while the definition waits on capture, because the staging worker
-    /// can't yet take the lock it needs to install or widen the capture
-    /// triggers on its source or a `JOIN`'s joined table. It clears on its
-    /// own once the lock holder lets go. A definition waits on capture while
-    /// it is `waiting_to_backfill`, or while an `ALTER TRANSFORM` field it
-    /// gained is paused until the capture images the column it reads (it is
-    /// `backfilling` then, its field build waiting to start). One a schema
-    /// change paused doesn't: it waits for the resume its `capture_failure`
-    /// asks for. The staging worker's latest pass records it in the catalog
-    /// (`capture_holdups`), so every process reports it, wherever the worker
-    /// runs.
+    /// Set while the staging worker can't take the lock it needs to install
+    /// or widen the capture triggers on the definition's source or a `JOIN`'s
+    /// joined table, or to read its partitions after one was added or
+    /// removed; the longest such wait. It clears on its own once the lock
+    /// holder lets go.
+    ///
+    /// Set at once on a definition that waits for it: one that is
+    /// `waiting_to_backfill`, or whose `ALTER TRANSFORM` field is paused
+    /// until the capture images the column it reads. On any other, a `live`
+    /// one included, only once the wait has lasted 60 seconds: short waits
+    /// are routine beside write transactions, and the definition goes on
+    /// applying what capture sees. Until the wait ends, partitions added to
+    /// the table or removed from it since aren't picked up. Never set on a
+    /// definition that is `paused` or `quarantined`.
+    ///
+    /// The staging worker's latest pass records it in the catalog, so every
+    /// process reports it, wherever the worker runs.
     pub capture_wait: Option<CaptureWait>,
     /// Set while capture of a table the definition reads is broken, and
-    /// only fixing the cause gets the definition going again. Either:
+    /// only fixing the cause gets the definition going again. A `paused`
+    /// definition needs a resume as well; any other doesn't. Either:
     ///
     /// - a schema change paused it: a column it reads was
     ///   renamed or dropped, or its source's primary key was redefined.
@@ -2653,10 +2674,14 @@ pub struct DefinitionStatus {
     ///   sees the subscription's changes. The staging worker's capture pass
     ///   pauses it, with no `columns`. Stop replicating into the table and
     ///   resume the definition, which rebuilds it and clears this;
-    /// - or, while it waits on capture as for `capture_wait`, the staging
-    ///   worker's install or widen fails for a reason other than a lock (no
-    ///   primary key, a statement that fails). Every pass retries it,
-    ///   and it clears once one succeeds. Recorded like `capture_wait`;
+    /// - or it isn't paused, and the staging worker can't bring the capture of
+    ///   a table it reads current for a reason other than a lock (no primary
+    ///   key, a partition the role doesn't own, a statement that fails).
+    ///   Every definition reading the table reports it, and keeps its
+    ///   status: a `live` one goes on applying what capture sees, but
+    ///   partitions added to the table or removed from it since aren't picked
+    ///   up, so its target may be wrong. Fix the cause: every pass retries
+    ///   it, and it clears once one succeeds. Recorded like `capture_wait`;
     /// - or a column it keys by changed type or collation, or a column it
     ///   keeps a typed copy of widened: define would now
     ///   refuse the column, a `JOIN`'s `ON` columns no longer match,
@@ -2876,7 +2901,9 @@ pub struct CaptureFailure {
     /// progress, which reports itself. `RESUME` re-validates everything
     /// itself and acts on what it finds then, not on this text.
     pub resume_outcome: Option<String>,
-    /// When the drain or the staging worker first found it.
+    /// When the drain or the staging worker first found it. For one that
+    /// pauses nothing, when a pass first found the table's capture held up,
+    /// by this failure or by a lock.
     pub detected_at: SystemTime,
 }
 
@@ -2958,7 +2985,7 @@ impl CaptureFailureKind {
 /// worker's install or widen of the capture triggers on a table the
 /// definition reads couldn't take the table's lock, because another session
 /// holds or is queued for a conflicting one. Nothing cancels that session
-/// (an autovacuum included), so the definition waits until it lets go; this
+/// (an autovacuum included), so the capture waits until it lets go; this
 /// names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
