@@ -136,6 +136,8 @@ several apply it together: with two, both are charged; with more, each is left o
 every one whose absence lets it apply is charged. When no one is (two separate
 failing pairs), nobody is, and the page is a drain holdup
 ([operations](../operations.md#a-page-that-fails-only-for-several-definitions-together)).
+The search leaves these probes room under the cap, so a page with more failing keys
+than the cap can find still has the ones it reached charged.
 A failure in the source itself (an image that won't decode) fails for every reader,
 and is charged once per transform that hits it.
 

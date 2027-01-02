@@ -1,8 +1,9 @@
 //! Whole-key attribution's width: which definitions isolation charges
 //! a record that fails alone to, when the failure appears only when several
-//! definitions apply the record together.
+//! definitions apply the record together, and when more records fail than
+//! isolation has probes for.
 //!
-//! Each test stages one change, claims and folds its page, and calls
+//! Each test stages one change (the last, 300), claims and folds its page, and calls
 //! `isolate_and_evict` (or one `drain_once`) once. Faults are injected into
 //! one definition's writes: a check constraint, or a
 //! trigger pair that refuses two tables written in one transaction. Nothing
@@ -16,7 +17,10 @@ use drain_driver::{Driver, WAKE};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use trellis::defs::ValueType;
-use trellis::staging::quarantine::{DEFAULT_DEATH_THRESHOLD, IsolationOutcome, isolate_and_evict};
+use trellis::staging::quarantine::{
+    DEFAULT_DEATH_THRESHOLD, DEFAULT_TRANSFORM_DEATH_THRESHOLD, IsolationOutcome,
+    MAX_ISOLATION_PROBES, isolate_and_evict,
+};
 use trellis::staging::{BucketFilter, apply, claim, fold};
 
 const WORKER: &str = "attribution_test";
@@ -59,7 +63,6 @@ async fn claimed_page(d: &mut Driver) -> (i64, Vec<trellis::staging::FoldedChang
     assert!(!buckets.is_empty(), "the segment has buckets to claim");
     let folded = fold(&txn, seg, BucketFilter::all()).await.expect("fold");
     txn.commit().await.expect("commit the claim");
-    assert_eq!(folded.len(), 1, "the page holds the one staged change");
     (seg, folded)
 }
 
@@ -67,18 +70,21 @@ async fn claimed_page(d: &mut Driver) -> (i64, Vec<trellis::staging::FoldedChang
 /// end-of-call log line).
 async fn isolate(d: &mut Driver) -> (IsolationOutcome, usize) {
     let (seg, folded) = claimed_page(d).await;
+    assert_eq!(folded.len(), 1, "the page holds the one staged change");
+    isolate_page(d, seg, &folded, DEFAULT_DEATH_THRESHOLD).await
+}
+
+/// [`isolate`], over a page already claimed.
+async fn isolate_page(
+    d: &Driver,
+    seg: i64,
+    folded: &[trellis::staging::FoldedChange],
+    threshold: i32,
+) -> (IsolationOutcome, usize) {
     let (_guard, finished) = capture_isolation_finished();
-    let outcome = isolate_and_evict(
-        d.pool(),
-        seg,
-        WORKER,
-        WAKE,
-        &folded,
-        DEFAULT_DEATH_THRESHOLD,
-        false,
-    )
-    .await
-    .expect("isolation");
+    let outcome = isolate_and_evict(d.pool(), seg, WORKER, WAKE, folded, threshold, false)
+        .await
+        .expect("isolation");
     let probes = finished
         .lock()
         .unwrap()
@@ -267,6 +273,84 @@ async fn two_separate_failing_pairs_charge_nobody_and_record_a_drain_holdup() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(holdups, vec![seg], "the page is a drain holdup");
+}
+
+// ---------------------------------------------------------------------
+// More failing keys than the probe limit can find
+// ---------------------------------------------------------------------
+
+/// A page whose every key fails in one of its two readers, with more keys
+/// than `MAX_ISOLATION_PROBES` can bisect down to (`2n - 2` probes find them
+/// all). The search leaves probes to find the reader at fault for the keys it
+/// reaches, so they are charged to `sums` alone, `sums` crosses its fuse, and
+/// the page commits for `copied`. A search that spent the whole limit would
+/// charge nobody, on this drain and on every later one.
+#[tokio::test]
+async fn a_page_with_more_failing_keys_than_the_probe_limit_charges_the_reader_at_fault() {
+    let mut d = Driver::start(
+        "create table public.t (id integer primary key, g integer not null, \
+           a numeric, b numeric); \
+         create index on public.t (g); \
+         insert into public.t select i, i % 10, i, 1 from generate_series(1, 300) i;",
+        &[
+            ("id", ValueType::Numeric),
+            ("g", ValueType::Numeric),
+            ("a", ValueType::Numeric),
+            ("b", ValueType::Numeric),
+        ],
+        &[
+            "TRANSFORM copied FROM public.t SELECT b AS b",
+            "TRANSFORM sums FROM public.t GROUP BY g SELECT g AS g, SUM(a / b) AS s",
+        ],
+        &["public.t"],
+    )
+    .await;
+    d.ctl
+        .batch_execute("update public.t set b = 0")
+        .await
+        .expect("make every row divide by zero");
+
+    let (seg, folded) = claimed_page(&mut d).await;
+    assert_eq!(folded.len(), 300, "one page holds every row");
+    // A threshold of one evicts what this isolation charges.
+    let (outcome, probes) = isolate_page(&d, seg, &folded, 1).await;
+    let IsolationOutcome::Evicted { evicted, charged } = &outcome else {
+        panic!("the keys it found are charged: {outcome:?}");
+    };
+    assert!(probes <= MAX_ISOLATION_PROBES, "{probes} probes");
+    assert!(*evicted < folded.len(), "the limit stops the search");
+    assert!(
+        *evicted >= DEFAULT_TRANSFORM_DEATH_THRESHOLD as usize,
+        "{outcome:?}"
+    );
+    assert!(charged.is_empty(), "{outcome:?}");
+    assert_eq!(
+        d.rows(
+            "select split_part(t.target_table, '.', 2), count(*)::text from key_deaths k \
+             join transform_definitions t on t.id = k.transform_id group by 1"
+        )
+        .await,
+        vec![format!("(sums,{evicted})")],
+        "only the reader that divides by b is charged"
+    );
+
+    let drained = apply::drain_once(d.pool(), seg, WORKER, 1, WAKE)
+        .await
+        .expect("the page commits without sums")
+        .expect("the page was still there to drain");
+    assert!(drained.batch_drained);
+    assert_eq!(
+        d.rows(
+            "select split_part(target_table, '.', 2), status from transform_definitions order by 1"
+        )
+        .await,
+        vec!["(copied,live)", "(sums,quarantined)"]
+    );
+    assert_eq!(
+        d.rows("select count(*)::text from public.copied where b = 0")
+            .await,
+        vec!["(300)"]
+    );
 }
 
 // ---------------------------------------------------------------------
