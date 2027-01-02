@@ -1037,8 +1037,8 @@ statement. It is a case failure like any other, so it shrinks and prints its
 seed. `tests/meta.rs` holds every tier to the wrapper.
 
 - **Whose lines.** Both logs name the database on each line, and every case has
-  its own, so cases can share a server. Lines after the case starts to drop its
-  database are teardown's.
+  its own, so cases can share a server, one after another. Lines after the case
+  starts to drop its database are teardown's.
 - **The list** is the one place that says what is expected. An entry gives its
   reason, a sample line, and the SQLSTATE or module, the message and the
   sessions it covers. `COMMON` holds for every tier. A tier that restarts the
