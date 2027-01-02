@@ -565,21 +565,53 @@ STATEMENT:  select ("c_8") from "public"."t1""#,
                  table=public.t0}",
     },
     Allowed {
-        why: Expected(
-            "the tier gives a key a type that can't be one; everything that reads the table is \
-             paused for it",
-        ),
+        why: Expected("everything that reads a table without a usable key is paused already"),
         rule: Engine {
             target: "trellis::staging::apply",
             message: "every definition reading this table is frozen and its key can't be used; \
                       skipping its changes",
-            fields: "error=T0121: *",
+            fields: "error=T01* src_table=*",
         },
         sample: "WARN trellis::staging::apply: every definition reading this table is frozen and \
                  its key can't be used; skipping its changes {error=T0121: source table \
                  'public.jb' has primary key id (numeric) src_table=public.jb}",
     },
+    unusable_key(
+        "error=T0113: source table * has no primary key. *",
+        "ERROR trellis::staging::apply: halting failure; paused every definition it reaches \
+         until resumed, and retrying the page without them {error=T0113: source table \
+         'public.t2' has no primary key. Name the key Trellis keys it by with KEY (column, ...) \
+         directly after the table paused=[\"t5\"] seg_seq=2}",
+    ),
+    unusable_key(
+        "error=T0118: table * has no valid primary key or unique index over the key Trellis \
+         recorded for it *",
+        "ERROR trellis::staging::apply: halting failure; paused every definition it reaches \
+         until resumed, and retrying the page without them {error=T0118: table 'public.t2' has \
+         no valid primary key or unique index over the key Trellis recorded for it (C14), and \
+         Trellis doesn't key its rows by another one paused=[\"t5\"] seg_seq=2}",
+    ),
+    unusable_key(
+        "error=T0121: source table * has primary key *",
+        "ERROR trellis::staging::apply: halting failure; paused every definition it reaches \
+         until resumed, and retrying the page without them {error=T0121: source table \
+         'public.jb' has primary key id (numeric) paused=[\"j0\"] seg_seq=2}",
+    ),
 ];
+
+/// A drain pausing what reads a table whose key the tier changed, when it
+/// gets there before the capture pass does.
+const fn unusable_key(fields: &'static str, sample: &'static str) -> Allowed {
+    Allowed {
+        why: Expected("the tier drops a key, or gives one a type that can't be one"),
+        rule: Engine {
+            target: "trellis::staging::apply",
+            message: HALTED,
+            fields,
+        },
+        sample,
+    }
+}
 
 /// A definition paused with its reason, in a tier whose judge checks which
 /// definitions are paused and why.
@@ -594,6 +626,10 @@ const fn definition_paused(sample: &'static str) -> Allowed {
         sample,
     }
 }
+
+/// What a drain logs when it pauses the definitions a failure reaches.
+const HALTED: &str = "halting failure; paused every definition it reaches until resumed, and \
+                      retrying the page without them";
 
 /// The privileges tier: what the engine may no longer read or write, and the
 /// halts that follow. The judge checks which definitions are paused and why.
@@ -631,8 +667,7 @@ STATEMENT:  with sg as (select 1) select 1"#,
         why: Expected("a drain refused a table pauses what reads or writes it"),
         rule: Engine {
             target: "trellis::staging::apply",
-            message: "halting failure; paused every definition it reaches until resumed, and \
-                      retrying the page without them",
+            message: HALTED,
             fields: "error=T0162: apply database error: db error: ERROR: * paused=* seg_seq=*",
         },
         sample: "ERROR trellis::staging::apply: halting failure; paused every definition it \
