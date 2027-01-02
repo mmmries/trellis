@@ -24,7 +24,7 @@
 //!
 //! # Rules owned elsewhere
 //!
-//! - No attempt queues a writer for longer than
+//! - No attempt waits for one table's lock longer than
 //!   [`USER_TABLE_DDL_LOCK_TIMEOUT`] (ADR-0002 I6):
 //!   `docs/staging-and-claiming/05-apply-and-exactly-once-deltas.md#ddl-on-a-user-table-never-blocks-a-writer-adr-0002-i6`.
 //! - The install commits exactly when capture starts:
@@ -797,7 +797,10 @@ pub(crate) async fn reconcile_for(
 ) -> Result<Progress<CaptureAction>, CaptureError> {
     let action = plan(installed, desired);
     let progress = match action {
-        CaptureAction::Unchanged => Progress::Done(()),
+        CaptureAction::Unchanged => {
+            super::baseline::record_missing(client, desired.table(), desired.columns()).await?;
+            Progress::Done(())
+        }
         CaptureAction::Install => install_tree(client, schema, floors, desired, deadline).await?,
         CaptureAction::Widen => {
             #[cfg(any(test, feature = "test-util"))]

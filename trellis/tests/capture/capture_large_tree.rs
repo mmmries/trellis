@@ -315,6 +315,29 @@ async fn a_pass_that_stops_before_a_new_leaf_has_recorded_the_gate() {
     }
 }
 
+/// The only leaf a stopped install had left is dropped, so capture is
+/// complete with no last transaction. An in-place rewrite of the new reader's
+/// column is still noticed.
+#[tokio::test]
+async fn a_rewrite_is_noticed_after_an_installs_last_leaf_is_dropped() {
+    let cluster = TestCluster::start();
+    let mut lab = Lab::live(&cluster, LARGE).await;
+    run(&lab.app, &new_leaf(LAST_LEAF)).await;
+    lab.apply(SUM_C).await;
+    lab.pass_killed_before(&format!("public.t_l{LAST_LEAF}"))
+        .await;
+    run(&lab.app, &format!("drop table public.t_l{LAST_LEAF}")).await;
+    lab.passes(3).await;
+    lab.assert_exact("the leaf dropped").await;
+    run(
+        &lab.app,
+        "alter table public.t alter column c type integer using c + 1",
+    )
+    .await;
+    lab.passes(3).await;
+    lab.assert_exact("the column rewritten").await;
+}
+
 /// The functions replaced by hand between the pass's read of them and the
 /// root's lock, when the `RESUME` after another change has just forgotten the
 /// record that would pause for it. The lock doesn't wait for a write that ran
