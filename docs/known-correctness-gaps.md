@@ -124,8 +124,9 @@ while every rule holds.
 * **Run every Trellis process as the one Trellis role**, which owns the
   sources and each partition added to them
   ([recommendations](recommendations.md#one-trellis-role)). Changes through a
-  partition it doesn't own are missed until it does, and the source's readers
-  stay `live` with a [`capture_failure`](status-reference.md#capture_failure).
+  new partition it doesn't own are missed until it does, and the source's
+  readers stay `live` with a
+  [`capture_failure`](status-reference.md#capture_failure).
 * **Connect every Trellis process directly or through a session-mode
   pooler**
   ([below](#a-trellis-process-behind-a-transaction-mode-pooler)).
