@@ -162,8 +162,8 @@ A primary key made deferrable halts its readers on the next drain of a change,
 unless a unique index that isn't deferrable is over exactly its columns, which
 the drain then keys the table by. A dropped primary key leaves the table
 uncapturable (a [`capture_failure`](status-reference.md#capture_failure) in
-`status()`), and halts its readers on the
-next drain of a change to it. A table read through `KEY (…)` is keyed by it
+`status()`), and halts its readers in the same case. A table read through
+`KEY (…)` is keyed by it
 whatever its primary key does. A target that lost the index over its key has
 no detector: `RESUME` and a rebuild refuse until the index is back, and
 Trellis never keys the target by another index. These pause nothing: an
