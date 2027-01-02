@@ -315,6 +315,51 @@ async fn a_pass_that_stops_before_a_new_leaf_has_recorded_the_gate() {
     }
 }
 
+/// The functions replaced by hand between the pass's read of them and the
+/// root's lock, when the `RESUME` after another change has just forgotten the
+/// record that would pause for it. The lock doesn't wait for a write that ran
+/// them, so they aren't put back under it: the next pass locks the whole tree.
+#[tokio::test]
+async fn functions_replaced_before_the_roots_lock_wait_for_an_open_leaf_write() {
+    let cluster = TestCluster::start();
+    let mut lab = Lab::live(&cluster, LARGE).await;
+    run(
+        &lab.app,
+        "do $$ declare r record; begin \
+           for r in select tgname from pg_trigger \
+                    where tgrelid = 'public.t_l2'::regclass and tgname like 'trellis_capture_%' \
+           loop execute format('drop trigger %I on public.t_l2', r.tgname); end loop; end $$",
+    )
+    .await;
+    lab.short_pass().await;
+    assert_eq!(lab.statuses().await, "s:paused");
+    lab.apply("RESUME TRANSFORM s").await;
+    let (gate, pass) = lab.pass_frozen_before("public.t").await;
+    run(
+        &lab.app,
+        "do $$ declare f text; begin \
+           for f in select p.oid::regprocedure::text from pg_proc p \
+                    where p.proname ~ '^cap_(insert|update|delete)_t_[0-9a-f]+$' \
+           loop execute format('create or replace function %s returns trigger \
+                language plpgsql security definer as $f$ begin return null; end $f$', f); \
+           end loop; end $$",
+    )
+    .await;
+    let writer = connect(lab.db.dsn()).await;
+    run(&writer, &format!("begin; {WRITE_LEAF}")).await;
+    drop(gate);
+    let pass = pass.await.expect("the pass");
+    assert!(!pass.captured.contains("public.t"), "{pass:?}");
+
+    let pass = lab.short_pass().await;
+    assert_eq!(pass.waiting.len(), 1, "{pass:?}");
+    lab.passes(2).await;
+    assert_eq!(lab.statuses().await, "s:waiting_to_backfill");
+    run(&writer, "commit").await;
+    lab.passes(3).await;
+    lab.assert_exact("functions replaced").await;
+}
+
 /// An install that changes no function locks the root alone and then each
 /// missing leaf, so it lands beside an open write on a captured leaf: one
 /// that adds a leaf, and the next pass of a first install that stopped

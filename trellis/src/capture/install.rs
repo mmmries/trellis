@@ -1523,7 +1523,8 @@ async fn attempt(
 /// its lock, which the caller holds. Installing anyway would record the new
 /// capture over the evidence, and an install that only adds new nodes, a
 /// widen or a narrow rebuilds no reader, so the writes the change lost would
-/// stay lost.
+/// stay lost. An install planned under the root's lock alone also stops when
+/// it would now change a function in use: that takes the whole tree's.
 async fn planned_on_a_change(
     client: &impl GenericClient,
     schema: &str,
@@ -1541,6 +1542,12 @@ async fn planned_on_a_change(
         Op::Uninstall { .. } => return Ok(false),
     };
     if changed(client, schema, spec.table(), scope.covers()).await? {
+        return Ok(true);
+    }
+    if matches!(scope, Scope::Root)
+        && !op.locks_tree()
+        && changes_functions_in_use(client, schema, spec).await?
+    {
         return Ok(true);
     }
     // A node of a large tree is installed under its own lock alone, after the
