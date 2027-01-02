@@ -368,6 +368,31 @@ pub(crate) async fn record(
     write(client, table, &new).await
 }
 
+/// [`record`], if `table`'s baseline lacks any of `columns`, which its
+/// capture images already. A large tree's install records them in its last
+/// transaction, which never comes when the install stopped and the nodes it
+/// had left leave the tree. A table with no baseline at all is [`check`]'s.
+pub(crate) async fn record_missing(
+    client: &mut Client,
+    table: &str,
+    columns: &[String],
+) -> Result<(), CaptureError> {
+    let missing: bool = client
+        .query_typed_one(
+            "select count(distinct column_name) between 1 and pg_catalog.cardinality($2) - 1 \
+             from capture_baselines where table_name = $1 and column_name = any($2)",
+            &[(&table, Type::TEXT), (&columns, Type::TEXT_ARRAY)],
+        )
+        .await?
+        .get(0);
+    if missing {
+        let txn = crate::fence::begin(client).await?;
+        record(&*txn, table, columns).await?;
+        txn.commit().await?;
+    }
+    Ok(())
+}
+
 /// Forgets `table`'s baseline: its capture is uninstalled.
 pub(crate) async fn forget(
     client: &impl GenericClient,

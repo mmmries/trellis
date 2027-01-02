@@ -595,7 +595,7 @@ async fn resume_reinstalls_and_records_a_disrupted_tree() {
     );
 }
 
-/// A tree of 100 tables or more installs root first and then one table per
+/// A tree of more than 100 tables installs root first and then one table per
 /// transaction. A pass that stops between two of them (a leaf held under a
 /// lock past the pass's deadline) leaves a record for exactly the tables that
 /// carry triggers: the next passes pause nothing, finish the install, and
