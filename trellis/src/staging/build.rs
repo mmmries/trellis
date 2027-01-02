@@ -333,12 +333,13 @@ pub async fn start_ready_builds(
 /// A capture error a build step met, as the [`ApplyError`] it fails with.
 fn capture_error(err: crate::capture::CaptureError) -> ApplyError {
     use crate::capture::CaptureError;
+    use crate::error_code::Message as _;
     match err {
         CaptureError::Db(err) => ApplyError::from(err),
         CaptureError::Catalog(err) => ApplyError::from(err),
         CaptureError::Intake(err) => ApplyError::from(err),
         other => ApplyError::from(crate::intake::IntakeError::InvalidTableName(
-            other.to_string(),
+            other.message().to_string(),
         )),
     }
 }
