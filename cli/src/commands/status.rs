@@ -13,7 +13,9 @@
 //! failing (`backfill_failure`), on another why the drain
 //! halted on it, if it did (`halt`), on another why it is paused otherwise
 //! (its `capture_failure`, such as the floor a release below it paused it
-//! for, ADR-0024), and on another the page the
+//! for, ADR-0024) or why capture of a table it reads keeps failing while it
+//! isn't paused, on another the lock that capture waits for
+//! (`capture_wait`), and on another the page the
 //! drain keeps failing on with nothing charged or paused, if one holds it
 //! back (`drain_failure` from [`Trellis::status`]), and one per
 //! source index it lacks (`source_index_gaps`), and one per node of its partitioned
@@ -31,10 +33,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 use trellis::{
-    CaptureFailure, CaptureFailureKind, Config, CorrectingNode, DefinitionSummary, DrainFailure,
-    ExtremeIndexGap, IndexRole, JoinBuildStep, JoinSide, JoinSidePart, JoinStatus,
-    OneToOneBuildStep, PendingFanOut, QuarantineEntry, QuarantineState, QuarantineTarget,
-    RingStatus, RingWarning, SourceIndexGap, Trellis, TrellisError, TrellisOptions,
+    CaptureFailure, CaptureFailureKind, CaptureWait, Config, CorrectingNode, DefinitionStatus,
+    DefinitionSummary, DrainFailure, ExtremeIndexGap, IndexRole, JoinBuildStep, JoinSide,
+    JoinSidePart, JoinStatus, OneToOneBuildStep, PendingFanOut, QuarantineEntry, QuarantineState,
+    QuarantineTarget, RingStatus, RingWarning, SourceIndexGap, Trellis, TrellisError,
+    TrellisOptions,
 };
 
 use super::release::shell_quote;
@@ -185,21 +188,7 @@ async fn report(trellis: &Trellis) -> Result<String, String> {
             pending = status.as_ref().and_then(|s| s.migrations_pending.clone());
         }
         let paused_columns = paused_columns_of(&quarantined, &def.target_table);
-        let mut warnings = status.map_or_else(StatusWarnings::default, |status| StatusWarnings {
-            drain_failure: status.drain_failure,
-            correcting: status.correcting,
-            source_index_gaps: status.source_index_gaps,
-            extreme_index_gaps: status.extreme_index_gaps,
-            join: status.join,
-            pending_fan_out: status.pending_fan_out,
-            paused_upstream_columns: status.paused_upstream_columns,
-            paused_columns: Vec::new(),
-            floor: Some(status.floor),
-            // A halt is on the summary's own line already.
-            paused: status
-                .capture_failure
-                .filter(|failure| failure.kind != CaptureFailureKind::Halt),
-        });
+        let mut warnings = status.map_or_else(StatusWarnings::default, StatusWarnings::from);
         // Also for a definition `status()` finds no row for (dropped since
         // the listing): its columns are read apart from it.
         warnings.paused_columns = paused_columns;
@@ -415,6 +404,39 @@ struct StatusWarnings {
     /// `capture_failure`, such as the reason a release below its floor
     /// paused it (ADR-0024).
     paused: Option<CaptureFailure>,
+    /// Its `capture_failure` while it isn't paused: a table it reads whose
+    /// capture every pass fails on and retries.
+    capture_failing: Option<CaptureFailure>,
+    /// The lock the capture of a table it reads waits for.
+    capture_wait: Option<CaptureWait>,
+}
+
+impl From<DefinitionStatus> for StatusWarnings {
+    fn from(status: DefinitionStatus) -> StatusWarnings {
+        // A halt is on the summary's own line already.
+        let failure = status
+            .capture_failure
+            .filter(|failure| failure.kind != CaptureFailureKind::Halt);
+        let (paused, capture_failing) = if status.status.is_frozen() {
+            (failure, None)
+        } else {
+            (None, failure)
+        };
+        StatusWarnings {
+            drain_failure: status.drain_failure,
+            correcting: status.correcting,
+            source_index_gaps: status.source_index_gaps,
+            extreme_index_gaps: status.extreme_index_gaps,
+            join: status.join,
+            pending_fan_out: status.pending_fan_out,
+            paused_upstream_columns: status.paused_upstream_columns,
+            paused_columns: Vec::new(),
+            floor: Some(status.floor),
+            paused,
+            capture_failing,
+            capture_wait: status.capture_wait,
+        }
+    }
 }
 
 /// One paused column of a definition ([`Trellis::quarantined`]).
@@ -470,9 +492,10 @@ fn format_paused_column(column: &PausedColumn) -> String {
 }
 
 /// One line per definition, each followed by an indented line per thing
-/// holding it back: a failing backfill, a halt, and the drain failure its
-/// status reports, if any; then one per node it is being corrected for, and
-/// one per source index it lacks.
+/// holding it back: a failing backfill, a halt, what its tables' capture
+/// fails on or waits for, and the drain failure its status reports, if any;
+/// then one per node it is being corrected for, and one per source index it
+/// lacks.
 fn format_definitions(definitions: &[(DefinitionSummary, StatusWarnings)]) -> String {
     if definitions.is_empty() {
         return "  no transform definitions registered\n".to_string();
@@ -525,6 +548,26 @@ fn format_definitions(definitions: &[(DefinitionSummary, StatusWarnings)]) -> St
                     paused.source_table,
                     format_timestamp(paused.detected_at),
                     paused.error
+                ));
+            }
+            // Capture of a table it reads pauses nobody by failing or
+            // waiting, so the status alone can read `live` while changes
+            // to the table's partitions aren't picked up.
+            if let Some(failure) = &warnings.capture_failing {
+                line.push_str(&format!(
+                    "    capture failing on {} since {}: error={:?}\n",
+                    failure.source_table,
+                    format_timestamp(failure.detected_at),
+                    failure.error
+                ));
+            }
+            if let Some(wait) = &warnings.capture_wait {
+                line.push_str(&format!(
+                    "    capture {} on {} waiting for a lock since {}: blockers={:?}\n",
+                    wait.operation,
+                    wait.table,
+                    format_timestamp(wait.waiting_since),
+                    wait.blockers
                 ));
             }
             // A page the drain keeps failing on holds the definition's
@@ -1198,6 +1241,96 @@ mod tests {
                  created_at=1970-01-01 00:00:00 UTC\n    \
                  paused reading public.orders since 2024-01-01 00:00:00 UTC: error={reason:?}\n"
             )
+        );
+    }
+
+    /// What [`format_definitions`] prints for a definition whose `status()`
+    /// is `status`.
+    fn formatted(status: DefinitionStatus) -> String {
+        let def = trellis::fixture!(DefinitionSummary {
+            target_table: "public.order_totals".to_string(),
+            status: status.status,
+            created_at: UNIX_EPOCH,
+            backfill_failure: None,
+            halt: None,
+        });
+        format_definitions(&[(def, StatusWarnings::from(status))])
+    }
+
+    /// A definition whose table's capture keeps failing keeps its status
+    /// word; only one that is paused reads as paused for it.
+    #[test]
+    fn a_capture_failure_is_shown_under_its_definition() {
+        let with = |status: trellis::TransformStatus| {
+            formatted(trellis::fixture!(DefinitionStatus {
+                status,
+                floor: "0.2.0".to_string(),
+                capture_failure: Some(trellis::fixture!(CaptureFailure {
+                    kind: CaptureFailureKind::Capture,
+                    source_table: "public.orders".to_string(),
+                    columns: Vec::new(),
+                    error: "permission denied for table orders_9".to_string(),
+                    // `date -u -d "2024-01-01 00:00:00" +%s` => 1704067200
+                    detected_at: UNIX_EPOCH + Duration::from_secs(1_704_067_200),
+                })),
+            }))
+        };
+        for (status, line) in [
+            (
+                trellis::TransformStatus::Live,
+                "capture failing on public.orders",
+            ),
+            (
+                trellis::TransformStatus::WaitingToBackfill,
+                "capture failing on public.orders",
+            ),
+            (
+                trellis::TransformStatus::Paused,
+                "paused reading public.orders",
+            ),
+        ] {
+            assert_eq!(
+                with(status),
+                format!(
+                    "  target=public.order_totals status={} floor=0.2.0 \
+                     created_at=1970-01-01 00:00:00 UTC\n    \
+                     {line} since 2024-01-01 00:00:00 UTC: \
+                     error=\"permission denied for table orders_9\"\n",
+                    status.as_str()
+                )
+            );
+        }
+    }
+
+    /// The lock a table's capture waits for, with each blocker's query kept
+    /// on the line.
+    #[test]
+    fn a_capture_wait_is_shown_under_its_definition() {
+        let since = UNIX_EPOCH + Duration::from_secs(1_704_067_200);
+        let status = trellis::fixture!(DefinitionStatus {
+            status: trellis::TransformStatus::Live,
+            floor: "0.2.0".to_string(),
+            capture_wait: Some(trellis::fixture!(CaptureWait {
+                table: "public.orders".to_string(),
+                operation: "install".to_string(),
+                lock_mode: "ShareRowExclusiveLock".to_string(),
+                waiting_since: since,
+                observed_at: since + Duration::from_secs(90),
+                blockers: vec![
+                    "pid 7 (client backend, holds RowExclusiveLock for 92.0s): update\norders"
+                        .to_string(),
+                    "pid 9 (autovacuum worker, waits for ShareLock)".to_string(),
+                ],
+            })),
+        });
+        assert_eq!(
+            formatted(status),
+            "  target=public.order_totals status=live floor=0.2.0 \
+             created_at=1970-01-01 00:00:00 UTC\n    \
+             capture install on public.orders waiting for a lock since \
+             2024-01-01 00:00:00 UTC: blockers=[\
+             \"pid 7 (client backend, holds RowExclusiveLock for 92.0s): update\\norders\", \
+             \"pid 9 (autovacuum worker, waits for ShareLock)\"]\n"
         );
     }
 

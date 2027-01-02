@@ -13,6 +13,9 @@ Anything Trellis reports isn't a gap: a refusal at define, a pause with a
 stops, and [operations](operations.md) says what to do about each one. The time
 between DDL or a `TRUNCATE` and the next reconcile pass isn't a gap either:
 [`live` doesn't cover it](decisions/0002-async-data-flow.md#what-live-promises).
+Nor is the time such a pass spends waiting for a lock, which a `live`
+definition reports after 60 seconds
+([`capture_wait`](status-reference.md#capture_wait)).
 A gap leaves this page when Trellis repairs it, or starts reporting it.
 
 An aggregate keeps each group's partials (its row count and running sums) and
@@ -120,9 +123,10 @@ while every rule holds.
   database's default
   ([below](#an-aggregates-regexp_count-over-a-column-with-its-own-collation)).
 * **Run every Trellis process as the one Trellis role**, which owns the
-  sources ([recommendations](recommendations.md#one-trellis-role)). A worker
-  role that doesn't own a partitioned source misses changes through a new
-  partition while the source's readers report `live`.
+  sources and each partition added to them
+  ([recommendations](recommendations.md#one-trellis-role)). Changes through a
+  partition it doesn't own are missed until it does, and the source's readers
+  stay `live` with a [`capture_failure`](status-reference.md#capture_failure).
 * **Connect every Trellis process directly or through a session-mode
   pooler**
   ([below](#a-trellis-process-behind-a-transaction-mode-pooler)).

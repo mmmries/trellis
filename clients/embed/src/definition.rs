@@ -64,8 +64,8 @@ pub struct PlainDefinitionStatus {
     /// Set while one of the definition's build chunks keeps failing; see
     /// [`DefinitionStatus::backfill_failure`].
     pub backfill_failure: Option<PlainBackfillFailure>,
-    /// Set while the definition's capture waits on a table lock; see
-    /// [`DefinitionStatus::capture_wait`].
+    /// Set while capture of a table the definition reads waits for a lock;
+    /// see [`DefinitionStatus::capture_wait`].
     pub capture_wait: Option<PlainCaptureWait>,
     /// Set while capture of a table the definition reads is broken; see
     /// [`DefinitionStatus::capture_failure`].

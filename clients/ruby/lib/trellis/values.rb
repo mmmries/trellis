@@ -51,13 +51,21 @@ module Trellis
   # nothing holds it up:
   # - backfill_failure: its build keeps failing (one of its build chunks).
   # - capture_wait: installing or widening capture on a table it reads waits
-  #   for a lock another session holds. It clears once that session lets go.
+  #   for a lock another session holds: at once on a definition waiting for
+  #   that, and on any other, :live included, once the wait has lasted 60
+  #   seconds. It clears once that session lets go. A paused or quarantined
+  #   definition has none.
   # - capture_failure: capture of a table it reads is broken, or the drain
-  #   halted on it. A schema change paused it (resume it once fixed),
-  #   installing capture keeps failing (it clears once the cause is fixed),
-  #   or, with kind :halt, a failure no retry gets past reached it, so the
-  #   drain (or its build's merge) paused it and what depends on it (resume
-  #   it once fixed). A definition an operator paused has none.
+  #   halted on it. On a definition that isn't paused, :live included,
+  #   installing or widening capture on the table keeps failing, so its
+  #   target may be missing rows of a partition added since; fix the cause
+  #   and it clears, with nothing to resume. On a paused one, a schema change
+  #   paused it (resume it once fixed), with kind :halt a failure no retry
+  #   gets past reached it, so the drain (or its build's merge) paused it and
+  #   what depends on it (resume it once fixed), or, with kind :disruption,
+  #   Trellis's capture of a table it reads was changed outside Trellis or
+  #   the table is gone, so changes may be missing (resume it to reinstall
+  #   capture and rebuild). A definition an operator paused has none.
   # - held_keys: it holds keys in quarantine (a HeldKeys): source keys whose
   #   changes kept failing in its apply, so it leaves them out and their
   #   target rows stay as they were, whatever its status, :live included.
