@@ -70,6 +70,16 @@ updates the hidden rows in the order they are stored
 ([W2](../decisions/0028-locking-and-writing.md#w2-a-bulk-write-writes-in-the-destinations-order)).
 Pages keep applying, against the new bases once it commits.
 
+**The page's own transaction.** A page that recomputes or probes a group can
+also write the group's source, when that is another definition's target. The
+basis it stores counts the page's own transaction exactly when the page has
+already settled that target, its truncate clear included: only then did the
+read see the page's change, and a later page weighs the change's seam row
+against the basis. Postgres's snapshot can't say: it counts the page's own
+transaction exactly when a later one has completed. Each side of a `JOIN` keeps
+its own basis, so its upstreams may settle on both sides of its step. A write
+outside a page writes none of its sources.
+
 A plain aggregate's fresh build or resume writes each group once
 ([ADR-0002](../decisions/0002-async-data-flow.md#an-aggregates-build-is-one-absolute-write-per-structure)):
 its first statement takes the snapshot and copies the source's `GROUP BY` into

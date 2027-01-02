@@ -25,14 +25,6 @@ use super::state::SegmentState;
 use crate::capture::partitions;
 use crate::pool::quote_literal;
 
-/// [`STAMP_SQL`]'s text, for `concat!` into a constant statement.
-macro_rules! stamp_sql {
-    () => {
-        "(coalesce((select max(seg_seq) from segments), 0) + 1)"
-    };
-}
-pub(crate) use stamp_sql;
-
 /// An absolute write's stamp (ADR-0002 R5): one past the newest segment, as
 /// a SQL expression. It must run in the statement that takes the write's
 /// snapshot, so that the segment is the one that snapshot saw. Every
@@ -44,7 +36,7 @@ pub(crate) use stamp_sql;
 /// gap sees the fenced segment as the newest. The GC tests a stamp with `<=`
 /// against the contiguous drained prefix, so a larger stamp only keeps a
 /// tombstone or zero group one batch longer.
-pub(crate) const STAMP_SQL: &str = stamp_sql!();
+pub(crate) const STAMP_SQL: &str = "(coalesce((select max(seg_seq) from segments), 0) + 1)";
 
 /// How long a slot stays active before rotation may move writers off it
 /// (`ring_rotate_age`). Rotation has no size trigger: the `row_txid` index

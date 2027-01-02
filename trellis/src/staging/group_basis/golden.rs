@@ -6,6 +6,10 @@
 use super::*;
 use crate::staging::golden_sql::Golden;
 
+/// The basis of the golden recompute and probe. A page's own forms
+/// ([`page_basis_sql`]) take its place whole.
+const BASIS: &str = BUILD_BASIS_SQL;
+
 fn columns() -> HashMap<String, ValueType> {
     [
         ("g", ValueType::Integer(IntWidth::Int4)),
@@ -154,13 +158,13 @@ fn aggregate(golden: &mut Golden, plan: &GroupTargetPlan) {
                 &plan.extreme_probe_sql(&x),
             );
         }
-        golden.add("probe_sql", &plan.probe_sql(None));
-        golden.add("probe_sql images", &plan.probe_sql(Some(&images)));
+        golden.add("probe_sql", &plan.probe_sql(None, BASIS));
+        golden.add("probe_sql images", &plan.probe_sql(Some(&images), BASIS));
     }
-    golden.add("recompute_sql", &plan.recompute_sql(None, None));
+    golden.add("recompute_sql", &plan.recompute_sql(None, None, BASIS));
     golden.add(
         "recompute_sql images node",
-        &plan.recompute_sql(Some(&images), Some("\"public\".\"s_1\"")),
+        &plan.recompute_sql(Some(&images), Some("\"public\".\"s_1\""), BASIS),
     );
     golden.add("own_groups_sql", &plan.own_groups_sql(None));
     golden.add(
@@ -298,10 +302,10 @@ fn join_partials(golden: &mut Golden, plan: &GroupTargetPlan) {
     golden.add("lock_sql", &plan.lock_sql());
     golden.add("apply_sql", &plan.apply_sql(None));
     golden.add("probe_rows_sql", &plan.probe_rows_sql());
-    golden.add("recompute_sql", &plan.recompute_sql(None, None));
+    golden.add("recompute_sql", &plan.recompute_sql(None, None, BASIS));
     golden.add(
         "recompute_sql images node",
-        &plan.recompute_sql(Some(&images), Some("\"public\".\"s_1\"")),
+        &plan.recompute_sql(Some(&images), Some("\"public\".\"s_1\""), BASIS),
     );
     for strict in [false, true] {
         golden.add(
@@ -402,7 +406,7 @@ pub(in crate::staging) fn structure(golden: &mut Golden, label: &str, plan: &Gro
         );
         golden.add(
             &format!("{label} recompute_sql"),
-            &plan.recompute_sql(None, None),
+            &plan.recompute_sql(None, None, BASIS),
         );
     } else {
         golden.add(

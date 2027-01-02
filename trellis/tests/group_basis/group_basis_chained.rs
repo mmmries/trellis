@@ -1193,11 +1193,10 @@ async fn a_rederive_in_the_page_that_refills_its_upstream_keeps_the_pages_write(
 /// The same for a group-basis reader that recomputes a group in a page
 /// that then writes its upstream, which settles after it (group-basis
 /// targets settle in target order, and `roll` sorts before `zagg`). Its
-/// basis would count the page's own seam side as summed, and the group
-/// would keep the recomputed value with the page's delta missing for good
-/// (#2543, open for group bases as #2544).
+/// basis must not count the page's own seam side as summed, or the group
+/// keeps the recomputed value with the page's delta missing for good.
+/// `group_basis_upstream_same_page` covers the other kinds and orders.
 #[tokio::test]
-#[ignore = "#2544: a group-basis basis still counts the page's own transaction as seen"]
 async fn a_group_recompute_in_the_page_that_writes_its_upstream_keeps_the_pages_delta() {
     let mut d = start(
         "TRANSFORM zagg FROM public.src GROUP BY g WITHOUT SOURCE INDEX \
