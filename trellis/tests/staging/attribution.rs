@@ -3,11 +3,11 @@
 //! definitions apply the record together, and when more records fail than
 //! isolation has probes for.
 //!
-//! Each test stages one change (the last, 300), claims and folds its page, and calls
+//! Each test stages one page of changes, claims and folds it, and calls
 //! `isolate_and_evict` (or one `drain_once`) once. Faults are injected into
-//! one definition's writes: a check constraint, or a
-//! trigger pair that refuses two tables written in one transaction. Nothing
-//! polls for convergence.
+//! one definition's writes: a division by zero, a check constraint, a trigger
+//! that times out on a lock, or a trigger pair that refuses two tables written
+//! in one transaction. Nothing polls for convergence.
 
 use crate::support::drain_driver;
 
@@ -19,7 +19,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use trellis::defs::ValueType;
 use trellis::staging::quarantine::{
     DEFAULT_DEATH_THRESHOLD, DEFAULT_TRANSFORM_DEATH_THRESHOLD, IsolationOutcome,
-    MAX_ISOLATION_PROBES, isolate_and_evict,
+    MAX_CONSECUTIVE_TRANSIENT_PROBES, MAX_ISOLATION_PROBES, isolate_and_evict,
 };
 use trellis::staging::{BucketFilter, apply, claim, fold};
 
@@ -38,6 +38,15 @@ const PAIR_GUARD: &str = "create function public.pair_guard() returns trigger \
            using errcode = 'check_violation'; \
        end if; \
        return null; \
+     end $$;";
+
+/// `locked()`: a row trigger that fails as a write waiting out its
+/// `lock_timeout` does, without the wait.
+const LOCKED: &str = "create function public.locked() returns trigger \
+     language plpgsql as $$ \
+     begin \
+       raise exception 'canceling statement due to lock timeout' \
+         using errcode = 'lock_not_available'; \
      end $$;";
 
 /// Refuses `a` and `b` (qualified tables) written in one transaction.
@@ -81,13 +90,14 @@ async fn isolate_page(
     folded: &[trellis::staging::FoldedChange],
     threshold: i32,
 ) -> (IsolationOutcome, usize) {
-    let (_guard, finished) = capture_isolation_finished();
+    let (_guard, logged) = capture_isolation();
     let outcome = isolate_and_evict(d.pool(), seg, WORKER, WAKE, folded, threshold, false)
         .await
         .expect("isolation");
-    let probes = finished
+    let probes = logged
         .lock()
         .unwrap()
+        .probes
         .expect("isolation logs its end with its probe count");
     (outcome, probes)
 }
@@ -251,10 +261,16 @@ async fn two_separate_failing_pairs_charge_nobody_and_record_a_drain_holdup() {
     change_t_1(&d).await;
     let seg = d.seal().await;
 
+    let (guard, logged) = capture_isolation();
     let err = apply::drain_once(d.pool(), seg, WORKER, 1, WAKE)
         .await
         .expect_err("the page fails while both pairs apply it");
+    drop(guard);
     assert!(err.to_string().contains("written together"), "{err}");
+    assert!(
+        logged.lock().unwrap().separate_combinations,
+        "the log says why nobody is charged"
+    );
 
     assert_eq!(deaths_for(&d).await, Vec::<String>::new(), "nobody charged");
     let held: i64 = d
@@ -273,6 +289,43 @@ async fn two_separate_failing_pairs_charge_nobody_and_record_a_drain_holdup() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(holdups, vec![seg], "the page is a drain holdup");
+}
+
+/// `a_t` and `b_t` fail only together, and `b_t` alone waits out a lock: that
+/// probe settles nothing, so nobody is charged, and the log doesn't say the
+/// key fails in separate combinations.
+#[tokio::test]
+async fn an_unsettled_probe_is_not_logged_as_separate_combinations() {
+    let mut d = direct_readers(&["a_t", "b_t"]).await;
+    guard_pair(&d, "public.a_t", "public.b_t").await;
+    d.ctl
+        .batch_execute(&format!(
+            "{LOCKED} create trigger locked before insert or update on public.b_t \
+             for each row when (current_setting('pair.public.a_t', true) is distinct from 'on') \
+             execute function public.locked()"
+        ))
+        .await
+        .expect("make b_t alone wait on a lock");
+    change_t_1(&d).await;
+    let (seg, folded) = claimed_page(&mut d).await;
+
+    let (guard, logged) = capture_isolation();
+    let outcome = isolate_and_evict(
+        d.pool(),
+        seg,
+        WORKER,
+        WAKE,
+        &folded,
+        DEFAULT_DEATH_THRESHOLD,
+        false,
+    )
+    .await
+    .expect("isolation");
+    drop(guard);
+    assert_eq!(charged(&outcome), Vec::<String>::new());
+    let logged = logged.lock().unwrap();
+    assert_eq!(logged.probes, Some(1 + 2));
+    assert!(!logged.separate_combinations);
 }
 
 // ---------------------------------------------------------------------
@@ -353,59 +406,6 @@ async fn a_page_with_more_failing_keys_than_the_probe_limit_charges_the_reader_a
     );
 }
 
-// ---------------------------------------------------------------------
-// Reading isolation's probe count off its end-of-call log line
-// ---------------------------------------------------------------------
-
-type Finished = Arc<Mutex<Option<usize>>>;
-
-struct ProbesVisitor(Option<String>, Option<usize>);
-
-impl Visit for ProbesVisitor {
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        if field.name() == "probes" {
-            self.1 = Some(value as usize);
-        }
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        if field.name() == "probes" {
-            self.1 = Some(value as usize);
-        }
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        match field.name() {
-            "message" => self.0 = Some(format!("{value:?}")),
-            "probes" => self.1 = format!("{value:?}").parse().ok(),
-            _ => {}
-        }
-    }
-}
-
-struct FinishedLayer(Finished);
-
-impl<S: tracing::Subscriber> Layer<S> for FinishedLayer {
-    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-        let mut visitor = ProbesVisitor(None, None);
-        event.record(&mut visitor);
-        if visitor
-            .0
-            .is_some_and(|message| message.starts_with("isolation finished"))
-        {
-            *self.0.lock().unwrap() = visitor.1;
-        }
-    }
-}
-
-/// Installs a thread-local subscriber that keeps the probe count of the last
-/// "isolation finished" line. A permanently live no-op dispatcher keeps
-/// `tracing`'s callsite interest computed over every live dispatcher (see
-/// `tracing_instrumentation.rs`'s `install_capture`).
-fn capture_isolation_finished() -> (tracing::subscriber::DefaultGuard, Finished) {
-    static KEEP_INTEREST_GLOBAL: LazyLock<tracing::Dispatch> =
-        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
-    LazyLock::force(&KEEP_INTEREST_GLOBAL);
 /// Many readers, one of them with a field that divides by zero on every row of
 /// the page. The field's own fuse pauses it at its fifth row, so no key is at
 /// fault: what the search leaves for attribution must not stop it before then,
@@ -445,7 +445,106 @@ async fn a_field_failing_on_many_rows_pauses_alone_however_many_readers_the_tabl
     assert_eq!(deaths_for(&d).await, Vec::<String>::new(), "no key charged");
 }
 
-    let finished = Finished::default();
-    let subscriber = tracing_subscriber::registry().with(FinishedLayer(finished.clone()));
-    (tracing::subscriber::set_default(subscriber), finished)
+// ---------------------------------------------------------------------
+// Lock waits while finding the reader at fault
+// ---------------------------------------------------------------------
+
+/// Every key fails in `a_t`, which each page writes before `b_t`, and `b_t`'s
+/// writes time out on a lock. So the search never waits, but attribution's
+/// probe of `b_t` waits for each key it found. It stops after
+/// `MAX_CONSECUTIVE_TRANSIENT_PROBES` such waits, though `a_t`'s probes fail in
+/// between, and charges the keys it got to.
+#[tokio::test]
+async fn attribution_stops_after_a_few_lock_waits() {
+    let mut d = direct_readers(&["a_t", "b_t"]).await;
+    d.ctl
+        .batch_execute(&format!(
+            "insert into public.t select i, 1 from generate_series(2, 20) i; \
+             alter table public.a_t add constraint small check (v < 2) not valid; \
+             {LOCKED} create trigger locked before insert or update on public.b_t \
+               for each row execute function public.locked(); \
+             update public.t set v = 2;",
+        ))
+        .await
+        .expect("make a_t refuse every row, and b_t wait on a lock");
+
+    let (seg, folded) = claimed_page(&mut d).await;
+    assert_eq!(folded.len(), 20);
+    let (outcome, probes) = isolate_page(&d, seg, &folded, DEFAULT_DEATH_THRESHOLD).await;
+    // The search's 2n - 2, then a pair of probes for each key until the last
+    // wait allowed.
+    assert_eq!(
+        probes,
+        2 * 20 - 2 + 2 * MAX_CONSECUTIVE_TRANSIENT_PROBES,
+        "{outcome:?}"
+    );
+    assert_eq!(
+        charged(&outcome),
+        vec!["a_t"; MAX_CONSECUTIVE_TRANSIENT_PROBES]
+    );
+}
+
+// ---------------------------------------------------------------------
+// Reading isolation's log lines
+// ---------------------------------------------------------------------
+
+/// What isolation logged.
+#[derive(Default)]
+struct Logged {
+    /// The probe count of its last "isolation finished" line.
+    probes: Option<usize>,
+    /// Whether it said a key fails only in separate combinations.
+    separate_combinations: bool,
+}
+
+struct ProbesVisitor(Option<String>, Option<usize>);
+
+impl Visit for ProbesVisitor {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "probes" {
+            self.1 = Some(value as usize);
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == "probes" {
+            self.1 = Some(value as usize);
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "message" => self.0 = Some(format!("{value:?}")),
+            "probes" => self.1 = format!("{value:?}").parse().ok(),
+            _ => {}
+        }
+    }
+}
+
+struct IsolationLayer(Arc<Mutex<Logged>>);
+
+impl<S: tracing::Subscriber> Layer<S> for IsolationLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut visitor = ProbesVisitor(None, None);
+        event.record(&mut visitor);
+        let message = visitor.0.unwrap_or_default();
+        let mut logged = self.0.lock().unwrap();
+        if message.starts_with("isolation finished") {
+            logged.probes = visitor.1;
+        }
+        logged.separate_combinations |= message.contains("separate combinations");
+    }
+}
+
+/// Installs a thread-local subscriber that keeps what isolation logs
+/// ([`Logged`]). A permanently live no-op dispatcher keeps
+/// `tracing`'s callsite interest computed over every live dispatcher (see
+/// `tracing_instrumentation.rs`'s `install_capture`).
+fn capture_isolation() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Logged>>) {
+    static KEEP_INTEREST_GLOBAL: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    LazyLock::force(&KEEP_INTEREST_GLOBAL);
+    let logged = Arc::new(Mutex::new(Logged::default()));
+    let subscriber = tracing_subscriber::registry().with(IsolationLayer(logged.clone()));
+    (tracing::subscriber::set_default(subscriber), logged)
 }

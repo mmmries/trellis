@@ -6191,7 +6191,7 @@ async fn retry_or_surface(
                     Err(Surface::Holdup(err))
                 }
                 // Warn: a lock or deadlock storm stopped isolation before it
-                // could look at the batch. Surfacing ends this
+                // could charge a key. Surfacing ends this
                 // drain call, so the page is retried on a later drain rather
                 // than isolated again while the storm lasts. Retrying here
                 // instead would hold the claim through up to
@@ -6201,9 +6201,9 @@ async fn retry_or_surface(
                     crate::instance_log::warn!(
                         seg_seq,
                         probes,
-                        consecutive_transient = quarantine::MAX_CONSECUTIVE_TRANSIENT_PROBES,
+                        transient = quarantine::MAX_CONSECUTIVE_TRANSIENT_PROBES,
                         error = %err,
-                        "isolation stopped: its latest probes all hit transient errors; charged \
+                        "isolation stopped: this many of its probes hit transient errors; charged \
                          nothing, surfacing the original failure so a later drain retries the page"
                     );
                     Err(Surface::Plain(err))
