@@ -366,6 +366,19 @@ STATEMENT:  select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::
     },
     Allowed {
         why: Expected(
+            "and of a partition dropped while it read the tree, for which `pg_get_expr` returns \
+             no bound; the next pass reads again",
+        ),
+        rule: Engine {
+            target: "trellis::capture::complement",
+            message: "the partition sweep can't read a bound: node * has no bound",
+            fields: "table=*",
+        },
+        sample: "WARN trellis::capture::complement: the partition sweep can't read a bound: node \
+                 17682 has no bound {table=public.t0}",
+    },
+    Allowed {
+        why: Expected(
             "a build chunk gives up after a second rather than queue in front of a drain, and \
              runs again",
         ),
