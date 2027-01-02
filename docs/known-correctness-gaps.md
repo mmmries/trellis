@@ -417,6 +417,9 @@ A trigger disabled and enabled again by name is seen. These aren't:
 * a capture function is replaced by hand and put back before the next pass, or
   replaced in the instant before the pass re-creates it without a column that
   nothing reads any more;
+* a trigger is disabled and enabled again by name before the next pass, just
+  after a `RESUME` that ran while a pass was starting the build of another
+  transform on the table;
 * capture is disrupted and put back with no pass between that and a
   `pg_upgrade`, or after the upgrade and before its first pass has finished:
   that pass records the triggers it finds;

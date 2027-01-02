@@ -156,9 +156,9 @@ catalog needs, on every reconcile pass, before it starts builds
 
 `migrate` re-creates out-of-date functions that already image what their
 readers need, under the widen's lock. It installs, widens and drops nothing.
-None of these replaces capture that was
+An operation that finds capture was
 [changed outside Trellis](capture-drift.md#capture-changed-outside-trellis)
-since the pass checked it: that pauses the table's readers.
+meanwhile changes nothing, and the table's readers pause.
 
 Every locking attempt waits at most 50 ms for the table, so an application
 writer never queues behind one for longer (ADR-0002 I6), and is retried. A
