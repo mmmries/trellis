@@ -486,7 +486,9 @@ it:
   change the capture functions. Writers to any partition typically wait under
   0.1 s at 990 partitions, longer while many transactions are writing. It starts
   once every open transaction that wrote to the table has ended
-  ([`capture_wait`](status-reference.md#capture_wait) names them).
+  ([`capture_wait`](status-reference.md#capture_wait) names them). A partition
+  added just before it waits too: until then, live transforms lack the rows
+  written straight to that partition.
 * **A pass over a 1,000-leaf tree takes about a quarter of a second.** The
   fingerprints take 2.6 ms and a steady pass 233-252 ms. A build statement holds
   about 2,000 locks and plans in 25-28 ms, within the default lock table.
