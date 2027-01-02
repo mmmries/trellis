@@ -385,7 +385,7 @@ STATEMENT:  select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::
         rule: Server {
             sqlstate: "55P03",
             sessions: BUILD,
-            message: "canceling statement due to lock timeout",
+            message: "canceling statement due to lock timeout*",
             context: "*",
             statement: "*",
         },
@@ -408,6 +408,54 @@ STATEMENT:  select 1 from "trellis"."join1_1_j" j where j.ctid = any($1) order b
                  held a lock this statement needed; retry once that transaction ends) \
                  failure=transient max_charged=5 next_attempt_in_secs=1.0}",
     },
+    Allowed {
+        why: Expected(
+            "a 1-1 `JOIN`'s fan-out gives up on a row a page or a build holds after the same second",
+        ),
+        rule: Server {
+            sqlstate: "55P03",
+            sessions: &[SessionKind::Engine],
+            message: "canceling statement due to lock timeout",
+            context: "while * tuple * in relation \"join1_*\"",
+            statement: "*",
+        },
+        sample: r#"2027-01-02 00:33:41.118 PST [1561201] backend=client backend db=trellis_test_1316005-9 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
+CONTEXT:  while locking tuple (0,7) in relation "join1_1_m"
+STATEMENT:  select 1 from "trellis"."join1_1_m" m where m."k" = any($1) order by m."k" for update"#,
+    },
+    Allowed {
+        why: Expected(
+            "a 1-1 `JOIN`'s build page that read a row before its lock finds the row's join key \
+             changed, and is planned again",
+        ),
+        rule: Engine {
+            target: "trellis::defs::chunk_queue",
+            message: "backfill chunk failed; retrying it after a backoff",
+            fields: "*charged=false *error=re-derive build step failed: T0167: a join key of '*' \
+                     moved between the page's unlocked read and its locks; retry the transaction \
+                     failure=transient *",
+        },
+        sample: "WARN trellis::defs::chunk_queue: backfill chunk failed; retrying it after a \
+                 backoff {attempt=1 charged=false chunk=the re-derive build's plan chunk_id=10 \
+                 definition_id=2 error=re-derive build step failed: T0167: a join key of \
+                 'public.j0_s0' moved between the page's unlocked read and its locks; retry the \
+                 transaction failure=transient max_charged=5 next_attempt_in_secs=1.0}",
+    },
+    lost_chunk(
+        "backfill chunk failed after its claim was reclaimed; its new holder retries it",
+        "WARN trellis::defs::chunk_queue: backfill chunk failed after its claim was reclaimed; \
+         its new holder retries it {chunk=the re-derive build's plan chunk_id=7 definition_id=1 \
+         error=re-derive build step failed: T0167: a join key of 'trellis_targets.j0' moved \
+         between the page's unlocked read and its locks; retry the transaction \
+         failure=transient}",
+    ),
+    lost_chunk(
+        "backfill chunk failed after its definition was frozen or resumed; discarded it",
+        "WARN trellis::defs::chunk_queue: backfill chunk failed after its definition was frozen \
+         or resumed; discarded it {chunk=the re-derive build's plan chunk_id=7 definition_id=1 \
+         error=re-derive build step failed: T0167: a join key of 'public.j0' moved between the \
+         page's unlocked read and its locks; retry the transaction failure=transient}",
+    ),
     Allowed {
         why: Expected(
             "a build tries a cheaper statement first, which raises this on a value it can't \
@@ -523,6 +571,20 @@ const PARTITION_TREE: &str =
     "with recursive t(oid, parent*pg_catalog.pg_get_expr(c.relpartbound, c.oid)*";
 const PARTITION_CONSTRAINTS: &str =
     "select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::bigint[]::oid[]) as o";
+
+/// A build chunk whose work is another's by the time it fails, as when its
+/// worker stalls past its claim. Only with a failure that a retry gets past.
+const fn lost_chunk(message: &'static str, sample: &'static str) -> Allowed {
+    Allowed {
+        why: Expected("the chunk is no longer this worker's, and neither is its retry"),
+        rule: Engine {
+            target: "trellis::defs::chunk_queue",
+            message,
+            fields: "*failure=transient",
+        },
+        sample,
+    }
+}
 
 /// A statement the program draws for Postgres to refuse. The refusal has no
 /// `CONTEXT`: one raised inside capture isn't the statement's own.
@@ -1318,39 +1380,6 @@ STATEMENT:  set local lock_timeout = '200ms'; lock table seg_0, seg_1, seg_2, se
         },
         sample: r#"2027-01-01 11:21:09.682 PST [1129514] backend=client backend db=trellis_test_1105735-4 user=trellis_runner app=[unknown] state=42P01 ERROR:  relation "trellis.join1_2_r" does not exist
 STATEMENT:  set local lock_timeout = '200ms'; lock table seg_0, seg_1, seg_2, seg_3, "public"."ja", "public"."jb", "trellis"."join1_2_r", "trellis"."join1_2_m", "trellis"."join1_2_j", "public"."j0_s0" in access share mode"#,
-    },
-    Allowed {
-        why: Expected(
-            "a fan-out's chunk gives up on a row a page or a build holds after the same second",
-        ),
-        rule: Server {
-            sqlstate: "55P03",
-            sessions: &[SessionKind::Engine],
-            message: "canceling statement due to lock timeout",
-            context: "while * tuple * in relation \"join1_*\"",
-            statement: "*",
-        },
-        sample: r#"2027-01-02 00:33:41.118 PST [1561201] backend=client backend db=trellis_test_1316005-9 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
-CONTEXT:  while locking tuple (0,7) in relation "join1_1_m"
-STATEMENT:  select 1 from "trellis"."join1_1_m" m where m."k" = any($1) order by m."k" for update"#,
-    },
-    Allowed {
-        why: Expected(
-            "a build page that read a row before its lock finds the row's join key changed, and is \
-         planned again",
-        ),
-        rule: Engine {
-            target: "trellis::defs::chunk_queue",
-            message: "backfill chunk failed; retrying it after a backoff",
-            fields: "*charged=false *error=re-derive build step failed: T0167: a join key of '*' \
-                 moved between the page's unlocked read and its locks; retry the transaction \
-                 failure=transient *",
-        },
-        sample: "WARN trellis::defs::chunk_queue: backfill chunk failed; retrying it after a backoff \
-             {attempt=1 charged=false chunk=the re-derive build's plan chunk_id=10 \
-             definition_id=2 error=re-derive build step failed: T0167: a join key of \
-             'public.j0_s0' moved between the page's unlocked read and its locks; retry the \
-             transaction failure=transient max_charged=5 next_attempt_in_secs=1.0}",
     },
 ];
 
