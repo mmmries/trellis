@@ -946,11 +946,14 @@ fn passed_through<'a>(program: &Program, table: &'a Table) -> Vec<&'a str> {
 type Values<'a> = &'a [(String, Option<String>)];
 
 /// The values each write of `op` names, and whether it inserts (a column
-/// it leaves out takes its default).
+/// it leaves out takes its default). An upserted update inserts too:
+/// Postgres checks the row it proposes against `NOT NULL` before it looks
+/// for the conflict.
 fn written_values(op: &Op) -> Vec<(bool, Values<'_>)> {
+    let upsert = matches!(op, Op::Upsert { .. });
     match op.write() {
         Op::Insert { row, .. } => vec![(true, row.as_slice())],
-        Op::Update { changes, .. } => vec![(false, changes.as_slice())],
+        Op::Update { changes, .. } => vec![(upsert, changes.as_slice())],
         Op::BulkInsert { rows, .. } => rows.iter().map(|row| (true, row.as_slice())).collect(),
         Op::Leaf { op, .. } => written_values(op),
         _ => Vec::new(),
@@ -1002,5 +1005,49 @@ fn privilege(action: u8, target: String) -> SourceDdl {
         8 => SourceDdl::TargetRls { target },
         9 => SourceDdl::TargetTriggerRefused { target },
         _ => SourceDdl::RevokeMembership,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An upserted update that leaves a column out proposes a row with
+    /// `NULL` in it, so a column set `NOT NULL` under it would fail the
+    /// upsert. A plain update and a `MERGE` keep what the row holds.
+    #[test]
+    fn an_upserted_update_writes_null_to_the_columns_it_leaves_out() {
+        let update = || {
+            Box::new(Op::Update {
+                table: "ja".into(),
+                pk: "1".into(),
+                changes: vec![("k".into(), Some("2".into()))],
+                expect: OpOutcome::Succeeds,
+            })
+        };
+        let writes = |op: Op, column: &str| {
+            let program = Program {
+                tables: Vec::new(),
+                defs: Vec::new(),
+                def_install_after_op: Vec::new(),
+                ops: vec![op],
+                restart_after_ops: Vec::new(),
+                scale_out_after_ops: Vec::new(),
+            };
+            writes_null(&program, "ja", column)
+        };
+        let upsert = || Op::Upsert {
+            op: update(),
+            update: true,
+            expect: OpOutcome::Succeeds,
+        };
+        assert!(writes(upsert(), "x"));
+        assert!(!writes(upsert(), "k"));
+        assert!(!writes(*update(), "x"));
+        let merge = Op::Merge {
+            op: update(),
+            expect: OpOutcome::Succeeds,
+        };
+        assert!(!writes(merge, "x"));
     }
 }
