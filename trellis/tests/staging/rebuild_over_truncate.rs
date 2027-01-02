@@ -757,20 +757,9 @@ fn random_write(r: &mut Rng, id: u64, table: &str) -> String {
 async fn random_schedules(kind: &Kind, seeds: &[u64]) {
     let mut bad = Vec::new();
     let mut lab = Lab::new().await;
-    let sweep: Vec<u64> = std::env::var("SWEEP").map_or_else(
-        |_| seeds.to_vec(),
-        |s| {
-            let (from, to) = s.split_once('-').unwrap();
-            (from.parse().unwrap()..=to.parse().unwrap()).collect()
-        },
-    );
-    for (i, &seed) in sweep.iter().enumerate() {
-        if i > 0 && i % 10 == 0 {
-            lab = Lab::new().await;
-        }
+    for &seed in seeds {
         let (log, wrong) = Box::pin(random_schedule(&mut lab, kind, seed)).await;
         if !wrong.is_empty() {
-            println!("SWEEP-WRONG {} {seed}", kind.defs[0].0);
             bad.push(format!("seed {seed}: {log:#?}\n{wrong:#?}"));
         }
     }
@@ -789,18 +778,19 @@ macro_rules! random_schedules {
     };
 }
 
-// Seeds that end wrong when a truncate removes every row.
+// Each kind but the last two has seeds that end wrong when a truncate removes
+// every row. A truncate of `b` rebuilds those two, which hides most such ends.
 random_schedules! {
-    an_aggregate: AGGREGATE, [1, 2, 3];
-    a_one_to_one: ONE_TO_ONE, [1, 2, 3];
-    an_inner_join_aggregate: JOIN_INNER, [1, 2, 3];
-    a_left_join_aggregate: JOIN_LEFT, [1, 2, 3];
+    an_aggregate: AGGREGATE, [27, 36, 53];
+    a_one_to_one: ONE_TO_ONE, [27, 53];
+    an_inner_join_aggregate: JOIN_INNER, [26, 43, 47];
+    a_left_join_aggregate: JOIN_LEFT, [26, 43, 47];
+    a_partitioned_aggregate: PARTITIONED_AGGREGATE, [27, 36, 53];
+    a_join_aggregate_from_a_partitioned_table: PARTITIONED_FROM, [26, 43, 47];
+    an_aggregate_over_an_aggregate: OVER_AN_AGGREGATE, [6, 16, 27];
+    an_aggregate_over_a_one_to_one: OVER_A_ONE_TO_ONE, [6, 16, 27];
     a_one_to_one_join: JOIN_ONE_TO_ONE, [1, 2, 3];
     a_star: STAR, [1, 2, 3];
-    a_partitioned_aggregate: PARTITIONED_AGGREGATE, [1, 2, 3];
-    a_join_aggregate_from_a_partitioned_table: PARTITIONED_FROM, [1, 2, 3];
-    an_aggregate_over_an_aggregate: OVER_AN_AGGREGATE, [1, 2, 3];
-    an_aggregate_over_a_one_to_one: OVER_A_ONE_TO_ONE, [1, 2, 3];
 }
 
 /// Runs `seed`'s schedule over `kind`: what it did, and what ended wrong.
