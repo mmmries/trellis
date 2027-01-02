@@ -248,6 +248,7 @@ async fn a_dropped_primary_key_shows_on_a_live_reader() {
     let drop_key = "create unique index t_unique on public.t (g, id); \
          alter table public.t drop constraint t_key";
     run(&lab.admin, drop_key).await;
+    run(&lab.admin, "insert into public.t values (40, 0, 40, 40)").await;
     lab.passes(1).await;
     let failure = lab
         .status("s")

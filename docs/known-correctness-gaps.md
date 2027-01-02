@@ -13,9 +13,8 @@ Anything Trellis reports isn't a gap: a refusal at define, a pause with a
 stops, and [operations](operations.md) says what to do about each one. The time
 between DDL or a `TRUNCATE` and the next reconcile pass isn't a gap either:
 [`live` doesn't cover it](decisions/0002-async-data-flow.md#what-live-promises).
-Nor is the time such a pass spends waiting for a lock, which a `live`
-definition reports after 60 seconds
-([`capture_wait`](status-reference.md#capture_wait)).
+Nor is the time a pass waits for a lock it needs, which a `live` definition
+reports if it lasts ([`capture_wait`](status-reference.md#capture_wait)).
 A gap leaves this page when Trellis repairs it, or starts reporting it.
 
 An aggregate keeps each group's partials (its row count and running sums) and

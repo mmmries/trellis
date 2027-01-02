@@ -294,10 +294,9 @@ So:
   a new source column), and `status()` reports what it waits on
   (`capture_wait`), or `capture_failure` when the install fails for another
   reason, such as a source that lost the key it is read by. A `live` transform
-  on the table stays `live` and reports both too, a wait only once it has
-  lasted 60 seconds
-  ([status reference](status-reference.md#capture_wait)). Every process's
-  `status()` reports them, wherever the worker runs.
+  on the table stays `live` and reports them too, except for
+  [a short wait](status-reference.md#capture_wait). Every process's
+  `status()` reports both, wherever the worker runs.
 
 ```rust
 // A web process: define transforms, never drains anything.
