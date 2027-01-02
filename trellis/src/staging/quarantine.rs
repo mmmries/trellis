@@ -821,8 +821,8 @@ pub enum IsolationOutcome {
     /// which means every part of the batch that could hold a failing key was
     /// probed.
     ProbeLimitReached { probes: usize },
-    /// Isolation stopped after [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] probes in
-    /// a row hit a transient error, without pinning the failure on any key.
+    /// Isolation stopped after [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] of its
+    /// probes hit a transient error, without pinning the failure on any key.
     /// Nothing was charged. A lock or deadlock storm says
     /// nothing about the batch's records, and each probe in it can wait out a
     /// whole `lock_timeout`, so isolation stops rather than spending the rest
@@ -952,15 +952,16 @@ fn partition_by_threshold(
 
 /// The most probes one [`isolate_and_evict`] call runs.
 ///
-/// Bisection finds one failing key in about `2 * log2(n)` probes, at most 34 for a
-/// page at the default `drain_batch_cap` of 100,000 records; this cap leaves
-/// room for about seven such keys in a page that size, and for many more in a
-/// smaller one. It bounds the cases where bisection alone is not cheap:
-/// most of a page failing on its own (up to `2n` probes to find them all),
-/// a run of probes that each hit a transient error, or a dead end's
-/// single-record probes (see [`Bisector`]). Hitting it charges
-/// whatever keys were already pinned; the keys it didn't reach are probed
-/// again on the batch's next failed drain.
+/// Bisection finds one failing key in about `2 * log2(n)` probes, at most 34
+/// for a page at the default `drain_batch_cap` of 100,000 records, and
+/// [`attribute`] takes about one more per reader of the key's table, which
+/// bisection leaves it ([`Bisector::reserve`]). This cap leaves room for about
+/// seven such keys in a page that size, and for many more in a smaller one. It
+/// bounds the cases where bisection alone is not cheap: most of a page failing
+/// on its own (up to `2n` probes to find them all), a run of probes that each
+/// hit a transient error, or a dead end's single-record probes (see
+/// [`Bisector`]). Hitting it charges whatever keys were already pinned; the
+/// keys it didn't reach are probed again on the batch's next failed drain.
 pub const MAX_ISOLATION_PROBES: usize = 256;
 
 /// How many probes in a row may hit a transient error before one
@@ -974,7 +975,9 @@ pub const MAX_ISOLATION_PROBES: usize = 256;
 /// page's own lock-timeout retries get (`apply`'s `LOCK_RETRY_BUDGET`). A
 /// deadlock or serialization failure fails fast, so the bound only matters
 /// for lock waits. Outside a storm, a clean or failing probe resets the
-/// count.
+/// count. [`attribute`]'s probes get as many of their own, in a row or not:
+/// where one definition's target is locked, the probes of the others between
+/// its waits don't wait.
 ///
 /// One record whose every run hits a transient error (a target row held
 /// locked by a long transaction) also stops the search, since bisection
@@ -1056,8 +1059,8 @@ struct Split {
 /// The caller drives it: [`Self::next_run`] names the next run of records to
 /// probe, and [`Self::record`] takes what that probe showed. The batch as a
 /// whole is never probed: it already failed, which is why this runs. At most
-/// `max_probes` runs are handed out; past that, [`Bisection::exhausted`] is
-/// set.
+/// `max_probes` runs are handed out, less those [`Self::reserve`] keeps for
+/// the caller; past that, [`Bisection::exhausted`] is set.
 ///
 /// With `k` records that fail alone, this takes at most about
 /// `2 * k * log2(n)` probes, two per halving on each failing record's path,
@@ -1091,6 +1094,8 @@ struct Bisector<E> {
     /// Where a dead end's single-record probes start, modulo its length.
     dead_end_offset: usize,
     max_probes: usize,
+    /// How many of `max_probes` [`Self::reserve`] has kept for the caller.
+    reserved: usize,
     /// How many of the latest probes in a row were
     /// [`ProbeVerdict::Transient`].
     consecutive_transient: usize,
@@ -1105,6 +1110,7 @@ impl<E> Bisector<E> {
             current_half_of: None,
             dead_end_offset,
             max_probes,
+            reserved: 0,
             consecutive_transient: 0,
             found: Bisection {
                 failing: Vec::new(),
@@ -1148,6 +1154,12 @@ impl<E> Bisector<E> {
         });
     }
 
+    /// Keeps `probes` of the limit for the caller, for what it has to probe
+    /// about a record this search pinned.
+    fn reserve(&mut self, probes: usize) {
+        self.reserved += probes;
+    }
+
     /// The next run to probe, counted as a probe, or `None` once the search
     /// is done, has hit the probe limit, or has seen
     /// [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] transient probes in a row.
@@ -1159,7 +1171,7 @@ impl<E> Bisector<E> {
             self.found.transient_storm = true;
             return None;
         }
-        if self.found.probes == self.max_probes {
+        if self.found.probes + self.reserved >= self.max_probes {
             self.found.exhausted = true;
             return None;
         }
@@ -1319,7 +1331,11 @@ async fn probe_records(
 /// its eviction and the whole-transform fuse are those definitions' alone. A
 /// record that fails only when several definitions apply it together is
 /// charged to the ones in every failing combination, and to nobody when no
-/// one is (two separate failing pairs, say).
+/// one is (two separate failing pairs, say). Attribution runs once the search
+/// ends, so that it sees every column fuse the search tripped, and the search
+/// leaves it the probes it needs out of the one limit: a page with more
+/// failing keys than the limit can find still has the keys it did find
+/// charged, rather than nobody on every drain.
 ///
 /// Returns (see [`IsolationOutcome`]'s variants):
 /// - `Ok(FuseDisabled)` if `threshold == 0`, without probing anything.
@@ -1331,7 +1347,7 @@ async fn probe_records(
 /// - `Ok(ProbeLimitReached { .. })` if the probe limit stopped isolation
 ///   before it pinned any key; handled as `NothingReproduced` is.
 /// - `Ok(TransientStorm { .. })` if [`MAX_CONSECUTIVE_TRANSIENT_PROBES`]
-///   probes in a row hit a transient error before it pinned any key.
+///   probes hit a transient error before it charged any key.
 /// - `Ok(ChargedBelowThreshold { .. })` if keys reproduced and were charged
 ///   but none reached `threshold`; the caller surfaces the original failure,
 ///   exactly as for `NothingReproduced`, but can say which keys it pinned.
@@ -1403,11 +1419,15 @@ pub async fn isolate_and_evict(
 #[derive(Debug, Default)]
 struct IsolationStats {
     probes: usize,
-    /// Why the search stopped short, or `None` if it ran to completion.
+    /// How many of [`attribute`]'s probes hit a transient error, over every
+    /// record.
+    attribution_transients: usize,
+    /// Why it stopped short, or `None` if it ran to completion.
     stopped: Option<IsolationStop>,
 }
 
-/// Why a [`Bisector`] search stopped with runs still unprobed.
+/// Why isolation stopped with probes still to run, in its [`Bisector`] search
+/// or in [`attribute`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IsolationStop {
     ProbeLimit,
@@ -1444,7 +1464,7 @@ fn log_isolation_finished(
     let search = match stats.stopped {
         None => "complete",
         Some(IsolationStop::ProbeLimit) => "stopped at the probe limit",
-        Some(IsolationStop::TransientStorm) => "stopped on consecutive transient errors",
+        Some(IsolationStop::TransientStorm) => "stopped on transient errors",
     };
     match result {
         Ok(outcome) => {
@@ -1519,6 +1539,7 @@ async fn isolate_and_evict_probing(
         MAX_ISOLATION_PROBES,
         random_dead_end_offset(),
     );
+    let mut pinned = 0;
     while let Some(run) = bisector.next_run() {
         stats.probes += 1;
         let records = &candidates[run.clone()];
@@ -1549,7 +1570,13 @@ async fn isolate_and_evict_probing(
                     // column fuse that trips mid-isolation pauses the column
                     // for the probes after it.
                     let canonical = canonical_srcs.get(pool, &change.src_table).await?;
-                    attribute_column_failure(pool, &canonical, change, &err).await?;
+                    let by_column =
+                        attribute_column_failure(pool, &canonical, change, &err).await?;
+                    let readers = catalog::transforms_for_source(pool, &canonical)
+                        .await?
+                        .len();
+                    bisector.reserve(attribution_probes(readers, pinned, by_column));
+                    pinned += 1;
                 }
                 ProbeVerdict::Failed(err)
             }
@@ -1575,15 +1602,6 @@ async fn isolate_and_evict_probing(
         let change = &candidates[index];
         let canonical = canonical_srcs.get(pool, &change.src_table).await?;
         let culprits = attribute(pool, at, change, &canonical, &err, stats).await?;
-        if culprits.is_empty() {
-            crate::instance_log::warn!(
-                seg_seq,
-                src_table = %canonical,
-                key = %change.key,
-                error = %err,
-                "a key fails alone, but not in any one definition's apply; charging nothing"
-            );
-        }
         for culprit in culprits {
             poisoned.push(PoisonedProbe {
                 raw_src_table: change.src_table.clone(),
@@ -1598,10 +1616,10 @@ async fn isolate_and_evict_probing(
     if poisoned.is_empty() {
         return Ok(match stats.stopped {
             Some(IsolationStop::TransientStorm) => IsolationOutcome::TransientStorm {
-                probes: bisection.probes,
+                probes: stats.probes,
             },
             Some(IsolationStop::ProbeLimit) => IsolationOutcome::ProbeLimitReached {
-                probes: bisection.probes,
+                probes: stats.probes,
             },
             None => IsolationOutcome::NothingReproduced { settled },
         });
@@ -1997,6 +2015,28 @@ async fn probe_shares(
     })
 }
 
+/// How many probes the search leaves [`attribute`] for a record it pinned
+/// after `pinned` others, whose table `readers` definitions read: one per
+/// reader, which finds the ones it fails in alone. The first record gets the
+/// most `attribute` can take, a failure only several readers reproduce
+/// together, so that one record at least is attributed in full.
+///
+/// A record a column's fuse counted (`by_column`) fails in that column's
+/// definition alone, so the first needs no more than one per reader. The ones
+/// after it get none until that fuse could have tripped: stopping the search
+/// short of it would hold whole keys for a field that should pause by itself.
+fn attribution_probes(readers: usize, pinned: usize, by_column: bool) -> usize {
+    const COLUMN_FUSE: usize = DEFAULT_COLUMN_DEATH_THRESHOLD as usize;
+    match (readers, pinned) {
+        (0 | 1, _) => 0,
+        (_, 0) if by_column => readers,
+        (_, 1..COLUMN_FUSE) if by_column => 0,
+        (2, 0) => 3,
+        (_, 0) => 2 * readers + 1,
+        _ => readers,
+    }
+}
+
 /// The definitions a record that fails alone (`change`, of canonical source
 /// `src_table`, with error `err`) fails in, each probed on its own.
 /// Its readers are those of its source that aren't already poisoned for its
@@ -2021,8 +2061,10 @@ async fn probe_shares(
 /// nothing for what it probed, and the combinations step 3 infers from step
 /// 2's probes need every one of them settled. One that hits a halting error
 /// or a lost claim propagates, as bisection's own do. Each probe counts
-/// toward [`MAX_ISOLATION_PROBES`]. At the limit, the definitions the probes
-/// had pinned are charged and nobody else is on this drain.
+/// toward [`MAX_ISOLATION_PROBES`]. At the limit, or once
+/// [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] of them hit a transient error, the
+/// definitions the probes had pinned are charged and nobody else is on this
+/// drain.
 ///
 /// Every probe runs on the failure path only: a page that applies runs none.
 async fn attribute(
@@ -2114,9 +2156,19 @@ async fn attribute(
     for def in &direct {
         match probe.run(pool, DirectFocus::AllBut(def.id), stats).await? {
             Probed::Clean => culprits.push(culprit(def.id, &def.def.target, err.to_string())),
-            Probed::Failed(_) | Probed::Unsettled => {}
-            Probed::OutOfProbes => break,
+            Probed::Failed(_) => {}
+            Probed::Unsettled | Probed::OutOfProbes => settled = false,
         }
+    }
+    if culprits.is_empty() && settled {
+        crate::instance_log::warn!(
+            seg_seq = at.seg_seq,
+            src_table,
+            key = %change.key,
+            error = %err,
+            "a key fails alone, but only in separate combinations of definitions, none of \
+             them in every one; charging nothing"
+        );
     }
     Ok(culprits)
 }
@@ -2138,7 +2190,9 @@ enum Probed {
     /// It hit a transient error or a version fence miss, which says nothing
     /// about the work it probed.
     Unsettled,
-    /// [`MAX_ISOLATION_PROBES`] were spent before it ran.
+    /// It didn't run: [`MAX_ISOLATION_PROBES`] were spent, or
+    /// [`MAX_CONSECUTIVE_TRANSIENT_PROBES`] of attribution's had hit a
+    /// transient error.
     OutOfProbes,
 }
 
@@ -2174,6 +2228,10 @@ impl Probe<'_> {
         focus: Option<&apply::ProbeFocus<'_>>,
         stats: &mut IsolationStats,
     ) -> Result<Probed, ApplyError> {
+        if stats.attribution_transients >= MAX_CONSECUTIVE_TRANSIENT_PROBES {
+            stats.stopped = Some(IsolationStop::TransientStorm);
+            return Ok(Probed::OutOfProbes);
+        }
         if stats.probes >= MAX_ISOLATION_PROBES {
             stats.stopped.get_or_insert(IsolationStop::ProbeLimit);
             return Ok(Probed::OutOfProbes);
@@ -2189,7 +2247,11 @@ impl Probe<'_> {
         Ok(match classify(&err) {
             FailureClass::Halting => return Err(err),
             FailureClass::Isolate => Probed::Failed(err),
-            FailureClass::Transient | FailureClass::VersionFenceMiss => Probed::Unsettled,
+            FailureClass::Transient => {
+                stats.attribution_transients += 1;
+                Probed::Unsettled
+            }
+            FailureClass::VersionFenceMiss => Probed::Unsettled,
         })
     }
 }
@@ -2544,7 +2606,7 @@ async fn quarantine_if_crossed(
 /// in and charges each toward that pair's fuse, if `err` is a data exception
 /// (SQLSTATE class 22, `one_to_one_render::is_data_exception`). Anything
 /// else (a DDL/key-shape failure, a constraint on the target) is left to the
-/// row-level fuse.
+/// row-level fuse. Returns whether it named any.
 ///
 /// The per-field probe names the pairs: each
 /// [`crate::defs::ast::KeySpace::OneToOne`] definition reading `src_table`
@@ -2558,9 +2620,9 @@ async fn attribute_column_failure(
     src_table: &str,
     change: &FoldedChange,
     err: &ApplyError,
-) -> Result<(), ApplyError> {
+) -> Result<bool, ApplyError> {
     if !super::one_to_one_render::is_data_exception(err) {
-        return Ok(());
+        return Ok(false);
     }
     // Qualify first: `transforms_for_source` finds nothing for a bare
     // `src_table` (`qualified_src_table`).
@@ -2571,11 +2633,12 @@ async fn attribute_column_failure(
         .filter(|def| matches!(def.def.key_space, KeySpace::OneToOne))
         .collect();
     if candidates.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let Some(image) = super::apply::record_row_image(pool, change).await? else {
-        return Ok(());
+        return Ok(false);
     };
+    let mut named = false;
     let columns = {
         let client = pool.get().await?;
         super::one_to_one_render::image_columns(&**client, &qualified).await?
@@ -2618,9 +2681,10 @@ async fn attribute_column_failure(
                 &error,
             )
             .await?;
+            named = true;
         }
     }
-    Ok(())
+    Ok(named)
 }
 
 /// Every column [`super::apply::compute`] must currently exclude from
@@ -7092,6 +7156,62 @@ mod unit_tests {
         }
     }
 
+    /// However many records fail, the search leaves probes to attribute what
+    /// it pinned: the records attributed afterwards, out of the same limit,
+    /// are never none, for any page size and any number of readers one
+    /// record's search leaves room for, whether each fails in one reader or
+    /// only in several together. Records a column's fuse counts also leave the
+    /// search room to pin enough of them to trip it.
+    #[test]
+    fn bisect_leaves_probes_to_attribute_what_it_pins() {
+        for n in [300, 4096, 100_000] {
+            let most_readers = MAX_ISOLATION_PROBES - 2 * halvings(n);
+            for every in [1, 2, 9, n / 12] {
+                let failing = (0..n).step_by(every).count();
+                for (readers, cost, by_column) in [
+                    (2, 2, false),
+                    (2, 3, false),
+                    (20, 20, false),
+                    (20, 41, false),
+                    (most_readers, most_readers, false),
+                    (most_readers / 2 - 1, most_readers - 1, false),
+                    (2, 2, true),
+                    (100, 100, true),
+                ] {
+                    let mut bisector = Bisector::new(n, MAX_ISOLATION_PROBES, 0);
+                    let mut pinned = 0;
+                    while let Some(run) = bisector.next_run() {
+                        let verdict = if run.start.next_multiple_of(every) >= run.end {
+                            ProbeVerdict::Clean
+                        } else {
+                            if run.len() == 1 {
+                                bisector.reserve(attribution_probes(readers, pinned, by_column));
+                                pinned += 1;
+                            }
+                            ProbeVerdict::Failed(())
+                        };
+                        bisector.record(run, verdict);
+                    }
+                    let found = bisector.finish();
+                    let attributed = (MAX_ISOLATION_PROBES - found.probes) / cost;
+                    let case = format!(
+                        "{n} records, {failing} fail, {readers} readers, {cost} probes each, \
+                         by column: {by_column}"
+                    );
+                    assert!(attributed > 0, "{case}: {} probes searching", found.probes);
+                    assert!(
+                        found.exhausted || pinned == failing,
+                        "{case}: {pinned} pinned"
+                    );
+                    assert!(
+                        !by_column || pinned >= DEFAULT_COLUMN_DEATH_THRESHOLD as usize,
+                        "{case}: {pinned} pinned"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn bisect_probes_a_single_record_batch_once_and_an_empty_one_never() {
         let found = bisect_with(1, MAX_ISOLATION_PROBES, fails_alone(&[0]));
@@ -7383,10 +7503,7 @@ mod unit_tests {
         );
         assert_eq!(event_field(end, "outcome"), "TransientStorm");
         assert_eq!(event_field(end, "pinned"), "0");
-        assert_eq!(
-            event_field(end, "search"),
-            "stopped on consecutive transient errors"
-        );
+        assert_eq!(event_field(end, "search"), "stopped on transient errors");
         event_field(end, "elapsed_ms")
             .parse::<u64>()
             .expect("elapsed_ms is a number");
@@ -7400,6 +7517,7 @@ mod unit_tests {
         let (_guard, captured) = crate::client::log_capture::install_capture();
         let complete = IsolationStats {
             probes: 20,
+            attribution_transients: 0,
             stopped: None,
         };
         let charged = ChargedKey {
@@ -7434,6 +7552,7 @@ mod unit_tests {
             10,
             &IsolationStats {
                 probes: 4,
+                attribution_transients: 0,
                 stopped: None,
             },
             &Err(ApplyError::ClaimLost),
