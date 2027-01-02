@@ -50,7 +50,7 @@ use trellis::dev::pool::Pool;
 use trellis::dev::staging::StagingError;
 
 use super::ring_wait::QuiesceBudget;
-use super::roles::{Roles, connect_app};
+use super::roles::{ENGINE_SESSION, Roles, connect_app, named};
 use super::sql;
 use super::{DefinitionState, Snapshot};
 use crate::model::{Op, Program, Table};
@@ -232,6 +232,15 @@ const REACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// child removes it once the counts are written.
 pub fn reach_request(reach_file: &std::path::Path) -> PathBuf {
     reach_file.with_extension("request")
+}
+
+/// Names the file an engine child appends its `WARN` and `ERROR` events to,
+/// for the log check (`crate::log_check::engine::absorb`).
+pub const ENGINE_LOG_ENV: &str = "TRELLIS_TEST_ENGINE_LOG";
+
+/// The engine log of the child holding `reach_file`.
+fn engine_log(reach_file: &std::path::Path) -> PathBuf {
+    reach_file.with_extension("log")
 }
 
 /// Writes this process's plant counts to `reach_file`, atomically: a
@@ -580,7 +589,7 @@ impl SubprocessBackend {
 
         let mut command = Command::new(&self.engine_bin);
         command
-            .env("TRELLIS_DSN", &self.dsn)
+            .env("TRELLIS_DSN", named(&self.dsn, ENGINE_SESSION))
             .env("TRELLIS_STAGING_WORKER", staging_worker.to_string())
             .env(
                 "TRELLIS_APPLICATION_THREADS",
@@ -599,6 +608,7 @@ impl SubprocessBackend {
             )
             .env("TRELLIS_READY_MARKER", &self.ready_marker_path)
             .env(REACH_FILE_ENV, &reach_file)
+            .env(ENGINE_LOG_ENV, engine_log(&reach_file))
             // The pause hook — see this module's doc comment. Set
             // unconditionally (every spawned subprocess, primary or
             // scale-out): a no-op unless `arm_pause_before_commit` later
@@ -669,6 +679,7 @@ impl Drop for SubprocessBackend {
         // those processes' marker files lived in.
         for (_, reach_file) in self.child.iter().chain(&self.scale_out_children) {
             collect_reach(reach_file);
+            crate::log_check::engine::absorb(&engine_log(reach_file));
         }
         let _ = std::fs::remove_dir_all(&self.scratch_dir);
     }
@@ -807,6 +818,7 @@ impl super::Backend for SubprocessBackend {
         let status = guard.wait();
         drop(guard);
         self.last_kill_status = status.ok();
+        crate::log_check::engine::absorb(&engine_log(&reach_file));
 
         self.wait_for_producer_release().await?;
         self.spawn_engine(true).await

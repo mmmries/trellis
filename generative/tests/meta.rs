@@ -207,6 +207,40 @@ fn every_property_config_bounds_its_shrink_time() {
     );
 }
 
+/// Every property that runs the engine has its cases checked for errors in
+/// the server's and the engine's log (`generative::log_check`): a tier that
+/// skips it is green over an error the engine retried past. A text scan, like
+/// the ones above.
+#[test]
+fn every_engine_propertys_cases_are_log_checked() {
+    let tests_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let mut unchecked = Vec::new();
+    let mut tiers = 0;
+    for entry in std::fs::read_dir(tests_dir).expect("generative/tests directory must be readable")
+    {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+        if functions_declared_in_proptest_blocks(&source).is_empty()
+            || !source.contains("TestCluster")
+        {
+            continue;
+        }
+        tiers += 1;
+        if !source.contains("log_check::case(") {
+            unchecked.push(path.display().to_string());
+        }
+    }
+    assert!(tiers > 0, "found no end-to-end property under {tests_dir}");
+    assert!(
+        unchecked.is_empty(),
+        "these tiers don't run their cases through `log_check::case`: {unchecked:?}"
+    );
+}
+
 /// One `fn` declared directly inside a `proptest! { ... }` block.
 #[derive(Debug, PartialEq, Eq)]
 struct ProptestFn {

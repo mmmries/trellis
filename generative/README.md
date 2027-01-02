@@ -84,6 +84,12 @@ is transcribed from its printed `Program` into a hand-built pin, which the
 fast lane runs on every push and no generator change can invalidate (see
 `tests/concurrent_convergence.rs`'s shrink-trust convention).
 
+**A case can fail on a log line alone.** Its failure then starts "the case
+logged errors" and quotes them
+([the log check](../docs/generative-test-suite.md#the-log-check)).
+`GENERATIVE_LOG_CHECK=report` prints them as `LOG_CHECK` lines instead, and
+lets the case pass.
+
 **A failure shrinks for at most five minutes.** A case that fails by timing
 out pays that timeout again on every shrink step, so each config sets
 `max_shrink_time` from `generative::shrink` and reports the smallest case found

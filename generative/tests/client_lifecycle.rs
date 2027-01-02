@@ -87,6 +87,7 @@ use generative::generate::{
     Mutate, build_program, program_with_client_restart, program_with_scale_out, schedule_restart,
     schedule_scale_out,
 };
+use generative::log_check;
 use generative::run::{RunError, check_program, run_convergence};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence, TestCaseError};
@@ -135,7 +136,7 @@ fn proptest_config() -> ProptestConfig {
 fn run_one(program: &generative::model::Program) -> Result<(), TestCaseError> {
     HARNESS.with(|h| {
         h.coverage.borrow_mut().record_program(program);
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let mut backend = ManualBackend::connect_as(db.roles())
                 .await
@@ -152,7 +153,7 @@ fn run_one(program: &generative::model::Program) -> Result<(), TestCaseError> {
                 ))),
                 Err(other) => Err(TestCaseError::fail(format!("run error: {other:?}"))),
             }
-        })
+        }))
     })
 }
 

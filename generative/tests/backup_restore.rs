@@ -25,6 +25,7 @@ use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
     restore_plan_for, trivial_program,
 };
+use generative::log_check::{self, allowed};
 use generative::model::{BackupKind, Op, Program, RestorePlan};
 use generative::run::{RunError, run_convergence_with_restore};
 use proptest::prelude::*;
@@ -62,22 +63,27 @@ fn proptest_config() -> ProptestConfig {
 
 /// Runs `program` with `plan` against a fresh database on `cluster`.
 async fn run(cluster: &TestCluster, program: &Program, plan: &RestorePlan) -> Result<(), String> {
-    let db = CaseDatabase::provision(cluster).await;
-    let mut backend = ManualBackend::connect_as(db.roles())
-        .await
-        .expect("connect manual backend");
-    let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
+    log_check::case(cluster, &[allowed::SERVER_RESTARTS], async {
+        let db = CaseDatabase::provision(cluster).await;
+        let mut backend = ManualBackend::connect_as(db.roles())
+            .await
+            .expect("connect manual backend");
+        let pool =
+            Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
 
-    match run_convergence_with_restore(&mut backend, &pool, db.name(), program, plan, cluster).await
-    {
-        Ok(outcome) if outcome.as_pass() => Ok(()),
-        Ok(outcome) => Err(format!("run did not pass: {outcome}")),
-        Err(RunError::Diverged(d)) => Err(format!(
-            "convergence diverged after op {} (target {}) with restore plan {plan:?}:\n{}",
-            d.op_index, d.def_target, d.report
-        )),
-        Err(other) => Err(format!("run error with restore plan {plan:?}: {other:?}")),
-    }
+        match run_convergence_with_restore(&mut backend, &pool, db.name(), program, plan, cluster)
+            .await
+        {
+            Ok(outcome) if outcome.as_pass() => Ok(()),
+            Ok(outcome) => Err(format!("run did not pass: {outcome}")),
+            Err(RunError::Diverged(d)) => Err(format!(
+                "convergence diverged after op {} (target {}) with restore plan {plan:?}:\n{}",
+                d.op_index, d.def_target, d.report
+            )),
+            Err(other) => Err(format!("run error with restore plan {plan:?}: {other:?}")),
+        }
+    })
+    .await
 }
 
 /// A program and a plan sized to it, drawn together so the plan shrinks

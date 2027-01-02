@@ -107,7 +107,7 @@ pub(crate) fn enter_thread(name: &Arc<str>) {
 /// The current thread's instance name: the label value every metric carries
 /// (`metrics.rs`) and the field value every log event carries.
 /// [`UNSCOPED`] on a thread no handle has scoped.
-pub(crate) fn current() -> Arc<str> {
+pub fn current() -> Arc<str> {
     current_name().unwrap_or_else(|| Arc::from(UNSCOPED))
 }
 
@@ -149,7 +149,7 @@ pub(crate) fn run_scoped<R>(name: &Arc<str>, f: impl FnOnce() -> R) -> R {
 /// Runs `future` with `name` as the instance on every poll, so the name
 /// follows the task across `.await`s and across the threads a multi-thread
 /// scheduler moves it between.
-pub(crate) async fn scoped<F: Future>(name: Arc<str>, future: F) -> F::Output {
+pub async fn scoped<F: Future>(name: Arc<str>, future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     std::future::poll_fn(move |cx| {
         let _restore = Restore::set(&name);

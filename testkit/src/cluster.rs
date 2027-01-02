@@ -64,7 +64,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 #[cfg(feature = "engine-access")]
 use trellis::dev::pool::Pool;
@@ -272,6 +272,8 @@ pub struct TestCluster {
     // through a shared reference: the generative suite keeps its cluster in
     // a `thread_local` and only ever hands out `&TestCluster`.
     server: Mutex<Child>,
+    /// Every database handed out, oldest first ([`TestCluster::databases`]).
+    databases: DatabaseLog,
     // Released after `Drop` stops the server (fields drop after the explicit
     // `Drop::drop` body), so a freed permit means a freed shmem segment.
     _permit: ClusterPermit,
@@ -525,7 +527,7 @@ impl TestCluster {
             settings.extend(tls::settings(&tls_dir));
         }
 
-        let log_path = root.join("postgres.log");
+        let log_path = root.join(LOG_FILE);
         let clock = fake_clock_lib.map(|lib| FakeClock::new(lib, &root));
         let server = spawn_server(
             &data_dir,
@@ -550,6 +552,7 @@ impl TestCluster {
             settings,
             clock,
             server: Mutex::new(server),
+            databases: DatabaseLog::default(),
             _permit: permit,
         };
         let mut attempt = 1;
@@ -655,6 +658,23 @@ impl TestCluster {
         &self.root
     }
 
+    /// The server's log: everything since the cluster's first start, restarts
+    /// included. Each report carries [`LOG_LINE_PREFIX`].
+    pub fn log_path(&self) -> PathBuf {
+        self.root.join(LOG_FILE)
+    }
+
+    /// The server log's length now, to read only what comes after it.
+    pub fn log_len(&self) -> u64 {
+        log_len(&self.log_path())
+    }
+
+    /// Every database this cluster has handed out, oldest first, the dropped
+    /// ones included: whose lines are whose in a log that many databases share.
+    pub fn databases(&self) -> Vec<CreatedDatabase> {
+        self.databases.lock().clone()
+    }
+
     /// The cluster's data directory (inside [`TestCluster::root`]).
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
@@ -743,7 +763,7 @@ impl TestCluster {
         copy_data_dir(&backup.data_dir(), &data_dir);
 
         let port: u16 = 5432;
-        let log_path = root.join("postgres.log");
+        let log_path = root.join(LOG_FILE);
         let server = spawn_server(&data_dir, &socket_dir, port, false, &log_path, &[], None);
 
         let cluster = Self {
@@ -758,6 +778,7 @@ impl TestCluster {
             settings: Vec::new(),
             clock: None,
             server: Mutex::new(server),
+            databases: DatabaseLog::default(),
             _permit: permit,
         };
         cluster.wait_ready(&log_path, 0);
@@ -811,7 +832,7 @@ impl TestCluster {
         );
         let _ = server.wait();
         while_down();
-        let log_path = self.root.join("postgres.log");
+        let log_path = self.log_path();
         let log_start = fs::metadata(&log_path).map_or(0, |m| m.len() as usize);
         *server = spawn_server(
             &self.data_dir,
@@ -890,6 +911,10 @@ impl TestCluster {
     /// which the handle's `Drop` drops.
     fn test_database(&self, name: String) -> TestDatabase {
         let dsn = self.database_dsn(&name);
+        self.databases.lock().push(CreatedDatabase {
+            name: name.clone(),
+            dropped: None,
+        });
         TestDatabase {
             socket_dir: self.socket_dir.clone(),
             port: self.port,
@@ -899,6 +924,8 @@ impl TestCluster {
                 .expect("build pool for isolated database"),
             dsn,
             drop_on_drop: self.long_lived,
+            log_path: self.log_path(),
+            databases: self.databases.clone(),
         }
     }
 
@@ -1033,6 +1060,45 @@ fn copy_data_dir(from: &Path, to: &Path) {
     );
 }
 
+/// The server log's name inside [`TestCluster::root`].
+const LOG_FILE: &str = "postgres.log";
+
+/// `log_line_prefix` on every cluster. Names the session behind each line, so
+/// a reader can tell one database's errors from another's on a shared server,
+/// and carries the SQLSTATE, which the message text doesn't.
+pub const LOG_LINE_PREFIX: &str = "%m [%p] backend=%b db=%d user=%u app=%a state=%e ";
+
+fn log_len(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |m| m.len())
+}
+
+/// A database a [`TestCluster`] handed out ([`TestCluster::databases`]).
+#[derive(Debug, Clone)]
+pub struct CreatedDatabase {
+    pub name: String,
+    /// When its handle began to drop it; `None` while it lives, and for good
+    /// on a cluster that isn't [`TestCluster::long_lived`].
+    pub dropped: Option<DroppedAt>,
+}
+
+/// The moment a [`TestDatabase`] began to drop its database.
+#[derive(Debug, Clone, Copy)]
+pub struct DroppedAt {
+    /// The server log's length then.
+    pub log_len: u64,
+    pub time: Instant,
+}
+
+/// [`TestCluster::databases`]'s record, shared with each [`TestDatabase`].
+#[derive(Clone, Default)]
+struct DatabaseLog(Arc<Mutex<Vec<CreatedDatabase>>>);
+
+impl DatabaseLog {
+    fn lock(&self) -> MutexGuard<'_, Vec<CreatedDatabase>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A uniquely-named database on a [`TestCluster`], with its own connection
 /// pool. On a cluster from [`TestCluster::long_lived`] the database is
 /// dropped when this handle goes out of scope; on any other it is left for
@@ -1045,6 +1111,9 @@ pub struct TestDatabase {
     /// Whether `Drop` drops the database; see
     /// [`TestCluster::long_lived`].
     drop_on_drop: bool,
+    log_path: PathBuf,
+    /// The cluster's record of its databases, to note this one's drop in.
+    databases: DatabaseLog,
     /// A Trellis pool on the database, with Trellis's own session settings
     /// (`engine-access` only).
     #[cfg(feature = "engine-access")]
@@ -1075,6 +1144,20 @@ impl Drop for TestDatabase {
         // checkpoint) would only delay that.
         if !self.drop_on_drop {
             return;
+        }
+        // Before `dropdb`: what its `--force` does to the sessions still
+        // open is the teardown's doing, not the test's.
+        let dropped = DroppedAt {
+            log_len: log_len(&self.log_path),
+            time: Instant::now(),
+        };
+        if let Some(db) = self
+            .databases
+            .lock()
+            .iter_mut()
+            .rfind(|db| db.name == self.name)
+        {
+            db.dropped = Some(dropped);
         }
         // `--force` (PG 13+) disconnects any backends still attached before
         // dropping, so teardown doesn't race connections just released to
@@ -1237,6 +1320,12 @@ fn spawn_server(
         // `postgresql.conf` and any later `ALTER SYSTEM`.
         .arg("-c")
         .arg("logging_collector=off")
+        // Who logged each line, and under which SQLSTATE; `log_connections`
+        // ties a pid to its session, which a deadlock report's text doesn't.
+        .arg("-c")
+        .arg(format!("log_line_prefix={LOG_LINE_PREFIX}"))
+        .arg("-c")
+        .arg("log_connections=on")
         .args(settings.iter().flat_map(|setting| ["-c", setting.as_str()]))
         .args(
             extra_pg_options(&std::env::var(PG_OPTIONS_ENV).unwrap_or_default())
@@ -2279,6 +2368,40 @@ mod tests {
             !process_alive(first_pid),
             "the failed server was left running"
         );
+    }
+
+    /// Each line of the server log names its session, and the record of a
+    /// long-lived cluster's databases says where in the log a drop began.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_servers_log_is_told_apart_by_database() {
+        let cluster = TestCluster::start().long_lived();
+        let kept = cluster.create_isolated_database().await;
+        let dropped = cluster.create_isolated_database().await;
+        let before = cluster.log_len();
+        let dsn = format!("{} application_name=asker", dropped.dsn());
+        let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(connection);
+        client
+            .batch_execute("select 1 / 0")
+            .await
+            .expect_err("division by zero");
+        let names = [kept.name(), dropped.name()].map(str::to_string);
+        drop(dropped);
+
+        let log = fs::read(cluster.log_path()).expect("read the log");
+        let new = String::from_utf8_lossy(&log[before as usize..]).into_owned();
+        let session = format!("db={} user=postgres app=asker state=22012 ERROR:", names[1]);
+        assert!(new.contains(&session), "{new}");
+        let databases = cluster.databases();
+        assert_eq!(
+            databases.iter().map(|d| &d.name).collect::<Vec<_>>(),
+            [&names[0], &names[1]]
+        );
+        assert!(databases[0].dropped.is_none());
+        let drop_began = databases[1].dropped.expect("dropped").log_len;
+        assert!(before < drop_began && drop_began <= log.len() as u64);
     }
 
     /// Only a lost port is retried. A server that exits for another reason

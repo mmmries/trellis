@@ -18,6 +18,7 @@ use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program_multi_with_shapes,
     partition_table,
 };
+use generative::log_check::{self, allowed};
 use generative::model::{
     Collation, IndexChange, PartitionStrategy, Program, RetypeShape, Server, SourceDdl,
     SourceDdlEvent, SourceDdlPlan, SqlType, reads,
@@ -71,25 +72,30 @@ async fn run(
     program: &Program,
     plan: &SourceDdlPlan,
 ) -> Result<SourceDdlRun, String> {
-    let db = CaseDatabase::provision(cluster).await;
-    // As many drain workers as the plan has lanes, so the lanes' changes
-    // are claimed by several at once.
-    let mut backend = ManualBackend::connect_as_with_options(db.roles(), plan.lanes.max(1), None)
-        .await
-        .expect("connect manual backend");
-    let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
-    match run_convergence_with_source_ddl(&mut backend, &pool, program, plan).await {
-        Ok(run) => Ok(run),
-        Err(RunError::NeverSilentlyWrong {
-            op_index,
-            target,
-            problem,
-            detail,
-        }) => Err(format!(
-            "after op {op_index}, {target}: {problem}\nplan: {plan:?}\n{detail}"
-        )),
-        Err(other) => Err(format!("run error with plan {plan:?}: {other:?}")),
-    }
+    log_check::case(cluster, &[allowed::SOURCE_DDL], async {
+        let db = CaseDatabase::provision(cluster).await;
+        // As many drain workers as the plan has lanes, so the lanes' changes
+        // are claimed by several at once.
+        let mut backend =
+            ManualBackend::connect_as_with_options(db.roles(), plan.lanes.max(1), None)
+                .await
+                .expect("connect manual backend");
+        let pool =
+            Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
+        match run_convergence_with_source_ddl(&mut backend, &pool, program, plan).await {
+            Ok(run) => Ok(run),
+            Err(RunError::NeverSilentlyWrong {
+                op_index,
+                target,
+                problem,
+                detail,
+            }) => Err(format!(
+                "after op {op_index}, {target}: {problem}\nplan: {plan:?}\n{detail}"
+            )),
+            Err(other) => Err(format!("run error with plan {plan:?}: {other:?}")),
+        }
+    })
+    .await
 }
 
 /// A program from [`source_ddl_program`]: a plain one, one whose first
@@ -2628,20 +2634,20 @@ fn integer_column(
 /// that doesn't join on it stays exact or is rebuilt.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_joined_tables_on_column_retyped_pauses_its_join_and_its_resume_refuses() {
-    let cluster = TestCluster::start();
+    let clusters = [TestCluster::start(), TestCluster::start()];
     let mut pinned = 0;
     for space in [JoinSpace::Join, JoinSpace::OneToOneJoin] {
         let program = drawn_join_program(space, |_| true);
         let columns = jb_columns(&program);
         let (column, readers) = integer_column(&program, &columns.on, &columns)
             .expect("a joined table's integer join column");
-        // Pass or no pass run at once: each is a database of its own, and
-        // run in turn the pin took the half minute the load-sensitive
-        // pins' timeout allows.
+        // Pass or no pass run at once: each is on a server of its own, as a
+        // log-checked case must be, and run in turn the pin took the half
+        // minute the load-sensitive pins' timeout allows.
         let action = || retype(&column, SqlType::Int8, false, RetypeShape::Outgrow);
         let (without, with) = tokio::join!(
-            run_on_jb(&cluster, &program, action(), false),
-            run_on_jb(&cluster, &program, action(), true)
+            run_on_jb(&clusters[0], &program, action(), false),
+            run_on_jb(&clusters[1], &program, action(), true)
         );
         for (pass_inside, verdicts) in [(false, without), (true, with)] {
             for (i, (target, verdict)) in verdicts.into_iter().enumerate() {
@@ -3526,14 +3532,14 @@ async fn a_collation_change_around_a_leaf_truncate_settles_before_its_close() {
 /// refuses (T0126) and the readers stay `catching_up`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_chained_readers_upstream_paused_leaves_it_catching_up_until_the_upstream_resumes() {
-    let cluster = TestCluster::start();
+    let clusters = [(); 3].map(|()| TestCluster::start());
     let mut followed = false;
     for kind in ["aggregate", "1-1"] {
         let program = drawn_chained_program(kind, 6);
         let last = program.ops.len() - 1;
-        let renamed = |pass_inside| {
+        let renamed = |cluster, pass_inside| {
             run_join_event(
-                &cluster,
+                cluster,
                 &program,
                 "ja",
                 SourceDdl::RenameTable,
@@ -3542,12 +3548,12 @@ async fn a_chained_readers_upstream_paused_leaves_it_catching_up_until_the_upstr
                 pass_inside,
             )
         };
-        // At once: each run is a database of its own.
+        // At once: each run is on a server of its own.
         let (inside_one_interval, across_a_pass, away) = tokio::join!(
-            renamed(false),
-            renamed(true),
+            renamed(&clusters[0], false),
+            renamed(&clusters[1], true),
             run_join_event(
-                &cluster,
+                &clusters[2],
                 &program,
                 "ja",
                 SourceDdl::RenameTableAway,

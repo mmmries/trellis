@@ -217,6 +217,9 @@ pub(super) async fn await_ring_with(
             }));
         }
     };
+    // A slice whose time ran out as its last read ended leaves the timeout
+    // for the session's next statement to raise: this one, not the caller's.
+    let _ = raw.simple_query("select 1").await;
     deadline.ring_waited += started.elapsed();
     if let Some(expiry) = expired {
         dump_state(
@@ -326,8 +329,12 @@ async fn bounded_query(
 ) -> Result<Vec<Vec<Option<String>>>, tokio_postgres::Error> {
     // `set_config(..., true)` lasts until the end of the implicit
     // transaction a multi-statement simple query runs in: this message only.
-    let message =
-        format!("select set_config('statement_timeout', '{PROBE_TIMEOUT_MS}', true); {sql}");
+    // A timeout that fires as `sql` ends is raised by the session's next
+    // statement, so the message ends with one of its own.
+    let message = format!(
+        "select set_config('statement_timeout', '{PROBE_TIMEOUT_MS}', true); {sql}; \
+         set local statement_timeout = 0"
+    );
     let messages = raw.simple_query(&message).await?;
     Ok(messages
         .into_iter()

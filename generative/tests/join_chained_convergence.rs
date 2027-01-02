@@ -65,6 +65,7 @@ use generative::generate::join_chained::{
     one_to_one_chained_case,
 };
 use generative::generate::join_one_to_one::{OnShape, OneToOneField, OneToOneOpDraw, OneToOneSpec};
+use generative::log_check::{self, allowed};
 use generative::model::{BurstAction, Op};
 use generative::plant_sweep::{self, SweepTier};
 use generative::run::{RunError, check_program, run_convergence_concurrent};
@@ -239,70 +240,73 @@ fn proptest_config() -> ProptestConfig {
 fn run_case(case: &JoinCase) -> Result<(), String> {
     HARNESS.with(|h| {
         h.coverage.borrow_mut().record(case);
-        h.runtime.block_on(async {
-            let db = CaseDatabase::provision(&h.cluster).await;
-            let mut backend = ManualBackend::connect_as_with_options(
-                db.roles(),
-                case.workers,
-                Some(std::time::Duration::from_millis(case.seal_interval_ms)),
-            )
-            .await
-            .expect("connect the backend");
-            backend.set_strict_audit(true);
-            let pool =
-                Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
-            let shape = format!(
-                "{} key shape, upstream {}, {} ops, burst_size {}, {} bursts, {} workers, seal \
+        h.runtime
+            .block_on(log_check::case(&h.cluster, &[allowed::JOINS], async {
+                let db = CaseDatabase::provision(&h.cluster).await;
+                let mut backend = ManualBackend::connect_as_with_options(
+                    db.roles(),
+                    case.workers,
+                    Some(std::time::Duration::from_millis(case.seal_interval_ms)),
+                )
+                .await
+                .expect("connect the backend");
+                backend.set_strict_audit(true);
+                let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config"))
+                    .expect("pool");
+                let shape = format!(
+                    "{} key shape, upstream {}, {} ops, burst_size {}, {} bursts, {} workers, seal \
                  every {}ms",
-                case.shape.name(),
-                upstream(case).0,
-                case.program.ops.len(),
-                case.burst_size,
-                case.plan.bursts.len(),
-                case.workers,
-                case.seal_interval_ms
-            );
-            match run_convergence_concurrent(&mut backend, &pool, &case.program, &case.plan).await {
-                Ok(run) => {
-                    h.coverage.borrow_mut().coverage.record_drain(&run.drain);
-                    if !run.outcome.as_pass() {
-                        return Err(format!("run did not pass ({shape}): {}", run.outcome));
+                    case.shape.name(),
+                    upstream(case).0,
+                    case.program.ops.len(),
+                    case.burst_size,
+                    case.plan.bursts.len(),
+                    case.workers,
+                    case.seal_interval_ms
+                );
+                match run_convergence_concurrent(&mut backend, &pool, &case.program, &case.plan)
+                    .await
+                {
+                    Ok(run) => {
+                        h.coverage.borrow_mut().coverage.record_drain(&run.drain);
+                        if !run.outcome.as_pass() {
+                            return Err(format!("run did not pass ({shape}): {}", run.outcome));
+                        }
+                    }
+                    Err(RunError::Diverged(d)) => {
+                        return Err(format!(
+                            "chained case diverged in the burst ending at op {} ({shape}):\n{}",
+                            d.op_index,
+                            d.all()
+                                .map(|(target, report)| format!("target {target}:\n{report}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ));
+                    }
+                    Err(RunError::Audit { burst, failures }) => {
+                        return Err(format!(
+                            "Strict self_check found a divergence the oracle did not, after burst \
+                         {burst} ({shape}):\n{}\nprogram: {:#?}",
+                            failures.join("\n"),
+                            case.program
+                        ));
+                    }
+                    Err(other) => {
+                        return Err(format!(
+                            "run error ({shape}): {other:?}\nprogram: {:#?}\nplan: {:#?}",
+                            case.program, case.plan
+                        ));
                     }
                 }
-                Err(RunError::Diverged(d)) => {
+                let statuses = backend.definition_statuses().await.expect("read statuses");
+                if statuses.iter().any(|(_, status)| status != "live") {
                     return Err(format!(
-                        "chained case diverged in the burst ending at op {} ({shape}):\n{}",
-                        d.op_index,
-                        d.all()
-                            .map(|(target, report)| format!("target {target}:\n{report}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    ));
-                }
-                Err(RunError::Audit { burst, failures }) => {
-                    return Err(format!(
-                        "Strict self_check found a divergence the oracle did not, after burst \
-                         {burst} ({shape}):\n{}\nprogram: {:#?}",
-                        failures.join("\n"),
+                        "a definition left `live` ({shape}): {statuses:?}\nprogram: {:#?}",
                         case.program
                     ));
                 }
-                Err(other) => {
-                    return Err(format!(
-                        "run error ({shape}): {other:?}\nprogram: {:#?}\nplan: {:#?}",
-                        case.program, case.plan
-                    ));
-                }
-            }
-            let statuses = backend.definition_statuses().await.expect("read statuses");
-            if statuses.iter().any(|(_, status)| status != "live") {
-                return Err(format!(
-                    "a definition left `live` ({shape}): {statuses:?}\nprogram: {:#?}",
-                    case.program
-                ));
-            }
-            Ok(())
-        })
+                Ok(())
+            }))
     })
 }
 

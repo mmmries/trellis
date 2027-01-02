@@ -32,6 +32,7 @@ use generative::generate::{
     build_program_multi_with_shapes_and_derived, held_key_fuse_program,
     held_key_group_fuse_program, held_key_group_program, held_key_program,
 };
+use generative::log_check::{self, allowed};
 use generative::model::{Op, OpOutcome, Program};
 use generative::plant_sweep::{self, SweepTier};
 use generative::run::{
@@ -112,50 +113,54 @@ async fn run(cluster: &TestCluster, program: &Program) -> Result<HeldKeySummary,
 
 /// Drives `case` against a fresh isolated database of `cluster`.
 async fn run_case(cluster: &TestCluster, case: &HeldCase) -> Result<HeldKeySummary, String> {
-    let db = CaseDatabase::provision(cluster).await;
-    let mut backend = ManualBackend::connect_as(db.roles())
-        .await
-        .expect("connect manual backend");
-    let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
-    let result = match case {
-        HeldCase::Program(program) => {
-            run_convergence_with_held_keys(&mut backend, &pool, program).await
-        }
-        HeldCase::Isolation(case) => {
-            run_convergence_with_isolation(&mut backend, &pool, case).await
-        }
-    };
-    match result {
-        Ok(summary) => Ok(summary),
-        Err(RunError::Diverged(d)) => Err(format!(
-            "held-key run diverged after op {} (target {}):\n{}",
-            d.op_index, d.def_target, d.report
-        )),
-        Err(RunError::HeldKeys {
-            op_index,
-            target,
-            expected,
-            reported,
-            program,
-        }) => Err(format!(
-            "after op {op_index}, {target} reported {reported}; the model expects {expected}\n\
+    log_check::case(cluster, &[allowed::HELD_KEYS], async {
+        let db = CaseDatabase::provision(cluster).await;
+        let mut backend = ManualBackend::connect_as(db.roles())
+            .await
+            .expect("connect manual backend");
+        let pool =
+            Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
+        let result = match case {
+            HeldCase::Program(program) => {
+                run_convergence_with_held_keys(&mut backend, &pool, program).await
+            }
+            HeldCase::Isolation(case) => {
+                run_convergence_with_isolation(&mut backend, &pool, case).await
+            }
+        };
+        match result {
+            Ok(summary) => Ok(summary),
+            Err(RunError::Diverged(d)) => Err(format!(
+                "held-key run diverged after op {} (target {}):\n{}",
+                d.op_index, d.def_target, d.report
+            )),
+            Err(RunError::HeldKeys {
+                op_index,
+                target,
+                expected,
+                reported,
+                program,
+            }) => Err(format!(
+                "after op {op_index}, {target} reported {reported}; the model expects {expected}\n\
              program:\n{program}"
-        )),
-        Err(RunError::Isolation {
-            op_index,
-            target,
-            problem,
-            program,
-        }) => Err(format!(
-            "isolation broke after op {op_index} ({target}): {problem}\nprogram:\n{program}"
-        )),
-        Err(RunError::StatusLies { op_index, state }) => Err(format!(
-            "status lies after op {op_index}: {state} reports live, but its target isn't \
+            )),
+            Err(RunError::Isolation {
+                op_index,
+                target,
+                problem,
+                program,
+            }) => Err(format!(
+                "isolation broke after op {op_index} ({target}): {problem}\nprogram:\n{program}"
+            )),
+            Err(RunError::StatusLies { op_index, state }) => Err(format!(
+                "status lies after op {op_index}: {state} reports live, but its target isn't \
              exact\nprogram:\n{:#?}",
-            case.program()
-        )),
-        Err(other) => Err(format!("run error: {other:?}")),
-    }
+                case.program()
+            )),
+            Err(other) => Err(format!("run error: {other:?}")),
+        }
+    })
+    .await
 }
 
 fn run_one(program: &Program) -> Result<HeldKeySummary, TestCaseError> {

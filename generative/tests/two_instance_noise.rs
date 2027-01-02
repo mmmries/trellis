@@ -136,6 +136,7 @@ use generative::generate::{
     AggregateColumn, AggregateFn, DefShape, Mutate, TableSpec, build_program, build_program_multi,
     build_program_multi_with_shapes, trivial_program,
 };
+use generative::log_check;
 use generative::model::{OpOutcome, Program};
 use generative::run::{
     InstanceLabel, InstanceRun, RunError, chain_off, check_program, run_two_instance_convergence,
@@ -347,12 +348,12 @@ async fn run_pair(
 /// freshly-created isolated database.
 fn run_one(program_a: &Program, program_b: &Program) -> Result<(), TestCaseError> {
     HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let mut a = stand_up(&db, InstanceLabel::A, "a").await;
             let mut b = stand_up(&db, InstanceLabel::B, "b").await;
             run_pair(&mut a, &mut b, program_a, program_b).await
-        })
+        }))
     })
 }
 
@@ -409,21 +410,21 @@ async fn stand_up_chain(db: &CaseDatabase) -> (Instance, Instance) {
 fn run_sharing_a_source(program: &Program) -> Result<(), TestCaseError> {
     let (writer, reader) = share_source(program);
     HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let (mut a, mut b) = stand_up_sharing_a_source(&db).await;
             run_pair(&mut a, &mut b, &writer, &reader).await
-        })
+        }))
     })
 }
 
 fn run_chain(program: &Program, chained: &Program) -> Result<(), TestCaseError> {
     HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let (mut a, mut b) = stand_up_chain(&db).await;
             run_pair(&mut a, &mut b, program, chained).await
-        })
+        }))
     })
 }
 
@@ -432,7 +433,7 @@ fn run_chain(program: &Program, chained: &Program) -> Result<(), TestCaseError> 
 /// the shape of one process serving a database per tenant (shape 3).
 fn run_in_two_databases(program_a: &Program, program_b: &Program) -> Result<(), TestCaseError> {
     HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db_a = CaseDatabase::provision(&h.cluster).await;
             let db_b = CaseDatabase::provision(&h.cluster).await;
             let mut a = stand_up_in(
@@ -454,7 +455,7 @@ fn run_in_two_databases(program_a: &Program, program_b: &Program) -> Result<(), 
             )
             .await;
             run_pair(&mut a, &mut b, program_a, program_b).await
-        })
+        }))
     })
 }
 

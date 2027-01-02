@@ -85,6 +85,7 @@ use generative::generate::join_one_to_one::{
     star_tier_enabled,
 };
 use generative::invariant::{self, Clause, InRunInvariant};
+use generative::log_check::{self, allowed};
 use generative::model::Op;
 use generative::plant_sweep::{self, SweepTier};
 use generative::run::{
@@ -309,101 +310,102 @@ fn run_case(case: &JoinCase) -> Result<(), String> {
 fn run_case_with(case: &JoinCase, drain_batch_cap: Option<usize>) -> Result<(), String> {
     HARNESS.with(|h| {
         h.coverage.borrow_mut().record(case);
-        h.runtime.block_on(async {
-            let db = CaseDatabase::provision(&h.cluster).await;
-            let mut backend = ManualBackend::connect_as_with_options(
-                db.roles(),
-                case.workers,
-                Some(std::time::Duration::from_millis(case.seal_interval_ms)),
-            )
-            .await
-            .expect("connect the backend");
-            backend.set_strict_audit(true);
-            if let Some(cap) = drain_batch_cap {
-                backend.set_drain_batch_cap(cap);
-            }
-            let pool =
-                Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config")).expect("pool");
-            let shape = format!(
-                "{} key shape, {} ops, burst_size {}, {} bursts, {} workers, seal every {}ms",
-                case.shape.name(),
-                case.program.ops.len(),
-                case.burst_size,
-                case.plan.bursts.len(),
-                case.workers,
-                case.seal_interval_ms
-            );
-            let build_rows_before = engine_build_rows();
-            match run_convergence_concurrent_sampled(
-                &mut backend,
-                &pool,
-                &case.program,
-                &case.plan,
-                InRunInvariant::from_env(),
-            )
-            .await
-            {
-                Ok(run) => {
-                    let build_rows = engine_build_rows().saturating_sub(build_rows_before);
-                    let mut coverage = h.coverage.borrow_mut();
-                    coverage.coverage.record_drain(&run.drain);
-                    coverage.invariant.add(&run.invariant);
-                    coverage.record_engine_builds(case, build_rows);
-                    drop(coverage);
-                    if !run.outcome.as_pass() {
-                        return Err(format!("run did not pass ({shape}): {}", run.outcome));
+        h.runtime
+            .block_on(log_check::case(&h.cluster, &[allowed::JOINS], async {
+                let db = CaseDatabase::provision(&h.cluster).await;
+                let mut backend = ManualBackend::connect_as_with_options(
+                    db.roles(),
+                    case.workers,
+                    Some(std::time::Duration::from_millis(case.seal_interval_ms)),
+                )
+                .await
+                .expect("connect the backend");
+                backend.set_strict_audit(true);
+                if let Some(cap) = drain_batch_cap {
+                    backend.set_drain_batch_cap(cap);
+                }
+                let pool = Pool::new(&Config::from_dsn(db.dsn().to_string()).expect("config"))
+                    .expect("pool");
+                let shape = format!(
+                    "{} key shape, {} ops, burst_size {}, {} bursts, {} workers, seal every {}ms",
+                    case.shape.name(),
+                    case.program.ops.len(),
+                    case.burst_size,
+                    case.plan.bursts.len(),
+                    case.workers,
+                    case.seal_interval_ms
+                );
+                let build_rows_before = engine_build_rows();
+                match run_convergence_concurrent_sampled(
+                    &mut backend,
+                    &pool,
+                    &case.program,
+                    &case.plan,
+                    InRunInvariant::from_env(),
+                )
+                .await
+                {
+                    Ok(run) => {
+                        let build_rows = engine_build_rows().saturating_sub(build_rows_before);
+                        let mut coverage = h.coverage.borrow_mut();
+                        coverage.coverage.record_drain(&run.drain);
+                        coverage.invariant.add(&run.invariant);
+                        coverage.record_engine_builds(case, build_rows);
+                        drop(coverage);
+                        if !run.outcome.as_pass() {
+                            return Err(format!("run did not pass ({shape}): {}", run.outcome));
+                        }
                     }
-                }
-                Err(RunError::Diverged(d)) => {
-                    return Err(format!(
-                        "1-1 JOIN case diverged in the burst ending at op {} ({shape}):\n{}",
-                        d.op_index,
-                        d.all()
-                            .map(|(target, report)| format!("target {target}:\n{report}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    ));
-                }
-                Err(RunError::Audit { burst, failures }) => {
-                    return Err(format!(
-                        "Strict self_check found a divergence the oracle did not, after burst \
+                    Err(RunError::Diverged(d)) => {
+                        return Err(format!(
+                            "1-1 JOIN case diverged in the burst ending at op {} ({shape}):\n{}",
+                            d.op_index,
+                            d.all()
+                                .map(|(target, report)| format!("target {target}:\n{report}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ));
+                    }
+                    Err(RunError::Audit { burst, failures }) => {
+                        return Err(format!(
+                            "Strict self_check found a divergence the oracle did not, after burst \
                          {burst} ({shape}):\n{}",
-                        failures.join("\n")
-                    ));
-                }
-                Err(RunError::InRunInvariant {
-                    burst,
-                    settled,
-                    failure: Ok(failure),
-                }) => {
-                    let when = if settled {
-                        "once it settled"
-                    } else {
-                        "mid-burst"
-                    };
-                    return Err(format!(
-                        "the in-run hidden-state invariant broke in burst {burst}, {when} \
+                            failures.join("\n")
+                        ));
+                    }
+                    Err(RunError::InRunInvariant {
+                        burst,
+                        settled,
+                        failure: Ok(failure),
+                    }) => {
+                        let when = if settled {
+                            "once it settled"
+                        } else {
+                            "mid-burst"
+                        };
+                        return Err(format!(
+                            "the in-run hidden-state invariant broke in burst {burst}, {when} \
                          ({shape}), target {}:\n{}",
-                        failure.target,
-                        failure
-                            .violations
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                            failure.target,
+                            failure
+                                .violations
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ));
+                    }
+                    Err(other) => return Err(format!("run error ({shape}): {other:?}")),
+                }
+                let statuses = backend.definition_statuses().await.expect("read statuses");
+                if statuses.iter().any(|(_, status)| status != "live") {
+                    return Err(format!(
+                        "a 1-1 JOIN left `live` ({shape}): {statuses:?}\nprogram: {:#?}",
+                        case.program
                     ));
                 }
-                Err(other) => return Err(format!("run error ({shape}): {other:?}")),
-            }
-            let statuses = backend.definition_statuses().await.expect("read statuses");
-            if statuses.iter().any(|(_, status)| status != "live") {
-                return Err(format!(
-                    "a 1-1 JOIN left `live` ({shape}): {statuses:?}\nprogram: {:#?}",
-                    case.program
-                ));
-            }
-            Ok(())
-        })
+                Ok(())
+            }))
     })
 }
 

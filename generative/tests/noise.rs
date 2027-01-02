@@ -30,6 +30,7 @@ use generative::generate::{
     Mutate, adversarial_noise_table, build_program, checkpoint_plan_for, noise_plan_for,
     trivial_program,
 };
+use generative::log_check::{self, allowed};
 use generative::model::{NoiseAction, NoiseEvent, NoiseEventKind, NoisePlan, Program};
 use generative::run::{RunError, run_convergence_with_noise};
 use proptest::prelude::*;
@@ -68,7 +69,7 @@ fn proptest_config() -> ProptestConfig {
 /// `tests/convergence.rs`'s `run_one`.
 fn run_one(program: &Program, noise: &NoisePlan) -> Result<(), TestCaseError> {
     HARNESS.with(|h| {
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[allowed::NOISE], async {
             let db = CaseDatabase::provision(&h.cluster).await;
             let mut backend = ManualBackend::connect_as(db.roles())
                 .await
@@ -94,7 +95,7 @@ fn run_one(program: &Program, noise: &NoisePlan) -> Result<(), TestCaseError> {
                     "run error with noise plan {noise:?}: {other:?}"
                 ))),
             }
-        })
+        }))
     })
 }
 

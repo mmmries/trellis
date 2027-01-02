@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use generative::backend::{Backend, CaseDatabase, SubprocessBackend};
 use generative::generate::{Mutate, build_program};
+use generative::log_check::{self, LogFailure, allowed};
 use generative::model::Program;
 use generative::run::check_program;
 use testkit::TestCluster;
@@ -69,7 +70,16 @@ fn critical_pair_program() -> Program {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sigkill_mid_phase_3_drain_still_converges_on_redrive() {
     let cluster = TestCluster::start();
-    let db = CaseDatabase::provision(&cluster).await;
+    log_check::case(&cluster, &[allowed::CRASH], async {
+        redrive_after_a_sigkill(&cluster).await;
+        Ok::<_, LogFailure>(())
+    })
+    .await
+    .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+async fn redrive_after_a_sigkill(cluster: &TestCluster) {
+    let db = CaseDatabase::provision(cluster).await;
 
     // The critical pair is the program's last two ops, meant to be applied
     // back-to-back with no intervening `quiesce()`; every op before it is

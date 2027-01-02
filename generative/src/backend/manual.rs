@@ -49,7 +49,7 @@ use trellis::dev::staging::{
 use trellis::{Client as EngineClient, ClientError, ClientOptions, Config};
 
 use super::ring_wait::{ProgressDeadline, QuiesceBudget};
-use super::roles::{Roles, connect_app};
+use super::roles::{APP_SESSION, ENGINE_SESSION, Roles, connect_app, named};
 use super::sql::{self, quote_ident};
 use super::{DefinitionState, Snapshot};
 use crate::model::{
@@ -252,10 +252,31 @@ pub async fn activity_summary_on(client: &tokio_postgres::Client) -> String {
     }
 }
 
+/// The connection string of a backend's raw session: the application's own
+/// where `roles` has one role for everything, since its writes run there.
+fn raw_dsn(roles: &Roles) -> String {
+    if roles.separate_app() {
+        roles.trellis.clone()
+    } else {
+        named(&roles.trellis, APP_SESSION)
+    }
+}
+
+/// The harness's pool on `config`'s instance, logging in with `dsn`: its
+/// sessions aren't named as the engine's are.
+fn harness_pool(dsn: &str, config: &Config) -> Result<Pool, trellis::Error> {
+    Pool::new(
+        &Config::with_schema(dsn, config.schema())?.with_target_schema(config.target_schema())?,
+    )
+}
+
 /// Opens the backend's own raw session: `search_path` pinned to the instance
 /// schema, and the text-output settings `sql::read_table` relies on.
-async fn connect_raw(config: &Config) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-    let (raw, connection) = tokio_postgres::connect(config.dsn(), NoTls).await?;
+async fn connect_raw(
+    dsn: &str,
+    config: &Config,
+) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (raw, connection) = tokio_postgres::connect(dsn, NoTls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -658,8 +679,7 @@ impl ManualBackend {
             maintenance_interval,
         )
         .await?;
-        backend.app = connect_app(roles, None).await?;
-        backend.roles = roles.clone();
+        backend.log_in_as(roles, None).await?;
         backend.draw_target_schema = roles.separate_app() && backend.target_schema == "public";
         Ok(backend)
     }
@@ -679,10 +699,23 @@ impl ManualBackend {
         let mut backend =
             Self::connect_with_instance(roles.trellis.clone(), schema, target_schema, 1, None)
                 .await?;
-        backend.source_schema = source_schema.map(str::to_string);
-        backend.app = connect_app(roles, source_schema).await?;
-        backend.roles = roles.clone();
+        backend.log_in_as(roles, source_schema).await?;
         Ok(backend)
+    }
+
+    /// Opens the backend's own sessions as `roles`, the application's with
+    /// `source_schema`. With one role, `raw` stays the application's session
+    /// too.
+    async fn log_in_as(
+        &mut self,
+        roles: &Roles,
+        source_schema: Option<&str>,
+    ) -> Result<(), ManualBackendError> {
+        self.raw = connect_raw(&raw_dsn(roles), &self.config).await?;
+        self.app = connect_app(roles, source_schema).await?;
+        self.source_schema = source_schema.map(str::to_string);
+        self.roles = roles.clone();
+        Ok(())
     }
 
     /// Moves the application's session to a login of `dsn`
@@ -741,7 +774,7 @@ impl ManualBackend {
             .config
             .clone()
             .with_target_schema(self.target_schema.clone())?;
-        self.pool = Pool::new(&self.config)?;
+        self.pool = harness_pool(&self.roles.trellis, &self.config)?;
         Ok(())
     }
 
@@ -835,16 +868,17 @@ impl ManualBackend {
             "generative: connecting ManualBackend to {dsn} (instance schema {schema:?}, target \
              schema {target_schema:?}, {application_threads} application worker(s))"
         );
-        let config = Config::with_schema(dsn.clone(), schema.clone())?
+        let config = Config::with_schema(named(&dsn, ENGINE_SESSION), schema.clone())?
             .with_target_schema(target_schema.clone())?;
-        let pool = Pool::new(&config)?;
+        let pool = harness_pool(&dsn, &config)?;
 
-        let raw = connect_raw(&config).await?;
+        let roles = Roles::single(dsn);
+        let raw = connect_raw(&raw_dsn(&roles), &config).await?;
 
         Ok(Self {
             pool,
             raw,
-            roles: Roles::single(dsn),
+            roles,
             app: None,
             engine_client: None,
             client_options: None,
@@ -1223,7 +1257,7 @@ impl ManualBackend {
         // Partition maintenance, definition status and the ring,
         // in that order — see `sql::quiesce` for why the order matters.
         let result = if self.retire_during_quiesce {
-            let mut retirer = connect_raw(&self.config).await?;
+            let mut retirer = connect_raw(&self.roles.trellis, &self.config).await?;
             let retiring = async {
                 loop {
                     if let Err(err) = retire_drained_segments(&mut retirer).await {
@@ -1606,9 +1640,16 @@ impl ManualBackend {
         Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 
-    /// The connection string every Trellis connection of this backend logs
-    /// in with ([`super::Roles::trellis`]); an oracle's pool uses it too.
+    /// The connection string the harness's own sessions as the Trellis role
+    /// log in with ([`super::Roles::trellis`]); an oracle's pool uses it too.
     pub fn trellis_dsn(&self) -> &str {
+        &self.roles.trellis
+    }
+
+    /// [`Self::trellis_dsn`] for a session that runs Trellis's own code, a
+    /// facade's or an engine pass's: named as the engine's are
+    /// ([`super::ENGINE_SESSION`]).
+    pub fn engine_dsn(&self) -> &str {
         self.config.dsn()
     }
 
@@ -1761,7 +1802,7 @@ impl ManualBackend {
     /// left alone: reconnecting is its own job, and that is what a
     /// restart action tests.
     pub async fn reconnect_after_server_restart(&mut self) -> Result<(), ManualBackendError> {
-        self.raw = connect_raw(&self.config).await?;
+        self.raw = connect_raw(&raw_dsn(&self.roles), &self.config).await?;
         self.app = connect_app(&self.roles, self.source_schema.as_deref()).await?;
         await_pool_usable(&self.pool).await
     }
@@ -1823,9 +1864,9 @@ impl ManualBackend {
             Some(self.maintenance_interval),
         )
         .await?;
-        restored.app = connect_app(&roles, self.source_schema.as_deref()).await?;
-        restored.source_schema = self.source_schema.clone();
-        restored.roles = roles;
+        restored
+            .log_in_as(&roles, self.source_schema.as_deref())
+            .await?;
         restored.client_options = self.client_options.clone();
         restored.tables = self.tables.clone();
         restored.defs = self.defs.clone();
@@ -2227,7 +2268,7 @@ impl super::ConcurrentBackend for ManualBackend {
     async fn applier(&self) -> Result<ManualApplier, ManualBackendError> {
         let raw = match connect_app(&self.roles, self.source_schema.as_deref()).await? {
             Some(app) => app,
-            None => connect_raw(&self.config).await?,
+            None => connect_raw(&named(&self.roles.trellis, APP_SESSION), &self.config).await?,
         };
         Ok(ManualApplier {
             raw,

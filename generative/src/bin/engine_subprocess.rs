@@ -23,7 +23,8 @@
 //! be present in this process's environment, not parsed here:
 //! `TRELLIS_TEST_PAUSE_TRIGGER`/`TRELLIS_TEST_PAUSE_MARKER`. An optional
 //! one, `TRELLIS_TEST_REACH_FILE`, names where this process writes its
-//! plant counts when the backend asks for them.
+//! plant counts when the backend asks for them, and another,
+//! `TRELLIS_TEST_ENGINE_LOG`, where it logs its `WARN` and `ERROR` events.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -38,6 +39,12 @@ fn required_env(name: &str) -> String {
 }
 
 fn main() {
+    if let Some(log) = std::env::var_os(generative::backend::ENGINE_LOG_ENV)
+        && let Err(err) = generative::log_check::engine::install_to(std::path::Path::new(&log))
+    {
+        eprintln!("engine_subprocess: failed to open the engine log {log:?}: {err}");
+        std::process::exit(2);
+    }
     let dsn = required_env("TRELLIS_DSN");
     let staging_worker = match required_env("TRELLIS_STAGING_WORKER").as_str() {
         "true" => true,

@@ -28,6 +28,7 @@ use generative::generate::{
     build_program_multi, build_program_multi_with_derived, build_program_multi_with_shapes,
     partition_table, partitioned_program,
 };
+use generative::log_check;
 use generative::model::group_key;
 use generative::run::{RunError, check_program, run_convergence};
 use proptest::prelude::*;
@@ -116,7 +117,7 @@ fn run_one(program: &generative::model::Program) -> Result<(), TestCaseError> {
         // to fail (and shrinks) is real evidence of what the generator drew.
         h.coverage.borrow_mut().record_program(program);
 
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             // C2: per-case isolated-database provisioning inside the shared
             // cluster. See the cluster-startup
             // timing above for the env-var convention.
@@ -153,7 +154,7 @@ fn run_one(program: &generative::model::Program) -> Result<(), TestCaseError> {
                 ))),
                 Err(other) => Err(TestCaseError::fail(format!("run error: {other:?}"))),
             }
-        })
+        }))
     })
 }
 

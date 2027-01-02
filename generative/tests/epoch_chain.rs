@@ -26,6 +26,7 @@
 
 use generative::backend::ManualBackend;
 use generative::generate::epoch::{EpochCase, chain, chain_shapes, epoch_case};
+use generative::log_check;
 use generative::run::{RunError, run_epochs};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence, TestCaseError};
@@ -94,7 +95,7 @@ fn run_case(case: &EpochCase) -> Result<(), TestCaseError> {
         for (name, n) in chain_shapes(&chain) {
             *h.shapes.borrow_mut().entry(name).or_insert(0) += n;
         }
-        h.runtime.block_on(async {
+        h.runtime.block_on(log_check::case(&h.cluster, &[], async {
             let db = h.cluster.create_isolated_database().await;
             let mut backend = ManualBackend::connect_with_workers(db.dsn(), WORKERS)
                 .await
@@ -124,7 +125,7 @@ fn run_case(case: &EpochCase) -> Result<(), TestCaseError> {
                 ))),
                 Err(other) => Err(TestCaseError::fail(format!("run error: {other:?}"))),
             }
-        })
+        }))
     })
 }
 
@@ -260,7 +261,7 @@ mod residue {
         let chain = chain(case);
         HARNESS.with(|h| {
             h.cases.set(h.cases.get() + 1);
-            h.runtime.block_on(async {
+            h.runtime.block_on(log_check::case(&h.cluster, &[], async {
                 let db = CaseDatabase::provision(&h.cluster).await;
                 let mut backend = ManualBackend::connect_as_with_options(
                     db.roles(),
@@ -286,7 +287,7 @@ mod residue {
                     ))),
                     Err(other) => Err(TestCaseError::fail(format!("run error: {other:?}"))),
                 }
-            })
+            }))
         })
     }
 
