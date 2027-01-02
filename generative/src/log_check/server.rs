@@ -6,6 +6,8 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use trellis::dev::staging::CHUNK_APPLICATION_NAME;
+
 use crate::backend::{APP_SESSION, ENGINE_SESSION};
 
 /// Who logged a line.
@@ -23,8 +25,10 @@ pub struct Session {
 /// What runs on a session, by its `application_name`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
-    /// Trellis's own code: the engine client, a build chunk, a facade.
+    /// Trellis's own code: the engine client, a facade.
     Engine,
+    /// Trellis's own code too: a chunk of a build.
+    Build,
     /// The application's writes, and the source DDL it runs. In a case with
     /// one role for everything, also the reads the harness makes on the
     /// session of those writes.
@@ -40,6 +44,7 @@ impl fmt::Display for SessionKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             SessionKind::Engine => "engine",
+            SessionKind::Build => "build chunk",
             SessionKind::App => "application",
             SessionKind::Harness => "harness",
             SessionKind::Background => "background",
@@ -51,6 +56,8 @@ impl Session {
     pub fn kind(&self) -> SessionKind {
         if self.database.is_empty() {
             SessionKind::Background
+        } else if self.app == CHUNK_APPLICATION_NAME {
+            SessionKind::Build
         } else if self.app.starts_with(ENGINE_SESSION) {
             SessionKind::Engine
         } else if self.app == APP_SESSION {
@@ -390,7 +397,7 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                vec![app, Some(SessionKind::Engine)],
+                vec![app, Some(SessionKind::Build)],
                 vec![app, app],
                 vec![app, None]
             ]

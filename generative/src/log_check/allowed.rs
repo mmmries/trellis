@@ -154,11 +154,17 @@ fn is_case_name(name: &str) -> bool {
         && name.split('_').all(short)
 }
 
-const ENGINE: &[SessionKind] = &[SessionKind::Engine];
+const ENGINE: &[SessionKind] = &[SessionKind::Engine, SessionKind::Build];
+const BUILD: &[SessionKind] = &[SessionKind::Build];
 const APP: &[SessionKind] = &[SessionKind::App];
 const HARNESS: &[SessionKind] = &[SessionKind::Harness];
 const BACKGROUND: &[SessionKind] = &[SessionKind::Background];
-const EVERYONE: &[SessionKind] = &[SessionKind::Engine, SessionKind::App, SessionKind::Harness];
+const EVERYONE: &[SessionKind] = &[
+    SessionKind::Engine,
+    SessionKind::Build,
+    SessionKind::App,
+    SessionKind::Harness,
+];
 
 /// Expected in every tier.
 pub const COMMON: &[Allowed] = &[
@@ -360,12 +366,43 @@ STATEMENT:  select o::bigint, pg_get_partition_constraintdef(o) from unnest($1::
     },
     Allowed {
         why: Expected(
+            "a build chunk gives up after a second rather than queue in front of a drain, and \
+             runs again",
+        ),
+        rule: Server {
+            sqlstate: "55P03",
+            sessions: BUILD,
+            message: "canceling statement due to lock timeout",
+            context: "*",
+            statement: "*",
+        },
+        sample: r#"2027-01-02 00:33:41.118 PST [1561201] backend=client backend db=trellis_test_1316005-9 user=trellis_runner app=trellis build chunk state=55P03 ERROR:  canceling statement due to lock timeout
+CONTEXT:  while locking tuple (0,13) in relation "join1_1_j"
+STATEMENT:  select 1 from "trellis"."join1_1_j" j where j.ctid = any($1) order by j.position for update of j"#,
+    },
+    Allowed {
+        why: Expected("what the engine says of it: no attempt is charged"),
+        rule: Engine {
+            target: "trellis::defs::chunk_queue",
+            message: "backfill chunk failed; retrying it after a backoff",
+            fields: "*charged=false *db error: ERROR: canceling statement due to lock timeout \
+                     *failure=transient *",
+        },
+        sample: "WARN trellis::defs::chunk_queue: backfill chunk failed; retrying it after a \
+                 backoff {attempt=1 charged=false chunk=the re-derive build's plan chunk_id=4 \
+                 definition_id=1 error=re-derive build step failed: T0162: apply database error: \
+                 db error: ERROR: canceling statement due to lock timeout (another transaction \
+                 held a lock this statement needed; retry once that transaction ends) \
+                 failure=transient max_charged=5 next_attempt_in_secs=1.0}",
+    },
+    Allowed {
+        why: Expected(
             "a build tries a cheaper statement first, which raises this on a value it can't \
              take; the general statement then runs",
         ),
         rule: Server {
             sqlstate: "22P02",
-            sessions: ENGINE,
+            sessions: BUILD,
             message: "invalid input syntax for type bigint: \"trellis: a value off its reference \
                       scale *\"",
             context: "",
@@ -381,7 +418,11 @@ STATEMENT:  create temp table "trellis_join_gm_3_9f031f40dbffb235" on commit dro
         ),
         rule: Server {
             sqlstate: "08006",
-            sessions: &[SessionKind::Engine, SessionKind::Harness],
+            sessions: &[
+                SessionKind::Engine,
+                SessionKind::Build,
+                SessionKind::Harness,
+            ],
             message: "connection to client lost",
             context: "*",
             statement: "*",
@@ -834,7 +875,7 @@ STATEMENT:  insert into "public"."t1" ("c0", "total") select v.__p0::bigint, (s.
         why: Pending(OLD_IMAGES_FAIL_A_REBUILD),
         rule: Server {
             sqlstate: "22P02",
-            sessions: ENGINE,
+            sessions: BUILD,
             message: "invalid input syntax for type *: \"*\"",
             context: "",
             statement: "select distinct __trellis_ring::text from *",
@@ -1047,7 +1088,11 @@ pub const HELD_KEYS: &[Allowed] = &[
         ),
         rule: Server {
             sqlstate: "22012",
-            sessions: &[SessionKind::Engine, SessionKind::Harness],
+            sessions: &[
+                SessionKind::Engine,
+                SessionKind::Build,
+                SessionKind::Harness,
+            ],
             message: "division by zero",
             context: "",
             // `held_keys::raising_shape`.
@@ -1263,6 +1308,21 @@ STATEMENT:  set local lock_timeout = '200ms'; lock table seg_0, seg_1, seg_2, se
     },
     Allowed {
         why: Expected(
+            "a fan-out's chunk gives up on a row a page or a build holds after the same second",
+        ),
+        rule: Server {
+            sqlstate: "55P03",
+            sessions: &[SessionKind::Engine],
+            message: "canceling statement due to lock timeout",
+            context: "while * tuple * in relation \"join1_*\"",
+            statement: "*",
+        },
+        sample: r#"2027-01-02 00:33:41.118 PST [1561201] backend=client backend db=trellis_test_1316005-9 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
+CONTEXT:  while locking tuple (0,7) in relation "join1_1_m"
+STATEMENT:  select 1 from "trellis"."join1_1_m" m where m."k" = any($1) order by m."k" for update"#,
+    },
+    Allowed {
+        why: Expected(
             "a build page that read a row before its lock finds the row's join key changed, and is \
          planned again",
         ),
@@ -1398,6 +1458,22 @@ mod tests {
                 assert_eq!(between, APP, "{entry:?}");
             }
         }
+    }
+
+    /// Every lock wait of a build chunk is bounded; an engine session's is
+    /// only where an entry names the statement.
+    #[test]
+    fn only_a_build_chunk_may_give_up_on_any_lock() {
+        let allowed = |app: &str| {
+            let line = format!(
+                "2027-01-02 00:33:41 PST [1] backend=client backend db=d-1 user=u app={app} \
+                 state=55P03 ERROR:  canceling statement due to lock timeout\n\
+                 STATEMENT:  delete from \"t1\""
+            );
+            COMMON.iter().any(|entry| covers(entry, &line))
+        };
+        assert!(allowed("trellis build chunk"));
+        assert!(!allowed("trellis"));
     }
 
     /// Trellis's own tables and columns aren't a case's.
