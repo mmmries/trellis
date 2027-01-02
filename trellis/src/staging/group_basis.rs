@@ -1344,11 +1344,11 @@ impl GroupShape {
 /// (schema-qualified and quoted), whose zero-group index keys on
 /// `group_cols` (quoted, joined): deletes up to `$1` zero groups, claimed
 /// `for update skip locked` in key order. With `basis` (the table has a
-/// basis column), only those that have no basis or whose stamp is at or
-/// below `$2`, the contiguous drained prefix; without (a `JOIN`'s `T`),
-/// every zero group. With `xbasis` too (the table keeps extremes), only
-/// those whose extremes' basis is missing or whose `__xstamp` is at or below
-/// `$2` as well (Rx7). A basis with no stamp keeps its group.
+/// basis column), only those that have no basis or whose basis has drained
+/// through `$2`, the contiguous drained prefix ([`basis_drained_sql`]);
+/// without (a `JOIN`'s `T`), every zero group. With `xbasis` too (the table
+/// keeps extremes), only those whose extremes' basis is missing or has
+/// drained as well (Rx7). A basis with no stamp keeps its group.
 /// `super::retire::collect_tombstones` runs it
 /// (`docs/staging-and-claiming/group-basis.md#zero-groups-r4-rx7`).
 ///
@@ -1374,18 +1374,36 @@ pub(crate) fn collect_zero_groups_sql(
     #[cfg(any(test, feature = "test-util"))]
     let xbasis =
         xbasis && !crate::plant::fires(crate::plant::Plant::GbxGcIgnoresXstamp, basis && xbasis);
-    let rule = match (basis, xbasis) {
-        (true, true) => {
-            " and (__basis is null or __stamp <= $2) and (__xbasis is null or __xstamp <= $2)"
+    let mut rule = String::new();
+    if basis {
+        rule += &format!(" and {}", basis_drained_sql("__basis", "__stamp"));
+        if xbasis {
+            rule += &format!(" and {}", basis_drained_sql("__xbasis", "__xstamp"));
         }
-        (true, false) => " and (__basis is null or __stamp <= $2)",
-        (false, _) => "",
-    };
+    }
     format!(
         "delete from {hidden} where ctid = any(array( \
              select ctid from {hidden} \
              where __zero{rule} \
              order by {group_cols} limit $1 for update skip locked))"
+    )
+}
+
+/// Whether every change `basis` counts is at or below `$2`, the contiguous
+/// drained prefix: there is no basis, or the prefix reaches `stamp` and its
+/// fence sees every transaction the basis does.
+///
+/// The stamp alone answers for a transaction that had committed at the
+/// basis's snapshot, but not for the page's own ([`page_basis_sql`]): it
+/// commits later, so any number of batches can be sealed between the stamp's
+/// read and the one that holds its seam rows.
+fn basis_drained_sql(basis: &str, stamp: &str) -> String {
+    let fence = "(select fence_snapshot from segments where seg_seq = $2)";
+    format!(
+        "({basis} is null or ({stamp} <= $2 \
+           and pg_snapshot_xmax({basis}) <= pg_snapshot_xmax({fence}) \
+           and not exists (select from pg_snapshot_xip({fence}) x \
+                           where pg_visible_in_snapshot(x, {basis}))))"
     )
 }
 

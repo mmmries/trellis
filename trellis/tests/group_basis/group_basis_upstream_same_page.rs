@@ -328,3 +328,40 @@ async fn a_one_to_one_defined_over_an_upstream_with_a_null_group() {
         ["(,105,1)"]
     );
 }
+
+/// The page empties its upstream's group 1, then recomputes the reader's
+/// group 1 to zero with a basis that counts the page. Both batches sealed
+/// before the page commits, the one the zero group is stamped with and the
+/// next, miss the page's seam row. The GC must keep the group until that row,
+/// which only its basis refuses, has drained.
+#[tokio::test]
+async fn a_zero_group_outlives_the_pages_own_seam_row() {
+    let mut d = start(&[AGG], roll_over!("agg"), &["tot", "n"]).await;
+    d.step_settle(SEED).await;
+    d.stage_recomputes_with_prior(
+        "public.agg",
+        &[("1", Some(r#"{"g": "1", "tot": "14", "n": "2"}"#.to_string()))],
+    )
+    .await;
+    d.write("delete from public.a").await;
+    let batch = d.seal().await;
+    let mut page = d
+        .drain_frozen(batch, "page", &[(PausePoint::BeforeCommit, "public.roll")])
+        .await;
+    page.reached(PausePoint::BeforeCommit).await;
+    let beside = [d.seal().await, d.seal().await];
+    d.release(&mut page, PausePoint::BeforeCommit).await;
+    page.finish().await;
+    for batch in beside {
+        d.drain(batch, "a").await;
+    }
+    assert_eq!(d.collect_tombstones().await, 1, "the upstream's own zero group");
+    d.settle().await;
+    assert_eq!(d.rows("select g, s, rows from public.roll").await, [""; 0]);
+    d.step_settle("insert into public.a values (9, 1, 7, 1000)")
+        .await;
+    assert_eq!(
+        d.rows("select g, s, rows from public.roll").await,
+        ["(1,1000,1)"]
+    );
+}
