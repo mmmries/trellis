@@ -262,6 +262,21 @@ STATEMENT:  select 1 from transform_definitions where id = $1 and status <> 'bac
     },
     Allowed {
         why: Expected(
+            "capture's DDL waits for a source's lock in short attempts, so that writers don't \
+             queue behind it",
+        ),
+        rule: Server {
+            sqlstate: "55P03",
+            sessions: ENGINE,
+            message: "canceling statement due to lock timeout",
+            context: "",
+            statement: "lock table * in share row exclusive mode",
+        },
+        sample: r#"2027-01-01 11:27:56.302 PST [1581962] backend=client backend db=trellis_test_1420364-31 user=trellis_runner app=trellis state=55P03 ERROR:  canceling statement due to lock timeout
+STATEMENT:  lock table "public"."mm" in share row exclusive mode"#,
+    },
+    Allowed {
+        why: Expected(
             "a build tries a cheaper statement first, which raises this on a value it can't \
              take; the general statement then runs",
         ),
@@ -289,6 +304,21 @@ STATEMENT:  create temp table "trellis_join_gm_3_9f031f40dbffb235" on commit dro
             statement: "*",
         },
         sample: r#"2027-01-01 10:59:44.295 PST [789106] backend=client backend db=trellis_test_786295-18 user=trellis_runner app=trellis state=08006 FATAL:  connection to client lost"#,
+    },
+    Allowed {
+        why: Expected(
+            "the harness waits for the ring in slices, and a slice's end cancels its read; a \
+             wait that runs out fails the case itself",
+        ),
+        rule: Server {
+            sqlstate: "57014",
+            sessions: HARNESS,
+            message: "canceling statement due to statement timeout",
+            context: "",
+            statement: "select set_config('statement_timeout', *",
+        },
+        sample: r#"2027-01-01 11:32:32.380 PST [1840869] backend=client backend db=trellis_test_1839657-2 user=trellis_runner app=[unknown] state=57014 ERROR:  canceling statement due to statement timeout
+STATEMENT:  select set_config('statement_timeout', case when kept between 1 and 643 then kept::text else '643' end, true) from (select 1) as in_force; select exists (select 1 from seg_0)"#,
     },
     Allowed {
         why: Expected("autovacuum gives way to a statement that wants its table's lock"),
@@ -469,13 +499,11 @@ pub const CRASH: &[Allowed] = &[Allowed {
              indefinitely before commit (test-only hook) {trigger_path=/tmp/pause}",
 }];
 
-/// The source DDL tier.
+/// The source DDL tier. Its judge checks that a definition whose source the
+/// oracle can't read any more is paused, and why.
 pub const SOURCE_DDL: &[Allowed] = &[
     Allowed {
-        why: Expected(
-            "the oracle's read of a table that no longer has a column its definition reads; the \
-             judge then wants the definition paused",
-        ),
+        why: Expected("the oracle reads a table whose column the tier dropped"),
         rule: Server {
             sqlstate: "42703",
             sessions: HARNESS,
@@ -486,10 +514,34 @@ pub const SOURCE_DDL: &[Allowed] = &[
         sample: r#"2027-01-01 11:09:47.933 PST [812936] backend=client backend db=trellis_test_809365-17 user=trellis_runner app=[unknown] state=42703 ERROR:  column ja.x does not exist at character 9
 STATEMENT:  select ("ja"."x") from "public"."ja" join "public"."jb" on "ja"."k" = "jb"."k""#,
     },
+    Allowed {
+        why: Expected("the oracle reads a table that the tier dropped"),
+        rule: Server {
+            sqlstate: "42P01",
+            sessions: HARNESS,
+            message: "relation \"*\" does not exist at character *",
+            context: "",
+            statement: "select *",
+        },
+        sample: r#"2027-01-01 11:40:40.184 PST [2500714] backend=client backend db=trellis_test_2478954-13 user=trellis_runner app=[unknown] state=42P01 ERROR:  relation "public.t1" does not exist at character 21
+STATEMENT:  select ("c_8") from "public"."t1""#,
+    },
     definition_paused(
         "WARN trellis::staging::quarantine: definition paused: the table public.t0 no longer \
          exists at that name {table=public.t0 transform_id=1}",
     ),
+    Allowed {
+        why: Expected("the tier rewrites a column's values with DDL, which fires no trigger"),
+        rule: Engine {
+            target: "trellis::capture::baseline",
+            message: "a DDL changed what a read column holds without firing a capture trigger; \
+                      rebuilding the table's readers",
+            fields: "cause=* columns=* readers=* table=*",
+        },
+        sample: "WARN trellis::capture::baseline: a DDL changed what a read column holds without \
+                 firing a capture trigger; rebuilding the table's readers {cause=column_changed \
+                 columns=[\"C1\"] readers=[\"trellis_targets.t3\"] table=public.t0}",
+    },
     Allowed {
         why: Expected("the tier drops a source table with changes still staged"),
         rule: Engine {
@@ -673,11 +725,11 @@ STATEMENT:  insert into "public"."iso_d" ("id", "n") select 1, 7"#,
             sqlstate: "P0001",
             sessions: ENGINE,
             message: "iso_d refuses a second row of n = *",
-            context: "PL/pgSQL function iso_d_refuse() *",
+            context: "PL/pgSQL function public.iso_d_refuse() *",
             statement: "*\"iso_d\"*",
         },
         sample: r#"2027-01-01 10:57:01.501 PST [779021] backend=client backend db=trellis_test_778633-2 user=trellis_runner app=trellis state=P0001 ERROR:  iso_d refuses a second row of n = 7
-CONTEXT:  PL/pgSQL function iso_d_refuse() line 1 at RAISE
+CONTEXT:  PL/pgSQL function public.iso_d_refuse() line 1 at RAISE
 STATEMENT:  insert into "public"."iso_d" ("id", "n") select 1, 7"#,
     },
     Allowed {
