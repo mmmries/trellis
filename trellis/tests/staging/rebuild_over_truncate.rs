@@ -13,7 +13,10 @@
 //!   where the ring still carries rows of a partition that is gone.
 //! - `both_tables_truncated_in_one_page`,
 //!   `a_kept_cells_numeric_sums_stay_whole`, `equal_group_keys_stay`,
-//!   `rows_of_a_collated_key_stay`: what the clear itself has to get right.
+//!   `rows_of_a_collated_key_stay`,
+//!   `a_build_open_when_the_truncates_page_runs_stays`,
+//!   `a_stars_pending_fan_outs_outlive_a_truncate_that_keeps_rows`: what the
+//!   clear itself has to get right.
 //! - [`random_schedules`]: truncates, missed writes, repairs and half-done
 //!   builds in any order, a few pages at a time.
 //!
@@ -27,9 +30,12 @@ use trellis::Trellis;
 use trellis::defs::TransformStatus;
 use trellis::staging::apply::{DrainHooks, drain_many_with_hooks};
 use trellis::staging::build::{WorkerOptions, settle_builds, settle_builds_with, work_once};
+use trellis::staging::interleave::PausePoint;
+use trellis::staging::one_to_one_join_fan_out_step;
 use trellis::staging::partition_correction::{self, Options};
 
-use crate::support::pipeline;
+use crate::support::{drain_driver, pipeline};
+use drain_driver::Driver;
 use pipeline::{bring_live_all, capture_pass, connect, definer, reconcile_pass, settle, statuses};
 
 /// Definitions over tables whose names start with the case's prefix `{p}`.
@@ -753,6 +759,108 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0 % n
     }
+}
+
+/// A build that read the table after its truncate, and is still open when the
+/// truncate's page runs, is waited for and stays: the page reads the ordering
+/// state under its table lock.
+#[tokio::test]
+async fn a_build_open_when_the_truncates_page_runs_stays() {
+    for (definition, point, want) in [
+        (
+            "TRANSFORM t FROM public.a GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(v) AS s",
+            PausePoint::BeforeRebuildCommit,
+            ["(1,5)", "(2,5)"],
+        ),
+        (
+            "TRANSFORM t FROM public.a SELECT v AS v",
+            PausePoint::AfterRederiveRead,
+            ["(1,5)", "(2,5)"],
+        ),
+    ] {
+        let mut d = Driver::start(
+            "create table public.a (id int primary key, g int, v int); \
+             insert into public.a values (1, 1, 1), (3, 3, 3);",
+            &[
+                ("id", drain_driver::int4()),
+                ("g", drain_driver::int4()),
+                ("v", drain_driver::int4()),
+            ],
+            &[definition],
+            &["public.a"],
+        )
+        .await;
+        d.write("truncate public.a").await;
+        d.write(&unstaged(
+            "insert into public.a values (1, 1, 5), (2, 2, 5)",
+        ))
+        .await;
+        let truncate = d.seal().await;
+        definer(d.db.dsn())
+            .await
+            .request_backfill("public.a")
+            .await
+            .expect("request a backfill");
+        d.start_builds().await;
+        let mut build = d
+            .run_frozen(&[(point, "public.t")], |pool| async move {
+                settle_builds(&pool).await;
+                Ok::<_, trellis::staging::ApplyError>(())
+            })
+            .await;
+        let pid = build.reached(point).await.backend_pid;
+        let page = d.drain_frozen(truncate, "page", &[]).await;
+        d.wait_blocked_behind(pid).await;
+        d.release(&mut build, point).await;
+        build.finish().await;
+        page.finish().await;
+        d.settle().await;
+        let rows = d.rows("select * from t order by 1").await;
+        assert_eq!(rows, want, "{definition}");
+        assert_eq!(d.deadlocks_logged(), Vec::<String>::new());
+    }
+}
+
+/// A star's pending fan-outs, of two joined tables and one of them half
+/// walked, outlive a truncate of `a` that keeps rows. A second truncate
+/// behind it, which nothing read past, leaves no row and drops them.
+#[tokio::test]
+async fn a_stars_pending_fan_outs_outlive_a_truncate_that_keeps_rows() {
+    const FAN_OUTS: &str = "select position, join_key, cursor from join1_fan_out order by 1, 2";
+    let mut lab = Lab::new().await;
+    let p = lab.tables(&STAR).await;
+    lab.define(&p, &STAR).await;
+    bring_live_all(&mut lab.raw, &lab.db.pool).await;
+    trellis::dev::defs::set_one_to_one_join_fan_out_chunk_rows_in(lab.db.name(), 3);
+
+    exec(&lab.raw, &format!("truncate {p}a")).await;
+    let load = format!("insert into {p}a select i, 1, 1, i from generate_series(1, 9) i");
+    exec(&lab.raw, &unstaged(&load)).await;
+    let first = pipeline::seal(&mut lab.raw).await;
+    lab.trellis
+        .request_backfill(&format!("{p}a"))
+        .await
+        .expect("request a backfill");
+    settle_builds(&lab.db.pool).await;
+    // A batch of the joined tables alone passes the truncate of `a`.
+    let joined = format!("update {p}b set v = 7 where k = 1; update {p}c set v = 8 where k = 1");
+    exec(&lab.raw, &joined).await;
+    let ahead = pipeline::seal(&mut lab.raw).await;
+    pipeline::drain(&lab.db.pool, ahead, "ahead").await;
+    one_to_one_join_fan_out_step(&lab.db.pool)
+        .await
+        .expect("one chunk");
+    let pending = pipeline::rows(&lab.raw, FAN_OUTS).await;
+    assert_eq!(pending, ["(1,{1},3)", "(2,{1},)"]);
+
+    exec(&lab.raw, &reload(&format!("{p}a"))).await;
+    let second = pipeline::seal(&mut lab.raw).await;
+    pipeline::drain(&lab.db.pool, first, "first").await;
+    assert_eq!(pipeline::rows(&lab.raw, FAN_OUTS).await, pending);
+    pipeline::drain(&lab.db.pool, second, "second").await;
+    assert!(pipeline::rows(&lab.raw, FAN_OUTS).await.is_empty());
+    settle(&lab.db.pool, &mut lab.raw).await;
+    assert_eq!(lab.wrong(&p, &STAR).await, Vec::<String>::new());
 }
 
 /// Sealed batches, oldest first, drained a few pages at a time.
